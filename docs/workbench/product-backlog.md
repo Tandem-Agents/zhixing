@@ -8,7 +8,7 @@
 
 - [x] **智能体运行时自我认知能力。** 精简恒定常驻提示词、五分支输入来源与扩展续接绑定、多文件 `Skill Package` v2 工具族与五大随包系统包、归一化 `/trust` `deny` 文件策略、`runtime_inspect` 与无密自诊断，以及跨设备 `≤ 256 KiB` 分块同步、v2 启用与 `local-*` 收编恢复已完成并通过验收。[验收记录](../tasks/agent-self-awareness.md#五执行待办)
 
-- [ ] **建立智能体整体评估体系。** 系统理解智能体评估（Agent Evals）的概念与方法，围绕知行完成真实任务的效果，逐步建立能力、可靠性、安全性和效率的评估体系；持续积累代表性任务、评测数据、评判标准、工具与结果，支撑能力边界识别、版本比较和改进验证，不以单一跑分代替整体判断。[问题描述](../tasks/agent-evaluation-system.md)
+- [x] **建立智能体整体评估体系。** 独立私有评测工程 `evals/`（多态 `AgentAdapter`、可插拔题族合同、双阶段因果见证与耐久虚拟时钟 `StatefulWorld`、版本化冻结判分与双边原子 `rescore`、固定分母四指标双界统计、独立进程盲测守护与 `§6.3` 归因消融闭环）及知行 `config.mcp.servers.<id>` 逐工具显式确认能力已完成并通过验收。[验收记录](../tasks/agent-evaluation-system.md#42-待办清单)
 
 - [ ] **插件系统。** 以[愿景](../vision.md)与[架构演进方向](../architecture/evolution-direction.md)为指引，打造世界一流、卓越且经得起时间检验的插件系统。[问题描述](../tasks/plugin-system.md)
 

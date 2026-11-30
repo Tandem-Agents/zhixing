@@ -15,7 +15,7 @@ MCP 为知行补充外部服务能力，不重复内置文件、命令与网络�
 | 先发现、后装配 | 首次工具目录必须参与工具集与提示构造；后台重连不能暗改已冻结的运行体 |
 | 结果转换与限长，不做模型蒸馏 | 工具调用没有独立的摘要目标，自动摘要可能丢失后续推理需要的细节 |
 
-当前只做 MCP Host（连接 server 的客户端），支持 stdio 与 Streamable HTTP；不包含 SSE transport、知行作为 MCP server 对外开放或向下游 CLI 注入配置。server 级预置权限规则不是当前必要能力，不应把通用权限存储的扩展接口写成已启用的 MCP 策略。
+当前只做 MCP Host（连接 server 的客户端），支持 stdio 与 Streamable HTTP；不包含 SSE transport、知行作为 MCP server 对外开放或向下游 CLI 注入配置。`config.mcp.servers.<id>` 支持通过 `requireExplicitConfirmation` 或 `explicitConfirmTools` 为指定服务或原始工具声明逐次显式确认（映射为 `ToolDefinition.requiresExplicitConfirmation: true`），不预置自动放行型权限规则，也不把通用权限存储的扩展接口写成已启用的 MCP 策略。
 
 ## 责任与数据流
 
@@ -42,7 +42,7 @@ Host 另持 lifecycle.connect/close；管理面只消费 status.snapshot。
 - 主动关闭前解除断线回调，取消重连计时器；异步建链完成时复核当前规格，已删除或替换的孤儿连接必须释放。Host 关闭还清空期望规格，防止在途连接在退出后重新生效。
 - 已冻结的工具仍可能遇到 server 断线，调用返回明确的不可用错误。重连恢复连接不重写旧提示或旧 schema；新发现的工具需下一次运行体装配才进入快照。
 - 当前关闭委托 SDK Client/transport，并释放 HTTP 连接池；hub 使用 `allSettled` 收尾。退出不应遗留子进程，但该关闭路径不能证明任意后代进程树都已被强制终止，或关闭失败都已完整报告。
-- 库内 `hub.applyConfig` 能增量调整规格，但当前 Host 端口未暴露它。用户配置生效走 Host 换代，不能沿用旧的 `session.reload → computeDiff → hub.applyConfig` 接线说明。
+- 库内 `hub.applyConfig` 能增量调整规格：仅确认策略字段（`requireExplicitConfirmation` / `explicitConfirmTools`）变化而底层传输规格不变时原地更新连接上下文、不误断活动连接，断线重连亦自动读取最新策略上下文；当前常规用户配置保存仍走 Host 换代生效，不能沿用旧的 `session.reload → computeDiff → hub.applyConfig` 接线说明。
 
 ## 工具映射合同
 
@@ -53,7 +53,8 @@ Host 另持 lifecycle.connect/close；管理面只消费 status.snapshot。
 | `inputSchema` | 顶层 object schema 原样使用，否则退为 `{type:"object"}` | 当前不是完整 schema 校验，也不是拒绝不合格 schema |
 | `isReadOnly` / `isParallelSafe` | 仅 `readOnlyHint === true` 时为 true | 缺省 false；远端 hint 不是副作用或并发安全证明 |
 | `needsPermission` | true | 最终由共同安全策略裁决，不在 MCP 层直接放行 |
-| `boundaries` | `external-service`，只读为 `query`，其余为 `invoke`，`dynamic:false` | 进入共同边界分类，不另建 MCP 权威 |
+| `requiresExplicitConfirmation` | 当该 `serverId` 配置 `requireExplicitConfirmation: true` 或 `explicitConfirmTools` 精确包含 MCP 原始工具名 `descriptor.name` 时设为 `true`，否则省略 | 只收紧策略：硬拦截仍最先阻断；命中后既有持久 `allow`、`AISecuritySteward` `safe` 与信任累计均不替代本人当次拍板，同名另一服务不误匹配 |
+| `boundaries` | `external-service`，未声明显式确认的只读工具为 `query`，非只读或声明显式确认的工具均为 `invoke`，`dynamic:false` | 进入共同边界分类，避免显式确认工具在 `auto-approve-safe` 超时降级中按 `observe` 被误放行 |
 | `permissionArgumentKey` | 首个必填 string 参数（若有） | 用于共同权限参数匹配 |
 | `maxResultChars` | 100000 | 交共同工具结果管线处理超长结果及截断提示 |
 | `interruptBehavior` | stdio 为 `grace`，HTTP 为 `cancel` | 交共同中断管线处理，不等同于每次取消都关闭整个 hub |

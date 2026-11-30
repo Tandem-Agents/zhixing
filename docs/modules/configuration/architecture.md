@@ -34,7 +34,7 @@
 | 数据 | 当前写入规则 |
 |---|---|
 | 已提供的 llm、agent、intent、workspace、network、mesh | 整段替换 |
-| 已提供的 messaging、mcp | 编辑器使用 replace：整表替换，省略的 id 即删除 |
+| 已提供的 messaging、mcp | 编辑器使用 replace：整表替换，省略的 id 即删除（`/mcp` 重存既有连接时无损保留未重写的 `requireExplicitConfirmation` / `explicitConfirmTools` 策略字段） |
 | 未提供的顶层字段 | 保留现存值；不能据“完整写入”误判为全部删除 |
 | 内部 `applyConfigPatch` 的 merge 模式 | messaging／MCP 按 id 合并；不是编辑器删除条目的写入方式 |
 
