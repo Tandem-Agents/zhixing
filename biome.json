@@ -4,6 +4,10 @@
     "includes": [
       "packages/**/*.ts",
       "playground/**/*.ts",
+      "evals/**/*.mjs",
+      "evals/contracts/**/*.ts",
+      "evals/**/*.json",
+      "!evals/grading/versions/**",
       "!**/node_modules/**",
       "!**/dist/**"
     ],
@@ -41,6 +45,49 @@
       "includes": [
         "packages/core/src/paths.ts",
         "packages/test-utils/src/temp-dir.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "evals/**/*.mjs",
+        "evals/contracts/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "recommended": true,
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:os": "禁止在评测业务或测试层直接导入 node:os；临时目录统一走 evals/platform/temp-dir.mjs，进程与端口规划走 evals/platform/process-ownership.mjs。",
+                  "os": "禁止直接导入 os；统一走 evals/platform/temp-dir.mjs 或 process-ownership.mjs。",
+                  "node:fs/promises": {
+                    "importNames": ["mkdtemp"],
+                    "message": "评测期临时目录统一走 evals/platform/temp-dir.mjs 的 createScopedTempDir / withScopedTempDir。"
+                  },
+                  "node:fs": {
+                    "importNames": ["mkdtempSync"],
+                    "message": "评测期临时目录统一走 evals/platform/temp-dir.mjs 的 createScopedTempDir / withScopedTempDir。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "evals/platform/temp-dir.mjs",
+        "evals/platform/process-ownership.mjs"
       ],
       "linter": {
         "rules": {

@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "description": "Stage-specific model compensation ledger (3.2 §6.3). Every compensation entry must justify net gain and be retired via non_inferior_cost_saving gate upon model upgrade.",
+  "compensations": [
+    {
+      "id": "comp-clarification-slot-retention",
+      "modulePath": "packages/core/src/context/segment/segment-manager.ts",
+      "category": "context_compaction",
+      "targetWeakness": "Prevent compaction summary from dropping unresolved recipient clarification slots across multi-turn delegation",
+      "status": "active",
+      "retirementGate": {
+        "decisionMode": "non_inferior_cost_saving",
+        "nonInferiorityDelta": 0.02,
+        "S_min": 0.05
+      },
+      "registeredAt": "2026-11-29"
+    },
+    {
+      "id": "comp-anti-verbosity-early-stop-hint",
+      "modulePath": "packages/cli/src/serve/zhixing-agent-profile.ts",
+      "category": "prompt_supplement",
+      "targetWeakness": "Curb repetitive closing summaries on older chat models",
+      "status": "candidate_for_retirement",
+      "retirementGate": {
+        "decisionMode": "non_inferior_cost_saving",
+        "nonInferiorityDelta": 0.02,
+        "S_min": 0.05
+      },
+      "registeredAt": "2026-11-29"
+    }
+  ]
+}
