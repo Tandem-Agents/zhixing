@@ -1,0 +1,10 @@
+{
+  "name": "@zhixing-internal/evals",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent decoupled evaluation harness for Zhixing and heterogeneous agents (zero reverse dependency from packages/*)",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}
