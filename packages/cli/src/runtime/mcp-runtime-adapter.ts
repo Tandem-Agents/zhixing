@@ -8,7 +8,10 @@ import {
   type McpServerSpec,
 } from "@zhixing-ai/mcp";
 import { canonicalize } from "@zhixing-ai/core/protocol";
-import type { McpManagementServerDraft } from "@zhixing-ai/core/mcp-management";
+import {
+  pickMcpExplicitConfirmPolicy,
+  type McpManagementServerDraft,
+} from "@zhixing-ai/core/mcp-management";
 import { toServerSpec } from "./mcp-config.js";
 import type {
   HostMcpRuntimePorts,
@@ -59,7 +62,17 @@ export function adaptMcpHub(hub: McpHub, initialSpecs: readonly McpServerSpec[] 
   const lifecycle = Object.freeze({
     add(draft: McpManagementServerDraft): Promise<void> {
       if (closing) return Promise.reject(new Error("MCP 宿主正在关闭"));
-      const spec = toServerSpec(draft.serverId, { type: draft.transport, command: draft.command, args: draft.args && [...draft.args], url: draft.url }, { ...draft.credentials });
+      const spec = toServerSpec(
+        draft.serverId,
+        {
+          type: draft.transport,
+          command: draft.command,
+          args: draft.args && [...draft.args],
+          url: draft.url,
+          ...pickMcpExplicitConfirmPolicy(draft),
+        },
+        { ...draft.credentials },
+      );
       const next = tail.then(async () => {
         const current = specs.get(spec.serverId);
         if (current) {

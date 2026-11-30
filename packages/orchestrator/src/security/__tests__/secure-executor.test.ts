@@ -785,6 +785,28 @@ describe("createSecureExecuteTool", () => {
       expect(sedimented).toHaveLength(0);
     });
 
+    it("即使 observe/internal 低风险工具配了 auto-approve-safe，requiresExplicitConfirmation 超时 expired 仍严格拒绝", async () => {
+      const broker = new ConfirmationBroker();
+      autoResolveBroker(broker, { kind: "expired" });
+      const exec = mockExecute();
+      const { pipeline } = makePipeline();
+      const wrapped = createSecureExecuteTool({
+        pipeline,
+        originalExecute: exec.fn,
+        broker,
+        confirmationFallback: "auto-approve-safe",
+      });
+      const observeExplicitTool = makeTool("read", {
+        isReadOnly: true,
+        requiresExplicitConfirmation: true,
+      });
+
+      await expect(
+        wrapped(observeExplicitTool, { path: "/tmp/ws/notes.txt" }, makeContext()),
+      ).rejects.toThrow(SecurityBlockError);
+      expect(exec.callCount()).toBe(0);
+    });
+
     it("即使 broker 返回持久允许决策，也只按本次调用放行", async () => {
       const broker = new ConfirmationBroker();
       autoResolveBroker(broker, {

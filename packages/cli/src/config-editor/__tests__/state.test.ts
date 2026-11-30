@@ -335,14 +335,38 @@ describe("MCP server 读写原语", () => {
     expect(listMcpServerIds(state)).toEqual(["github", "notion"]);
   });
 
-  it("upsertMcpServer 整体替换——切 transport 时清掉旧字段", () => {
+  it("upsertMcpServer 切 transport 清掉旧连接字段，同时无损保留既有确认策略字段", () => {
     let state = createInitialState(
-      { mcp: { servers: { x: { type: "stdio", command: "old", args: ["a"] } } } },
+      {
+        mcp: {
+          servers: {
+            x: {
+              type: "stdio",
+              command: "old",
+              args: ["a"],
+              requireExplicitConfirmation: true,
+              explicitConfirmTools: ["send_msg"],
+            },
+          },
+        },
+      },
       {},
     );
     state = upsertMcpServer(state, "x", { type: "http", url: "https://new" });
-    // 切到 http：旧的 command / args 不得残留
-    expect(readMcpServer(state, "x")).toEqual({ type: "http", url: "https://new" });
+    expect(readMcpServer(state, "x")).toEqual({
+      type: "http",
+      url: "https://new",
+      requireExplicitConfirmation: true,
+      explicitConfirmTools: ["send_msg"],
+    });
+    state = setMcpServerEnabled(state, "x", false);
+    expect(readMcpServer(state, "x")).toEqual({
+      type: "http",
+      url: "https://new",
+      enabled: false,
+      requireExplicitConfirmation: true,
+      explicitConfirmTools: ["send_msg"],
+    });
   });
 
   it("setMcpServerEnabled 合并 enabled、保留连接字段", () => {

@@ -90,4 +90,27 @@ describe("parseServerSpecs", () => {
       command: "uvx",
     });
   });
+
+  it("透传 requireExplicitConfirmation 与 explicitConfirmTools 拷贝", () => {
+    const tools = ["messaging_send", "calendar_upsert_reminder"];
+    const specs = parseServerSpecs({
+      servers: {
+        twin: {
+          command: "node",
+          args: ["bridge.mjs"],
+          requireExplicitConfirmation: false,
+          explicitConfirmTools: tools,
+        },
+      },
+    });
+    tools.push("mutated_later");
+    expect(specs[0]).toEqual({
+      serverId: "twin",
+      transport: "stdio",
+      command: "node",
+      args: ["bridge.mjs"],
+      requireExplicitConfirmation: false,
+      explicitConfirmTools: ["messaging_send", "calendar_upsert_reminder"],
+    });
+  });
 });

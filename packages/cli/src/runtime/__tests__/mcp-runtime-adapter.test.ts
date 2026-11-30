@@ -136,4 +136,44 @@ describe("Host MCP runtime adapter", () => {
     expect(fixture.connectAll).toHaveBeenCalledTimes(1);
     expect(fixture.dispose).toHaveBeenCalledTimes(1);
   });
+
+  it("forwards explicit confirmation policy through lifecycle.add and materializes requiresExplicitConfirmation per snapshot", async () => {
+    const fixture = hubFixture();
+    const runtime = adaptMcpHub(fixture.hub, []);
+    await runtime.lifecycle.add!({
+      serverId: "twin",
+      transport: "stdio",
+      command: "node",
+      args: ["bridge.mjs"],
+      explicitConfirmTools: ["messaging_send"],
+      credentials: {},
+    });
+    expect(fixture.hub.applyConfig).toHaveBeenCalledWith([
+      {
+        serverId: "twin",
+        transport: "stdio",
+        command: "node",
+        args: ["bridge.mjs"],
+        explicitConfirmTools: ["messaging_send"],
+      },
+    ]);
+    fixture.replaceCatalog([
+      {
+        server: {
+          serverId: "twin",
+          transport: "stdio",
+          explicitConfirmTools: ["messaging_send"],
+        },
+        tools: [
+          { name: "messaging_send", inputSchema: { type: "object" }, readOnlyHint: false },
+          { name: "contacts_search", inputSchema: { type: "object" }, readOnlyHint: true },
+        ],
+      },
+    ]);
+    const snap = runtime.tools.snapshot();
+    expect(snap.tools[0]!.name).toBe("mcp__twin__messaging_send");
+    expect(snap.tools[0]!.requiresExplicitConfirmation).toBe(true);
+    expect(snap.tools[1]!.name).toBe("mcp__twin__contacts_search");
+    expect(snap.tools[1]!.requiresExplicitConfirmation).toBeUndefined();
+  });
 });

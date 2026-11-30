@@ -2,7 +2,10 @@ import type {
   McpConnectionPort,
   McpSetupCandidate,
 } from "@zhixing-ai/core/mcp-management";
-import { McpConnectionApplication } from "@zhixing-ai/core/mcp-management";
+import {
+  McpConnectionApplication,
+  pickMcpExplicitConfirmPolicy,
+} from "@zhixing-ai/core/mcp-management";
 import type { SecretStorePort } from "@zhixing-ai/core/contracts";
 import { canonicalize } from "@zhixing-ai/core/protocol";
 import {
@@ -116,6 +119,7 @@ export function createMcpConnectionAdapter(options: {
         command: candidate.entry.command,
         args: candidate.entry.args,
         url: candidate.entry.url,
+        ...pickMcpExplicitConfirmPolicy(candidate.entry),
         credentials: secrets,
       });
       installedEntries.set(candidate.serverId, structuredClone(candidate.entry));

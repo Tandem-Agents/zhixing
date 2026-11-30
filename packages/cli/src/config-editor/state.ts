@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { pickMcpExplicitConfirmPolicy } from "@zhixing-ai/core/mcp-management";
 import {
   computeCredentialRevisionToken,
   DEFAULT_MODEL_CATALOG_PORT,
@@ -1558,10 +1559,11 @@ export function isMcpServerEnabled(
 }
 
 /**
- * 新增 / 整体替换一个 MCP server 的连接配置。
+ * 新增 / 整体替换一个 MCP server 的连接配置，同时无损保留未在连接编辑草稿中显式重写的策略字段。
  *
- * 整体替换而非合并：切换传输方式（stdio↔http）时旧字段（command vs url）必须清掉，
- * 合并会残留 stale 字段导致连接规格错乱。凭证另走 patchMcpSecrets。
+ * 连接字段（stdio↔http 切换时的 command/args vs url）整体替换以防残留旧传输字段；
+ * 若原条目已配置 requireExplicitConfirmation / explicitConfirmTools / tools 且新草稿未显式指定，
+ * 则保留既有策略设置不因重存连接而被擦除。凭证另走 patchMcpSecrets。
  */
 export function upsertMcpServer(
   state: WorkingState,
@@ -1571,7 +1573,25 @@ export function upsertMcpServer(
   const config = structuredClone(state.config);
   if (!config.mcp) config.mcp = {};
   if (!config.mcp.servers) config.mcp.servers = {};
-  config.mcp.servers[serverId] = entry;
+  const previous = config.mcp.servers[serverId];
+  const nextEntry: McpServerConfigEntry = structuredClone(entry);
+  if (previous) {
+    const inheritedPolicy = pickMcpExplicitConfirmPolicy({
+      requireExplicitConfirmation:
+        nextEntry.requireExplicitConfirmation === undefined
+          ? previous.requireExplicitConfirmation
+          : undefined,
+      explicitConfirmTools:
+        nextEntry.explicitConfirmTools === undefined
+          ? previous.explicitConfirmTools
+          : undefined,
+    });
+    Object.assign(nextEntry, inheritedPolicy);
+    if (nextEntry.tools === undefined && previous.tools !== undefined) {
+      nextEntry.tools = structuredClone(previous.tools);
+    }
+  }
+  config.mcp.servers[serverId] = nextEntry;
   return { ...state, config };
 }
 

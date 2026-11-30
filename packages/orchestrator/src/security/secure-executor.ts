@@ -512,10 +512,11 @@ async function handleBrokerPath(params: {
 
     case "expired":
       // 超时降级：
+      //   - 要求本人逐次拍板的工具（requiresExplicitConfirmation）严禁超时自动放行
       //   - deny（默认）：严格拒绝
       //   - auto-approve-safe：observe / internal 放行（低风险工具）；
       //                       external / critical 仍然拒绝
-      if (fallbackStrategy === "auto-approve-safe") {
+      if (!requiresExplicitConfirmation && fallbackStrategy === "auto-approve-safe") {
         const opClass = result.operationClass;
         if (opClass === "observe" || opClass === "internal") {
           return; // 放行，调用方继续执行工具

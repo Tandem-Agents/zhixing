@@ -9,6 +9,7 @@
  * `mcp__<server>__<tool>` 三段解析的字符）—— 后者从源头挡掉命名错位（fail-safe）。
  */
 
+import { pickMcpExplicitConfirmPolicy } from "@zhixing-ai/core/mcp-management";
 import { isValidServerId, type McpServerSpec } from "@zhixing-ai/mcp";
 import type {
   McpCredentialProjection,
@@ -52,7 +53,11 @@ export function toServerSpec(
   secrets?: Record<string, string>,
 ): McpServerSpec {
   const transport = entry.type ?? "stdio";
-  const spec: McpServerSpec = { serverId, transport };
+  const spec: McpServerSpec = {
+    serverId,
+    transport,
+    ...pickMcpExplicitConfirmPolicy(entry),
+  };
   if (entry.command !== undefined) spec.command = entry.command;
   if (entry.args !== undefined) spec.args = entry.args;
   if (entry.url !== undefined) spec.url = entry.url;
