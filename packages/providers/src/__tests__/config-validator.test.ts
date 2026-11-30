@@ -260,3 +260,76 @@ describe("纯函数性质", () => {
     expect(config).toEqual(snapshot);
   });
 });
+
+describe("validateMcpServerPolicies · MCP 显式本人确认策略与秘密隔离", () => {
+  it("合法的 requireExplicitConfirmation 与 explicitConfirmTools 通过校验", () => {
+    const config: ZhixingConfig = {
+      mcp: {
+        servers: {
+          twin: {
+            type: "stdio",
+            command: "node",
+            args: ["bridge.mjs"],
+            requireExplicitConfirmation: false,
+            explicitConfirmTools: ["messaging_send", "calendar.upsert"],
+          },
+          strictSrv: {
+            type: "http",
+            url: "https://example.org/mcp",
+            requireExplicitConfirmation: true,
+          },
+        },
+      },
+    };
+    expect(validateConfigSemantics(config)).toEqual([]);
+  });
+
+  it("拦截 MCP 公开配置中的 env / headers / credentials / token 明文秘密", () => {
+    const config = {
+      mcp: {
+        servers: {
+          s1: { type: "stdio", command: "node", env: { SECRET: "1" } },
+          s2: { type: "http", url: "https://example.org/mcp", headers: { Authorization: "Bearer x" } },
+        },
+      },
+    } as unknown as ZhixingConfig;
+    const issues = validateConfigSemantics(config);
+    expect(issues.map((i) => i.field)).toEqual([
+      "mcp.servers.s1.env",
+      "mcp.servers.s2.headers",
+    ]);
+  });
+
+  it("拦截非布尔 requireExplicitConfirmation 与非法 explicitConfirmTools 元素", () => {
+    const config = {
+      mcp: {
+        servers: {
+          bad: {
+            type: "stdio",
+            command: "node",
+            requireExplicitConfirmation: "true",
+            explicitConfirmTools: ["ok_tool", "  leading_space"],
+          },
+        },
+      },
+    } as unknown as ZhixingConfig;
+    const issues = validateConfigSemantics(config);
+    expect(issues.map((i) => i.field)).toEqual([
+      "mcp.servers.bad.requireExplicitConfirmation",
+      "mcp.servers.bad.explicitConfirmTools",
+    ]);
+
+    for (const ctrlTool of ["line\nbreak", "tab\there", "cr\rhere", "del\x7fhere"]) {
+      const ctrlIssues = validateConfigSemantics({
+        mcp: {
+          servers: {
+            ctrl: { type: "stdio", command: "node", explicitConfirmTools: [ctrlTool] },
+          },
+        },
+      } as unknown as ZhixingConfig);
+      expect(ctrlIssues.map((i) => i.field)).toEqual([
+        "mcp.servers.ctrl.explicitConfirmTools",
+      ]);
+    }
+  });
+});

@@ -52,6 +52,9 @@ function mapOne(
   callTool: McpCallFn,
 ): ToolDefinition {
   const readOnly = descriptor.readOnlyHint === true;
+  const explicitConfirm =
+    server.requireExplicitConfirmation === true ||
+    Boolean(server.explicitConfirmTools?.includes(descriptor.name));
   const inputSchema = normalizeSchema(descriptor.inputSchema);
   // 确认面的可读名与终端过程行同一规则（反解析三段名）：“工具（服务）”
   const parsed = parseToolName(toolName);
@@ -61,20 +64,21 @@ function mapOne(
     description: truncate(descriptor.description ?? "", MAX_DESCRIPTION_CHARS),
     inputSchema,
     ...(parsed ? { confirmationDisplayContext: { toolDisplayName: `${parsed.tool}（${parsed.serverId}）` } } : {}),
-    // 只读工具不改外部状态：可并发、经 boundary 分类自动放行。
+    // 只读工具不改外部状态：可并发、未声明显式确认时经 boundary 分类自动放行。
     // fail-closed：缺 readOnlyHint 视为有副作用、不可并发。
     isReadOnly: readOnly,
     isParallelSafe: readOnly,
     needsPermission: true,
+    ...(explicitConfirm ? { requiresExplicitConfirmation: true } : {}),
     // 权限规则匹配的主参数：取 inputSchema.required 中第一个 string 字段（比
     // 依赖 Object.values 顺序的默认启发式稳定）；无合适字段则留空、回退启发式。
     permissionArgumentKey: inferPermissionArgumentKey(inputSchema),
-    // MCP 在知行里属"外部服务"类。读类 access 经分类器归 observe 放行，
-    // 非只读归 external 触发用户确认 —— 与内置工具同一条安全管线。
+    // MCP 在知行里属"外部服务"类。未声明逐次显式确认的读类 access 归 observe 放行；
+    // 非只读或显式要求逐次确认的工具均归 invoke（external），防止 auto-approve-safe 超时旁路。
     boundaries: [
       {
         boundaryType: "external-service",
-        access: readOnly ? "query" : "invoke",
+        access: readOnly && !explicitConfirm ? "query" : "invoke",
         dynamic: false,
       },
     ],

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   McpConnectionApplication,
   McpManagementApplication,
+  pickMcpExplicitConfirmPolicy,
   validateMcpCandidate,
   type McpConnectionInfrastructure,
   type McpSetupCandidate,
@@ -189,10 +190,15 @@ describe("public MCP candidate boundary", () => {
     { ...candidate, serverId: "../escape" },
   ])("rejects unsafe or malformed public proposals", (value) =>
     expect(() => validateMcpCandidate(value)).toThrow());
-  it("accepts reference anchors and secret field descriptions, never values", () => {
+  it("accepts reference anchors, explicit confirmation policies, and secret field descriptions, never values", () => {
     expect(() =>
       validateMcpCandidate({
         ...candidate,
+        entry: {
+          ...candidate.entry,
+          requireExplicitConfirmation: false,
+          explicitConfirmTools: ["messaging.send", "calendar_upsert"],
+        },
         homepage: "https://example.org/docs#auth",
         secretFields: [
           {
@@ -205,5 +211,43 @@ describe("public MCP candidate boundary", () => {
         ],
       }),
     ).not.toThrow();
+    expect(() =>
+      validateMcpCandidate({
+        ...candidate,
+        entry: { ...candidate.entry, requireExplicitConfirmation: "yes" as never },
+      }),
+    ).toThrow();
+    expect(() =>
+      validateMcpCandidate({
+        ...candidate,
+        entry: { ...candidate.entry, explicitConfirmTools: [" padded "] },
+      }),
+    ).toThrow();
+    for (const bad of ["line\nbreak", "tab\there", "cr\rhere", "del\x7fhere"]) {
+      expect(() =>
+        validateMcpCandidate({
+          ...candidate,
+          entry: { ...candidate.entry, explicitConfirmTools: [bad] },
+        }),
+      ).toThrow();
+    }
+  });
+  it("projects explicit confirmation policy preserving omission, false, empty array, and defensive array clone", () => {
+    expect(pickMcpExplicitConfirmPolicy(undefined)).toEqual({});
+    expect(pickMcpExplicitConfirmPolicy({})).toEqual({});
+    expect("requireExplicitConfirmation" in pickMcpExplicitConfirmPolicy({})).toBe(false);
+    expect(
+      pickMcpExplicitConfirmPolicy({
+        requireExplicitConfirmation: false,
+        explicitConfirmTools: [],
+      }),
+    ).toEqual({
+      requireExplicitConfirmation: false,
+      explicitConfirmTools: [],
+    });
+    const tools = ["messaging_send"];
+    const projected = pickMcpExplicitConfirmPolicy({ explicitConfirmTools: tools });
+    tools.push("mutated");
+    expect(projected.explicitConfirmTools).toEqual(["messaging_send"]);
   });
 });

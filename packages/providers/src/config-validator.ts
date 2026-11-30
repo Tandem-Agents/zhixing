@@ -11,6 +11,7 @@
  * 注册自带的字段约束，无需修改本文件。
  */
 
+import { isValidExplicitConfirmToolName } from "@zhixing-ai/core/mcp-management";
 import { validateSingleHopHeaderName } from "@zhixing-ai/network";
 import { isLLMConfigV2, type ZhixingConfig } from "./types.js";
 
@@ -301,6 +302,102 @@ const validatePublicLlmV2: ConfigValidator = (config) => {
 };
 
 /**
+ * 校验：config.mcp.servers.<id> 秘密隔离与逐工具显式确认策略字段语义。
+ *
+ * 1) 严禁在公开 MCP 条目中写入 env / headers / credentials / token / apiKey 等秘密层字段；
+ * 2) requireExplicitConfirmation 若提供必须为 boolean；
+ * 3) explicitConfirmTools 若提供必须为无首尾空白、非空且不含控制字符的原始工具名字符串数组。
+ */
+const FORBIDDEN_MCP_PUBLIC_KEYS = new Set([
+  ...FORBIDDEN_PUBLIC_SECRET_KEYS,
+  "env",
+  "headers",
+]);
+
+const validateMcpServerPolicies: ConfigValidator = (config) => {
+  const rawMcp = (config as Record<string, unknown>)["mcp"];
+  if (rawMcp === undefined) return [];
+  if (!rawMcp || typeof rawMcp !== "object" || Array.isArray(rawMcp)) {
+    return [
+      {
+        field: "mcp",
+        reason: "mcp 配置段必须是对象",
+        fix: "将 config.jsonc 中的 mcp 设为 { servers: { ... } } 对象",
+      },
+    ];
+  }
+
+  const rawServers = (rawMcp as Record<string, unknown>)["servers"];
+  if (rawServers === undefined) return [];
+  if (!rawServers || typeof rawServers !== "object" || Array.isArray(rawServers)) {
+    return [
+      {
+        field: "mcp.servers",
+        reason: "mcp.servers 必须是按服务标识索引的对象",
+        fix: "将 mcp.servers 设为形如 { \"server-id\": { ... } } 的映射对象",
+      },
+    ];
+  }
+
+  const issues: ConfigSemanticIssue[] = [];
+  for (const [serverId, rawEntry] of Object.entries(rawServers as Record<string, unknown>)) {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      issues.push({
+        field: `mcp.servers.${serverId}`,
+        reason: "MCP 服务配置条目必须是对象",
+        fix: `修正 mcp.servers.${serverId} 为合法的连接与确认策略配置对象`,
+      });
+      continue;
+    }
+
+    const entry = rawEntry as Record<string, unknown>;
+    for (const key of Object.keys(entry)) {
+      if (FORBIDDEN_MCP_PUBLIC_KEYS.has(key.toLowerCase())) {
+        issues.push({
+          field: `mcp.servers.${serverId}.${key}`,
+          reason: "MCP 服务的环境变量、请求头或明文凭据属于秘密层，不允许写入公开 config.jsonc",
+          fix: `删除 mcp.servers.${serverId}.${key}，改通过 \`zz\` 的 \`/mcp\` 安全入口将凭据录入设备本地 SecretStore`,
+        });
+      }
+    }
+
+    if (
+      entry.requireExplicitConfirmation !== undefined &&
+      typeof entry.requireExplicitConfirmation !== "boolean"
+    ) {
+      issues.push({
+        field: `mcp.servers.${serverId}.requireExplicitConfirmation`,
+        reason: "requireExplicitConfirmation 必须是布尔值（true 或 false）",
+        fix: `将 mcp.servers.${serverId}.requireExplicitConfirmation 设为 true 或 false，或移除该字段以保持默认策略`,
+      });
+    }
+
+    if (entry.explicitConfirmTools !== undefined) {
+      if (!Array.isArray(entry.explicitConfirmTools) || entry.explicitConfirmTools.length > 256) {
+        issues.push({
+          field: `mcp.servers.${serverId}.explicitConfirmTools`,
+          reason: "explicitConfirmTools 必须是长度不超过 256 的原始工具名字符串数组",
+          fix: `将 mcp.servers.${serverId}.explicitConfirmTools 设为形如 ["send_message"] 的 MCP 原始工具名数组`,
+        });
+      } else {
+        const invalidItem = entry.explicitConfirmTools.some(
+          (item) => !isValidExplicitConfirmToolName(item),
+        );
+        if (invalidItem) {
+          issues.push({
+            field: `mcp.servers.${serverId}.explicitConfirmTools`,
+            reason: "explicitConfirmTools 中的每项必须是非空、无首尾空白且无控制字符的 MCP 原始工具名字符串",
+            fix: `清理 mcp.servers.${serverId}.explicitConfirmTools 中的空值、空白或非字符串元素`,
+          });
+        }
+      }
+    }
+  }
+
+  return issues;
+};
+
+/**
  * 内置校验器集合。
  *
  * 顺序无意义——每个校验器独立产出 issue，flatMap 合并；caller 看到所有违反。
@@ -310,6 +407,7 @@ export const BUILTIN_VALIDATORS: readonly ConfigValidator[] = [
   validateNoConfigChannels,
   validateNoMessagingCredentials,
   validatePublicLlmV2,
+  validateMcpServerPolicies,
 ];
 
 // ─── 主入口 ───

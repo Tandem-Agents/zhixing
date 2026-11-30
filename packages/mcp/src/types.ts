@@ -24,6 +24,10 @@ export interface McpServerContext {
   serverId: string;
   /** 该 server 的传输方式 —— 决定映射出工具的 interruptBehavior。 */
   transport: McpTransportKind;
+  /** 是否对该 server 的全部工具强制要求每次经本人显式确认。 */
+  requireExplicitConfirmation?: boolean;
+  /** 该 server 上需每次经本人显式确认的 MCP 原始工具名（descriptor.name）集合。 */
+  explicitConfirmTools?: readonly string[];
 }
 
 /**
@@ -45,6 +49,10 @@ export interface McpServerSpec {
   headers?: Record<string, string>;
   /** stdio：附加环境变量（凭证 / server 专属配置），叠加在 SDK 安全 env 白名单之上。 */
   env?: Record<string, string>;
+  /** 是否对该 server 的全部工具强制要求每次经本人显式确认（不参与底层传输相等性判断）。 */
+  requireExplicitConfirmation?: boolean;
+  /** 需每次经本人显式确认的 MCP 原始工具名列表（不参与底层传输相等性判断）。 */
+  explicitConfirmTools?: readonly string[];
 }
 
 /**

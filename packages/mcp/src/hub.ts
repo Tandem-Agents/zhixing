@@ -16,6 +16,7 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { randomUUID } from "node:crypto";
 import type { LogRecordPort, LogResult } from "@zhixing-ai/core/logging";
+import { pickMcpExplicitConfirmPolicy } from "@zhixing-ai/core/mcp-management";
 import type { NetworkPolicy } from "@zhixing-ai/network";
 import {
   connectAndListTools,
@@ -125,6 +126,19 @@ export function createMcpHub(
   // 当前规格集 —— connectAll 连这些；applyConfig 据此 diff 出增量并更新。
   let currentSpecs: readonly McpServerSpec[] = specs;
 
+  function toServerContext(spec: McpServerSpec): McpServerContext {
+    return {
+      serverId: spec.serverId,
+      transport: spec.transport,
+      ...pickMcpExplicitConfirmPolicy(spec),
+    };
+  }
+
+  function resolveLatestContext(fallbackSpec: McpServerSpec): McpServerContext {
+    const latest = currentSpecs.find((s) => s.serverId === fallbackSpec.serverId) ?? fallbackSpec;
+    return toServerContext(latest);
+  }
+
   // 建链复用 connect 原语（与一次性探测同一套安全连接路径）；失败由调用方决定落
   // connected 还是排后台重试。
   function establish(spec: McpServerSpec): Promise<ConnectedClient> {
@@ -148,7 +162,7 @@ export function createMcpHub(
     context: McpServerContext,
     est: ConnectedClient,
   ): void {
-    est.client.onclose = () => onPassiveDisconnect(spec, context);
+    est.client.onclose = () => onPassiveDisconnect(spec);
     connections.set(spec.serverId, {
       context,
       client: est.client,
@@ -193,25 +207,21 @@ export function createMcpHub(
       ...(error !== undefined ? { error } : {}),
       ...(failure !== undefined ? { failure } : {}),
     });
-    scheduleReconnect(spec, context, attempt);
+    scheduleReconnect(spec, attempt);
   }
 
-  /** 对端断开已连接 server 的回调 —— 转 connecting 并排首次重连。 */
-  function onPassiveDisconnect(
-    spec: McpServerSpec,
-    context: McpServerContext,
-  ): void {
+  /** 对端断开已连接 server 的回调 —— 转 connecting 并排首次重连（取最新策略上下文）。 */
+  function onPassiveDisconnect(spec: McpServerSpec): void {
     const conn = connections.get(spec.serverId);
     // 只处理"仍标记 connected"的连接：重复触发 / 已被主动移除时直接忽略（幂等）。
     if (!conn || conn.status !== "connected") return;
     // 释放断掉那条连接的 transport 资源（http 连接池）；transport 自身已被对端关闭。
     if (conn.disposeTransport) void conn.disposeTransport().catch(() => {});
-    enterRetry(spec, context, undefined, 0);
+    enterRetry(spec, resolveLatestContext(spec), undefined, 0);
   }
 
   function scheduleReconnect(
     spec: McpServerSpec,
-    context: McpServerContext,
     attempt: number,
   ): void {
     const delay = Math.min(
@@ -220,7 +230,7 @@ export function createMcpHub(
     );
     const timer = setTimeout(() => {
       reconnectTimers.delete(spec.serverId);
-      void attemptReconnect(spec, context, attempt);
+      void attemptReconnect(spec, attempt);
     }, delay);
     // 重连定时器不应单独拖住进程退出（dispose 会显式清，这里是兜底）。
     (timer as { unref?: () => void }).unref?.();
@@ -229,7 +239,6 @@ export function createMcpHub(
 
   async function attemptReconnect(
     spec: McpServerSpec,
-    context: McpServerContext,
     attempt: number,
   ): Promise<void> {
     // 定时器等待期间该 server 可能已被移除 / 改规格 —— 不再是当前期望目标则放弃。
@@ -244,12 +253,12 @@ export function createMcpHub(
         await est.disposeTransport?.().catch(() => {});
         return;
       }
-      setConnected(spec, context, est);
+      setConnected(spec, resolveLatestContext(spec), est);
     } catch (err) {
       // 仍是当前目标才排下一次（退避递增、记录原因）；否则说明已被移除 / 改规格，停手。
       if (isCurrentSpec(spec)) {
         const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
-        enterRetry(spec, context, classifyMcpPublicFailure(defaultStage, err), attempt + 1);
+        enterRetry(spec, resolveLatestContext(spec), classifyMcpPublicFailure(defaultStage, err), attempt + 1);
       }
     }
   }
@@ -276,16 +285,22 @@ export function createMcpHub(
   }
 
   async function connectOne(spec: McpServerSpec): Promise<void> {
-    const context: McpServerContext = {
-      serverId: spec.serverId,
-      transport: spec.transport,
-    };
+    if (!isCurrentSpec(spec)) return;
     try {
-      setConnected(spec, context, await establish(spec));
+      const est = await establish(spec);
+      if (!isCurrentSpec(spec)) {
+        est.client.onclose = undefined;
+        await est.client.close().catch(() => {});
+        await est.disposeTransport?.().catch(() => {});
+        return;
+      }
+      setConnected(spec, resolveLatestContext(spec), est);
     } catch (err) {
-      // 首次连接失败不终止：进入后台退避重试，server 就绪后自愈（首次 npx 下载 / 临时宕机）。
-      const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
-      enterRetry(spec, context, classifyMcpPublicFailure(defaultStage, err), 0);
+      if (isCurrentSpec(spec)) {
+        // 首次连接失败不终止：进入后台退避重试，server 就绪后自愈（首次 npx 下载 / 临时宕机）。
+        const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
+        enterRetry(spec, resolveLatestContext(spec), classifyMcpPublicFailure(defaultStage, err), 0);
+      }
     }
   }
 
@@ -326,6 +341,17 @@ export function createMcpHub(
         return !prev || !specEqual(prev, s);
       });
       currentSpecs = [...newSpecs];
+      // 仅确认策略字段（requireExplicitConfirmation / explicitConfirmTools）变更而底层传输规格未变的连接：
+      // 原地刷新 context，不误断已建立的底层连接，后续目录快照立即反映新策略。
+      for (const [id, next] of newById.entries()) {
+        const prev = oldById.get(id);
+        if (prev && specEqual(prev, next)) {
+          const existing = connections.get(id);
+          if (existing) {
+            existing.context = toServerContext(next);
+          }
+        }
+      }
       await Promise.allSettled(toDisconnect.map(disconnectOne));
       await Promise.allSettled(toConnect.map(connectOne));
     },

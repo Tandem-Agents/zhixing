@@ -262,6 +262,16 @@ export class McpManagementApplication {
   }
 }
 
+export function isValidExplicitConfirmToolName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    value.trim() === value &&
+    !/[\x00-\x1f\x7f]/.test(value)
+  );
+}
+
 /** Strict public proposal validation before confirmation, journal or configuration writes. */
 export function validateMcpCandidate(value: unknown): asserts value is McpSetupCandidate {
   const candidate = record(value);
@@ -272,9 +282,30 @@ export function validateMcpCandidate(value: unknown): asserts value is McpSetupC
     throw new TypeError("无效的 MCP 来源");
   if (candidate.homepage !== undefined) publicUrl(candidate.homepage, true);
   const entry = record(candidate.entry);
-  exact(entry, ["type", "command", "args", "url", "enabled"]);
+  exact(entry, [
+    "type",
+    "command",
+    "args",
+    "url",
+    "enabled",
+    "requireExplicitConfirmation",
+    "explicitConfirmTools",
+  ]);
   if (entry.enabled !== undefined && entry.enabled !== true)
     throw new TypeError("接入候选必须启用");
+  if (
+    entry.requireExplicitConfirmation !== undefined &&
+    typeof entry.requireExplicitConfirmation !== "boolean"
+  )
+    throw new TypeError("无效的 MCP 显式确认开关");
+  if (entry.explicitConfirmTools !== undefined) {
+    if (!Array.isArray(entry.explicitConfirmTools) || entry.explicitConfirmTools.length > 256)
+      throw new TypeError("无效的 MCP 显式确认工具列表");
+    for (const toolName of entry.explicitConfirmTools) {
+      if (!isValidExplicitConfirmToolName(toolName))
+        throw new TypeError("无效的 MCP 显式确认工具名");
+    }
+  }
   if (entry.type === "http") {
     publicUrl(entry.url);
     if (entry.command !== undefined || entry.args !== undefined)

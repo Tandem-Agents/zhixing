@@ -55,6 +55,8 @@ export interface McpManagementServerDraft {
   readonly command?: string;
   readonly args?: readonly string[];
   readonly url?: string;
+  readonly requireExplicitConfirmation?: boolean;
+  readonly explicitConfirmTools?: readonly string[];
   readonly credentials: Readonly<Record<string, string>>;
 }
 

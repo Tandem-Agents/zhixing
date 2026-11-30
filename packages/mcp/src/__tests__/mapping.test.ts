@@ -174,3 +174,67 @@ describe("mapServerTools — call 转发", () => {
     ).rejects.toThrow("aborted by user");
   });
 });
+
+describe("mapServerTools — 逐服务/逐原始工具显式本人确认映射", () => {
+  it("explicitConfirmTools 按 serverId + MCP 原始工具名精确匹配（非消毒名），未选工具与同名异服工具不受影响", () => {
+    const githubWithPolicy: McpServerContext = {
+      serverId: "github",
+      transport: "stdio",
+      explicitConfirmTools: ["create.issue"],
+    };
+    const otherServerSameTool: McpServerContext = {
+      serverId: "gitlab",
+      transport: "stdio",
+    };
+
+    const ghTools = mapServerTools(
+      githubWithPolicy,
+      [
+        desc({ name: "create.issue" }),
+        desc({ name: "create_issue" }), // 消毒后同形但原始名不同，不得误匹配！
+        desc({ name: "list.issues", readOnlyHint: true }),
+      ],
+      noop,
+    );
+    const glTools = mapServerTools(
+      otherServerSameTool,
+      [desc({ name: "create.issue" })],
+      noop,
+    );
+
+    expect(ghTools[0]!.name).toBe("mcp__github__create_issue");
+    expect(ghTools[0]!.requiresExplicitConfirmation).toBe(true);
+    expect(ghTools[0]!.boundaries![0]!.access).toBe("invoke");
+
+    expect(ghTools[1]!.name).toBe("mcp__github__create_issue-2");
+    expect(ghTools[1]!.requiresExplicitConfirmation).toBeUndefined();
+
+    expect(ghTools[2]!.requiresExplicitConfirmation).toBeUndefined();
+    expect(ghTools[2]!.boundaries![0]!.access).toBe("query");
+
+    // 同名另一 server 未配置 explicitConfirmTools → 不设 requiresExplicitConfirmation
+    expect(glTools[0]!.name).toBe("mcp__gitlab__create_issue");
+    expect(glTools[0]!.requiresExplicitConfirmation).toBeUndefined();
+  });
+
+  it("requireExplicitConfirmation: true 覆盖整服务（含 readOnlyHint:true 工具升级为 invoke 防超时免批）", () => {
+    const strictServer: McpServerContext = {
+      serverId: "vault",
+      transport: "http",
+      requireExplicitConfirmation: true,
+    };
+    const tools = mapServerTools(
+      strictServer,
+      [
+        desc({ name: "read_secret_summary", readOnlyHint: true }),
+        desc({ name: "rotate_key", readOnlyHint: false }),
+      ],
+      noop,
+    );
+    expect(tools[0]!.requiresExplicitConfirmation).toBe(true);
+    expect(tools[0]!.isReadOnly).toBe(true);
+    expect(tools[0]!.boundaries![0]!.access).toBe("invoke");
+    expect(tools[1]!.requiresExplicitConfirmation).toBe(true);
+    expect(tools[1]!.boundaries![0]!.access).toBe("invoke");
+  });
+});

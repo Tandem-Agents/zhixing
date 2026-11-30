@@ -540,6 +540,115 @@ describe("McpHub — 后台断线重连", () => {
     }
     await hub.dispose();
   });
+
+  it("仅更新显式确认策略时 applyConfig 原地刷新 catalog 上下文而不中断传输连接，且被动重连后保留新策略", async () => {
+    const tracker = trackingFactory();
+    const hub = createMcpHub(
+      [{ serverId: "twin", transport: "stdio", command: "node", args: ["bridge.mjs"] }],
+      { createTransport: tracker.factory },
+    );
+    await hub.connectAll();
+    expect(tracker.calls()).toBe(1);
+    expect(hub.catalog()[0]!.server).toEqual({
+      serverId: "twin",
+      transport: "stdio",
+    });
+
+    await hub.applyConfig([
+      {
+        serverId: "twin",
+        transport: "stdio",
+        command: "node",
+        args: ["bridge.mjs"],
+        explicitConfirmTools: ["messaging_send"],
+      },
+    ]);
+    expect(tracker.calls()).toBe(1);
+    expect(hub.catalog()[0]!.server).toEqual({
+      serverId: "twin",
+      transport: "stdio",
+      explicitConfirmTools: ["messaging_send"],
+    });
+
+    vi.useFakeTimers();
+    try {
+      await tracker.created[0]!.serverTransport.close();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(tracker.calls()).toBe(2);
+      expect(hub.catalog()[0]!.server).toEqual({
+        serverId: "twin",
+        transport: "stdio",
+        explicitConfirmTools: ["messaging_send"],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await hub.dispose();
+  });
+
+  it("首次建链工具列表在途期间 applyConfig 更新确认策略时，建链完成后直接发布最新策略而不回写旧快照", async () => {
+    const listGate = deferred();
+    let createdCount = 0;
+    const hub = createMcpHub(
+      [
+        {
+          serverId: "twin",
+          transport: "stdio",
+          command: "node",
+          requireExplicitConfirmation: true,
+          explicitConfirmTools: ["info"],
+        },
+      ],
+      {
+        createTransport: () => {
+          createdCount += 1;
+          const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+          const server = new Server(
+            { name: "delayed-list", version: "0.0.1" },
+            { capabilities: { tools: {} } },
+          );
+          server.setRequestHandler(ListToolsRequestSchema, async () => {
+            await listGate.promise;
+            return {
+              tools: [
+                { name: "info", inputSchema: { type: "object", properties: {} } },
+                { name: "status", inputSchema: { type: "object", properties: {} } },
+              ],
+            };
+          });
+          void server.connect(serverTransport);
+          return { transport: clientTransport };
+        },
+      },
+    );
+
+    const connectingPromise = hub.connectAll();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hub.catalog()).toEqual([]);
+
+    await hub.applyConfig([
+      {
+        serverId: "twin",
+        transport: "stdio",
+        command: "node",
+        requireExplicitConfirmation: true,
+        explicitConfirmTools: ["status"],
+      },
+    ]);
+
+    listGate.resolve();
+    await connectingPromise;
+
+    expect(createdCount).toBe(1);
+    expect(hub.catalog()).toHaveLength(1);
+    expect(hub.catalog()[0]!.server).toEqual({
+      serverId: "twin",
+      transport: "stdio",
+      requireExplicitConfirmation: true,
+      explicitConfirmTools: ["status"],
+    });
+    await hub.dispose();
+  });
 });
 
 
