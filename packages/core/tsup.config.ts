@@ -1,11 +1,8 @@
 import { build, defineConfig } from "tsup";
 import { spawnSync } from "node:child_process";
-// biome-ignore lint/style/noRestrictedImports: Build-only scratch is removed in finally; Vitest lifecycle helpers cannot run in the builder.
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-// biome-ignore lint/style/noRestrictedImports: Declaration output is OS-temporary build data, not product home or a test fixture.
-import { tmpdir } from "node:os";
 import path from "node:path";
+import { createScopedDevTempDir } from "../../scripts/dev-temp.mjs";
 
 const entry = [
     "src/logging/index.ts",
@@ -93,12 +90,13 @@ export default defineConfig({
   async onSuccess() {
     // Release the TypeScript checker before Rollup builds the declaration graph.
     // Public declarations remain bundled; neither stage needs an enlarged V8 heap.
-    const scratch = await mkdtemp(path.join(tmpdir(), "zhixing-core-dts-"));
+    const devScope = createScopedDevTempDir("zhixing-core-dts-");
+    const scratch = devScope.path;
     try {
       const require = createRequire(import.meta.url);
       const emitted = spawnSync(process.execPath, [require.resolve("typescript/bin/tsc"),
         "--emitDeclarationOnly", "--declarationMap", "false", "--outDir", scratch,
-      ], { windowsHide: true, stdio: "inherit" });
+      ], { windowsHide: true, stdio: "inherit", env: devScope.env });
       if (emitted.error) throw emitted.error;
       if (emitted.status !== 0) throw Error(`TypeScript declaration emission failed (${emitted.signal ?? emitted.status})`);
       await build({ config: false, entry: Object.fromEntries(entry.map(source => {
@@ -106,9 +104,7 @@ export default defineConfig({
         return [name, path.join(scratch, `${name}.d.ts`)];
       })), outDir: "dist", format: ["esm"], dts: { only: true }, clean: false });
     } finally {
-      if (path.dirname(scratch) !== path.resolve(tmpdir()) || !path.basename(scratch).startsWith("zhixing-core-dts-"))
-        throw Error("Unexpected declaration scratch directory");
-      await rm(scratch, { recursive: true, force: true });
+      devScope.cleanup();
     }
   },
 });

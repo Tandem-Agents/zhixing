@@ -21,10 +21,10 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { isBuiltin } from "node:module";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const vendorDir = path.join(root, "packages/providers/src/catalog/tuf/vendor");
@@ -60,7 +60,8 @@ async function resolveEsbuild() {
   return import(pathToFileURL(modPath).href);
 }
 
-const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zhixing-tuf-vendor-"));
+const devScope = createScopedDevTempDir("zhixing-tuf-vendor-", { repoRoot: root });
+const tmpDir = devScope.path;
 try {
   await fs.copyFile(pkgPath, path.join(tmpDir, "package.json"));
   await fs.copyFile(lockPath, path.join(tmpDir, "package-lock.json"));
@@ -77,11 +78,13 @@ try {
             cwd: tmpDir,
             encoding: "utf8",
             windowsHide: true,
+            env: devScope.env,
           },
         )
       : spawnSync("npm", npmArgs, {
           cwd: tmpDir,
           encoding: "utf8",
+          env: devScope.env,
         });
   assert.equal(
     install.status,
@@ -203,7 +206,7 @@ try {
     {
       cwd: tmpDir,
       encoding: "utf8",
-      env: { ...process.env, NODE_PATH: "" },
+      env: { ...devScope.env, NODE_PATH: "" },
     },
   );
   assert.equal(isolatedCheck.status, 0, `Isolated import failed: ${isolatedCheck.stderr}`);
@@ -301,5 +304,5 @@ try {
     );
   }
 } finally {
-  await fs.rm(tmpDir, { recursive: true, force: true });
+  devScope.cleanup();
 }

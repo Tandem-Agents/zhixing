@@ -1,14 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const update = process.argv.includes("--update");
 const pnpm = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const pnpmEntry = process.env.npm_execpath;
 const command = pnpmEntry ? process.execPath : pnpm;
+const devScope = createScopedDevTempDir("zhixing-runtime-baseline-");
 const environment = update
-  ? { ...process.env, ZHIXING_UPDATE_GOLDENS: "1" }
-  : process.env;
+  ? { ...devScope.env, ZHIXING_UPDATE_GOLDENS: "1" }
+  : devScope.env;
 
 const commands = [
   ["--filter", "@zhixing-ai/test-utils", "build"],
@@ -49,16 +51,20 @@ const snapshots = update
 
 let failure;
 
-for (const args of commands) {
-  const result = spawnSync(command, pnpmEntry ? [pnpmEntry, ...args] : args, {
-    cwd: process.cwd(),
-    env: environment,
-    stdio: "inherit",
-  });
-  if (result.error || result.status !== 0) {
-    failure = result.error ?? result.status ?? 1;
-    break;
+try {
+  for (const args of commands) {
+    const result = spawnSync(command, pnpmEntry ? [pnpmEntry, ...args] : args, {
+      cwd: process.cwd(),
+      env: environment,
+      stdio: "inherit",
+    });
+    if (result.error || result.status !== 0) {
+      failure = result.error ?? result.status ?? 1;
+      break;
+    }
   }
+} finally {
+  devScope.cleanup();
 }
 
 if (failure !== undefined) {

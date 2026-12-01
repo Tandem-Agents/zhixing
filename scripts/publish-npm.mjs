@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 // 所有读写固定指向官方仓库；scope 配置优先于 registry，两者都要显式覆盖本机 npmrc。
@@ -30,7 +30,8 @@ const modes = argv.filter((item) => item === "candidate" || item === "promote");
 if (modes.length !== 1) throw new Error("必须且只能指定一个发布步骤：candidate 或 promote");
 const mode = modes[0];
 
-const temporary = await mkdtemp(path.join(tmpdir(), "zhixing-npm-publish-"));
+const devScope = createScopedDevTempDir("zhixing-npm-publish-", { repoRoot: root });
+const temporary = devScope.path;
 try {
   const rootManifest = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
   const version = rootManifest.version;
@@ -39,7 +40,7 @@ try {
   if (mode === "candidate") await publishCandidate(packages, version);
   else await promoteAccepted(packages, version);
 } finally {
-  await rm(temporary, { recursive: true, force: true });
+  devScope.cleanup();
 }
 
 async function publishCandidate(packages, version) {

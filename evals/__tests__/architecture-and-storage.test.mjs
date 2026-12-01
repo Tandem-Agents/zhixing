@@ -4,7 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { withScopedTempDir } from "../platform/temp-dir.mjs";
+import { createScopedTempDir, withScopedTempDir } from "../platform/temp-dir.mjs";
+import { currentWindowsPrincipal } from "../platform/acl-guard.mjs";
+import { lockDirDenyEveryoneListAndModify, lockFileDenyEveryoneReadWrite } from "../referee/vault-custody.mjs";
 import { ArtifactCacheManager } from "../storage/artifact-cache.mjs";
 import { sha256Hex } from "../storage/canonical.mjs";
 import { ContentAddressableStore } from "../storage/cas.mjs";
@@ -414,5 +416,32 @@ test("ArtifactCacheManager: Linux/Win native quadruple, canonical-graph-v2, hist
       /stop_after_verifying_cold_build_triggered/,
     );
     assert.equal(buildInvokedCount, 1);
+  });
+});
+
+test("createScopedTempDir: cleanup unlocks DENY-ACL vault subtrees without traversing junctions", async () => {
+  await withScopedTempDir("zx-acl-cleanup-outer-", async (outerRoot) => {
+    const externalTarget = path.join(outerRoot, "external-junction-target");
+    fs.mkdirSync(externalTarget, { recursive: true });
+    const sentinelFile = path.join(externalTarget, "keep.txt");
+    fs.writeFileSync(sentinelFile, "DO_NOT_DELETE\n", "utf8");
+
+    const inner = createScopedTempDir("zx-acl-cleanup-inner-", { parentDir: outerRoot });
+    const vaultDir = path.join(inner.path, "holdout-vault/tasks");
+    fs.mkdirSync(vaultDir, { recursive: true });
+    const sealedFile = path.join(vaultDir, "secret.sealed");
+    fs.writeFileSync(sealedFile, "SEALED_BYTES\n", "utf8");
+    fs.symlinkSync(externalTarget, path.join(inner.path, "linked-deps"), process.platform === "win32" ? "junction" : "dir");
+
+    const principal = process.platform === "win32" ? currentWindowsPrincipal() : "self";
+    lockFileDenyEveryoneReadWrite(sealedFile, principal);
+    lockDirDenyEveryoneListAndModify(vaultDir, principal);
+
+    // Direct rmSync fails while locked; createScopedTempDir.cleanup() must unlock and remove cleanly.
+    assert.throws(() => fs.rmSync(inner.path, { recursive: true }));
+    inner.cleanup();
+
+    assert.equal(fs.existsSync(inner.path), false, "ACL-locked temp directory must be removed completely");
+    assert.equal(fs.readFileSync(sentinelFile, "utf8"), "DO_NOT_DELETE\n", "External junction target must stay intact");
   });
 });

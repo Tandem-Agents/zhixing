@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const generator = fileURLToPath(
   new URL("./unit-delivery-manifest.mjs", import.meta.url),
 );
 
 test("delivery manifest expands renames and binds every changed path", async (context) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "zhixing-delivery-manifest-"));
-  context.after(() => rm(root, { recursive: true, force: true }));
+  const devScope = createScopedDevTempDir("zhixing-delivery-manifest-", {
+    repoRoot: path.resolve(path.dirname(generator), ".."),
+  });
+  const root = devScope.path;
+  context.after(() => devScope.cleanup());
   await mkdir(path.join(root, "scripts"), { recursive: true });
   await copyFile(generator, path.join(root, "scripts", "unit-delivery-manifest.mjs"));
   await Promise.all([

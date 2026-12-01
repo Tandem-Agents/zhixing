@@ -1,11 +1,11 @@
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { createScopedDevTempDir } from "../../scripts/dev-temp.mjs";
 
 /**
  * Single authoritative temporary directory allocator for `evals/` (`biome.json` override boundary).
- * Ensures every disposable scratch root has deterministic cleanup and never scatters raw `os.tmpdir` / `mkdtempSync`.
  */
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
 /**
  * @param {string} prefix
@@ -13,26 +13,15 @@ import path from "node:path";
  * @returns {{ path: string, cleanup: () => void }}
  */
 export function createScopedTempDir(prefix = "zx-eval-", options = {}) {
-  const base = options.parentDir ? path.resolve(options.parentDir) : os.tmpdir();
-  fs.mkdirSync(base, { recursive: true });
-  const dirPath = fs.mkdtempSync(path.join(base, prefix));
-  let cleaned = false;
-  return {
-    path: dirPath,
-    cleanup() {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        fs.rmSync(dirPath, { recursive: true, force: true });
-      } catch {
-        // Best-effort temp cleanup on Windows handle release lag.
-      }
-    },
-  };
+  const scope = createScopedDevTempDir(prefix, {
+    parentDir: options.parentDir,
+    label: "evals/temp-dir",
+    repoRoot: REPO_ROOT,
+  });
+  return { path: scope.path, cleanup: scope.cleanup };
 }
 
 /**
- * Run an async callback with a guaranteed-cleaned temporary directory.
  * @template T
  * @param {string} prefix
  * @param {(dirPath: string) => Promise<T> | T} fn

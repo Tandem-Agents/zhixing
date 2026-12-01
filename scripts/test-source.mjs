@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const lanesFile = path.join(root, "scripts", "test-lanes.json");
@@ -291,7 +292,17 @@ console.log(`[test-source] lane=${lane} workers=${workers} sync=${physicalSync ?
 if (profile) for (const file of [reportFile, phaseFile]) rmSync(file, { force: true });
 const startedAt = new Date();
 const started = performance.now();
-const result = spawnSync(process.execPath, [vitest, "run", "--config", configFile, ...reporters, ...args], { cwd: root, stdio: "inherit" });
+const devScope = createScopedDevTempDir("zhixing-vitest-", { repoRoot: root });
+let result;
+try {
+  result = spawnSync(process.execPath, [vitest, "run", "--config", configFile, ...reporters, ...args], {
+    cwd: root,
+    stdio: "inherit",
+    env: devScope.env,
+  });
+} finally {
+  devScope.cleanup();
+}
 const wallSeconds = Math.round((performance.now() - started) / 1000);
 console.log(`[test-source] lane=${lane} wall=${wallSeconds}s exit=${result.status}`);
 

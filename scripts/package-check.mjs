@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { CHECKPOINT_BRIDGE_TARGETS, checkpointBridgeTarget, assertCheckpointBridgeHost, currentGlibcVersion, verifyCheckpointBridgeArtifact } from "../packages/mesh/src/checkpoint-bridge-artifact.ts";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 import { verifyTerminalChunkTables } from "./terminal-chunk-check.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -27,8 +27,9 @@ const terminalInputHash = createHash("sha256").update(JSON.stringify(terminalInp
 const hostTarget = checkpointBridgeTarget();
 const command = process.platform === "win32" ? (name) => `${name}.cmd` : (name) => name;
 // 安装验收在仓库之外进行：Node 沿父目录查找 node_modules，仓库依赖不得替补安装包未声明的依赖。
-const temporary = await mkdtemp(path.join(tmpdir(), "zhixing-package-check-"));
-const npmEnv = { ...process.env };
+const devScope = createScopedDevTempDir("zhixing-package-check-", { repoRoot: root });
+const temporary = devScope.path;
+const npmEnv = { ...devScope.env };
 for (const key of Object.keys(npmEnv)) {
   if (["npm_config_cache", "npm_config_userconfig", "npm_config_verify_deps_before_run"].includes(key.toLowerCase())) {
     delete npmEnv[key];
@@ -100,7 +101,7 @@ try {
     );
   }
 } finally {
-  await rm(temporary, { recursive: true, force: true });
+  devScope.cleanup();
 }
 
 async function publicPackages(version) {
@@ -459,7 +460,7 @@ async function json(file) { return JSON.parse(await readFile(file, "utf8")); }
 async function exists(file) { try { await stat(file); return true; } catch (error) { if (error.code === "ENOENT") return false; throw error; } }
 function assert(value, message) { if (!value) throw new Error(message); }
 
-async function run(executable, args, cwd, env = process.env, capture = false) {
+async function run(executable, args, cwd, env = devScope.env, capture = false) {
   const result = await runOutcome(executable, args, cwd, env, capture);
   if (result.code === 0 && result.signal === null) return result;
   throw new Error(`${executable} ${args.join(" ")} 失败（${result.signal ?? result.code}）${result.stderr ? `：${result.stderr.trim()}` : ""}`);

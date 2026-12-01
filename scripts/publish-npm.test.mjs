@@ -4,18 +4,23 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { createScopedDevTempDir } from "./dev-temp.mjs";
 
 const scripts = import.meta.dirname;
+const devScope = createScopedDevTempDir("zhixing-publish-suite-", { repoRoot: path.resolve(scripts, "..") });
 const systemTar = process.platform === "win32" ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
 const SHRINKWRAP = "package/npm-shrinkwrap.json";
 const workspaces = [];
 
 test.after(async () => {
-  await Promise.all(workspaces.map((directory) => rm(directory, { recursive: true, force: true })));
+  try {
+    await Promise.all(workspaces.map((directory) => rm(directory, { recursive: true, force: true })));
+  } finally {
+    devScope.cleanup();
+  }
 });
 
 test("confirmed publishing without a single explicit step writes nothing", async () => {
@@ -234,7 +239,7 @@ test("promote refuses prerelease and unpublished versions without moving latest"
 });
 
 async function createFixture(version = "1.0.0") {
-  const directory = await mkdtemp(path.join(tmpdir(), "zhixing-publish-test-"));
+  const directory = await mkdtemp(path.join(devScope.path, "zhixing-publish-test-"));
   workspaces.push(directory);
   const repository = path.join(directory, "repo");
   const manifests = {
@@ -249,6 +254,7 @@ async function createFixture(version = "1.0.0") {
   };
   await mkdir(path.join(repository, "scripts"), { recursive: true });
   await copyFile(path.join(scripts, "publish-npm.mjs"), path.join(repository, "scripts", "publish-npm.mjs"));
+  await copyFile(path.join(scripts, "dev-temp.mjs"), path.join(repository, "scripts", "dev-temp.mjs"));
   await writeFile(path.join(repository, "package.json"), JSON.stringify({ name: "fixture", version, private: true }));
   for (const [relative, manifest] of Object.entries(manifests)) {
     await mkdir(path.join(repository, relative), { recursive: true });
@@ -323,7 +329,7 @@ async function seedRegistry(fixture, name, bytes, version, tags = { latest: vers
 }
 
 async function appendEntries(tarball, entries) {
-  const staging = await mkdtemp(path.join(tmpdir(), "zhixing-publish-append-"));
+  const staging = await mkdtemp(path.join(devScope.path, "zhixing-publish-append-"));
   workspaces.push(staging);
   const tarFile = path.join(staging, "candidate.tar");
   await writeFile(tarFile, gunzipSync(tarball));
@@ -341,7 +347,7 @@ async function assertAppendedOnly(verified, final) {
   let end = original.length;
   while (end > 0 && original[end - 1] === 0) end -= 1;
   assert.ok(appended.subarray(0, end).equals(original.subarray(0, end)), "verified entries must stay byte-identical");
-  const staging = await mkdtemp(path.join(tmpdir(), "zhixing-publish-list-"));
+  const staging = await mkdtemp(path.join(devScope.path, "zhixing-publish-list-"));
   workspaces.push(staging);
   const list = async (bytes, name) => {
     const file = path.join(staging, name);
@@ -352,8 +358,8 @@ async function assertAppendedOnly(verified, final) {
 }
 
 async function publish(fixture, args) {
-  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
-  const env = { ...process.env, [pathKey]: `${fixture.bin}${path.delimiter}${process.env[pathKey]}`, FAKE_NPM_STATE: fixture.stateFile, ZHIXING_ALLOW_NPM_PUBLISH: "1" };
+  const pathKey = Object.keys(devScope.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const env = { ...devScope.env, [pathKey]: `${fixture.bin}${path.delimiter}${devScope.env[pathKey]}`, FAKE_NPM_STATE: fixture.stateFile, ZHIXING_ALLOW_NPM_PUBLISH: "1", ZHIXING_DEV_TMPDIR: devScope.path };
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(fixture.repository, "scripts", "publish-npm.mjs"), ...args], {
       cwd: fixture.repository, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],

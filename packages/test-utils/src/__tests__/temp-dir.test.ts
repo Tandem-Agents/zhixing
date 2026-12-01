@@ -11,6 +11,16 @@ describe("createTempDir — 基本契约", () => {
     expect(stat.isDirectory()).toBe(true);
     expect(path.basename(dir).startsWith("zhixing-test-alpha-")).toBe(true);
     expect(path.dirname(dir)).toBe(os.tmpdir());
+    if (process.platform === "win32") {
+      const realDir = await fs.realpath(dir);
+      const realCwd = await fs.realpath(process.cwd());
+      const sysDrive = (process.env.SystemDrive || "C:").replace(/[\\/]+$/u, "").toLowerCase();
+      const repoDrive = path.parse(realCwd).root.replace(/[\\/]+$/u, "").toLowerCase();
+      const tempDrive = path.parse(realDir).root.replace(/[\\/]+$/u, "").toLowerCase();
+      if (repoDrive !== sysDrive) {
+        expect(tempDrive).not.toBe(sysDrive);
+      }
+    }
   });
 
   it("同一 test 多次调用得到不同目录（mkdtemp 自带随机后缀）", async () => {

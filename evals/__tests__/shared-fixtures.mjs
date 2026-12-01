@@ -35,18 +35,11 @@ export function collectSourceFiles(dir, out = []) {
 }
 
 /**
- * Create a disposable, pre-seeded synthetic `<EVAL_ROOT>` on the same drive as `REPO_ROOT` (so junctions work)
- * or fall back to `createScopedTempDir`.
+ * Create a disposable, pre-seeded synthetic `<EVAL_ROOT>` in the validated development temporary root.
  * @param {string} prefix
  */
 export function createSeededSyntheticEvalRoot(prefix = "zx-syn-eval-") {
-  const preferredParent = path.dirname(REPO_ROOT);
-  let scoped;
-  try {
-    scoped = createScopedTempDir(prefix, { parentDir: preferredParent });
-  } catch {
-    scoped = createScopedTempDir(prefix);
-  }
+  const scoped = createScopedTempDir(prefix);
   const synRoot = scoped.path;
   for (const sub of [
     "artifact-cache",

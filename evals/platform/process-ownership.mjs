@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { getDevTempRoot } from "../../scripts/dev-temp.mjs";
 
 /**
  * Host process birth-identity verification, clean trial environment builder,
@@ -303,6 +304,11 @@ export function buildCleanTrialEnv(explicitEnv = {}, trialTempDir = undefined) {
     clean.TEMP = trialTempDir;
     clean.TMP = trialTempDir;
     clean.TMPDIR = trialTempDir;
+  } else {
+    const fallbackTmp = getDevTempRoot();
+    clean.TEMP = fallbackTmp;
+    clean.TMP = fallbackTmp;
+    clean.TMPDIR = fallbackTmp;
   }
   for (const [k, v] of Object.entries(explicitEnv)) {
     if (v !== undefined) {
