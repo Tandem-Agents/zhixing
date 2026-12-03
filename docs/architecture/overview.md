@@ -155,7 +155,7 @@ flowchart TB
 | Advancement（契约推进与独立审查） | 管理多轮收敛目标的完成判据（Rubric）、执行续推与基于客观证据的独立审查裁决 | `@zhixing-ai/owner-services` 承载判据管理、代理续推、独立审查调度与恢复服务 |
 | Delivery（结果投递） | 拥有跨通道结果投递的耐久义务、重试与消歧终态，协调同目标发送尝试顺序 | `@zhixing-ai/owner-kernel` 投递机制、进程内 `Outbox` 与通道适配执行发送效果 |
 | Extension Management（受管扩展管理） | 管理受管扩展实例、启用意图、制品摘要绑定与候选验证回滚 | `@zhixing-ai/core` 扩展运行时管理制品、子进程与协议；CLI 提供通道类型与本机配置绑定 |
-| MCP Management（MCP 接入管理） | 管理会话关联的待补 MCP 凭据查询，以及本机 MCP 服务候选解析与保存后连接激活 | `@zhixing-ai/core` 应用服务与 `@zhixing-ai/mcp` 连接/工具协议接入（MCP 配置与凭据按宿主本地维护） |
+| MCP Management（MCP 接入管理） | 管理会话关联的待补 MCP 凭据查询，以及本机 MCP 服务候选解析、显式确认策略与保存后连接激活 | `@zhixing-ai/core` 应用服务与 `@zhixing-ai/mcp` 连接/工具协议接入（MCP 配置与凭据按宿主本地维护） |
 | Trust Administration（信任规则管理） | 维护用户可管理的工具与路径访问允许/拒绝规则 | `@zhixing-ai/core` 信任状态，安全管线与确认机制负责准入执行 |
 | Skill Catalog（技能目录） | 管理用户技能包的创作、审查准入、可见性与跨设备资产快照同步，并统一投影随包内置系统技能；智能内核与执行器只消费不可变投影 | `@zhixing-ai/core` 权威状态、内容寻址存储（CAS）与跨机资产同步端口 |
 | Device Administration（设备关系管理） | 管理用户可见的设备配对关系、永久移除与计划内值班（主控）迁移 | `@zhixing-ai/core` 领域裁决，CLI 与 `@zhixing-ai/mesh` 执行物理配对与传输 |
@@ -211,6 +211,7 @@ flowchart TB
 - **核心静态装配 + 外围受管子进程扩展，而非无边界全盘插件化**：全盘动态插件化会瓦解核心状态所有权、启动确定性与故障恢复保证；因此固定核心生产装配图以守住底座确定性，仅让已开放类型的外部实现按受控协议在独立子进程中接入，并配齐摘要校验、真实验证与失败回滚。
 - **不同边缘家族保持窄端口，而非抽象万能 `Capability`**：模型、工具、通道与跨机执行器承担的信任、生命周期和故障语义截然不同；允许底层复用实现代码，但对外必须分别履行各自的窄端口契约，防止责任边界随代码复用而滑坡。
 - **单写原子提交与窄事实切片结合，而非拆成多笔事务或共享巨型可变状态机**：会话权威、定时作业权威与执行账本均要求业务主决定同资源、投递或调度等伴随记录在单笔事务内原子落盘，以守住崩溃恢复一致性；账本内部按状态族封装更新、向业务裁决只暴露窄只读事实切片，并复用同构的分派与票据子协议，避免局部规则改动穿透整套状态机。
+- **独立外部评测与代偿减法退场，而非植入内核评测钩子或实验开关**：私有评测工程 `evals/` 独立于生产包与发布闭包之外且生产包对其零反向依赖，在与日常实例隔离的仓外运行根中，仅经正式入口、真实确认链路与独立外部环境证据同口径检验知行候选制品及异构智能体，避免评测旁路或免批开关失真真实运行与权限边界；面向阶段性模型弱点的提示补充、上下文裁剪等代偿与权限、权威及耐久结算底座解耦登记，待模型换代验证不劣后直接移除，不在生产包中累积实验开关。
 
 ## 物理形态与能力边界
 
@@ -223,7 +224,7 @@ flowchart TB
 
 了解全局结构或判定改动影响面后，可按所属责任域直接下钻至对应的详细设计：
 
-- **共享概念、运行观察与工程规范**：[智能体运行时自我认知](../tasks/agent-self-awareness.md) · [运行日志与问题追溯](../tasks/runtime-logging-and-diagnostics.md) · [仓库组织与包边界](../engineering/repository-structure.md) · [路径解析与资源隔离](../engineering/path-and-resource-isolation.md) · [状态、重放与合同一致性经验](../engineering/state-replay-contract-lessons.md)
+- **共享概念、运行观察、评测与工程规范**：[智能体运行时自我认知](../tasks/agent-self-awareness.md) · [运行日志与问题追溯](../tasks/runtime-logging-and-diagnostics.md) · [智能体评测体系](../tasks/agent-evaluation-system.md) · [仓库组织与包边界](../engineering/repository-structure.md) · [路径解析与资源隔离](../engineering/path-and-resource-isolation.md) · [状态、重放与合同一致性经验](../engineering/state-replay-contract-lessons.md)
 - **对话、上下文与智能执行**：
   - 智能内核主循环与运行装配：[生命周期概念定义与规范](./lifecycle-concepts.md) · [运行体生命周期钩子](../modules/conversation/runtime-lifecycle.md) · [轻量工具循环](../modules/tools/lightweight-tool-loop.md)
   - 会话、持久化与协作：[对话持久化与注意力窗口](../modules/conversation/persistence.md) · [会话任务列表](../modules/conversation/task-list.md) · [对话间通信](../modules/conversation/collaboration.md) · [多视角评议](../modules/conversation/perspectives.md) · [会话材料输入](../modules/conversation/material-input.md)
