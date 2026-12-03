@@ -30,6 +30,7 @@ This page is an index only. Use the root README as the user quick-start authorit
 项目进度与工作记录 / Project progress and work records:
 
 - [产品待办](./workbench/product-backlog.md)
+- [任务文档范本：智能体运行核心优化](./tasks/runtime-core-optimization.md)
 - [首个公开版本交付计划](./delivery/first-public-release.md)
 - [首次公开发布当前工作安排](./tasks/first-public-release-execution.md)
 - [终端迁移收尾方案与执行计划](./tasks/terminal-migration-delivery-plan.md)
