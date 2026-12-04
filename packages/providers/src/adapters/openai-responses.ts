@@ -21,6 +21,7 @@ import type {
   Message,
   StopReason,
   StreamEvent,
+  StreamMessageEnd,
   TextProtocolState,
   TokenUsage,
   ToolSpec,
@@ -41,10 +42,14 @@ import {
 import {
   buildThinkingProtocolState,
   collectBoundSecrets,
+  isFiniteNonNegativeNumber,
   isSameTextProtocolSource,
+  iterateWithAbort,
   normalizeAdapterError,
+  normalizeToolSpecSchema,
   resolveAdapterProvenance,
   validateInboundThinkingProtocolState,
+  withOptionalStreamMetadata,
   type AdapterProvenance,
 } from "./protocol-helpers.js";
 import { buildOpenAIResponsesThinkingParam } from "./thinking-params.js";
@@ -82,6 +87,7 @@ interface ActiveFunctionCallItem {
   readonly kind: "function_call";
   readonly callId: string;
   readonly name: string;
+  readonly sourceIndex: number;
   streamedArgs: boolean;
 }
 
@@ -148,6 +154,8 @@ export function createOpenAIResponsesProvider(
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      yield* withOptionalStreamMetadata(
+        (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const developerPrefixMode = usesDeveloperPrefixSystemPrompt(request.model);
       const inputItems = convertMessagesToResponsesInput(
         request.messages,
@@ -169,11 +177,25 @@ export function createOpenAIResponsesProvider(
           : undefined;
       const reasoningParam = buildOpenAIResponsesThinkingParam(request.thinking);
 
+      const toolChoiceParam =
+        request.toolChoice === "none"
+          ? ("none" as const)
+          : request.toolChoice === "auto"
+            ? ("auto" as const)
+            : request.toolChoice === "any"
+              ? ("required" as const)
+              : request.toolChoice
+                ? ({ type: "function" as const, name: request.toolChoice.name })
+                : undefined;
+
       const params: OpenAI.Responses.ResponseCreateParamsStreaming = {
         model: request.model,
         input: inputItems,
         store: false,
         stream: true,
+        ...(request.previousResponseId
+          ? { previous_response_id: request.previousResponseId }
+          : {}),
         ...(request.systemPrompt && !developerPrefixMode
           ? { instructions: request.systemPrompt }
           : {}),
@@ -187,17 +209,25 @@ export function createOpenAIResponsesProvider(
           ? { temperature: request.temperature }
           : {}),
         ...(tools ? { tools } : {}),
+        ...(toolChoiceParam ? { tool_choice: toolChoiceParam } : {}),
         ...(reasoningParam
           ? { reasoning: reasoningParam as OpenAI.Reasoning }
           : {}),
       };
 
-      yield { type: "message_start" };
+      let frameSeq = 0;
+      const nextSeq = (): number => frameSeq++;
+      let nextToolSourceIndex = 0;
+      let responseId: string | undefined;
+
+      yield { type: "message_start", frameSeq: nextSeq() };
 
       let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
       let stopReason: StopReason = "end_turn";
+      let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
       let hasToolCalls = false;
       let receivedTerminalEvent = false;
+      let receivedUsage = false;
       let responseStreamStarted = false;
       const activeItems = new Map<number, ActiveOutputItem>();
 
@@ -224,7 +254,7 @@ export function createOpenAIResponsesProvider(
         );
         responseStreamStarted = true;
 
-        for await (const event of stream) {
+        for await (const event of iterateWithAbort(stream, request.abortSignal)) {
           switch (event.type) {
             case "response.output_item.added": {
               const item = event.item;
@@ -246,10 +276,12 @@ export function createOpenAIResponsesProvider(
                   streamedText: false,
                 });
               } else if (item.type === "function_call") {
+                const sourceIndex = nextToolSourceIndex++;
                 activeItems.set(event.output_index, {
                   kind: "function_call",
                   callId: item.call_id,
                   name: item.name,
+                  sourceIndex,
                   streamedArgs: false,
                 });
                 hasToolCalls = true;
@@ -257,6 +289,8 @@ export function createOpenAIResponsesProvider(
                   type: "tool_call_start",
                   id: item.call_id,
                   name: item.name,
+                  sourceIndex,
+                  frameSeq: nextSeq(),
                 };
               }
               break;
@@ -298,7 +332,7 @@ export function createOpenAIResponsesProvider(
               }
               if (!item.started) {
                 item.started = true;
-                yield { type: "thinking_block_start" };
+                yield { type: "thinking_block_start", frameSeq: nextSeq() };
               }
               const idx = typeof event.summary_index === "number" ? event.summary_index : 0;
               if (event.delta) {
@@ -311,7 +345,7 @@ export function createOpenAIResponsesProvider(
                 const displayChunk = needsBreak ? `\n\n${event.delta}` : event.delta;
                 item.lastSummaryIndex = idx;
                 item.streamedText += displayChunk;
-                yield { type: "thinking_delta", thinking: displayChunk };
+                yield { type: "thinking_delta", thinking: displayChunk, frameSeq: nextSeq() };
               }
               break;
             }
@@ -352,11 +386,11 @@ export function createOpenAIResponsesProvider(
               }
               if (!item.started) {
                 item.started = true;
-                yield { type: "thinking_block_start" };
+                yield { type: "thinking_block_start", frameSeq: nextSeq() };
               }
               if (event.delta) {
                 item.streamedText += event.delta;
-                yield { type: "thinking_delta", thinking: event.delta };
+                yield { type: "thinking_delta", thinking: event.delta, frameSeq: nextSeq() };
               }
               break;
             }
@@ -379,6 +413,7 @@ export function createOpenAIResponsesProvider(
                 text: event.delta,
                 blockId: item.blockId,
                 ...(textProtocolState ? { protocolState: textProtocolState } : {}),
+                frameSeq: nextSeq(),
               };
               break;
             }
@@ -391,6 +426,8 @@ export function createOpenAIResponsesProvider(
                   type: "tool_call_delta",
                   id: item.callId,
                   argsFragment: event.delta,
+                  sourceIndex: item.sourceIndex,
+                  frameSeq: nextSeq(),
                 };
               }
               break;
@@ -427,10 +464,10 @@ export function createOpenAIResponsesProvider(
                 ) {
                   if (!reasoningTracked.started) {
                     reasoningTracked.started = true;
-                    yield { type: "thinking_block_start" };
+                    yield { type: "thinking_block_start", frameSeq: nextSeq() };
                   }
                   if (reasoningTracked.streamedText.length === 0 && summaryText.length > 0) {
-                    yield { type: "thinking_delta", thinking: summaryText };
+                    yield { type: "thinking_delta", thinking: summaryText, frameSeq: nextSeq() };
                   }
                   const protocolState = buildThinkingProtocolState(
                     provenance,
@@ -444,6 +481,7 @@ export function createOpenAIResponsesProvider(
                   if (boundViolation) {
                     yield {
                       type: "error",
+                      frameSeq: nextSeq(),
                       error: markResponseStreamInterrupted(
                         normalizeAdapterError(
                           new Error(`OpenAI Responses ${boundViolation}`),
@@ -457,6 +495,7 @@ export function createOpenAIResponsesProvider(
                   yield {
                     type: "thinking_block_end",
                     protocolState,
+                    frameSeq: nextSeq(),
                   };
                 }
                 activeItems.delete(event.output_index);
@@ -487,6 +526,7 @@ export function createOpenAIResponsesProvider(
                       ...(finalProtocolState
                         ? { protocolState: finalProtocolState }
                         : {}),
+                      frameSeq: nextSeq(),
                     };
                   }
                 } else if (finalProtocolState) {
@@ -496,32 +536,49 @@ export function createOpenAIResponsesProvider(
                     text: "",
                     blockId: msgTracked.blockId,
                     protocolState: finalProtocolState,
+                    frameSeq: nextSeq(),
                   };
                 }
                 activeItems.delete(event.output_index);
               } else if (doneItem.type === "function_call") {
                 hasToolCalls = true;
+                let sourceIndex: number;
                 if (tracked?.kind !== "function_call") {
+                  sourceIndex = nextToolSourceIndex++;
                   yield {
                     type: "tool_call_start",
                     id: doneItem.call_id,
                     name: doneItem.name,
+                    sourceIndex,
+                    frameSeq: nextSeq(),
                   };
                   if (doneItem.arguments) {
                     yield {
                       type: "tool_call_delta",
                       id: doneItem.call_id,
                       argsFragment: doneItem.arguments,
+                      sourceIndex,
+                      frameSeq: nextSeq(),
                     };
                   }
-                } else if (!tracked.streamedArgs && doneItem.arguments) {
-                  yield {
-                    type: "tool_call_delta",
-                    id: doneItem.call_id,
-                    argsFragment: doneItem.arguments,
-                  };
+                } else {
+                  sourceIndex = tracked.sourceIndex;
+                  if (!tracked.streamedArgs && doneItem.arguments) {
+                    yield {
+                      type: "tool_call_delta",
+                      id: doneItem.call_id,
+                      argsFragment: doneItem.arguments,
+                      sourceIndex,
+                      frameSeq: nextSeq(),
+                    };
+                  }
                 }
-                yield { type: "tool_call_end", id: doneItem.call_id };
+                yield {
+                  type: "tool_call_end",
+                  id: doneItem.call_id,
+                  sourceIndex,
+                  frameSeq: nextSeq(),
+                };
                 activeItems.delete(event.output_index);
               }
               break;
@@ -530,6 +587,9 @@ export function createOpenAIResponsesProvider(
             case "response.completed":
             case "response.incomplete": {
               const resp = event.response;
+              if (typeof resp.id === "string" && resp.id.length > 0) {
+                responseId = resp.id;
+              }
               if (resp.status === "failed" || resp.status === "cancelled") {
                 const respErr = resp.error;
                 const failedError = Object.assign(
@@ -543,6 +603,7 @@ export function createOpenAIResponsesProvider(
                 );
                 yield {
                   type: "error",
+                  frameSeq: nextSeq(),
                   error: markResponseStreamInterrupted(
                     normalizeAdapterError(failedError, delivery, boundSecrets),
                   ),
@@ -551,20 +612,41 @@ export function createOpenAIResponsesProvider(
               }
               receivedTerminalEvent = true;
               if (resp.usage) {
-                usage = extractResponsesUsage(resp.usage);
+                const rawUsage = resp.usage as unknown as Record<string, unknown>;
+                const isAuthoritative =
+                  isFiniteNonNegativeNumber(rawUsage["input_tokens"]) &&
+                  isFiniteNonNegativeNumber(rawUsage["output_tokens"]);
+                if (isAuthoritative || !receivedUsage) {
+                  usage = extractResponsesUsage(resp.usage);
+                }
+                if (isAuthoritative) {
+                  receivedUsage = true;
+                }
               }
               const outputHasFunctionCall =
                 hasToolCalls ||
                 resp.output?.some((o) => o.type === "function_call") === true;
-              if (outputHasFunctionCall) {
+              if (event.type === "response.incomplete" || resp.status === "incomplete") {
+                const incompleteReason = resp.incomplete_details?.reason;
+                stopReason =
+                  incompleteReason === "content_filter"
+                    ? "end_turn"
+                    : "max_tokens";
+                rawStopReason =
+                  incompleteReason === "content_filter"
+                    ? "content_filter"
+                    : incompleteReason === "max_output_tokens"
+                      ? "max_tokens"
+                      : "incomplete";
+              } else if (resp.status !== "completed") {
+                stopReason = outputHasFunctionCall ? "tool_use" : "end_turn";
+                rawStopReason = "incomplete";
+              } else if (outputHasFunctionCall) {
                 stopReason = "tool_use";
-              } else if (
-                event.type === "response.incomplete" &&
-                resp.incomplete_details?.reason === "max_output_tokens"
-              ) {
-                stopReason = "max_tokens";
+                rawStopReason = "tool_use";
               } else {
                 stopReason = "end_turn";
+                rawStopReason = "end_turn";
               }
               break;
             }
@@ -581,6 +663,7 @@ export function createOpenAIResponsesProvider(
               );
               yield {
                 type: "error",
+                frameSeq: nextSeq(),
                 error: markResponseStreamInterrupted(
                   normalizeAdapterError(failedError, delivery, boundSecrets),
                 ),
@@ -597,6 +680,7 @@ export function createOpenAIResponsesProvider(
               );
               yield {
                 type: "error",
+                frameSeq: nextSeq(),
                 error: markResponseStreamInterrupted(
                   normalizeAdapterError(streamErr, delivery, boundSecrets),
                 ),
@@ -608,6 +692,7 @@ export function createOpenAIResponsesProvider(
         if (request.abortSignal?.aborted) {
           yield {
             type: "error",
+            frameSeq: nextSeq(),
             error: normalizeAdapterError(
               new DOMException("The operation was aborted.", "AbortError"),
               delivery,
@@ -622,6 +707,7 @@ export function createOpenAIResponsesProvider(
             : `存在 ${activeItems.size} 个未闭合的输出项`;
           yield {
             type: "error",
+            frameSeq: nextSeq(),
             error: markResponseStreamInterrupted(
               normalizeAdapterError(
                 new Error(`OpenAI Responses stream_incomplete: ${reason}`),
@@ -639,12 +725,24 @@ export function createOpenAIResponsesProvider(
         }
         yield {
           type: "error",
+          frameSeq: nextSeq(),
           error: normalized,
         };
         return;
       }
 
-      yield { type: "message_end", stopReason, usage };
+      yield {
+        type: "message_end",
+        stopReason,
+        rawStopReason,
+        usage,
+        usageAuthoritative: receivedUsage,
+        ...(responseId ? { responseId } : {}),
+        frameSeq: nextSeq(),
+      };
+        })(),
+        request.includeStreamMetadata === true,
+      );
     },
   };
 }
@@ -809,7 +907,7 @@ function convertToolsToResponses(
     type: "function",
     name: tool.name,
     description: tool.description,
-    parameters: tool.inputSchema as unknown as Record<string, unknown>,
+    parameters: normalizeToolSpecSchema(tool.inputSchema) as unknown as Record<string, unknown>,
     strict: false,
   }));
 }
@@ -930,10 +1028,12 @@ function extractAssistantMessageText(
 export function extractResponsesUsage(
   apiUsage: OpenAI.Responses.ResponseUsage,
 ): TokenUsage {
-  const cached = apiUsage.input_tokens_details?.cached_tokens ?? 0;
+  const cached = isFiniteNonNegativeNumber(apiUsage.input_tokens_details?.cached_tokens)
+    ? apiUsage.input_tokens_details.cached_tokens
+    : 0;
   const usage: TokenUsage = {
-    inputTokens: apiUsage.input_tokens,
-    outputTokens: apiUsage.output_tokens,
+    inputTokens: isFiniteNonNegativeNumber(apiUsage.input_tokens) ? apiUsage.input_tokens : 0,
+    outputTokens: isFiniteNonNegativeNumber(apiUsage.output_tokens) ? apiUsage.output_tokens : 0,
   };
   if (cached > 0) {
     usage.cacheReadTokens = cached;

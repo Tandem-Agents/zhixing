@@ -24,6 +24,7 @@ import type {
   LLMProvider,
   StopReason,
   StreamEvent,
+  StreamMessageEnd,
   TokenUsage,
 } from "@zhixing-ai/core";
 import {
@@ -46,8 +47,12 @@ import { markResponseStreamInterrupted } from "@zhixing-ai/core/resilience";
 import {
   buildThinkingProtocolState,
   collectBoundSecrets,
+  isFiniteNonNegativeNumber,
+  iterateWithAbort,
   normalizeAdapterError,
+  normalizeToolSpecSchema,
   resolveAdapterProvenance,
+  withOptionalStreamMetadata,
   type AdapterProvenance,
 } from "./protocol-helpers.js";
 import {
@@ -162,6 +167,8 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      yield* withOptionalStreamMetadata(
+        (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const openaiMessages = convertMessages(
         request.messages,
         provenance,
@@ -179,6 +186,17 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         request.thinking,
       );
 
+      const toolChoiceParam =
+        request.toolChoice === "none"
+          ? ("none" as const)
+          : request.toolChoice === "auto"
+            ? ("auto" as const)
+            : request.toolChoice === "any"
+              ? ("required" as const)
+              : request.toolChoice
+                ? ({ type: "function" as const, function: { name: request.toolChoice.name } })
+                : undefined;
+
       const params: OpenAI.ChatCompletionCreateParamsStreaming = {
         model: request.model,
         messages: openaiMessages,
@@ -190,6 +208,7 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         ...(request.temperature != null ? { temperature: request.temperature } : {}),
         ...(request.stopSequences ? { stop: request.stopSequences } : {}),
         ...(tools && tools.length > 0 ? { tools } : {}),
+        ...(toolChoiceParam ? { tool_choice: toolChoiceParam } : {}),
         ...thinkingParams,
       };
 
@@ -201,24 +220,22 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         ];
       }
 
-      yield { type: "message_start" };
+      let frameSeq = 0;
+      const nextSeq = (): number => frameSeq++;
+      let nextToolSourceIndex = 0;
+      let responseId: string | undefined;
+
+      yield { type: "message_start", frameSeq: nextSeq() };
 
       let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
       let stopReason: StopReason = "end_turn";
+      let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
+      let receivedFinishReason = false;
+      let receivedUsageChunk = false;
 
       // 追踪工具调用状态
-      const activeToolCalls = new Map<number, { id: string; name: string }>();
+      const activeToolCalls = new Map<number, { id: string; name: string; sourceIndex: number }>();
 
-      // Thinking 块状态机 —— OpenAI 兼容协议下 reasoning_content / content 没有
-      // 显式 block_start/stop 事件,本状态机从字段切换推断 thinking 边界,emit
-      // zhixing 内部 StreamEvent.thinking_block_start / thinking_block_end 与
-      // anthropic 协议事件层对称(详见 core/types/llm.ts StreamEvent 注释):
-      //
-      //   首个 reasoning_content chunk → emit thinking_block_start + set true
-      //   content / tool_calls 到达且 inThinking=true → emit thinking_block_end + set false
-      //   finish_reason 到达且 inThinking=true → emit thinking_block_end 兜底
-      //     (与 tool_call_end finish_reason 兜底同模式,防 LLM 只 think 不 content
-      //     的极端场景 thinking 段悬挂)
       let inThinking = false;
       let responseStreamStarted = false;
 
@@ -229,72 +246,81 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         }));
         responseStreamStarted = true;
 
-        for await (const chunk of stream) {
+        for await (const chunk of iterateWithAbort(stream, request.abortSignal)) {
+          if (!responseId && typeof chunk.id === "string" && chunk.id.length > 0) {
+            responseId = chunk.id;
+          }
           const choice = chunk.choices?.[0];
 
           if (chunk.usage) {
-            // Vendor 方言归一(DeepSeek / OpenAI 标准 / MiniMax / Kimi 等)由
-            // openai-usage.ts 统一处理;主适配器对方言分裂无感知。
-            // preset 显式声明 quirks.usageDialect 走最短解析路径;否则 auto 嗅探。
-            usage = parseOpenAICompatibleUsage(
-              chunk.usage,
-              provider.quirks.usageDialect,
-            );
+            const isAuthoritative = isAuthoritativeOpenAICompatibleUsage(chunk.usage);
+            if (isAuthoritative || !receivedUsageChunk) {
+              usage = parseOpenAICompatibleUsage(
+                chunk.usage,
+                provider.quirks.usageDialect,
+              );
+            }
+            if (isAuthoritative) {
+              receivedUsageChunk = true;
+            }
           }
 
           if (!choice) continue;
 
           const delta = choice.delta;
 
-          // Reasoning 内容(vendor 协议扩展,详见顶部 Vendor Protocol Extensions
-          // section)。DeepSeek 协议时序为 reasoning_content 先于 content,yield
-          // 顺序对齐:thinking_block_start → thinking_delta → text_delta;字段
-          // 缺失自动跳过。
           const reasoningDelta = (delta as DeepSeekChatDeltaExtension | undefined)
             ?.reasoning_content;
           if (reasoningDelta) {
             if (!inThinking) {
-              yield { type: "thinking_block_start" };
+              yield { type: "thinking_block_start", frameSeq: nextSeq() };
               inThinking = true;
             }
-            yield { type: "thinking_delta", thinking: reasoningDelta };
+            yield { type: "thinking_delta", thinking: reasoningDelta, frameSeq: nextSeq() };
           }
 
-          // 文本输出 —— content 到达即标志 thinking 流结束(若曾进入)
           if (delta?.content) {
             if (inThinking) {
               yield {
                 type: "thinking_block_end",
                 protocolState: buildThinkingProtocolState(provenance, request.model),
+                frameSeq: nextSeq(),
               };
               inThinking = false;
             }
-            yield { type: "text_delta", text: delta.content };
+            yield { type: "text_delta", text: delta.content, frameSeq: nextSeq() };
           }
 
-          // 工具调用（流式）—— tool_calls 同 content 一样标志 thinking 流结束
           if (delta?.tool_calls) {
             if (inThinking) {
               yield {
                 type: "thinking_block_end",
                 protocolState: buildThinkingProtocolState(provenance, request.model),
+                frameSeq: nextSeq(),
               };
               inThinking = false;
             }
             for (const tc of delta.tool_calls) {
               const idx = tc.index;
 
-              // 新的工具调用开始
               if (tc.id && tc.function?.name) {
-                activeToolCalls.set(idx, { id: tc.id, name: tc.function.name });
+                const sourceIndex =
+                  typeof idx === "number" && Number.isInteger(idx) && idx >= 0
+                    ? idx
+                    : nextToolSourceIndex++;
+                if (sourceIndex >= nextToolSourceIndex) {
+                  nextToolSourceIndex = sourceIndex + 1;
+                }
+                activeToolCalls.set(idx, { id: tc.id, name: tc.function.name, sourceIndex });
                 yield {
                   type: "tool_call_start",
                   id: tc.id,
                   name: tc.function.name,
+                  sourceIndex,
+                  frameSeq: nextSeq(),
                 };
               }
 
-              // 工具参数增量
               if (tc.function?.arguments) {
                 const active = activeToolCalls.get(idx);
                 if (active) {
@@ -302,39 +328,68 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
                     type: "tool_call_delta",
                     id: active.id,
                     argsFragment: tc.function.arguments,
+                    sourceIndex: active.sourceIndex,
+                    frameSeq: nextSeq(),
                   };
                 }
               }
             }
           }
 
-          // 响应结束 —— 兜底关闭未关闭的 thinking 块与 tool_call 块,避免悬挂
           if (choice.finish_reason) {
-            // 极端场景兜底:LLM 只 think 不输出 content(纯 reasoning),
-            // finish_reason 触发但 inThinking 仍为 true → 关闭 thinking 边界
+            receivedFinishReason = true;
             if (inThinking) {
               yield {
                 type: "thinking_block_end",
                 protocolState: buildThinkingProtocolState(provenance, request.model),
+                frameSeq: nextSeq(),
               };
               inThinking = false;
             }
-            // 发射所有未结束的工具调用的 end 事件
-            for (const [, active] of activeToolCalls) {
-              yield { type: "tool_call_end", id: active.id };
+            const orderedActive = [...activeToolCalls.values()].sort(
+              (a, b) => a.sourceIndex - b.sourceIndex,
+            );
+            for (const active of orderedActive) {
+              yield {
+                type: "tool_call_end",
+                id: active.id,
+                sourceIndex: active.sourceIndex,
+                frameSeq: nextSeq(),
+              };
             }
             activeToolCalls.clear();
 
             stopReason = mapFinishReason(choice.finish_reason);
+            rawStopReason = mapRawFinishReason(choice.finish_reason);
           }
         }
         if (request.abortSignal?.aborted) {
           yield {
             type: "error",
+            frameSeq: nextSeq(),
             error: normalizeAdapterError(
               new DOMException("The operation was aborted.", "AbortError"),
               delivery,
               boundSecrets,
+            ),
+          };
+          return;
+        }
+        if (!receivedFinishReason || activeToolCalls.size > 0 || inThinking) {
+          const reason = !receivedFinishReason
+            ? "未收到协议终止标记（finish_reason）"
+            : activeToolCalls.size > 0
+              ? `存在 ${activeToolCalls.size} 个未闭合的 tool_call`
+              : "存在未闭合的 thinking 块";
+          yield {
+            type: "error",
+            frameSeq: nextSeq(),
+            error: markResponseStreamInterrupted(
+              normalizeAdapterError(
+                new Error(`OpenAI Compatible stream_incomplete: ${reason}`),
+                delivery,
+                boundSecrets,
+              ),
             ),
           };
           return;
@@ -346,12 +401,24 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         }
         yield {
           type: "error",
+          frameSeq: nextSeq(),
           error: normalized,
         };
         return;
       }
 
-      yield { type: "message_end", stopReason, usage };
+      yield {
+        type: "message_end",
+        stopReason,
+        rawStopReason,
+        usage,
+        usageAuthoritative: receivedUsageChunk,
+        ...(responseId ? { responseId } : {}),
+        frameSeq: nextSeq(),
+      };
+        })(),
+        request.includeStreamMetadata === true,
+      );
     },
   };
 }
@@ -512,7 +579,7 @@ function convertTools(tools: ToolSpec[]): OpenAI.ChatCompletionTool[] {
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: tool.inputSchema as unknown as Record<string, unknown>,
+      parameters: normalizeToolSpecSchema(tool.inputSchema) as unknown as Record<string, unknown>,
     },
   }));
 }
@@ -524,6 +591,7 @@ function mapFinishReason(reason: string): StopReason {
     case "stop":
       return "end_turn";
     case "tool_calls":
+    case "function_call":
       return "tool_use";
     case "length":
       return "max_tokens";
@@ -532,6 +600,37 @@ function mapFinishReason(reason: string): StopReason {
     default:
       return "end_turn";
   }
+}
+
+function mapRawFinishReason(
+  reason: string,
+): NonNullable<StreamMessageEnd["rawStopReason"]> {
+  switch (reason) {
+    case "stop":
+      return "end_turn";
+    case "tool_calls":
+    case "function_call":
+      return "tool_use";
+    case "length":
+      return "max_tokens";
+    case "content_filter":
+      return "content_filter";
+    default:
+      return "incomplete";
+  }
+}
+
+function isAuthoritativeOpenAICompatibleUsage(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return false;
+  }
+  const u = raw as Record<string, unknown>;
+  const hasOutput = isFiniteNonNegativeNumber(u["completion_tokens"]);
+  const hasInput =
+    isFiniteNonNegativeNumber(u["prompt_tokens"]) ||
+    (isFiniteNonNegativeNumber(u["prompt_cache_hit_tokens"]) &&
+      isFiniteNonNegativeNumber(u["prompt_cache_miss_tokens"]));
+  return hasInput && hasOutput;
 }
 
 function buildMaxTokensParam(

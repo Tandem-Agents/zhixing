@@ -186,11 +186,46 @@ export interface JsonSchema {
  * - REPL 单次命令、定时任务 ephemeral turn 中均为 undefined
  * - 工具若依赖这些字段，必须同时支持"无上下文"路径（降级为 LLM 叙述）
  */
+export interface ToolArtifactSpillRef {
+  readonly spillId: string;
+  readonly sha256: string;
+  readonly totalBytes: number;
+  readonly inlineBytes: number;
+}
+
+export type ToolArtifactSpillStatus = "spilled" | "spill_failed" | "spill_incomplete";
+
+export interface ToolArtifactSpillStreamWriter {
+  write(chunk: Uint8Array): Promise<void> | void;
+  abort?(): Promise<void> | void;
+  finish(meta: {
+    readonly totalBytes: number;
+    readonly sha256: string;
+    readonly inlineBytes: number;
+  }): Promise<ToolArtifactSpillRef>;
+}
+
+export interface ToolArtifactSpillPort {
+  writeSpill(input: {
+    readonly chunks: readonly Uint8Array[];
+    readonly totalBytes: number;
+    readonly sha256: string;
+  }): Promise<ToolArtifactSpillRef>;
+  openSpillStream?(): Promise<ToolArtifactSpillStreamWriter> | ToolArtifactSpillStreamWriter;
+  readPage(spillId: string, offset: number, limit: number): Promise<Uint8Array>;
+}
+
 export interface ToolExecutionContext {
   readonly processRecords?: import("../logging/contracts.js").LogRecordPort;
   readonly mcpRecords?: import("../logging/contracts.js").LogRecordPort;
   /** 当前工作目录 */
   workingDirectory: string;
+  /** 可选受控大输出外置端口（由引擎 ToolPort 注入，便于原件读取类工具按原件字节流式外置）。 */
+  readonly spillPort?: ToolArtifactSpillPort;
+  /** 可选内联模型展示字节上限（UTF-8 字节），供自带行号/格式化视图的工具对齐原件外置触发条件。 */
+  readonly maxInlineOutputBytes?: number;
+  /** 可选非流式外置写缓冲字节上限（UTF-8 字节），用于受控约束无 openSpillStream 时的原件捕获内存。 */
+  readonly maxSpillCaptureBytes?: number;
   /** 免计顶层执行配额、透传冻结规则的归一化单文件读写鉴权回调。 */
   readonly authorizeFileAccess?: (input: {
     readonly path: string;
@@ -201,6 +236,29 @@ export interface ToolExecutionContext {
 
   /** 当前工具调用 id，用于把工具内部派生的子活动关联回父工具调用。 */
   toolCallId?: string;
+  /** 可选目标资源预期版本（用于文件写入/编辑 CAS 校验，防止审批等待期或外部改写覆盖新版）。 */
+  readonly expectedResourceVersion?: string;
+  /** 可选跨恢复稳定效果幂等键（用于持久化本地写回执与重启对账防重）。 */
+  readonly effectIdempotencyKey?: string;
+  /** 可选当前权威写者代际（供支持栅栏的执行底座在提交前复核）。 */
+  readonly writerEpoch?: number;
+  /** 可选单次派发凭据。 */
+  readonly dispatchPermit?: string;
+  /** 可选提交前写者栅栏校验回调（过时写者抛出 StaleWriterEpochError 阻断首次写入，并可在同一临界区内执行最终提交）。 */
+  readonly verifyDispatchFence?: <T = void>(opts?: {
+    readonly consumePermit?: boolean;
+    readonly executeUnderFence?: (ctx?: {
+      readonly setLockAuxPid?: (auxPid: number | undefined) => Promise<void>;
+    }) => Promise<T>;
+  }) => Promise<T> | T;
+  /** 可选本地写回执持久化目录（启用后支持崩溃重启只读 reconcile 与幂等回执查询）。 */
+  readonly durableReceiptDir?: string;
+  /** 可选非受管外部写者保护模式（用于判定强条件写 CAS 能力边界）。 */
+  readonly unmanagedWriterProtection?: "os_mandatory_or_absent" | "exclusive_managed_scope" | "none";
+  /** 可选目标级 CAS 保护判定（返回 false 时强前提写发前硬拒）。 */
+  readonly supportsCasForTarget?: (resolvedPath: string) => boolean;
+  /** 可选测试平台覆盖（用于在单平台宿主上精确核验 POSIX/Windows 条件写保护契约）。 */
+  readonly platformOverrideForTest?: NodeJS.Platform;
 
   // ─── Turn 元信息（可选） ───
 
@@ -425,6 +483,44 @@ export interface ToolResult {
    * 仅在工具实际调用了 commitToUser 且承诺已发送/入队后置为 true。
    */
   committedToUser?: boolean;
+  /** 结构化输出截断标记（与 isError / writeReceipt 正交，避免调用方反推文本）。 */
+  outputTruncated?: boolean;
+  /** 结构化原始输出 SHA-256 摘要（必须与 `totalOutputBytes` 来自完全相同的字节序列）。 */
+  outputSha256?: string;
+  /** 结构化原始输出总字节数（必须与 `outputSha256` 来自完全相同的字节序列，可选）。 */
+  totalOutputBytes?: number;
+  /** 与 `(outputSha256, totalOutputBytes)` 严格同源的受控外置分页引用（绝不可指向截断展示视图）。 */
+  spillRef?: ToolArtifactSpillRef;
+  /** 外置状态标记（`spilled` | `spill_failed` | `spill_incomplete`）。 */
+  spillStatus?: ToolArtifactSpillStatus;
+  /** 外置失败或原件不可取回说明。 */
+  spillError?: string;
+  /** 结构化写入回执（与输出截断正交，写入成功不会因截断被误标失败）。 */
+  writeReceipt?: {
+    readonly committed: boolean;
+    readonly target: string;
+    readonly effectIdempotencyKey?: string;
+    readonly resourceVersionBefore?: string;
+    readonly resourceVersionAfter?: string;
+  };
+  /** 可选执行取证（三轴正交，供引擎调度器准确区分未启动、已证实写者停止与未证实写者隔离）。 */
+  executionEvidence?: {
+    readonly effectNotStarted?: boolean;
+    readonly effectFailedCleanly?: boolean;
+    readonly writerStopped?: boolean;
+    readonly finalCommitEpochFenced?: boolean;
+    readonly noExternalJob?: boolean;
+    readonly casMismatch?: boolean;
+    readonly processProof?: {
+      readonly rootPid?: number;
+      readonly rootExited: boolean;
+      readonly descendantsExited: boolean;
+      readonly pipesClosed: boolean;
+      readonly writerStopped: boolean;
+      readonly jobObjectBound?: boolean;
+      readonly suspendedSpawn?: boolean;
+    };
+  };
 }
 
 // ─── 工具中断策略 ───
@@ -628,6 +724,27 @@ export interface ToolDefinition {
   interruptBehavior?: ToolInterruptBehavior;
 
   /**
+   * 显式副作用分级（缺省按 fail-closed 视作 `"external"`）：
+   * - `"pure_read"`: 无外部可见副作用的纯读工具，可流中无冲突早发；
+   * - `"stateful_local"`: 修改本地文件或应用状态；
+   * - `"external"`: 外部命令、网络写入或效果边界不明。
+   */
+  readonly effectClass?: "pure_read" | "stateful_local" | "external";
+
+  /**
+   * 静态冲突域标识（缺省 `"*"`）；无本地工作区写权的外围工具声明独立域以免阻塞本地工作区。
+   */
+  readonly conflictDomain?: string;
+
+  /**
+   * 可信资源身份解析器：将当次入参解析为规范底层资源键集合（如 `fs:id:<dev>:<ino>`）。
+   */
+  readonly resolveResourceKeys?: (
+    input: Record<string, unknown>,
+    workingDirectory: string,
+  ) => Promise<readonly string[]> | readonly string[];
+
+  /**
    * 执行工具
    * @param input - 经过 schema 验证的输入参数
    * @param context - 运行时上下文（工作目录、中止信号等）
@@ -654,6 +771,8 @@ export interface ToolSpec {
   name: string;
   description: string;
   inputSchema: JsonSchema;
+  /** 协议原生延迟加载标记（如 Anthropic `defer_loading: true`）。 */
+  deferLoading?: boolean;
 }
 
 /** 从 ToolDefinition 提取 ToolSpec（去掉实现细节，只留 LLM 需要的信息） */

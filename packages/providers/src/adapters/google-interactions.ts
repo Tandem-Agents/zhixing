@@ -19,6 +19,7 @@ import type {
   Message,
   StopReason,
   StreamEvent,
+  StreamMessageEnd,
   TokenUsage,
   ToolSpec,
 } from "@zhixing-ai/core";
@@ -41,9 +42,14 @@ import {
 import {
   buildThinkingProtocolState,
   collectBoundSecrets,
+  extractRetryAfterMs,
+  isFiniteNonNegativeNumber,
   normalizeAdapterError,
+  normalizeToolSpecSchema,
+  racePromiseWithAbort,
   resolveAdapterProvenance,
   validateInboundThinkingProtocolState,
+  withOptionalStreamMetadata,
   type AdapterProvenance,
 } from "./protocol-helpers.js";
 import { buildGoogleInteractionsThinkingParams } from "./thinking-params.js";
@@ -76,6 +82,7 @@ interface ActiveFunctionCallStep {
   readonly kind: "function_call";
   id: string;
   name: string;
+  sourceIndex: number;
   started: boolean;
   emittedArgs: boolean;
   initialArguments?: unknown;
@@ -120,6 +127,8 @@ export function createGoogleInteractionsProvider(
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      yield* withOptionalStreamMetadata(
+        (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const inputSteps = convertMessagesToInteractionSteps(
         request.messages,
         provenance,
@@ -143,15 +152,35 @@ export function createGoogleInteractionsProvider(
         ...thinkingConfig,
       };
 
+      const toolConfig =
+        request.toolChoice === "none"
+          ? { function_calling_config: { mode: "NONE" } }
+          : request.toolChoice === "any"
+            ? { function_calling_config: { mode: "ANY" } }
+            : request.toolChoice === "auto"
+              ? { function_calling_config: { mode: "AUTO" } }
+              : request.toolChoice
+                ? {
+                    function_calling_config: {
+                      mode: "ANY",
+                      allowed_function_names: [request.toolChoice.name],
+                    },
+                  }
+                : undefined;
+
       const body: Record<string, unknown> = {
         model: request.model,
         store: false,
         stream: true,
         input: inputSteps,
+        ...(request.previousResponseId
+          ? { previous_interaction_id: request.previousResponseId }
+          : {}),
         ...(request.systemPrompt
           ? { system_instruction: request.systemPrompt }
           : {}),
         ...(tools ? { tools } : {}),
+        ...(toolConfig ? { tool_config: toolConfig } : {}),
         ...(Object.keys(generationConfig).length > 0
           ? { generation_config: generationConfig }
           : {}),
@@ -168,12 +197,19 @@ export function createGoogleInteractionsProvider(
         headers[resolved.authHeaderName] = resolved.apiKey;
       }
 
-      yield { type: "message_start" };
+      let frameSeq = 0;
+      const nextSeq = (): number => frameSeq++;
+      let nextToolSourceIndex = 0;
+      let responseId: string | undefined;
+
+      yield { type: "message_start", frameSeq: nextSeq() };
 
       let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
       let stopReason: StopReason = "end_turn";
+      let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
       let hasToolCalls = false;
       let receivedTerminalEvent = false;
+      let receivedUsage = false;
       let responseStreamStarted = false;
       const activeSteps = new Map<number, ActiveStepState>();
 
@@ -198,6 +234,7 @@ export function createGoogleInteractionsProvider(
           if (boundViolation) {
             yield {
               type: "error",
+              frameSeq: nextSeq(),
               error: markResponseStreamInterrupted(
                 normalizeAdapterError(
                   new Error(`Google Interactions ${boundViolation}`),
@@ -212,12 +249,19 @@ export function createGoogleInteractionsProvider(
             type: "thinking_block_end",
             ...(step.signature ? { signature: step.signature } : {}),
             protocolState,
+            frameSeq: nextSeq(),
           };
           return true;
         } else if (step.kind === "function_call") {
           if (!step.started) {
             step.started = true;
-            yield { type: "tool_call_start", id: step.id, name: step.name };
+            yield {
+              type: "tool_call_start",
+              id: step.id,
+              name: step.name,
+              sourceIndex: step.sourceIndex,
+              frameSeq: nextSeq(),
+            };
           }
           if (!step.emittedArgs && step.initialArguments !== undefined) {
             yield {
@@ -227,9 +271,16 @@ export function createGoogleInteractionsProvider(
                 typeof step.initialArguments === "string"
                   ? step.initialArguments
                   : JSON.stringify(step.initialArguments),
+              sourceIndex: step.sourceIndex,
+              frameSeq: nextSeq(),
             };
           }
-          yield { type: "tool_call_end", id: step.id };
+          yield {
+            type: "tool_call_end",
+            id: step.id,
+            sourceIndex: step.sourceIndex,
+            frameSeq: nextSeq(),
+          };
         }
         return true;
       };
@@ -284,7 +335,12 @@ export function createGoogleInteractionsProvider(
               ? payload.event_type
               : frame.event ?? "";
 
-          if (eventType === "step.start") {
+          if (eventType === "interaction.created") {
+            const interaction = asRecord(payload.interaction);
+            if (typeof interaction?.id === "string" && interaction.id.length > 0) {
+              responseId = interaction.id;
+            }
+          } else if (eventType === "step.start") {
             const index = readStepIndex(payload.index);
             const step = asRecord(payload.step);
             const stepType = typeof step?.type === "string" ? step.type : "";
@@ -300,15 +356,22 @@ export function createGoogleInteractionsProvider(
                 started: true,
               };
               activeSteps.set(index, state);
-              yield { type: "thinking_block_start" };
+              yield { type: "thinking_block_start", frameSeq: nextSeq() };
               if (initialDisplay) {
-                yield { type: "thinking_delta", thinking: initialDisplay };
+                yield { type: "thinking_delta", thinking: initialDisplay, frameSeq: nextSeq() };
               }
             } else if (stepType === "model_output") {
               activeSteps.set(index, { kind: "model_output" });
               const initialText = extractContentArrayText(step?.content);
               if (initialText) {
-                yield { type: "text_delta", text: initialText };
+                yield {
+                  type: "text_delta",
+                  text: initialText,
+                  ...(request.includeStreamMetadata === true
+                    ? { blockId: `goog-text-${index}` }
+                    : {}),
+                  frameSeq: nextSeq(),
+                };
               }
             } else if (stepType === "function_call" || stepType === "tool_call") {
               const callId =
@@ -317,6 +380,7 @@ export function createGoogleInteractionsProvider(
                   : `gcall_${index}`;
               const callName =
                 typeof step?.name === "string" ? step.name : "";
+              const sourceIndex = nextToolSourceIndex++;
               const hasInitialNonEmptyArgs =
                 step?.arguments !== undefined &&
                 step.arguments !== null &&
@@ -326,6 +390,7 @@ export function createGoogleInteractionsProvider(
                 kind: "function_call",
                 id: callId,
                 name: callName,
+                sourceIndex,
                 started: Boolean(callName),
                 emittedArgs: false,
                 ...(hasInitialNonEmptyArgs
@@ -335,7 +400,13 @@ export function createGoogleInteractionsProvider(
               activeSteps.set(index, state);
               hasToolCalls = true;
               if (callName) {
-                yield { type: "tool_call_start", id: callId, name: callName };
+                yield {
+                  type: "tool_call_start",
+                  id: callId,
+                  name: callName,
+                  sourceIndex,
+                  frameSeq: nextSeq(),
+                };
               }
             }
           } else if (eventType === "step.delta") {
@@ -354,7 +425,7 @@ export function createGoogleInteractionsProvider(
                   started: true,
                 };
                 activeSteps.set(index, step);
-                yield { type: "thinking_block_start" };
+                yield { type: "thinking_block_start", frameSeq: nextSeq() };
               }
               const rawSummaryDelta =
                 delta.content !== undefined
@@ -367,7 +438,7 @@ export function createGoogleInteractionsProvider(
                 rawSummaryDelta,
               );
               if (displayChunk) {
-                yield { type: "thinking_delta", thinking: displayChunk };
+                yield { type: "thinking_delta", thinking: displayChunk, frameSeq: nextSeq() };
               }
             } else if (deltaType === "thought_signature") {
               let step = activeSteps.get(index);
@@ -379,14 +450,21 @@ export function createGoogleInteractionsProvider(
                   started: true,
                 };
                 activeSteps.set(index, step);
-                yield { type: "thinking_block_start" };
+                yield { type: "thinking_block_start", frameSeq: nextSeq() };
               }
               if (typeof delta.signature === "string" && delta.signature.length > 0) {
                 step.signature += delta.signature;
               }
             } else if (deltaType === "text") {
               if (typeof delta.text === "string" && delta.text.length > 0) {
-                yield { type: "text_delta", text: delta.text };
+                yield {
+                  type: "text_delta",
+                  text: delta.text,
+                  ...(request.includeStreamMetadata === true
+                    ? { blockId: `goog-text-${index}` }
+                    : {}),
+                  frameSeq: nextSeq(),
+                };
               }
             } else if (deltaType === "arguments_delta") {
               const step = activeSteps.get(index);
@@ -401,13 +479,21 @@ export function createGoogleInteractionsProvider(
               if (step?.kind === "function_call" && fragment.length > 0) {
                 if (!step.started && step.name) {
                   step.started = true;
-                  yield { type: "tool_call_start", id: step.id, name: step.name };
+                  yield {
+                    type: "tool_call_start",
+                    id: step.id,
+                    name: step.name,
+                    sourceIndex: step.sourceIndex,
+                    frameSeq: nextSeq(),
+                  };
                 }
                 step.emittedArgs = true;
                 yield {
                   type: "tool_call_delta",
                   id: step.id,
                   argsFragment: fragment,
+                  sourceIndex: step.sourceIndex,
+                  frameSeq: nextSeq(),
                 };
               }
             } else if (deltaType === "function_call" || deltaType === "tool_call") {
@@ -429,6 +515,7 @@ export function createGoogleInteractionsProvider(
                   kind: "function_call",
                   id: callId,
                   name: callName,
+                  sourceIndex: nextToolSourceIndex++,
                   started: false,
                   emittedArgs: false,
                 };
@@ -437,7 +524,13 @@ export function createGoogleInteractionsProvider(
               hasToolCalls = true;
               if (!step.started && step.name) {
                 step.started = true;
-                yield { type: "tool_call_start", id: step.id, name: step.name };
+                yield {
+                  type: "tool_call_start",
+                  id: step.id,
+                  name: step.name,
+                  sourceIndex: step.sourceIndex,
+                  frameSeq: nextSeq(),
+                };
               }
               if (delta.arguments !== undefined && delta.arguments !== null) {
                 step.emittedArgs = true;
@@ -448,6 +541,8 @@ export function createGoogleInteractionsProvider(
                     typeof delta.arguments === "string"
                       ? delta.arguments
                       : JSON.stringify(delta.arguments),
+                  sourceIndex: step.sourceIndex,
+                  frameSeq: nextSeq(),
                 };
               }
             }
@@ -460,6 +555,9 @@ export function createGoogleInteractionsProvider(
             }
           } else if (eventType === "interaction.completed") {
             const interaction = asRecord(payload.interaction);
+            if (typeof interaction?.id === "string" && interaction.id.length > 0) {
+              responseId = interaction.id;
+            }
             const status =
               typeof interaction?.status === "string" ? interaction.status : "";
             if (status === "failed" || status === "cancelled") {
@@ -467,6 +565,7 @@ export function createGoogleInteractionsProvider(
               const err = buildGoogleStreamError(errObj, payload, status, boundSecrets);
               yield {
                 type: "error",
+                frameSeq: nextSeq(),
                 error: markResponseStreamInterrupted(
                   normalizeAdapterError(err, delivery, boundSecrets),
                 ),
@@ -476,6 +575,7 @@ export function createGoogleInteractionsProvider(
             if (activeSteps.size > 0) {
               yield {
                 type: "error",
+                frameSeq: nextSeq(),
                 error: markResponseStreamInterrupted(
                   normalizeAdapterError(
                     new Error(
@@ -490,14 +590,41 @@ export function createGoogleInteractionsProvider(
             }
             receivedTerminalEvent = true;
             if (interaction?.usage) {
-              usage = extractGoogleInteractionsUsage(interaction.usage);
+              const u = asRecord(interaction.usage);
+              const hasInput =
+                u !== undefined &&
+                (isFiniteNonNegativeNumber(u.total_input_tokens) ||
+                  isFiniteNonNegativeNumber(u.input_tokens));
+              const hasOutput =
+                u !== undefined &&
+                (isFiniteNonNegativeNumber(u.total_output_tokens) ||
+                  isFiniteNonNegativeNumber(u.output_tokens));
+              const isAuthoritative = hasInput && hasOutput;
+              if (isAuthoritative || !receivedUsage) {
+                usage = extractGoogleInteractionsUsage(interaction.usage);
+              }
+              if (isAuthoritative) {
+                receivedUsage = true;
+              }
             }
-            if (status === "requires_action" || hasToolCalls) {
-              stopReason = "tool_use";
-            } else if (status === "incomplete" || status === "max_tokens") {
-              stopReason = "max_tokens";
-            } else {
+            if (status === "content_filter" || status === "safety") {
               stopReason = "end_turn";
+              rawStopReason = "content_filter";
+            } else if (status === "max_tokens" || status === "truncated") {
+              stopReason = "max_tokens";
+              rawStopReason = "max_tokens";
+            } else if (status === "incomplete") {
+              stopReason = "max_tokens";
+              rawStopReason = "incomplete";
+            } else if (status === "requires_action") {
+              stopReason = "tool_use";
+              rawStopReason = "tool_use";
+            } else if (status === "completed") {
+              stopReason = hasToolCalls ? "tool_use" : "end_turn";
+              rawStopReason = hasToolCalls ? "tool_use" : "end_turn";
+            } else {
+              stopReason = hasToolCalls ? "tool_use" : "end_turn";
+              rawStopReason = "incomplete";
             }
           } else if (eventType === "error" || eventType === "interaction.failed") {
             const errObj =
@@ -505,6 +632,7 @@ export function createGoogleInteractionsProvider(
             const streamErr = buildGoogleStreamError(errObj, payload, undefined, boundSecrets);
             yield {
               type: "error",
+              frameSeq: nextSeq(),
               error: markResponseStreamInterrupted(
                 normalizeAdapterError(streamErr, delivery, boundSecrets),
               ),
@@ -516,6 +644,7 @@ export function createGoogleInteractionsProvider(
         if (request.abortSignal?.aborted) {
           yield {
             type: "error",
+            frameSeq: nextSeq(),
             error: normalizeAdapterError(
               new DOMException("The operation was aborted.", "AbortError"),
               delivery,
@@ -531,6 +660,7 @@ export function createGoogleInteractionsProvider(
             : `存在 ${activeSteps.size} 个未闭合的 step`;
           yield {
             type: "error",
+            frameSeq: nextSeq(),
             error: markResponseStreamInterrupted(
               normalizeAdapterError(
                 new Error(`Google Interactions stream_incomplete: ${reason}`),
@@ -548,12 +678,24 @@ export function createGoogleInteractionsProvider(
         }
         yield {
           type: "error",
+          frameSeq: nextSeq(),
           error: normalized,
         };
         return;
       }
 
-      yield { type: "message_end", stopReason, usage };
+      yield {
+        type: "message_end",
+        stopReason,
+        rawStopReason,
+        usage,
+        usageAuthoritative: receivedUsage,
+        ...(responseId ? { responseId } : {}),
+        frameSeq: nextSeq(),
+      };
+        })(),
+        request.includeStreamMetadata === true,
+      );
     },
   };
 }
@@ -685,7 +827,7 @@ function convertToolsToInteractions(
     type: "function",
     name: tool.name,
     description: tool.description,
-    parameters: tool.inputSchema as unknown as Record<string, unknown>,
+    parameters: normalizeToolSpecSchema(tool.inputSchema) as unknown as Record<string, unknown>,
   }));
 }
 
@@ -709,7 +851,9 @@ async function* readSseFrames(
       if (signal?.aborted) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
-      const { value, done } = await reader.read();
+      const { value, done } = await racePromiseWithAbort(reader.read(), signal, () => {
+        void reader.cancel().catch(() => undefined);
+      });
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -825,8 +969,10 @@ async function buildGoogleHttpError(
 
   const label = [...new Set([errorCode, errorStatus, reason].filter(Boolean))].join(" / ");
   const message = `HTTP ${response.status}${label ? ` (${label})` : ""}: ${sanitizeProviderErrorMessage(errorMessage, boundSecrets)}`;
+  const retryAfterMs = extractRetryAfterMs(response.headers);
   return Object.assign(new Error(message), {
     status: response.status,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(errorCode ?? errorStatus ? { code: errorCode ?? errorStatus } : {}),
     ...(errorStatus ? { errorStatus } : {}),
     ...(reason ? { reason } : {}),

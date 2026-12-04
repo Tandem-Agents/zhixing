@@ -267,6 +267,27 @@ export interface ChatRequest {
    * 对前缀敏感协议（如 `openai-responses`）在出站投影中诚实省略，不伪造保真也不空耗输入 token。
    */
   invalidatedPrefixBeforeIndex?: number;
+  /**
+   * 工具选择语义（用于达最大步数无工具收尾时保留 `tools` 定义并编码缓存友好的 `toolChoice: "none"`）。
+   */
+  toolChoice?: "auto" | "none" | "any" | { readonly type: "tool"; readonly name: string };
+  /**
+   * 协议原生有状态续接凭据（如 OpenAI Responses `previous_response_id`）。
+   */
+  previousResponseId?: string;
+  /**
+   * 当协议支持历史内联工具块且首轮顶层工具非空时，传递后续新增/移除的工具差量以保住顶层 `tools` 前缀。
+   */
+  enableInlineToolBlocks?: boolean;
+  inlineToolDeltas?: readonly (
+    | { readonly action: "add"; readonly tool: ToolSpec }
+    | { readonly action: "remove"; readonly name: string }
+  )[];
+  /**
+   * 显式开启流帧单调序号（`frameSeq`）、工具源序（`sourceIndex`）与响应 ID（`responseId`）附加字段；
+   * 缺省关闭以保持对存量 `LLMProvider.chat()` 消费方的逐字段向后兼容。
+   */
+  includeStreamMetadata?: boolean;
 }
 
 // ─── 流式事件（判别联合） ───
@@ -308,6 +329,7 @@ export type StreamEvent =
 export interface StreamMessageStart {
   type: "message_start";
   messageId?: string;
+  frameSeq?: number;
 }
 
 export interface StreamTextDelta {
@@ -317,6 +339,7 @@ export interface StreamTextDelta {
   blockId?: string;
   /** 可选协议文本元状态（如 OpenAI Responses assistant `phase` / `itemId`）。 */
   protocolState?: TextProtocolState;
+  frameSeq?: number;
 }
 
 /**
@@ -331,11 +354,13 @@ export interface StreamTextDelta {
  */
 export interface StreamThinkingBlockStart {
   type: "thinking_block_start";
+  frameSeq?: number;
 }
 
 export interface StreamThinkingDelta {
   type: "thinking_delta";
   thinking: string;
+  frameSeq?: number;
 }
 
 /**
@@ -355,12 +380,16 @@ export interface StreamThinkingBlockEnd {
   signature?: string;
   /** 有界协议私有推理状态（来源身份、协议、型号与加密/签名/步骤载荷）。 */
   protocolState?: ThinkingProtocolState;
+  frameSeq?: number;
 }
 
 export interface StreamToolCallStart {
   type: "tool_call_start";
   id: string;
   name: string;
+  /** 工具条目在本次响应中的开始源序（0, 1, ..., k-1）。 */
+  sourceIndex?: number;
+  frameSeq?: number;
 }
 
 /** 工具调用参数的增量片段（流式 JSON 拼接） */
@@ -368,22 +397,44 @@ export interface StreamToolCallDelta {
   type: "tool_call_delta";
   id: string;
   argsFragment: string;
+  sourceIndex?: number;
+  frameSeq?: number;
 }
 
 export interface StreamToolCallEnd {
   type: "tool_call_end";
   id: string;
+  sourceIndex?: number;
+  frameSeq?: number;
 }
 
 export interface StreamMessageEnd {
   type: "message_end";
   stopReason: StopReason;
+  /**
+   * 协议层原始细粒度停止原因（含 `content_filter` / `incomplete`）。
+   * 仅在 `includeStreamMetadata: true` 时保留，供 `@zhixing-ai/agent-engine` 区分安全截断/未完整终止与正常 `end_turn`；
+   * 存量 `LLMProvider.chat()` 消费方仅看到向后兼容的 `stopReason: StopReason`。
+   */
+  rawStopReason?:
+    | "end_turn"
+    | "tool_use"
+    | "max_tokens"
+    | "stop_sequence"
+    | "content_filter"
+    | "incomplete";
   usage: TokenUsage;
+  /** 协议响应/交互 ID，供同源有状态续接使用。 */
+  responseId?: string;
+  /** 本次响应的 usage 是否由服务端权威返回（缺账单时为 false，严禁冒充权威零）。 */
+  usageAuthoritative?: boolean;
+  frameSeq?: number;
 }
 
 export interface StreamError {
   type: "error";
   error: Error;
+  frameSeq?: number;
 }
 
 // ─── LLM Provider 接口 ───

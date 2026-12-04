@@ -20,6 +20,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@zhixing-ai/agent-engine": "workspace:*",
     "@zhixing-ai/core": "workspace:*",
     "@zhixing-ai/network": "workspace:*",
     "diff": "9.0.0",

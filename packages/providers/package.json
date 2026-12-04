@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "0.85.0",
+    "@zhixing-ai/agent-engine": "workspace:*",
     "@zhixing-ai/core": "workspace:*",
     "@zhixing-ai/network": "workspace:*",
     "jsonc-parser": "3.3.1",

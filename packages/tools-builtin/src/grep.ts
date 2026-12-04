@@ -76,6 +76,8 @@ export function createGrepTool(): ToolDefinition {
     isReadOnly: true,
     isParallelSafe: true,
     needsPermission: false,
+    effectClass: "pure_read",
+    conflictDomain: "workspace",
     systemPromptHints: GREP_SYSTEM_PROMPT_HINTS,
     maxResultChars: MAX_RESULT_CHARS,
 

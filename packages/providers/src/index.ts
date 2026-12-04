@@ -387,3 +387,8 @@ export type {
 export { CONFIGURATION_LOG_SOURCE } from "./configuration-edit.js";
 
 export { runtimeConfigurationObservation } from "./configuration-logging.js";
+
+export {
+  createProviderModelPort,
+  type CreateProviderModelPortOptions,
+} from "./model-port.js";

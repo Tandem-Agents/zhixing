@@ -3,9 +3,15 @@
  */
 
 import {
+  normalizeJsonSchemaDeterministically,
+  type JsonSchemaObject,
+} from "@zhixing-ai/agent-engine";
+import {
   isThinkingProtocolState,
   MAX_PROTOCOL_STATE_OPAQUE_BYTES,
+  type JsonSchema,
   type ModelAdapterId,
+  type StreamEvent,
   type TextProtocolState,
   type ThinkingProtocolState,
   type ThinkingSourceTarget,
@@ -285,6 +291,10 @@ export function normalizeAdapterError(
   if (meta.code) targetRec["code"] = meta.code;
   if (meta.errorStatus) targetRec["errorStatus"] = meta.errorStatus;
   if (meta.reason) targetRec["reason"] = meta.reason;
+  const retryAfterMs = extractRetryAfterMs(err);
+  if (retryAfterMs !== undefined) {
+    targetRec["retryAfterMs"] = retryAfterMs;
+  }
 
   if (isResponseStreamInterrupted(err)) {
     markResponseStreamInterrupted(wrapped);
@@ -293,4 +303,154 @@ export function normalizeAdapterError(
     markRequestUndelivered(wrapped);
   }
   return wrapped;
+}
+
+/**
+ * 不改语义的确定性工具 JSON Schema 规范化（复用 `@zhixing-ai/agent-engine` 单一实现）。
+ */
+export function normalizeToolSpecSchema(schema: JsonSchema): JsonSchema {
+  return normalizeJsonSchemaDeterministically(
+    schema as unknown as JsonSchemaObject,
+  ) as unknown as JsonSchema;
+}
+
+/**
+ * 从 HTTP Response.headers 或 SDK APIError（含 `retryAfterMs` / `headers`）提取服务端 `Retry-After`（毫秒）。
+ */
+export function extractRetryAfterMs(source: unknown, nowMs = Date.now()): number | undefined {
+  if (!source || typeof source !== "object") return undefined;
+  const rec = source as Record<string, unknown>;
+  if (typeof rec["retryAfterMs"] === "number" && Number.isFinite(rec["retryAfterMs"]) && rec["retryAfterMs"] >= 0) {
+    return Math.floor(rec["retryAfterMs"]);
+  }
+
+  const readHeader = (container: unknown, key: string): string | null | undefined => {
+    if (!container || typeof container !== "object") return undefined;
+    if (typeof (container as Headers).get === "function") {
+      return (container as Headers).get(key);
+    }
+    const obj = container as Record<string, unknown>;
+    for (const [k, v] of Object.entries(obj)) {
+      if (k.toLowerCase() === key.toLowerCase() && typeof v === "string") return v;
+    }
+    return undefined;
+  };
+
+  const headers = "get" in rec && typeof rec["get"] === "function" ? rec : rec["headers"];
+  const retryAfterMsRaw = readHeader(headers, "retry-after-ms");
+  if (retryAfterMsRaw) {
+    const parsedMs = Number(retryAfterMsRaw.trim());
+    if (Number.isFinite(parsedMs) && parsedMs >= 0) return Math.floor(parsedMs);
+  }
+  const retryAfterRaw = readHeader(headers, "retry-after");
+  if (retryAfterRaw) {
+    const trimmed = retryAfterRaw.trim();
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.floor(seconds * 1000);
+    }
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+      return Math.max(0, Math.floor(dateMs - nowMs));
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 确保任意异步流迭代在远端静默挂起时，收到请求级 `abortSignal` 立即唤醒并清理底层流，绝不阻塞等待下一帧。
+ */
+export async function* iterateWithAbort<T>(
+  iterable: AsyncIterable<T>,
+  abortSignal?: AbortSignal,
+  onAbortCleanup?: () => void,
+): AsyncGenerator<T, void, undefined> {
+  if (abortSignal?.aborted) {
+    onAbortCleanup?.();
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+  const iterator = iterable[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      if (abortSignal?.aborted) {
+        onAbortCleanup?.();
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      const nextResult = await racePromiseWithAbort(iterator.next(), abortSignal, () => {
+        onAbortCleanup?.();
+        void iterator.return?.().catch(() => undefined);
+      });
+      if (nextResult.done) break;
+      yield nextResult.value;
+    }
+  } finally {
+    void iterator.return?.().catch(() => undefined);
+  }
+}
+
+export function racePromiseWithAbort<T>(
+  promise: Promise<T>,
+  abortSignal?: AbortSignal,
+  onAbort?: () => void,
+): Promise<T> {
+  if (!abortSignal) return promise;
+  if (abortSignal.aborted) {
+    onAbort?.();
+    return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = (): void => {
+      onAbort?.();
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    abortSignal.addEventListener("abort", handleAbort, { once: true });
+    promise.then(
+      (val) => {
+        abortSignal.removeEventListener("abort", handleAbort);
+        resolve(val);
+      },
+      (err) => {
+        abortSignal.removeEventListener("abort", handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * 仅在显式请求 `includeStreamMetadata: true`（如 `createProviderModelPort`）时保留
+ * `frameSeq` / `sourceIndex` / `responseId` / `usageAuthoritative` / `rawStopReason` 附加字段，
+ * 确保存量 `LLMProvider.chat()` 消费方逐字段完全向后兼容。
+ */
+export async function* withOptionalStreamMetadata(
+  events: AsyncGenerator<StreamEvent, void, undefined>,
+  includeMetadata: boolean,
+): AsyncGenerator<StreamEvent, void, undefined> {
+  if (includeMetadata) {
+    yield* events;
+    return;
+  }
+  for await (const event of events) {
+    if (
+      "frameSeq" in event ||
+      "sourceIndex" in event ||
+      "responseId" in event ||
+      "usageAuthoritative" in event ||
+      "rawStopReason" in event
+    ) {
+      const stripped = { ...event } as Record<string, unknown>;
+      delete stripped["frameSeq"];
+      delete stripped["sourceIndex"];
+      delete stripped["responseId"];
+      delete stripped["usageAuthoritative"];
+      delete stripped["rawStopReason"];
+      yield stripped as unknown as StreamEvent;
+    } else {
+      yield event;
+    }
+  }
 }

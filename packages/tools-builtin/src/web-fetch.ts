@@ -96,6 +96,8 @@ export function createWebFetchTool(opts: WebFetchToolOptions = {}): ToolDefiniti
     isReadOnly: true,
     isParallelSafe: true,
     needsPermission: true,
+    effectClass: "external",
+    conflictDomain: "network-fetch",
     boundaries: [{ boundaryType: "network", access: "egress", dynamic: false }],
     permissionArgumentKey: "url",
     systemPromptHints: WEB_FETCH_SYSTEM_PROMPT_HINTS,

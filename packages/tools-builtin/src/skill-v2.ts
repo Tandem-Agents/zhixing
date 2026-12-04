@@ -21,6 +21,7 @@ import {
   type SkillVisibility,
 } from "@zhixing-ai/core/skills/catalog";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import { resolvePathArgResourceKeys } from "./file-identity.js";
 import {
   SkillMaterializeBoundaryError,
   writeMaterializedSkillFile,
@@ -87,6 +88,8 @@ export function createSkillReadTool(
     isReadOnly: systemOnly,
     isParallelSafe: true,
     needsPermission: false,
+    effectClass: systemOnly ? "pure_read" : "stateful_local",
+    conflictDomain: "skill-catalog",
     boundaries: [
       {
         boundaryType: "app-state",
@@ -176,6 +179,8 @@ export function createSkillSaveTool(
     isReadOnly: false,
     isParallelSafe: false,
     needsPermission: false,
+    effectClass: "stateful_local",
+    conflictDomain: "skill-catalog",
     requiresExplicitConfirmation: true,
 
     async prepareConfirmation(input, context) {
@@ -276,6 +281,8 @@ export function buildSkillAdmissionTool(
     isReadOnly: false,
     isParallelSafe: false,
     needsPermission: false,
+    effectClass: "stateful_local",
+    conflictDomain: "skill-catalog",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
     boundaries: [
@@ -356,8 +363,11 @@ export function createSkillMaterializeTool(
     isReadOnly: false,
     isParallelSafe: false,
     needsPermission: true,
+    effectClass: "stateful_local",
+    conflictDomain: "workspace",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
+    resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),
     boundaries: [
       { boundaryType: "app-state", access: "read", dynamic: false },
       { boundaryType: "filesystem", access: "write", dynamic: false },
@@ -408,6 +418,12 @@ export function createSkillMaterializeTool(
         return {
           content: `已导出技能资源「${loaded.resource}」(${bytes} B, packageVersion: ${loaded.packageVersion}) 至 ${targetPath}。`,
           isError: false,
+          writeReceipt: {
+            committed: true,
+            target: targetPath,
+            resourceVersionAfter: loaded.packageVersion,
+            ...(context.toolCallId ? { effectIdempotencyKey: context.toolCallId } : {}),
+          },
         };
       } catch (err) {
         if (err instanceof SkillMaterializeBoundaryError) {

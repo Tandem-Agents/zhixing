@@ -33,3 +33,13 @@ export type {
   BuiltinToolFactory,
 } from "./factories.js";
 export { truncateResult, addLineNumbers, resolveToolPath } from "./utils.js";
+export {
+  resolveCanonicalFileResourceKeys,
+  resolvePathArgResourceKeys,
+} from "./file-identity.js";
+export {
+  BoundedStreamCollector,
+  finalizeToolOutputWithReceipt,
+  type BoundedStreamCollectionResult,
+  type BoundedStreamCollectorOptions,
+} from "./streaming-output.js";

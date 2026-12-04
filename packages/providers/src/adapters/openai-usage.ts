@@ -119,7 +119,9 @@ const parseDeepSeek: UsageDialectStrategy["parse"] = (raw) => {
   const hit = numericField(raw, "prompt_cache_hit_tokens");
   if (hit === null) return null;
 
-  const inputTokens = numericField(raw, "prompt_tokens") ?? 0;
+  const miss = numericField(raw, "prompt_cache_miss_tokens");
+  const inputTokens =
+    numericField(raw, "prompt_tokens") ?? (miss !== null ? hit + miss : 0);
   const outputTokens = numericField(raw, "completion_tokens") ?? 0;
 
   const result: TokenUsage = { inputTokens, outputTokens };
