@@ -458,6 +458,7 @@ const CORE_RESTRICTED_ROOT_SOURCES = new Set([
 
 const failures = [];
 await verifyCoreRestrictedRoot(failures);
+await verifyAgentEnginePackageBoundary(failures);
 await verifyMigrationPackageSurfaces(failures);
 await verifyCorePackageExports(failures);
 await verifyOwnerKernelConversationControlExport(failures);
@@ -1771,5 +1772,71 @@ async function verifyRpcSkillCatalogClientExport(failures) {
     rootDeclaration.includes("skill-catalog-client")
   ) {
     failures.push("rpc-exports:root:skill-catalog-client-type-leak");
+  }
+}
+
+async function verifyAgentEnginePackageBoundary(failures) {
+  const packageRoot = new URL("../packages/agent-engine/", import.meta.url);
+  const manifest = JSON.parse(
+    await readFile(new URL("package.json", packageRoot), "utf8"),
+  );
+  const deps = manifest.dependencies ?? {};
+  if (Object.keys(deps).length > 0) {
+    failures.push("agent-engine:zero-runtime-dependencies-violated");
+  }
+  const requiredEntries = [
+    [".", "index"],
+    ["./contracts", "contracts"],
+    ["./strategies", "strategies"],
+  ];
+  for (const [subpath, target] of requiredEntries) {
+    const cond = manifest.exports?.[subpath];
+    if (
+      cond?.types !== `./dist/${target}.d.ts` ||
+      cond?.import !== `./dist/${target}.js`
+    ) {
+      failures.push(`agent-engine-exports:${subpath}:invalid-canonical-subpath`);
+      continue;
+    }
+    for (const file of [`dist/${target}.d.ts`, `dist/${target}.js`]) {
+      try {
+        await access(new URL(file, packageRoot));
+      } catch {
+        failures.push(`agent-engine-exports:${subpath}:missing:${file}`);
+      }
+    }
+  }
+  try {
+    const [engineMod, contractsMod, strategiesMod] = await Promise.all([
+      import("../packages/agent-engine/dist/index.js"),
+      import("../packages/agent-engine/dist/contracts.js"),
+      import("../packages/agent-engine/dist/strategies.js"),
+    ]);
+    if (
+      typeof engineMod.createAgentEngine !== "function" ||
+      typeof engineMod.runAgent !== "function" ||
+      typeof contractsMod.resolveTerminalStatus !== "function" ||
+      typeof strategiesMod.createOnDemandToolSearchStrategy !== "function"
+    ) {
+      failures.push("agent-engine-exports:missing-core-runtime-exports");
+    }
+  } catch {
+    failures.push("agent-engine-exports:unloadable-dist");
+  }
+
+  for await (const relative of glob("src/**/*.ts", {
+    cwd: packageRoot,
+    exclude: ["src/__tests__/**", "src/**/*.test.ts", "src/**/*.spec.ts"],
+  })) {
+    const source = await readFile(
+      new URL(relative.replaceAll("\\", "/"), packageRoot),
+      "utf8",
+    );
+    if (/\bAsyncLocalStorage\b/u.test(source)) {
+      failures.push(`agent-engine:forbidden-async-local-storage:${relative}`);
+    }
+    if (/(?:from|import\s*\()\s*["']@zhixing-ai\//u.test(source)) {
+      failures.push(`agent-engine:forbidden-workspace-import:${relative}`);
+    }
   }
 }

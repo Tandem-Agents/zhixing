@@ -42,7 +42,7 @@
     "eval:typecheck": "pnpm --filter @zhixing-ai/core exec tsc -p ../../evals/tsconfig.json --noEmit",
     "eval:test": "node --test evals/__tests__/*.test.mjs",
     "lint": "pnpm security:supply-chain && pnpm security:mesh-test-clock && pnpm security:secrets && pnpm s7:lint && pnpm eval:typecheck && biome check .",
-    "lint:prepare": "pnpm -r --filter @zhixing-ai/core... --filter @zhixing-ai/mesh... --filter @zhixing-ai/orchestrator... --filter @zhixing-ai/owner-kernel... --filter @zhixing-ai/rpc... --filter @zhixing-ai/runtime-host... --filter @zhixing-ai/tools-builtin... exec tsup",
+    "lint:prepare": "pnpm -r --filter @zhixing-ai/agent-engine... --filter @zhixing-ai/core... --filter @zhixing-ai/mesh... --filter @zhixing-ai/orchestrator... --filter @zhixing-ai/owner-kernel... --filter @zhixing-ai/rpc... --filter @zhixing-ai/runtime-host... --filter @zhixing-ai/tools-builtin... exec tsup",
     "lint:fix": "biome check --write .",
     "clean": "pnpm -r run clean",
     "playground": "node --import=tsx/esm playground/chat.ts",

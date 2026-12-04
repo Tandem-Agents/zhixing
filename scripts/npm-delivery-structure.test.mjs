@@ -76,7 +76,7 @@ test("public package manifests expose only prebuilt assets and no lifecycle inst
     }
     assert.ok(Array.isArray(manifest.files) && manifest.files.includes("dist"), `${manifest.name} files`);
   }
-  assert.equal(publicPackageCount, 16, "public package count");
+  assert.equal(publicPackageCount, 17, "public package count");
   const expressiveReadme = [
     "# Runtime building blocks",
     "",

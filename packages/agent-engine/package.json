@@ -1,0 +1,53 @@
+{
+  "name": "@zhixing-ai/agent-engine",
+  "version": "0.1.0",
+  "description": "知行智能体运行核心 — 单写者事实迁移状态机、受控并发热驱动与窄端口契约",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "import": "./dist/contracts.js"
+    },
+    "./strategies": {
+      "types": "./dist/strategies.d.ts",
+      "import": "./dist/strategies.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "test:watch": "vitest watch",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@zhixing-ai/test-utils": "workspace:*",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tandem-Agents/zhixing.git",
+    "directory": "packages/agent-engine"
+  },
+  "homepage": "https://github.com/Tandem-Agents/zhixing#readme",
+  "bugs": {
+    "url": "https://github.com/Tandem-Agents/zhixing/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
