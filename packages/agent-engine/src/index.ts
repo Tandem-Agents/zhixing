@@ -1,5 +1,9 @@
 export * from "./contracts.js";
 export {
+  FileArtifactSpillStore,
+  type FileArtifactSpillStoreOptions,
+} from "./artifact-spill.js";
+export {
   acquireCrossProcessFileLock,
   atomicRenameKeepSrcOnFail,
   atomicRenameWithRetry,
@@ -16,6 +20,10 @@ export {
   rootBudgetCoordStreamId,
   transferCoordStreamId,
 } from "./budget-lineage.js";
+export {
+  FileTransactionalJournal,
+  type FileTransactionalJournalOptions,
+} from "./durable-journal.js";
 export { createAgentEngine, runAgent, type CreateAgentEngineOptions } from "./engine.js";
 export {
   DualSpeedEventHub,
