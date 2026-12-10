@@ -29,8 +29,28 @@ export { wrapStreamWithAbortRace } from "./stream-race.js";
 export { wrapStreamWithWatchdog } from "./watchdog.js";
 
 export { gracefulKill } from "./graceful-kill.js";
+export {
+  UnverifiedProcessTerminationError,
+  Win32JobBindFailedError,
+  execManagedCommand,
+  isPidAlive,
+  spawnDetachedBackgroundProcess,
+  spawnDetachedBackgroundProcessAsync,
+} from "./managed-process.js";
+export {
+  ensureWin32JobRunnerExe,
+  runWin32KernelCasWrite,
+} from "./win32-job-runner.js";
 export { PROCESS_LOG_SOURCE } from "./logging.js";
 export type { GracefulKillOptions } from "./graceful-kill.js";
+export type {
+  DetachedBackgroundProcessHandle,
+  ExecManagedCommandOptions,
+  ManagedCommandResult,
+  ProcessStopReason,
+  ProcessTreeExitProof,
+} from "./managed-process.js";
+export type { Win32JobRunnerProof, Win32KernelCasWriteResult } from "./win32-job-runner.js";
 
 export { assemblePartialMessage, assembleSafeMessage } from "./assemble.js";
 

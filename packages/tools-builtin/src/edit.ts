@@ -15,9 +15,18 @@
  * - 支持 replace_all（Claude Code 必须多次调用或用 Bash sed）
  */
 
+import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import {
+  CasGuaranteeUnsupportedError,
+  FileSharingViolationError,
+  PostCommitReceiptPersistenceError,
+  PreCommitReceiptUnavailableError,
+  writeFileWithCas,
+} from "./file-cas.js";
 import { buildFileDiffArtifact } from "./file-diff.js";
+import { resolvePathArgResourceKeys } from "./file-identity.js";
 import { resolveToolPath } from "./utils.js";
 
 const MAX_RESULT_CHARS = 5_000;
@@ -60,6 +69,11 @@ export function createEditTool(): ToolDefinition {
             "If true, replace ALL occurrences of old_string. " +
             "Default: false (requires exactly one match).",
         },
+        expectedResourceVersion: {
+          type: "string",
+          description:
+            "Optional optimistic concurrency version token (`sha256:<hex>`); edit is refused without overwriting if target version differs.",
+        },
       },
       required: ["path", "old_string", "new_string"],
     },
@@ -67,7 +81,11 @@ export function createEditTool(): ToolDefinition {
     isReadOnly: false,
     isParallelSafe: false,
     needsPermission: true,
+    effectClass: "stateful_local",
+    conflictDomain: "workspace",
     permissionArgumentKey: "path",
+    filePathArgumentKeys: ["path"],
+    resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),
     systemPromptHints: EDIT_SYSTEM_PROMPT_HINTS,
     maxResultChars: MAX_RESULT_CHARS,
 
@@ -90,9 +108,13 @@ export function createEditTool(): ToolDefinition {
         return { content: "old_string and new_string are identical. No changes needed.", isError: true };
       }
 
+      let rawBytes: Buffer;
       let content: string;
+      let readSnapshotVersion: string;
       try {
-        content = await fs.readFile(filePath, "utf-8");
+        rawBytes = await fs.readFile(filePath);
+        readSnapshotVersion = `sha256:${crypto.createHash("sha256").update(rawBytes).digest("hex")}`;
+        content = rawBytes.toString("utf-8");
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
           return { content: `File not found: ${filePath}`, isError: true };
@@ -102,6 +124,53 @@ export function createEditTool(): ToolDefinition {
         }
         const msg = err instanceof Error ? err.message : String(err);
         return { content: `Failed to read file: ${msg}`, isError: true };
+      }
+
+      const argExpected =
+        typeof input.expectedResourceVersion === "string"
+          ? input.expectedResourceVersion
+          : undefined;
+      if (
+        context.expectedResourceVersion !== undefined &&
+        argExpected !== undefined &&
+        argExpected !== context.expectedResourceVersion
+      ) {
+        return {
+          content: `Trusted expectedResourceVersion "${context.expectedResourceVersion}" conflicts with tool argument "${argExpected}" for ${filePath}; refused before edit.`,
+          isError: true,
+          writeReceipt: {
+            committed: false,
+            target: filePath,
+            resourceVersionBefore: readSnapshotVersion,
+          },
+          executionEvidence: {
+            writerStopped: true,
+            effectNotStarted: true,
+            effectFailedCleanly: true,
+            noExternalJob: true,
+            casMismatch: true,
+          },
+        };
+      }
+      const explicitExpectedVersion = context.expectedResourceVersion ?? argExpected;
+      const expectedVersion = explicitExpectedVersion ?? readSnapshotVersion;
+      if (expectedVersion !== readSnapshotVersion) {
+        return {
+          content: `CAS version mismatch for ${filePath}: expected "${expectedVersion}", actual "${readSnapshotVersion}". Refused without overwriting external changes.`,
+          isError: true,
+          writeReceipt: {
+            committed: false,
+            target: filePath,
+            resourceVersionBefore: readSnapshotVersion,
+          },
+          executionEvidence: {
+            writerStopped: true,
+            effectNotStarted: true,
+            effectFailedCleanly: true,
+            noExternalJob: true,
+            casMismatch: true,
+          },
+        };
       }
 
       const matchPositions = findAllMatches(content, oldString);
@@ -129,28 +198,119 @@ export function createEditTool(): ToolDefinition {
         ? content.split(oldString).join(newString)
         : content.slice(0, matchPositions[0]!) + newString + content.slice(matchPositions[0]! + oldString.length);
 
+      const verb = newString === "" ? "Deleted" : "Replaced";
+      const countInfo = matchCount > 1 ? ` (${matchCount} occurrences)` : "";
+      const summaryText = `${verb} text in ${filePath}${countInfo}`;
+
       try {
-        await fs.writeFile(filePath, newContent, "utf-8");
+        const casRes = await writeFileWithCas({
+          filePath,
+          content: newContent,
+          expectedResourceVersion: expectedVersion,
+          requireStrongCasGuarantee: explicitExpectedVersion !== undefined,
+          ...(context.toolCallId ? { callKey: context.toolCallId } : {}),
+          ...(context.effectIdempotencyKey ?? context.toolCallId
+            ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId }
+            : {}),
+          ...(context.writerEpoch !== undefined ? { writerEpoch: context.writerEpoch } : {}),
+          ...(context.dispatchPermit ? { dispatchPermit: context.dispatchPermit } : {}),
+          ...(context.verifyDispatchFence
+            ? { verifyDispatchFence: context.verifyDispatchFence }
+            : {}),
+          ...(context.durableReceiptDir ? { durableReceiptDir: context.durableReceiptDir } : {}),
+          ...(context.unmanagedWriterProtection
+            ? { unmanagedWriterProtection: context.unmanagedWriterProtection }
+            : {}),
+          ...(context.supportsCasForTarget
+            ? { supportsCasForTarget: context.supportsCasForTarget }
+            : {}),
+          ...(context.platformOverrideForTest
+            ? { platformOverrideForTest: context.platformOverrideForTest }
+            : {}),
+          contentSummary: summaryText,
+        });
+
+        if (!casRes.ok) {
+          return {
+            content: `CAS version mismatch for ${filePath}: expected "${casRes.expectedResourceVersion}", actual "${casRes.actualResourceVersion}". Refused without overwriting external changes.`,
+            isError: true,
+            writeReceipt: {
+              committed: false,
+              target: filePath,
+              resourceVersionBefore: casRes.actualResourceVersion,
+            },
+            executionEvidence: {
+              writerStopped: true,
+              effectNotStarted: true,
+              effectFailedCleanly: true,
+              noExternalJob: true,
+              casMismatch: true,
+            },
+          };
+        }
+
+        return {
+          content: summaryText,
+          writeReceipt: {
+            committed: true,
+            target: filePath,
+            ...(casRes.effectIdempotencyKey
+              ? { effectIdempotencyKey: casRes.effectIdempotencyKey }
+              : {}),
+            resourceVersionBefore: casRes.resourceVersionBefore,
+            resourceVersionAfter: casRes.resourceVersionAfter,
+          },
+          presentation: buildFileDiffArtifact({
+            path: filePath,
+            operation: "modified",
+            beforeText: content,
+            afterText: newContent,
+          }),
+        };
       } catch (err) {
+        if ((err as { code?: unknown })?.code === "stale_writer_epoch") {
+          throw err;
+        }
+        if (err instanceof PostCommitReceiptPersistenceError) {
+          return {
+            content: err.message,
+            isError: true,
+            executionEvidence: {
+              writerStopped: err.writerStopped,
+              effectNotStarted: false,
+              effectFailedCleanly: false,
+              noExternalJob: true,
+            },
+          };
+        }
+        if (
+          err instanceof CasGuaranteeUnsupportedError ||
+          err instanceof PreCommitReceiptUnavailableError ||
+          err instanceof FileSharingViolationError
+        ) {
+          return {
+            content: err.message,
+            isError: true,
+            writeReceipt: {
+              committed: false,
+              target: filePath,
+              resourceVersionBefore: readSnapshotVersion,
+            },
+            executionEvidence: {
+              writerStopped: true,
+              effectNotStarted: true,
+              effectFailedCleanly: true,
+              noExternalJob: true,
+              casMismatch: err instanceof CasGuaranteeUnsupportedError,
+            },
+          };
+        }
         if ((err as NodeJS.ErrnoException).code === "EACCES") {
           return { content: `Permission denied: ${filePath}`, isError: true };
         }
         const msg = err instanceof Error ? err.message : String(err);
         return { content: `Failed to write file: ${msg}`, isError: true };
       }
-
-      const verb = newString === "" ? "Deleted" : "Replaced";
-      const countInfo = matchCount > 1 ? ` (${matchCount} occurrences)` : "";
-
-      return {
-        content: `${verb} text in ${filePath}${countInfo}`,
-        presentation: buildFileDiffArtifact({
-          path: filePath,
-          operation: "modified",
-          beforeText: content,
-          afterText: newContent,
-        }),
-      };
     },
   };
 }

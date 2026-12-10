@@ -10,9 +10,16 @@
  */
 
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import {
+  CasGuaranteeUnsupportedError,
+  FileSharingViolationError,
+  PostCommitReceiptPersistenceError,
+  PreCommitReceiptUnavailableError,
+  writeFileWithCas,
+} from "./file-cas.js";
 import { buildFileDiffArtifact } from "./file-diff.js";
+import { resolvePathArgResourceKeys } from "./file-identity.js";
 import { resolveToolPath } from "./utils.js";
 
 const WRITE_SYSTEM_PROMPT_HINTS: readonly string[] = [
@@ -37,6 +44,11 @@ export function createWriteTool(): ToolDefinition {
           type: "string",
           description: "The full content to write to the file",
         },
+        expectedResourceVersion: {
+          type: "string",
+          description:
+            "Optional optimistic concurrency version token (`absent` or `sha256:<hex>`); write is refused without overwriting if target version differs.",
+        },
       },
       required: ["path", "content"],
     },
@@ -44,7 +56,11 @@ export function createWriteTool(): ToolDefinition {
     isReadOnly: false,
     isParallelSafe: false,
     needsPermission: true,
+    effectClass: "stateful_local",
+    conflictDomain: "workspace",
     permissionArgumentKey: "path",
+    filePathArgumentKeys: ["path"],
+    resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),
     systemPromptHints: WRITE_SYSTEM_PROMPT_HINTS,
     maxResultChars: 1_000,
 
@@ -57,16 +73,92 @@ export function createWriteTool(): ToolDefinition {
       }
 
       const existing = await readExistingText(filePath);
+      const argExpected =
+        typeof input.expectedResourceVersion === "string"
+          ? input.expectedResourceVersion
+          : undefined;
+      if (
+        context.expectedResourceVersion !== undefined &&
+        argExpected !== undefined &&
+        argExpected !== context.expectedResourceVersion
+      ) {
+        return {
+          content: `Trusted expectedResourceVersion "${context.expectedResourceVersion}" conflicts with tool argument "${argExpected}" for ${filePath}; refused before write.`,
+          isError: true,
+          writeReceipt: {
+            committed: false,
+            target: filePath,
+          },
+          executionEvidence: {
+            writerStopped: true,
+            effectNotStarted: true,
+            effectFailedCleanly: true,
+            noExternalJob: true,
+            casMismatch: true,
+          },
+        };
+      }
+      const expectedVersion = context.expectedResourceVersion ?? argExpected;
 
       try {
-        const dir = path.dirname(filePath);
-        await fs.mkdir(dir, { recursive: true });
-
-        await fs.writeFile(filePath, content, "utf-8");
-
         const lineCount = content.split("\n").length;
+        const summaryText = `Successfully wrote ${content.length} chars (${lineCount} lines) to ${filePath}`;
+        const casRes = await writeFileWithCas({
+          filePath,
+          content,
+          ...(expectedVersion !== undefined ? { expectedResourceVersion: expectedVersion } : {}),
+          ...(context.toolCallId ? { callKey: context.toolCallId } : {}),
+          ...(context.effectIdempotencyKey ?? context.toolCallId
+            ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId }
+            : {}),
+          ...(context.writerEpoch !== undefined ? { writerEpoch: context.writerEpoch } : {}),
+          ...(context.dispatchPermit ? { dispatchPermit: context.dispatchPermit } : {}),
+          ...(context.verifyDispatchFence
+            ? { verifyDispatchFence: context.verifyDispatchFence }
+            : {}),
+          ...(context.durableReceiptDir ? { durableReceiptDir: context.durableReceiptDir } : {}),
+          ...(context.unmanagedWriterProtection
+            ? { unmanagedWriterProtection: context.unmanagedWriterProtection }
+            : {}),
+          ...(context.supportsCasForTarget
+            ? { supportsCasForTarget: context.supportsCasForTarget }
+            : {}),
+          ...(context.platformOverrideForTest
+            ? { platformOverrideForTest: context.platformOverrideForTest }
+            : {}),
+          contentSummary: summaryText,
+        });
+
+        if (!casRes.ok) {
+          return {
+            content: `CAS version mismatch for ${filePath}: expected "${casRes.expectedResourceVersion}", actual "${casRes.actualResourceVersion}". Refused without overwriting external changes.`,
+            isError: true,
+            writeReceipt: {
+              committed: false,
+              target: filePath,
+              resourceVersionBefore: casRes.actualResourceVersion,
+            },
+            executionEvidence: {
+              writerStopped: true,
+              effectNotStarted: true,
+              effectFailedCleanly: true,
+              noExternalJob: true,
+              casMismatch: true,
+            },
+          };
+        }
+
         return {
-          content: `Successfully wrote ${content.length} chars (${lineCount} lines) to ${filePath}`,
+          content: summaryText,
+          writeReceipt: {
+            committed: true,
+            target: filePath,
+            ...(casRes.effectIdempotencyKey
+              ? { effectIdempotencyKey: casRes.effectIdempotencyKey }
+              : {}),
+            resourceVersionBefore: casRes.resourceVersionBefore,
+            resourceVersionAfter: casRes.resourceVersionAfter,
+          },
           ...(existing.readable
             ? {
                 presentation: buildFileDiffArtifact({
@@ -79,6 +171,42 @@ export function createWriteTool(): ToolDefinition {
             : {}),
         };
       } catch (err) {
+        if ((err as { code?: unknown })?.code === "stale_writer_epoch") {
+          throw err;
+        }
+        if (err instanceof PostCommitReceiptPersistenceError) {
+          return {
+            content: err.message,
+            isError: true,
+            executionEvidence: {
+              writerStopped: err.writerStopped,
+              effectNotStarted: false,
+              effectFailedCleanly: false,
+              noExternalJob: true,
+            },
+          };
+        }
+        if (
+          err instanceof CasGuaranteeUnsupportedError ||
+          err instanceof PreCommitReceiptUnavailableError ||
+          err instanceof FileSharingViolationError
+        ) {
+          return {
+            content: err.message,
+            isError: true,
+            writeReceipt: {
+              committed: false,
+              target: filePath,
+            },
+            executionEvidence: {
+              writerStopped: true,
+              effectNotStarted: true,
+              effectFailedCleanly: true,
+              noExternalJob: true,
+              casMismatch: err instanceof CasGuaranteeUnsupportedError,
+            },
+          };
+        }
         const message = err instanceof Error ? err.message : String(err);
 
         if ((err as NodeJS.ErrnoException).code === "EACCES") {

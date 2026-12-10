@@ -3,7 +3,23 @@ export { createWriteTool } from "./write.js";
 export { createEditTool } from "./edit.js";
 export { createGlobTool } from "./glob.js";
 export { createGrepTool } from "./grep.js";
-export { createBashTool } from "./bash.js";
+export { createBashTool, type CreateBashToolOptions } from "./bash.js";
+export {
+  ABSENT_FILE_VERSION,
+  CasGuaranteeUnsupportedError,
+  FileSharingViolationError,
+  PostCommitReceiptPersistenceError,
+  PreCommitReceiptUnavailableError,
+  canGuaranteeFileCasForTarget,
+  computeFileResourceVersion,
+  reconcileDurableWriteReceipt,
+  resolveCasTargetAndLockPaths,
+  writeFileWithCas,
+  type DurableFileWriteReceipt,
+  type UnmanagedWriterProtectionMode,
+  type WriteFileWithCasInput,
+  type WriteFileWithCasResult,
+} from "./file-cas.js";
 export { createScheduleTool } from "./schedule.js";
 export { createTaskListTool } from "./task-list.js";
 export { createWebFetchTool } from "./web-fetch.js";
@@ -43,3 +59,8 @@ export {
   type BoundedStreamCollectionResult,
   type BoundedStreamCollectorOptions,
 } from "./streaming-output.js";
+export {
+  adaptToolDefinitionToEngineSpec,
+  createBuiltinToolPort,
+  type CreateBuiltinToolPortOptions,
+} from "./tool-port.js";
