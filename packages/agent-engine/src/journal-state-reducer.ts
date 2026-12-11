@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { canonicalJsonStringify } from "./schema-validator.js";
 import type { WriterIdentity, WriterStopState } from "./contracts.js";
 import {
   CommandAlreadyAdmittedExternallyError,
@@ -117,6 +119,7 @@ export interface ReducedIntentState extends WriterStopState {
 }
 
 export interface ReducedRunJournalState {
+  lastOutcomeCommit?: { readonly version: number; readonly epoch: number; readonly digest: string; readonly timestampMs?: number; readonly endVersion?: number };
   readonly coordination?: true;
   readonly runId: string;
   readonly openInputId: string;
@@ -319,6 +322,189 @@ export function createInitialReducedRunState(input: {
   };
 }
 
+/** A cut keeps its business projections. Use a vacated version to expose the original atomic result through ordinary reads. */
+export function readRunRecords(doc: ReducedRunJournalState, fromVersion: number): JournalRecord[] {
+  const rows = doc.records.filter(row => row.version > fromVersion);
+  const receipt = doc.lastOutcomeCommit;
+  if (!receipt || receipt.epoch !== doc.writerEpoch || receipt.timestampMs === undefined || receipt.endVersion === undefined) return rows;
+  const cut = Math.min(doc.compactedThroughVersion, receipt.endVersion);
+  if (fromVersion >= cut || receipt.version >= cut) return rows;
+
+  let position = receipt.version + 1;
+  for (const row of doc.records) {
+    if (row.version < position) continue;
+    if (row.version > position) break;
+    if (++position > cut) return rows;
+  }
+  if (position > fromVersion) {
+    const next = rows.findIndex(row => row.version > position);
+    rows.splice(next < 0 ? rows.length : next, 0, {
+      version: position, writerEpoch: receipt.epoch, timestampMs: receipt.timestampMs,
+      entry: { kind: "compacted_outcome", fromVersion: receipt.version, digest: receipt.digest },
+    });
+  }
+  return rows;
+}
+
+type BufferedDecision = { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> };
+type DecisionLookup = (slotKey: string) => BufferedDecision | undefined;
+type DecisionTarget = { kind: "approval"; requestId: string } | { kind: "extjob_keyed"; jobId: string; callKey: string };
+
+export function matchingParkedDecision(target: DecisionTarget, lookup: DecisionLookup, allowBare = false) {
+  const direct = lookup(encodeNotificationSlotKey(target));
+  const payload = direct?.payload;
+  if (target.kind === "approval") {
+    return direct && payload && (payload.notificationKind === "approval_decision" ||
+      (payload.notificationKind === undefined && typeof payload.approved === "boolean")) &&
+      (payload.approvalRequestId === undefined || payload.approvalRequestId === target.requestId)
+      ? { slot: target, entry: direct } : undefined;
+  }
+  const isJobResult = (data: Readonly<Record<string, unknown>>) =>
+    data.outcome !== undefined && (data.notificationKind === "external_job_result" || data.notificationKind === undefined) &&
+    (data.jobId === undefined || data.jobId === target.jobId);
+  if (direct && payload && isJobResult(payload) && (payload.callKey === undefined || payload.callKey === target.callKey))
+    return { slot: target, entry: direct };
+  if (!allowBare) return undefined;
+  const slot = { kind: "extjob_bare" as const, jobId: target.jobId };
+  const bare = lookup(encodeNotificationSlotKey(slot));
+  return bare && isJobResult(bare.payload) && bare.payload.callKey === undefined && bare.payload.ambiguousAtArrival !== true
+    ? { slot, entry: bare } : undefined;
+}
+
+export function checkpointHasDecision(state: DurableParkedRunState, lookup: DecisionLookup, ownerCount: (jobId: string) => number): boolean {
+  return state.pendingApprovals.some(a => matchingParkedDecision({ kind: "approval", requestId: a.ticket.requestId }, lookup)) ||
+    state.pendingExternalJobs.some(j => matchingParkedDecision({ kind: "extjob_keyed", jobId: j.jobId, callKey: j.callKey }, lookup, ownerCount(j.jobId) === 1));
+}
+
+export interface JournalAppendAttempt {
+  readonly version: number;
+  readonly epoch: number;
+  readonly entries: readonly JournalRecord["entry"][];
+}
+
+export class JournalOperationFailure extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "JournalOperationFailure";
+  }
+}
+
+export class UnconfirmedJournalAppend extends JournalOperationFailure {
+  readonly code?: string;
+  constructor(cause: unknown, readonly attempt: JournalAppendAttempt) {
+    super(cause);
+    this.name = "UnconfirmedJournalAppend";
+    if (cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string") this.code = cause.code;
+  }
+}
+
+// The confirmation request is transport metadata. Adapters may omit it from returned log entries.
+function contentOf(entry: JournalRecord["entry"]): JournalRecord["entry"] {
+  if (!entry.confirmOutcome) return entry;
+  const { confirmOutcome: _request, ...content } = entry;
+  return content;
+}
+const outcomeDigest = (entries: readonly JournalRecord["entry"][]) =>
+  createHash("sha256").update(canonicalJsonStringify(entries.map(contentOf))).digest("hex");
+
+const sameEntry = (a: unknown, b: unknown) => canonicalJsonStringify(a) === canonicalJsonStringify(b);
+
+/** Inspect only the original CAS range. A gap after compaction is not evidence of a failed write. */
+export async function inspectOutcome(journal: JournalPort, runId: string, attempt: JournalAppendAttempt,
+  observed?: { readonly records: readonly JournalRecord[]; readonly snapshot: JournalRunSnapshot }): Promise<"committed" | "absent" | "unknown"> {
+  const { version, epoch, entries } = attempt;
+  const end = version + entries.length;
+  const history = observed ? observed.records.filter(row => row.version <= observed.snapshot.version) : await journal.read(runId, version);
+  for (const row of history) {
+    if (row.version > version && row.writerEpoch === epoch && row.entry.kind === "compacted_outcome" && row.entry.fromVersion === version)
+      return row.entry.digest === outcomeDigest(entries) ? "committed" : "unknown";
+  }
+  const rows = history.filter(row => row.version > version && row.version <= end);
+  const at = new Map(rows.map(r => [r.version, r]));
+  const exact = (entry: JournalRecord["entry"], i: number) => {
+    const row = at.get(version + i + 1);
+    return row?.writerEpoch === epoch && sameEntry(contentOf(row.entry), contentOf(entry));
+  };
+  if (entries.every(exact)) return "committed";
+  const snap = observed?.snapshot ?? await journal.snapshot(runId);
+  if (!snap) return "unknown";
+  if (snap.writerEpoch !== epoch) throw new StaleWriterEpochError(runId, epoch, snap.writerEpoch);
+  if (snap.version < version) return "unknown";
+  if (snap.version < end) return "absent";
+  const opening = openingInputIndex(snap, rows, false);
+  const ownItems = opening === undefined && snap.facts.some(f => f.type === "run_opened") ? [] : snap.items.slice((opening ?? -1) + 1);
+  const recordedItem = (item: CanonicalItem) => ownItems.some(known => known.seq === item.seq && sameEntry(known, item));
+  const projected = (entry: JournalRecord["entry"], i: number): boolean => {
+    if (entry.kind === "canonical") return recordedItem(entry.item);
+    if (entry.kind === "fact") return snap.facts.some(f => f.version === version + i + 1 && sameEntry(f, entry.event));
+    if (entry.kind !== "notification_consumed" || entry.slot?.kind !== "input") return false;
+    const id = entry.slot.commandId;
+    if (entry.commandId !== id || entry.requestId !== id) return false;
+    // The reducer closes an input at its delivered canonical item. Compaction keeps that first effective
+    // close at the item's position and can drop the redundant explicit close later in the same batch.
+    return entries.some((source, n) => {
+      if (n >= i || source.kind !== "canonical" || source.item.kind !== "user_input" ||
+          source.item.commandId !== id || !recordedItem(source.item)) return false;
+      const atDelivery = at.get(version + n + 1);
+      const close = atDelivery?.entry;
+      if (atDelivery?.writerEpoch === epoch && close?.kind === "notification_consumed" && close.commandId === id &&
+          close.requestId === id && close.slot?.kind === "input" && close.slot.commandId === id) return true;
+      // A full sealed cut drops slot markers. Require the recorded binding and the batch's own final receipt as well as the canonical input.
+      return snap.closed && snap.notificationSlotByCommandId?.[id] === encodeNotificationSlotKey({ kind: "input", commandId: id }) &&
+        entries.some((r, k) => r.kind === "command_receipt" && r.commandId === id && r.receipt.status === "consumed" && exact(r, k));
+    });
+  };
+
+  const displaced = rows.some(row => {
+    const intended = entries[row.version - version - 1];
+    if (!intended) return false;
+    const actual = row.entry;
+    if (actual.kind === "compacted_outcome") return false;
+    // These two kinds can replace another row at the same position during compaction.
+    if (actual.kind === "command_receipt" || actual.kind === "notification_consumed") {
+      const id = intended.kind === "canonical" && intended.item.kind === "user_input" ? intended.item.commandId :
+        "commandId" in intended ? intended.commandId : undefined;
+      return id !== undefined && actual.commandId !== undefined && id !== actual.commandId;
+    }
+    if (actual.kind !== intended.kind) return true;
+    // Buffered payloads and opening bounds can be enriched without changing their original identities.
+    if (actual.kind === "buffered_notification" && intended.kind === "buffered_notification") {
+      return actual.requestId !== intended.requestId || actual.commandId !== intended.commandId;
+    }
+    if (actual.kind === "fact" && actual.event.type === "run_opened") {
+      return intended.kind !== "fact" || intended.event.type !== "run_opened" || actual.event.seq !== intended.event.seq;
+    }
+    if (actual.kind === "writer_claim" && intended.kind === "writer_claim") return actual.claimId !== intended.claimId;
+    return !sameEntry(contentOf(actual), contentOf(intended));
+  });
+  if (displaced) return entries.some((entry, i) => !exact(entry, i) && projected(entry, i)) ? "unknown" : "absent";
+  return entries.every((entry, i) => exact(entry, i) || projected(entry, i)) ? "committed" : "unknown";
+}
+
+export function definitiveAppendError(error: unknown): boolean {
+  return error instanceof VersionConflictError || error instanceof StaleWriterEpochError ||
+    error instanceof IdempotencyConflictError || error instanceof CommandAlreadyAdmittedExternallyError;
+}
+
+/** Receipt admission has no local effect until acknowledged or read back at the submitted position. */
+export function appendCommandBatch(journal: JournalPort, runId: string, version: number, epoch: number, entries: readonly JournalRecord["entry"][]) {
+  if (entries.at(-1)?.kind !== "command_receipt") return journal.append(runId, version, epoch, entries);
+  const readback = async (error: unknown) => {
+    if (definitiveAppendError(error)) throw error;
+    let observed;
+    try { observed = await inspectOutcome(journal, runId, { version, epoch, entries }); }
+    catch (readError) {
+      if (readError instanceof StaleWriterEpochError) throw readError;
+      throw new UnconfirmedJournalAppend(error, { version, epoch, entries });
+    }
+    if (observed === "unknown") throw new UnconfirmedJournalAppend(error, { version, epoch, entries });
+    if (observed === "absent") throw error;
+    return { version: version + entries.length };
+  };
+  try { return journal.append(runId, version, epoch, entries).catch(readback); }
+  catch (error) { return readback(error); }
+}
+
 /** The original run header retains the parent when an adapter omits the optional snapshot projection. */
 export function recordedParent(state: Pick<JournalRunSnapshot, "parentRunId" | "persistedSpec"> | undefined): string | undefined {
   return state?.parentRunId ?? state?.persistedSpec?.parentRunId;
@@ -422,6 +608,7 @@ export function assertJournalPreconditions(
   writerEpoch: number,
 ): void {
   for (const entry of entries) {
+    if (entry.kind === "compacted_outcome") throw new Error("Compacted outcomes are read-only journal records.");
     if (entry.kind === "command_receipt") {
       const existingRec = Object.hasOwn(state.commandReceipts, entry.commandId) ? state.commandReceipts[entry.commandId] : undefined;
       if (existingRec) {
@@ -578,9 +765,15 @@ export function applyJournalEntriesToState(
   const skipItemsAndFactsPush = options?.skipItemsAndFactsPush === true;
   const isCoordStream = doc.coordination === true;
 
+  // One writer serializes result batches. Control submissions do not replace its outstanding receipt.
+  if (shouldStoreRecords && entries.some(entry => entry.confirmOutcome)) {
+    doc.lastOutcomeCommit = { version: doc.version, epoch: writerEpoch, digest: outcomeDigest(entries), timestampMs: now, endVersion: doc.version + entries.length };
+  }
+
   let openingEnd = -1;
   for (const [index, rawEntry] of entries.entries()) {
-    let entry = shouldFreeze ? deepCloneAndFreeze(rawEntry) : rawEntry;
+    const content = contentOf(rawEntry);
+    let entry = shouldFreeze ? deepCloneAndFreeze(content) : content;
     if (entry.kind === "fact" && entry.event.type === "run_opened") {
       openingEnd = openingBatchInput(entries, index) ?? -1;
       if (openingEnd >= 0 && entry.event.initialHistoryLength === undefined) {
@@ -1271,7 +1464,7 @@ export function buildSnapshotFromReducedState(
       : {}),
     ...(hasBudgetIntents ? { budgetIntents: doc.budgetIntents } : {}),
     ...(hasHistoricalJobs ? { historicalJobCallKeys } : {}),
-    ...(hasBufferedNotifications ? { bufferedNotifications } : {}),
+    ...(hasBufferedNotifications || doc.parked ? { bufferedNotifications } : {}),
     ...(hasNotificationSlotByCommandId
       ? { notificationSlotByCommandId: doc.notificationSlotByCommandId }
       : {}),

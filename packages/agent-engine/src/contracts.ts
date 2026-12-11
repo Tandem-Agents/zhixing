@@ -1679,7 +1679,8 @@ export interface JournalRecord {
   readonly version: number;
   readonly writerEpoch: number;
   readonly timestampMs: number;
-  readonly entry:
+  readonly entry: (
+    | { readonly kind: "compacted_outcome"; readonly fromVersion: number; readonly digest: string }
     | { readonly kind: "release_ephemeral" }
     | { readonly kind: "writer_claim"; readonly claimId: string; readonly previousWriterEpoch?: number }
     | { readonly kind: "canonical"; readonly item: CanonicalItem }
@@ -1768,7 +1769,8 @@ export interface JournalRecord {
     | {
         readonly kind: "coordination_state";
         readonly doc: Readonly<Record<string, unknown>>;
-      };
+      }
+  ) & { readonly confirmOutcome?: true };
 }
 
 export interface JournalRunSnapshot {

@@ -22,9 +22,10 @@ import {
 } from "../contracts.js";
 import { FileTransactionalJournal } from "../durable-journal.js";
 import { createAgentEngine } from "../engine.js";
-import { MemoryJournal } from "../memory-journal.js";
+import { DualSpeedEventHub, MemoryJournal } from "../memory-journal.js";
+import { RunCommitChannel } from "../commit-channel.js";
 import { ExecutionSlotLimiter, ResourceLockCoordinator } from "../resource-lock.js";
-import { childMembership, openingInputIndex, readJournalCommandReceipt } from "../journal-state-reducer.js";
+import { childMembership, inspectOutcome, openingInputIndex, readJournalCommandReceipt } from "../journal-state-reducer.js";
 import { countUnconsumedAcceptedInputsInSnapshot } from "../durable-control-plane.js";
 import { nextWithAbort } from "../stream-consumer.js";
 import { computeArgsDigest, runBoundedToolExecution } from "../tool-invocation-pipeline.js";
@@ -467,6 +468,175 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     expect(transferred).toBe(true);
     expect(view.snap.version).toBe(1);
     expect(view.ancestors).toEqual([]);
+  });
+
+  it("keeps an unconfirmed outcome at its original version while another committed fact advances the channel", async () => {
+    for (const [wrote, external] of [[false, "fact"], [false, "notification"], [true, "fact"]] as const) {
+      const backing = new MemoryJournal();
+      const runId = "pending";
+      await backing.openRun({ runId, inputId: "initial", payloadDigest: "initial", writerEpoch: 1 });
+      let readable = false, writes = 0;
+      const journal: JournalPort = {
+        isDurable: false, openRun: backing.openRun.bind(backing), snapshot: backing.snapshot.bind(backing),
+        async read(...args) {
+          if (!readable) throw new Error("read unavailable");
+          return backing.read(...args);
+        },
+        async append(...args) {
+          if (++writes === 1) {
+            if (wrote) await backing.append(...args);
+            throw new Error("write unconfirmed");
+          }
+          return backing.append(...args);
+        },
+      };
+      const channel = new RunCommitChannel(runId, journal, 1, 0, new DualSpeedEventHub(), f => f());
+      const onCanonical = vi.fn(), onCommitted = vi.fn();
+      await expect(channel.commitKnownOutcome([{ kind: "canonical", item: {
+        kind: "user_input", seq: channel.nextSeq(), commandId: "extra", parts: [{ type: "text", text: "delivered" }],
+      } }], { onCanonical, onCommitted })).rejects.toThrow("write unconfirmed");
+      const v = wrote ? 1 : 0;
+      await backing.append(runId, v, 1, external === "notification" ? [
+        { kind: "buffered_notification", requestId: "approval", commandId: "external", payload: { approved: true } },
+      ] : [{ kind: "fact", event: { channel: "fact", type: "permission_revoked",
+        runId, seq: v + 1, version: v + 1, commandId: "external", toolName: "read" } }]);
+      channel.syncExternalSnapshot((await backing.snapshot(runId))!, await backing.read(runId));
+      await expect(channel.flushPendingOutcomes()).rejects.toThrow();
+      expect(writes).toBe(1);
+      expect(onCommitted).not.toHaveBeenCalled();
+      readable = true;
+      await channel.flushPendingOutcomes();
+      await channel.flushPendingOutcomes();
+      expect((await backing.snapshot(runId))!.items.filter(item => item.kind === "user_input" && item.commandId === "extra")).toHaveLength(1);
+      expect(onCanonical).toHaveBeenCalledTimes(1);
+      expect(onCommitted).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("recognizes the effective input close at its original delivery position and rejects an unrelated slot", async () => {
+    const journal = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "compacted-input") });
+    const runId = "r", commandId = "note", slot = { kind: "input" as const, commandId };
+    await journal.openRun({ runId, inputId: "opening", payloadDigest: "p", writerEpoch: 1 });
+    await journal.append(runId, 0, 1, [
+      { kind: "buffered_notification", requestId: commandId, commandId, slot, payload: { notificationKind: "queued_input" } },
+      { kind: "command_receipt", commandId, digest: "d", receipt: { runId, commandId, status: "accepted_in_run" } },
+    ]);
+    const consumed = { kind: "notification_consumed" as const, requestId: commandId, slot, commandId };
+    const entries: JournalRecord["entry"][] = [
+      { kind: "canonical", item: { kind: "user_input", commandId, seq: 2, acceptedSeq: 1, parts: [{ type: "text", text: "delivered" }] } },
+      consumed, { kind: "command_receipt", commandId, digest: "d", receipt: { runId, commandId, status: "consumed" } },
+    ];
+    await journal.append(runId, 2, 1, entries);
+    await journal.compactRun(runId, 5);
+    const proof = (middle: JournalRecord["entry"]) => inspectOutcome(journal, runId, { version: 2, epoch: 1, entries: [entries[0]!, middle, entries[2]!] });
+    expect((await journal.read(runId, 2)).map(r => r.version)).toEqual([3, 5]);
+    expect(await proof(consumed)).toBe("committed");
+    expect(await proof({ ...consumed, slot: { kind: "approval", requestId: commandId } })).not.toBe("committed");
+    expect(await proof({ ...consumed, commandId: "other" })).not.toBe("committed");
+    await journal.append(runId, 5, 1, [{ kind: "fact", event: { type: "run_terminal", channel: "fact", runId, version: 6, seq: 3,
+      terminal: { runId, terminalSeq: 3, version: 6, status: "completed", cancelAccepted: false, finalOutputText: "",
+        settlements: [], unconfirmedEffects: [], unconsumedInputs: [], usage: mkUsage(0, 0) } } }]);
+    await journal.compactRun(runId, 6);
+    expect(await proof(consumed)).toBe("committed");
+    expect(await proof({ ...consumed, slot: { kind: "approval", requestId: commandId } })).not.toBe("committed");
+  });
+
+  it("confirms the entire mixed result after a cut and an unrelated control write", async () => {
+    const journal = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "mixed-outcome") });
+    const runId = "mixed";
+    await journal.openRun({ runId, inputId: "first", payloadDigest: "d", writerEpoch: 1 });
+    const entries: JournalRecord["entry"][] = [
+      { kind: "parked_state", state: null },
+      { kind: "in_flight_turn", state: null },
+      { kind: "canonical", confirmOutcome: true, item: {
+        kind: "user_input", commandId: "a", seq: 1, parts: [{ type: "text", text: "saved" }],
+      } },
+    ];
+    await journal.append(runId, 0, 1, entries);
+    await journal.append(runId, 3, 1, [{ kind: "buffered_notification", requestId: "b", commandId: "b", payload: { approved: true } }]);
+    for (const cut of [1, 3, 4]) {
+      await journal.compactRun(runId, cut);
+      expect((await journal.read(runId)).filter(row => row.entry.kind === "parked_state").map(row => row.version)).toEqual([1]);
+      const inspect = (batch: readonly JournalRecord["entry"][]) => inspectOutcome(journal, runId, { version: 0, epoch: 1, entries: batch });
+      expect(await inspect(entries)).toBe("committed");
+      expect(await inspect([entries[1]!, entries[0]!, entries[2]!])).not.toBe("committed");
+    }
+  });
+
+  it("reads a compacted outcome at its original missing position without mutating history", async () => {
+    const journal = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "outcome-read") });
+    const runId = "result";
+    await journal.openRun({ runId, inputId: "first", payloadDigest: "d", writerEpoch: 1 });
+    const batch: JournalRecord["entry"][] = [
+      { kind: "in_flight_turn", state: null, confirmOutcome: true },
+      { kind: "canonical", item: { kind: "user_input", seq: 1, commandId: "a", parts: [{ type: "text", text: "delivered" }] } },
+    ];
+    await journal.append(runId, 0, 1, batch);
+    await journal.compactRun(runId, 2);
+    const rows = await journal.read(runId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ version: 1, writerEpoch: 1, entry: { kind: "compacted_outcome" } });
+    expect(await journal.read(runId, 1)).toEqual([]);
+    expect(await inspectOutcome(journal, runId, { version: 0, epoch: 1, entries: batch })).toBe("committed");
+    expect(await inspectOutcome(journal, runId, { version: 0, epoch: 1, entries: batch.slice(0, 1) })).toBe("unknown");
+    await expect(journal.append(runId, 2, 1, [rows[0]!.entry])).rejects.toThrow("read-only");
+    expect((await journal.snapshot(runId))?.version).toBe(2);
+  });
+
+  it("does not append again when compaction leaves no witness for an unconfirmed transient update", async () => {
+    const backing = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "unknown-cut") });
+    const runId = "r";
+    await backing.openRun({ runId, inputId: "input", payloadDigest: "p", writerEpoch: 1 });
+    let writes = 0;
+    const journal: JournalPort = {
+      isDurable: true, openRun: backing.openRun.bind(backing), read: backing.read.bind(backing), snapshot: backing.snapshot.bind(backing),
+      async append(...args) {
+        writes++;
+        const result = await backing.append(...args);
+        await backing.compactRun(runId, result.version);
+        throw new Error("lost acknowledgment");
+      },
+    };
+    const channel = new RunCommitChannel(runId, journal, 1, 0, new DualSpeedEventHub(), f => f());
+    const published = vi.fn();
+    await expect(channel.commitKnownOutcome([{ kind: "in_flight_turn", state: null }], { onCommitted: published })).rejects.toThrow();
+    await expect(channel.flushPendingOutcomes()).rejects.toThrow();
+    expect(writes).toBe(1);
+    expect(published).not.toHaveBeenCalled();
+    expect((await backing.snapshot(runId))?.version).toBe(1);
+  });
+
+  it("carries accepted inputs and effective tool revocations with the shared memory run", async () => {
+    const journal = new MemoryJournal();
+    let enter!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { enter = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const old = createAgentEngine({ journal, modelPort: makeScriptedPort([async function* (): AsyncIterable<ModelStreamFrame> {
+      enter();
+      await gate;
+      yield* mkUsageTextTurn("old", 1, 1)();
+    }]).port });
+    const next = makeScriptedPort([mkToolTurn([{ id: "r", name: "read", args: {} }]), mkUsageTextTurn("new", 1, 1)]);
+    const successor = createAgentEngine({ journal, modelPort: next.port });
+    const execute = vi.fn(async () => "ok");
+    const tools: EngineToolSpec[] = [{ name: "read", effectClass: "pure_read", schema: { type: "object" }, execute }];
+    const h = await old.open("shared", { target: TEST_TARGET, input: "first", tools }, "i");
+    const command = { type: "append_input" as const, parts: [{ type: "text" as const, text: "second-message" }] };
+    try {
+      await started;
+      expect((await old.submit(h, "extra", command)).status).toBe("accepted_in_run");
+      expect((await old.submit(h, "restrict", { type: "revoke_permission", toolName: "read" })).status).toBe("consumed");
+      const snap = (await h.getSnapshot())!;
+      expect(snap.revokedTools).toContain("read");
+      expect(Object.values(snap.bufferedNotifications ?? {}).some(entry => entry.commandId === "extra")).toBe(true);
+      const result = await (await successor.resume("shared", { tools })).waitForTerminal();
+      const delivered = next.calls.some(req => JSON.stringify(req.messages).includes("second-message"));
+      expect(delivered || result.unconsumedInputs.some(u => u.commandId === "extra" && JSON.stringify(u.parts).includes("second-message"))).toBe(true);
+      expect(execute).not.toHaveBeenCalled();
+      expect(await old.submit(h, "extra", command)).toEqual(await successor.submit("shared", "extra", command));
+    } finally {
+      release();
+    }
   });
 
   it("distinguishes reattachment, explicit takeover and duplicate resume while prior drivers are still returning", async () => {

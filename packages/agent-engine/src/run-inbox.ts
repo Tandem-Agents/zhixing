@@ -111,15 +111,6 @@ export class CommandReceiptStore {
         };
       }
     }
-    for (const existing of table.values()) {
-      if (existing.receipt.status === "accepted_in_run") {
-        existing.receipt = {
-          ...existing.receipt,
-          status: "sealed_unconsumed",
-          terminalSeq,
-        };
-      }
-    }
   }
 
   deleteRun(runId: string): void {
@@ -152,7 +143,7 @@ export class RunInboxCoordinator {
     private readonly receipts: CommandReceiptStore,
     private readonly withControlLock: <T>(fn: () => Promise<T>) => Promise<T>,
     private readonly onCanonicalItem: (item: CanonicalItem) => void,
-    private readonly persistDurableInbox = false,
+    private readonly recordPendingInputs = false,
   ) {}
 
   private assertCapacityAvailable(): void {
@@ -385,7 +376,7 @@ export class RunInboxCoordinator {
           ...(entry.metadata ? { metadata: entry.metadata } : {}),
         };
         batchEntries.push({ kind: "canonical", item: userItem });
-        if (this.persistDurableInbox) {
+        if (this.recordPendingInputs) {
           batchEntries.push({
             kind: "notification_consumed",
             requestId: entry.commandId,
@@ -613,7 +604,7 @@ export class RunInboxCoordinator {
       acceptedSeq,
     };
     const admitEntries: JournalRecord["entry"][] = [{ kind: "fact", event: fact }];
-    if (this.persistDurableInbox) {
+    if (this.recordPendingInputs) {
       admitEntries.push(
         {
           kind: "buffered_notification",
@@ -805,7 +796,7 @@ export class RunInboxCoordinator {
               seenAtStep: targetStep,
               deliveryMode: "native_in_flight",
             };
-            if (this.persistDurableInbox) {
+            if (this.recordPendingInputs) {
               nativeEntries.push(
                 {
                   kind: "notification_consumed",

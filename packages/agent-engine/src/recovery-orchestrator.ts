@@ -1,3 +1,4 @@
+import { matchingParkedDecision } from "./journal-state-reducer.js";
 import { codeModeMaxCalls } from "./code-mode-identity.js";
 import {
   addNormalizedUsage,
@@ -4500,38 +4501,10 @@ kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isErr
 
   // 2. Process parked approvals (Cutpoint 3).
   if (parked) {
-    const isApprovalDecisionPayload = (payload: Readonly<Record<string, unknown>>): boolean => {
-      const kind = payload["notificationKind"];
-      if (kind === "approval_decision") return true;
-      return kind === undefined && typeof payload["approved"] === "boolean";
-    };
-    const lookupApprovalNotification = (
-      requestId: string,
-    ):
-      | {
-          readonly slot: NotificationSlotTarget;
-          readonly entry: {
-            readonly commandId?: string;
-            readonly payload: Readonly<Record<string, unknown>>;
-          };
-        }
-      | undefined => {
-      const slot: NotificationSlotTarget = { kind: "approval", requestId };
-      const approvalSlot = encodeNotificationSlotKey(slot);
-      const approvalEntry = reconstructed.bufferedNotifications.get(approvalSlot);
-      if (
-        approvalEntry &&
-        isApprovalDecisionPayload(approvalEntry.payload) &&
-        (approvalEntry.payload["approvalRequestId"] === undefined ||
-          approvalEntry.payload["approvalRequestId"] === requestId)
-      ) {
-        return { slot, entry: approvalEntry };
-      }
-      return undefined;
-    };
-
     for (const app of parked.pendingApprovals) {
-      const matchedApproval = lookupApprovalNotification(app.ticket.requestId);
+      const matchedApproval = matchingParkedDecision(
+        { kind: "approval", requestId: app.ticket.requestId }, key => reconstructed.bufferedNotifications.get(key),
+      );
       const emitApprovalSettlement = async (
         settlement: ToolSettlementItem,
         unconfirmed?: UnconfirmedEffectRecord,
@@ -4995,62 +4968,14 @@ kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isErr
       }
       handledCallKeys.add(job.callKey);
 
-      const isExternalJobPayload = (payload: Readonly<Record<string, unknown>>): boolean => {
-        const kind = payload["notificationKind"];
-        return (
-          payload["outcome"] !== undefined && (kind === "external_job_result" || kind === undefined)
-        );
-      };
-      const keyedTarget: NotificationSlotTarget = {
-        kind: "extjob_keyed",
-        callKey: job.callKey,
-        jobId: job.jobId,
-      };
-      const keyedSlot = encodeNotificationSlotKey(keyedTarget);
-      const bareTarget: NotificationSlotTarget = { kind: "extjob_bare", jobId: job.jobId };
-      const bareSlot = encodeNotificationSlotKey(bareTarget);
-      let matchedNotificationSlot: NotificationSlotTarget | undefined;
-      let bufferedJob:
-        | { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
-        | undefined;
-
-      const keyedCand = reconstructed.bufferedNotifications.get(keyedSlot);
-      if (
-        keyedCand &&
-        isExternalJobPayload(keyedCand.payload) &&
-        (keyedCand.payload["callKey"] === undefined ||
-          keyedCand.payload["callKey"] === job.callKey) &&
-        (keyedCand.payload["jobId"] === undefined || keyedCand.payload["jobId"] === job.jobId)
-      ) {
-        bufferedJob = keyedCand;
-        matchedNotificationSlot = keyedTarget;
-      }
-
-      if (!bufferedJob) {
-        const bareCand = reconstructed.bufferedNotifications.get(bareSlot);
-        if (
-          bareCand &&
-          isExternalJobPayload(bareCand.payload) &&
-          bareCand.payload["callKey"] === undefined &&
-          (bareCand.payload["jobId"] === undefined || bareCand.payload["jobId"] === job.jobId)
-        ) {
-          const ambiguousAtArrival = bareCand.payload["ambiguousAtArrival"] === true;
-          const historicalOwnerCount = historicalCallKeysByJobId.get(job.jobId)?.size ?? 0;
-          const isUnambiguousBareMatch =
-            !ambiguousAtArrival &&
-            historicalOwnerCount <= 1 &&
-            (pendingJobIdCounts.get(job.jobId) ?? 0) === 1 &&
-            !consumedSlotKeySet.has(bareSlot);
-          if (isUnambiguousBareMatch) {
-            bufferedJob = bareCand;
-            matchedNotificationSlot = bareTarget;
-          }
-        }
-      }
-
-      const jobBindTerminate =
-        job.terminateAfterCall === true ||
-        reconstructed.allIntentsByCallKey.get(job.callKey)?.terminateAfterCall === true;
+      const match = matchingParkedDecision(
+        { kind: "extjob_keyed", callKey: job.callKey, jobId: job.jobId },
+        key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key),
+        (historicalCallKeysByJobId.get(job.jobId)?.size ?? 0) <= 1 && pendingJobIdCounts.get(job.jobId) === 1,
+      );
+      const matchedNotificationSlot = match?.slot;
+      const bufferedJob = match?.entry;
+      const jobBindTerminate = job.terminateAfterCall === true || reconstructed.allIntentsByCallKey.get(job.callKey)?.terminateAfterCall === true;
       const toolSpec = catalogByName.get(job.toolName);
 
       if (bufferedJob && matchedNotificationSlot && bufferedJob.payload["outcome"]) {

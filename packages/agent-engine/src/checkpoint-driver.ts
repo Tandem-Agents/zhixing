@@ -13,7 +13,6 @@ import {
   type FactEvent,
   type FrozenStepToolSnapshot,
   type JournalRecord,
-  type NestedBatchItemResult,
   type NormalizedTokenUsage,
   type ToolSettlementItem,
   type ToolVisibilityPlan,
@@ -30,9 +29,8 @@ import {
   type ReconstructedRunState,
 } from "./recovery-orchestrator.js";
 import type { CommandReceiptStore } from "./run-inbox.js";
-import type { CausalToolScheduler, StepScheduleOutcome } from "./scheduler.js";
+import type { CausalToolScheduler } from "./scheduler.js";
 import {
-  applyUncertainOverridesToBatchResults,
   summarizeNestedBatchResults,
 } from "./tool-invocation-pipeline.js";
 
@@ -40,12 +38,6 @@ export interface UnmaterializedCheckpointRef {
   readonly catalogByName?: ReadonlyMap<string, EngineToolSpec>;
   readonly clearPersistedParkedState: boolean;
   readonly getState: () => RecoveryFailureMaterialization;
-}
-
-export interface UnclosedStepAcceptedJobsRef {
-  readonly jobs: NonNullable<StepScheduleOutcome["unparkedAcceptedJobs"]>;
-  readonly rawSettlements: readonly ToolSettlementItem[];
-  readonly assistantTurn?: AssistantTurnItem;
 }
 
 export interface CommitTurnAndSettlementsFn {
@@ -56,7 +48,6 @@ export interface CommitTurnAndSettlementsFn {
     prefixEntries?: readonly JournalRecord["entry"][],
     opts?: {
       readonly catalogByName?: ReadonlyMap<string, EngineToolSpec>;
-      readonly failClosedWithoutQueue?: boolean;
       readonly pendingTerminalAfterTurn?: DurablePendingTerminalAfterTurn | null;
       readonly onCommittedExtra?: () => void;
     },
@@ -73,16 +64,15 @@ export async function parkDurableRunAndReleaseStack(input: {
   readonly extraEntries?: readonly JournalRecord["entry"][];
   readonly activeRuns: Map<string, ActiveRunContext>;
   readonly parkedWaiters: Map<string, ParkedRunWaiter>;
-  readonly autoResumeParked: boolean;
   readonly withRunControlLock: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
   readonly commitJournal: (
     ctx: ActiveRunContext,
     entries: readonly JournalRecord["entry"][],
   ) => Promise<number>;
-  readonly resumeRun: (runId: string, parkedEpoch: number) => Promise<unknown>;
+  readonly scheduleWake: (runId: string, writerEpoch: number) => void;
 }): Promise<void> {
   const { ctx, parkedState, extraEntries = [] } = input;
-  const wakeInfo = await input.withRunControlLock(ctx.runId, async () => {
+  await input.withRunControlLock(ctx.runId, async () => {
     const parkFacts: JournalRecord["entry"][] = [];
     for (const app of parkedState.pendingApprovals) {
       parkFacts.push({
@@ -113,13 +103,14 @@ export async function parkDurableRunAndReleaseStack(input: {
       });
     }
 
-    await input.commitJournal(ctx, [
+    const committedVersion = await input.commitJournal(ctx, [
       ...extraEntries,
-      { kind: "parked_state", state: parkedState },
+      { kind: "parked_state", state: parkedState, confirmOutcome: true },
       ...parkFacts,
     ]);
 
     input.parkedWaiters.set(ctx.runId, {
+      parkedStateVersion: committedVersion - parkFacts.length,
       writerEpoch: ctx.commitChannel.writerEpoch,
       runId: ctx.runId,
       inputId: ctx.inputId,
@@ -141,18 +132,8 @@ export async function parkDurableRunAndReleaseStack(input: {
       input.activeRuns.delete(ctx.runId);
     }
 
-    const shouldWakeNow =
-      ctx.cancelAccepted ||
-      parkedState.pendingApprovals.some((a) => ctx.bufferedApprovals.has(a.ticket.requestId));
-    return { shouldWakeNow };
   });
-
-  if (wakeInfo.shouldWakeNow && input.autoResumeParked) {
-    const parkedEpoch = ctx.commitChannel.writerEpoch;
-    queueMicrotask(() => {
-      void input.resumeRun(ctx.runId, parkedEpoch).catch(() => undefined);
-    });
-  }
+  input.scheduleWake(ctx.runId, ctx.commitChannel.writerEpoch);
 }
 
 /**
@@ -469,134 +450,6 @@ export async function materializeUnparkedStateOnFailure(input: {
       }
     },
   });
-}
-
-/**
- * Materializes unparked `accepted` external jobs into `uncertain` settlements when a live step
- * fails before its turn commit completes (`[BUG-9.3]`).
- */
-export async function materializeUnclosedStepAcceptedJobsOnFailure(input: {
-  readonly ctx: ActiveRunContext;
-  readonly pendingStep: UnclosedStepAcceptedJobsRef;
-  readonly errMsg: string;
-  readonly isDurableJournal: boolean;
-  readonly commitTurnAndSettlements: CommitTurnAndSettlementsFn;
-}): Promise<void> {
-  const { ctx, pendingStep, errMsg, isDurableJournal, commitTurnAndSettlements } = input;
-  const seenCallKeys = new Set(ctx.unconfirmedEffects.map((u) => u.callKey));
-  const prefixEntries: JournalRecord["entry"][] = [];
-  const uncertainLeafCallKeys = new Set<string>();
-  const batches = new Map<string, {
-    results?: readonly NestedBatchItemResult[];
-    uncertain: Map<number, string>;
-  }>();
-  const leafMsgByCallKey = new Map<string, string>();
-  for (const jobEntry of pendingStep.jobs) {
-    const { record: jobRec, verifiedSafe: vs, provisionalNestedSettlement } = jobEntry;
-    const verifiedSafe = vs || jobRec.finalCommitEpochFenced === true;
-    const jobMsg = verifiedSafe
-      ? `Accepted external job "${jobRec.jobId}" for tool "${jobRec.toolName}" writer stopped/fenced after step failure, but outcome remains unconfirmed without external_job_result: ${errMsg}`
-      : `Accepted external job "${jobRec.jobId}" for tool "${jobRec.toolName}" remains unconfirmed after step failure: ${errMsg}`;
-    leafMsgByCallKey.set(jobRec.callKey, jobMsg);
-    uncertainLeafCallKeys.add(jobRec.callKey);
-    if (!seenCallKeys.has(jobRec.callKey)) {
-      seenCallKeys.add(jobRec.callKey);
-      ctx.unconfirmedEffects.push({
-        callKey: jobRec.callKey,
-        toolName: jobRec.toolName,
-        effectIdempotencyKey: jobRec.effectIdempotencyKey,
-        targetResources: jobRec.targetResources,
-        reason: jobMsg,
-      });
-    }
-    if (isDurableJournal) {
-      prefixEntries.push({
-        kind: "writer_state_update",
-        callKey: jobRec.callKey,
-        jobId: jobRec.jobId,
-        effectOutcome: "uncertain",
-        writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-        ...(jobRec.finalCommitEpochFenced !== undefined
-          ? { finalCommitEpochFenced: jobRec.finalCommitEpochFenced }
-          : {}),
-      });
-    }
-    if (jobEntry.parentBatchCallKey !== undefined && jobEntry.batchItemIndex !== undefined) {
-      const parentCallKey = jobEntry.parentBatchCallKey;
-      let batch = batches.get(parentCallKey);
-      if (!batch) {
-        batch = { results: jobEntry.parentBatchResults, uncertain: new Map() };
-        batches.set(parentCallKey, batch);
-      }
-      batch.uncertain.set(jobEntry.batchItemIndex, jobMsg);
-      const nestedSettlement: ToolSettlementItem = {
-        ...(provisionalNestedSettlement ?? {
-          kind: "tool_settlement",
-          seq: 0,
-          callKey: jobRec.callKey,
-          providerCallId: jobRec.providerCallId,
-          toolName: jobRec.toolName,
-        }),
-        seq: ctx.commitChannel.nextSeq(),
-        status: "uncertain",
-        content: [{ type: "text", text: jobMsg }],
-        isError: true,
-      };
-      prefixEntries.push({
-        kind: "fact",
-        event: {
-          channel: "fact",
-          runId: ctx.runId,
-          seq: ctx.commitChannel.nextSeq(),
-          version: 0,
-          type: "tool_settled",
-          settlement: nestedSettlement,
-        },
-      });
-    }
-  }
-  if (pendingStep.assistantTurn) {
-    const upgradedSettlements: ToolSettlementItem[] = pendingStep.rawSettlements.map(
-      (s): ToolSettlementItem => {
-        if (uncertainLeafCallKeys.has(s.callKey)) {
-          return {
-            ...s,
-            status: "uncertain" as const,
-            content: [{ type: "text" as const, text: leafMsgByCallKey.get(s.callKey)! }],
-            isError: true,
-          };
-        }
-        const batch = batches.get(s.callKey);
-        if (batch && s.isMetaWrapper === true) {
-          return {
-            ...s,
-            status: "uncertain" as const,
-            content: batch.results
-              ? summarizeNestedBatchResults(
-                  applyUncertainOverridesToBatchResults(batch.results, batch.uncertain),
-                ).content
-              : s.content,
-            isError: true,
-          };
-        }
-        return s;
-      },
-    );
-    await commitTurnAndSettlements(
-      ctx,
-      pendingStep.assistantTurn,
-      upgradedSettlements,
-      prefixEntries,
-      {
-        pendingTerminalAfterTurn: {
-          reason: "failed_after_turn",
-          errorMessage: errMsg,
-        },
-      },
-    );
-  } else if (prefixEntries.length > 0) {
-    await ctx.commitChannel.commitKnownOutcome(prefixEntries);
-  }
 }
 
 /**

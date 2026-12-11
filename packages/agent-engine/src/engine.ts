@@ -213,6 +213,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     ? undefined
     : new MemoryJournal({ maxClosedRuns: maxRetainedClosedRuns });
   const journal: JournalPort = options.journal ?? ownedMemoryJournal!;
+  const sharedJournal = options.journal !== undefined;
   const memoryJournalInstance = isDirectMemoryJournal(journal) ? journal : undefined;
   const sharedLocks = options.lockCoordinator ?? new ResourceLockCoordinator();
   const activeRuns = new Map<string, ActiveRunContext>();
@@ -405,71 +406,44 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     });
   };
 
-  const consumeBufferedApprovalLocked = async (
-    ctx: ActiveRunContext, requestId: string,
-  ): Promise<ApprovalWaitOutcome | undefined> => {
-    const buffered = ctx.bufferedApprovals.get(requestId);
-    if (buffered) {
-      const consumeEntries: JournalRecord["entry"][] = [
-        {
-          kind: "notification_consumed",
-          requestId: requestId,
-          slot: { kind: "approval", requestId: requestId },
-          commandId: buffered.commandId,
-        },
-      ];
-      const rec = receipts.get(ctx.runId, buffered.commandId);
-      if (rec) {
-        consumeEntries.push({
-          kind: "command_receipt",
-          commandId: buffered.commandId,
-          digest: rec.digest,
-          receipt: {
-            ...rec.receipt,
-            status: "consumed",
-          },
-        });
-      }
-      await commitJournal(ctx, consumeEntries);
-      ctx.bufferedApprovals.delete(requestId);
-      ctx.consumedApprovalIds.add(requestId);
-      receipts.markConsumed(ctx.runId, buffered.commandId);
-      return {
-        decision: buffered.approved ? "approved" : "denied",
-        ...(buffered.reason ? { reason: buffered.reason } : {}),
-        ...(buffered.editedArgs ? { editedArgs: buffered.editedArgs } : {}),
-      };
-    }
-    return undefined;
-  };
-
-  const waitForApprovalDecision = async (
-    ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal,
-  ): Promise<ApprovalWaitOutcome> => {
-    // Register the waiter under the same lock as submit. Release the lock before awaiting its decision.
+  async function approvalDecision(
+    ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal, bufferedOnly: true,
+  ): Promise<ApprovalWaitOutcome | undefined>;
+  async function approvalDecision(
+    ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal, bufferedOnly?: false,
+  ): Promise<ApprovalWaitOutcome>;
+  async function approvalDecision(
+    ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal, bufferedOnly = false,
+  ): Promise<ApprovalWaitOutcome | undefined> {
     const result = await withRunControlLock(ctx.runId, async () => {
-      const buffered = await consumeBufferedApprovalLocked(ctx, ticket.requestId);
-      if (buffered) return { outcome: buffered };
+      const buffered = ctx.bufferedApprovals.get(ticket.requestId);
+      if (bufferedOnly && !buffered) return { outcome: undefined };
       if (signal.aborted) return { outcome: { decision: "cancelled" } as ApprovalWaitOutcome };
-      const pending = new Promise<ApprovalWaitOutcome>((resolve) => {
+      if (ticket.deadlineMs > 0 && ticket.deadlineMs <= Date.now()) return { outcome: { decision: "expired" } as ApprovalWaitOutcome };
+      const pending = new Promise<ApprovalWaitOutcome>((resolve, reject) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
   
-        const finish = (outcome: ApprovalWaitOutcome): void => {
-          if (settled) return;
+        const close = (): boolean => {
+          if (settled) return false;
           settled = true;
           if (timer !== undefined) clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
           ctx.approvalWaiters.delete(ticket.requestId);
-          resolve(outcome);
+          return true;
         };
+        const finish = (outcome: ApprovalWaitOutcome) => { if (close()) resolve(outcome); };
   
         const onAbort = (): void => {
           finish({ decision: "cancelled" });
         };
   
         signal.addEventListener("abort", onAbort, { once: true });
-        ctx.approvalWaiters.set(ticket.requestId, finish);
+        ctx.approvalWaiters.set(ticket.requestId, {
+          registeredAtVersion: ctx.commitChannel.version,
+          resolve: finish,
+          reject: error => { if (close()) reject(error); },
+        });
   
         if (Number.isFinite(ticket.deadlineMs) && ticket.deadlineMs > 0) {
           const delayMs = Math.max(0, ticket.deadlineMs - Date.now());
@@ -481,10 +455,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           }, delayMs);
         }
       });
+      if (buffered) await durableControlPlane.consumeBufferedApprovalLocked(ctx, ticket.requestId);
       return { outcome: pending };
     });
     return result.outcome;
-  };
+  }
 
   const MAX_TRANSIENT_SEAL_RETRIES = 2;
 
@@ -506,6 +481,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     let draftTerminal!: RunTerminal;
     let terminalSeq = 0;
     let finalVersion = 0;
+    let observed: JournalRunSnapshot | undefined;
     const maxExternalResealRetries = isIrrevocable ? 4 : 0;
 
     for (let resealAttempt = 0; resealAttempt <= maxExternalResealRetries; resealAttempt++) {
@@ -544,15 +520,13 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         terminal: draftTerminal,
       };
 
+      const entries: JournalRecord["entry"][] = [];
+      const ephemeral = autoIds.has(ctx.runId);
+      const hasWriter = ephemeral && writerLiveness.hasActiveHolders(ctx.runId);
+      if (ephemeral && !hasWriter) entries.push({ kind: "release_ephemeral" });
+      entries.push({ kind: "fact", event: terminalFact });
       try {
-        const entries: JournalRecord["entry"][] = [];
-        const ephemeral = autoIds.has(ctx.runId);
-        const hasWriter = ephemeral && writerLiveness.hasActiveHolders(ctx.runId);
-        if (ephemeral && !hasWriter) entries.push({ kind: "release_ephemeral" });
-        entries.push({ kind: "fact", event: terminalFact });
         finalVersion = await commitJournal(ctx, entries);
-        if (hasWriter) retainedAutoSlots.set(ctx.runId, ctx.commitChannel.writerEpoch);
-        break;
       } catch (err) {
         if (
           err instanceof ExternalStateInvalidatedTerminalError &&
@@ -561,15 +535,19 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         ) {
           continue;
         }
-        throw err;
+        // An append can commit and lose its acknowledgment. Only the authoritative terminal can close this attempt.
+        try { observed = await journal.snapshot(ctx.runId); } catch { throw err; }
+        if (!observed?.closed || !observed.terminal) throw err;
+        ctx.eventHub.catchUpAuthoritativeFacts(observed.facts, observed.version);
       }
+      if (hasWriter) retainedAutoSlots.set(ctx.runId, ctx.commitChannel.writerEpoch);
+      break;
     }
-    const finalTerminalSeq = Math.max(terminalSeq, ctx.commitChannel.nextSeqValue);
 
     ctx.commitChannel.markClosed();
     ctx.inbox.finalizeSealedInboxLocked();
     for (const [, waiter] of ctx.approvalWaiters) {
-      waiter({ decision: "cancelled" });
+      waiter.resolve({ decision: "cancelled" });
     }
     ctx.approvalWaiters.clear();
     ctx.activeScheduler = undefined;
@@ -580,20 +558,21 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       // Strategy cleanup errors cannot disrupt terminal sealing.
     }
 
-    const terminal: RunTerminal = deepCloneAndFreeze({
+    const terminal: RunTerminal = deepCloneAndFreeze(observed?.terminal ?? {
       ...draftTerminal,
-      terminalSeq: finalTerminalSeq,
+      terminalSeq: Math.max(terminalSeq, ctx.commitChannel.nextSeqValue),
       version: finalVersion,
     });
     ctx.terminal = terminal;
-    recoveryOrchestrator.releaseRun(ctx.runId);
-    receipts.markSealedUnconsumed(ctx.runId, unconsumedInputs, finalTerminalSeq);
+    receipts.markSealedUnconsumed(ctx.runId, terminal.unconsumedInputs, terminal.terminalSeq);
 
     closedRunOrder.add(ctx.runId);
     ctx.commitChannel.detachEventHub();
-    parkedWaiters.delete(ctx.runId);
+    if (observed) durableControlPlane.finalizeParkedWaiterOnClosedRun(ctx.runId, observed.facts, observed.version, terminal);
+    else parkedWaiters.delete(ctx.runId);
     if (activeRuns.get(ctx.runId) === ctx) {
       activeRuns.delete(ctx.runId);
+      recoveryOrchestrator.releaseRun(ctx.runId);
     }
     if (
       closedRunOrder.size > maxRetainedClosedRuns ||
@@ -646,7 +625,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     }
   };
   const durableControlPlane = new DurableControlPlane({
-    externalWritesPossible: options.journal !== undefined,
+    externalWritesPossible: sharedJournal,
     hasPendingWriter: (id) => writerLiveness.hasActiveHolders(id),
     journal,
     modelPort: options.modelPort,
@@ -722,7 +701,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     journal,
     spillPort: options.spillPort,
     defaultLimits: options.defaultLimits,
-    autoResumeParked,
     activeRuns,
     parkedWaiters,
     activeDrivers,
@@ -736,12 +714,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     isRunAborted,
     notifyCancelPendingWaiters,
     waitWhileCancelPending,
-    consumeBufferedApprovalLocked,
-    waitForApprovalDecision,
+    tryBufferedApproval: (ctx, ticket, signal) => approvalDecision(ctx, ticket, signal, true),
+    waitForApprovalDecision: approvalDecision,
     sealAndCloseTerminalLocked,
     teardownForegroundChildren,
     sealIrrevocableTerminal,
-    resumeRun: wakeLocalPark,
   });
 
   const resolveRunId = (handleOrRunId: RunHandle | string): string =>
@@ -768,7 +745,12 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     }
   }
 
+  function sealedHandle(runId: string, inputId: string, terminal: RunTerminal, created = false): RunHandle {
+    return { runId, inputId, created, getSnapshot: () => journal.snapshot(runId), waitForTerminal: () => Promise.resolve(terminal) };
+  }
+
   function attachHandle(runId: string, inputId: string, initial: JournalRunSnapshot): RunHandle {
+    if (initial.terminal) return sealedHandle(runId, initial.openInputId ?? inputId, initial.terminal);
     let waiting: Promise<RunTerminal> | undefined;
     const getSnapshot = () => journal.snapshot(runId);
     const wait = async (): Promise<RunTerminal> => {
@@ -779,13 +761,13 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     };
     return {
       runId, inputId: initial.openInputId ?? inputId, created: false, getSnapshot,
-      waitForTerminal: () => initial.terminal ? Promise.resolve(initial.terminal) :
-        (waiting ??= wait().catch((err) => { waiting = undefined; throw err; })),
+      waitForTerminal: () => (waiting ??= wait().catch((err) => { waiting = undefined; throw err; })),
     };
   }
 
   function localRunHandle(ctx: ActiveRunContext, created: boolean, attached?: JournalRunSnapshot): RunHandle {
     const { runId, inputId, eventHub, resolveTerminal, terminalPromise } = ctx;
+    if (ctx.terminal) return sealedHandle(runId, inputId, ctx.terminal, created);
     let waiting: Promise<RunTerminal> | undefined;
     return {
       runId, inputId, created,
@@ -1234,7 +1216,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         receipts,
         runControlLock,
         (item) => items.push(deepCloneAndFreeze(item)),
-        journal.isDurable,
+        sharedJournal,
       );
 
       const ctx: ActiveRunContext = {
@@ -1424,13 +1406,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           recoveryOrchestrator.releaseRun(runId);
           const t = reconstructed.terminal;
           durableControlPlane.finalizeParkedWaiterOnClosedRun(runId, reconstructed.facts, undefined, t);
-          return {
-            runId,
-            inputId: reconstructed.openInputId,
-            created: false,
-            waitForTerminal: async () => t,
-            getSnapshot: () => journal.snapshot(runId),
-          };
+          return sealedHandle(runId, reconstructed.openInputId, t);
         }
 
         const claimedVersion = reconstructed.version;
@@ -1774,7 +1750,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           receipts,
           runControlLock,
           (item) => items.push(deepCloneAndFreeze(item)),
-          journal.isDurable,
+          sharedJournal,
         );
 
         const abortController = new AbortController();

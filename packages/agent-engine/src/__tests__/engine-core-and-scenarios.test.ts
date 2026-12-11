@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CapabilityMismatchError,
   CausalToolScheduler,
@@ -6302,7 +6302,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       expect(finalStoredValue).toBe("NEW_EDIT");
     }
 
-    // ─── Durable-journal `Accepted(jobId)` lock retention (§4.2 3.2): verify ONLY lock + slot release + `run_parked` (leave full non-terminal durable parking to Unit 2) ───
+    // A verified job outcome can advance the model while its unverified writer still holds the target.
     const baseDurJournal = new MemoryJournal();
     const durableJournal: JournalPort = {
       isDurable: true,
@@ -6387,8 +6387,14 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       },
     });
     const hDur = await durEng.open("r10-dur-main", { target: DEFAULT_TARGET, input: "dur", tools: [durJobTool, durProbe] }, "in-dur");
+    await vi.waitFor(async () => expect((await hDur.getSnapshot())?.parked).toBe(true));
+    expect(durSteps.get("r10-dur-main")).toBe(1);
+    await durEng.submit(hDur, "r10-job-result", {
+      type: "external_job_result", jobId: "dur-job-1",
+      outcome: { kind: "completed", content: "durable result" }, writerStopped: false,
+    });
     const tDur = await hDur.waitForTerminal();
-    expect(tDur.settlements[0]?.status).toBe("ok");
+    expect(tDur.settlements[0]).toMatchObject({ status: "ok", content: [{ type: "text", text: "durable result" }] });
     const snapDur = await hDur.getSnapshot();
     expect(snapDur?.facts.some((f) => f.type === "run_parked" && f.reason === "awaiting_external_job" && f.requestIdOrJobId === "dur-job-1")).toBe(true);
     expect(durEvents).toEqual(["probe:durC"]);
@@ -9838,10 +9844,11 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     //     to `failed`, same-key `open()` returns same `failed` terminal, `submit()` returns `run_closed`.
     //   - Sustained outage (exhausts retries so `waitForTerminal()` rejects) -> once journal recovers,
     //     `submit()` completes pending irrevocable seal and returns `run_closed` (NEVER `accepted_in_run`)!
-    for (const rejectCount of [1, 4] as const) {
+    for (const [rejectCount, firstRecovery] of [[1, "automatic"], [4, "submit"], [4, "open"], [4, "resume"], [4, "open-ack"]] as const) {
       const inner = new MemoryJournal();
       let terminalRejectsLeft: number = rejectCount;
       let terminalAttempts = 0;
+      let lostAck = false;
       const journal: JournalPort = {
         get isDurable() {
           return inner.isDurable;
@@ -9855,6 +9862,11 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             if (terminalRejectsLeft > 0) {
               terminalRejectsLeft -= 1;
               throw new Error("injected_failed_seal_reject");
+            }
+            if (firstRecovery === "open-ack" && !lostAck) {
+              await inner.append(runId, expectedVersion, writerEpoch, entries);
+              lostAck = true;
+              throw new Error("injected_committed_seal_ack_loss");
             }
           }
           return inner.append(runId, expectedVersion, writerEpoch, entries);
@@ -9911,6 +9923,13 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         await expect(h.waitForTerminal()).rejects.toThrow("injected_failed_seal_reject");
         // Recover journal completely now: driver has exited, yet `submit()` MUST seal & return `run_closed`!
         terminalRejectsLeft = 0;
+        if (firstRecovery !== "submit") {
+          const recovered = firstRecovery === "resume" ? await eng.resume(runId) : await eng.open(runId, spec, "in-1b");
+          const committed = (await recovered.getSnapshot())!.terminal;
+          expect(committed?.status).toBe("failed");
+          expect(await recovered.waitForTerminal()).toEqual(committed);
+          expect(lostAck).toBe(firstRecovery === "open-ack");
+        }
         const lateSub = await eng.submit(h, "late-after-outage", {
           type: "append_input",
           parts: [{ type: "text", text: "NEVER_ADMIT" }],

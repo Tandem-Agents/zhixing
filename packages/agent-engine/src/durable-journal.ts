@@ -30,6 +30,8 @@ import {
 } from "./file-lock.js";
 import {
   applyJournalEntriesToState,
+  readRunRecords,
+  checkpointHasDecision,
   applyRunOpening,
   assertJournalPreconditions,
   buildSnapshotFromReducedState,
@@ -579,7 +581,7 @@ export class FileTransactionalJournal implements JournalPort {
     return this.withExclusiveTx(async () => {
       const doc = await this.readRunDoc(runId);
       if (!doc) return deepCloneAndFreeze([]);
-      return deepCloneAndFreeze(doc.records.filter((r) => r.version > fromVersion));
+      return deepCloneAndFreeze(readRunRecords(doc, fromVersion));
     });
   }
 
@@ -694,8 +696,10 @@ export class FileTransactionalJournal implements JournalPort {
       const latestBudgetIntentVersion = new Map<string, number>();
       let latestInFlightTurnVersion = -1;
       let latestPendingTerminalVersion = -1;
+      let lastParkThroughCut = -1;
       let latestCoordVersion = -1;
       for (const r of doc.records) {
+        if (r.entry.kind === "parked_state" && r.version <= targetVersion) lastParkThroughCut = r.version;
         if (r.entry.kind === "budget_intent") {
           latestBudgetIntentVersion.set(r.entry.attemptId, r.version);
         } else if (r.entry.kind === "in_flight_turn") {
@@ -734,9 +738,8 @@ export class FileTransactionalJournal implements JournalPort {
         ) {
           return true;
         }
-        if (r.entry.kind === "parked_state" && doc.parkedState !== null) {
-          return true;
-        }
+        // Keep exactly the last transition at the cut, including an unpark. A narrow reader can verify its position.
+        if (r.entry.kind === "parked_state") return r.version === lastParkThroughCut;
         if (r.entry.kind === "writer_claim") return !doc.closed && r.writerEpoch === doc.writerEpoch;
         if (r.entry.kind === "command_receipt") {
           return true;
@@ -1250,81 +1253,17 @@ export class FileTransactionalJournal implements JournalPort {
       set.add(callKey);
     };
     for (const st of Object.values(doc.intentStates)) {
+      if (st.priorWriter?.jobId) noteJobOwner(st.priorWriter.jobId, st.callKey);
       if (st.jobId) noteJobOwner(st.jobId, st.callKey);
     }
     for (const j of doc.parkedState?.pendingExternalJobs ?? []) {
       noteJobOwner(j.jobId, j.callKey);
     }
 
-    const isApprovalPayload = (payload: Readonly<Record<string, unknown>>): boolean => {
-      const k = payload["notificationKind"];
-      return (
-        k === "approval_decision" || (k === undefined && typeof payload["approved"] === "boolean")
-      );
-    };
-    const isExtJobPayload = (payload: Readonly<Record<string, unknown>>): boolean => {
-      const k = payload["notificationKind"];
-      return payload["outcome"] !== undefined && (k === "external_job_result" || k === undefined);
-    };
-
-    let hasMatchedNotification = false;
-    if (doc.parked && doc.parkedState) {
-      for (const app of doc.parkedState.pendingApprovals) {
-        const approvalSlot = encodeNotificationSlotKey({
-          kind: "approval",
-          requestId: app.ticket.requestId,
-        });
-        const notif = doc.bufferedNotifications[approvalSlot];
-        if (
-          notif &&
-          !doc.consumedNotifications[approvalSlot] &&
-          isApprovalPayload(notif.payload) &&
-          (notif.payload["approvalRequestId"] === undefined ||
-            notif.payload["approvalRequestId"] === app.ticket.requestId)
-        ) {
-          hasMatchedNotification = true;
-          break;
-        }
-      }
-      if (!hasMatchedNotification) {
-        for (const job of doc.parkedState.pendingExternalJobs) {
-          const keyedSlot = encodeNotificationSlotKey({
-            kind: "extjob_keyed",
-            callKey: job.callKey,
-            jobId: job.jobId,
-          });
-          const keyedNotif = doc.bufferedNotifications[keyedSlot];
-          if (
-            keyedNotif &&
-            !doc.consumedNotifications[keyedSlot] &&
-            isExtJobPayload(keyedNotif.payload) &&
-            (keyedNotif.payload["callKey"] === undefined ||
-              keyedNotif.payload["callKey"] === job.callKey) &&
-            (keyedNotif.payload["jobId"] === undefined || keyedNotif.payload["jobId"] === job.jobId)
-          ) {
-            hasMatchedNotification = true;
-            break;
-          }
-          const bareSlot = encodeNotificationSlotKey({
-            kind: "extjob_bare",
-            jobId: job.jobId,
-          });
-          const bareNotif = doc.bufferedNotifications[bareSlot];
-          if (
-            bareNotif &&
-            !doc.consumedNotifications[bareSlot] &&
-            isExtJobPayload(bareNotif.payload) &&
-            bareNotif.payload["callKey"] === undefined &&
-            (bareNotif.payload["jobId"] === undefined || bareNotif.payload["jobId"] === job.jobId) &&
-            bareNotif.payload["ambiguousAtArrival"] !== true &&
-            (historicalJobOwners.get(job.jobId)?.size ?? 0) <= 1
-          ) {
-            hasMatchedNotification = true;
-            break;
-          }
-        }
-      }
-    }
+    const hasMatchedNotification = !!doc.parkedState && doc.parked && checkpointHasDecision(
+      doc.parkedState, key => doc.consumedNotifications[key] ? undefined : doc.bufferedNotifications[key],
+      jobId => historicalJobOwners.get(jobId)?.size ?? 0,
+    );
 
     index.runs[doc.runId] = {
       ready: true,

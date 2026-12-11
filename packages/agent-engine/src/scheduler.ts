@@ -148,14 +148,6 @@ export interface StepScheduleOutcome {
   readonly parkedApprovals?: readonly DurableParkedApprovalRecord[];
   readonly parkedExternalJobs?: readonly DurableParkedExternalJobRecord[];
   readonly deferredCalls?: readonly DurableParkedDependentCallRecord[];
-  readonly unparkedAcceptedJobs?: readonly {
-    readonly record: DurableParkedExternalJobRecord;
-    readonly verifiedSafe: boolean;
-    readonly provisionalNestedSettlement?: ToolSettlementItem;
-    readonly parentBatchResults?: readonly NestedBatchItemResult[];
-    readonly parentBatchCallKey?: string;
-    readonly batchItemIndex?: number;
-  }[];
 }
 
 export interface CausalSchedulerContext {
@@ -181,9 +173,8 @@ export interface CausalSchedulerContext {
   readonly nextSeq: () => number;
   readonly writerLiveness?: RunWriterLivenessGuard;
   readonly ensureDomainLocksReconstructed?: (conflictDomain: string) => Promise<void>;
-  readonly releaseStackOnDurablePark?: boolean;
   readonly tryConsumeBufferedApproval?: (
-    requestId: string,
+    requestId: string, ticket?: ApprovalTicketSpec, signal?: AbortSignal,
   ) => Promise<ApprovalWaitOutcome | undefined> | ApprovalWaitOutcome | undefined;
   readonly onToolDispatched?: (info: {
     readonly callKey: string;
@@ -241,8 +232,6 @@ type StageGateResult =
 interface InvocationExecutionMode {
   readonly isNested: boolean;
   readonly sourceIndex: number;
-  readonly parentBatchCallKey?: string;
-  readonly batchItemIndex?: number;
   readonly abortSignal: AbortSignal;
   readonly execSlots?: ExecutionSlotLimiter;
   readonly parentDataLease?: ResourceLockLease;
@@ -283,9 +272,7 @@ export class CausalToolScheduler {
   private readonly launchedCallKeys = new Set<string>();
   private readonly nestedUnconfirmedEffects: UnconfirmedEffectRecord[] = [];
   private readonly nestedUnconfirmedMeta: {
-    readonly callKey: string;
     readonly parentSlotSourceIndex: number;
-    readonly parentBatchCallKey: string;
     readonly batchItemIndex: number;
     readonly reason: string;
   }[] = [];
@@ -299,15 +286,6 @@ export class CausalToolScheduler {
   private parkedApproval?: ApprovalTicketSpec;
   private readonly externalDispatches: Promise<void>[] = [];
   private readonly activeNestedInvocations: Promise<unknown>[] = [];
-  private readonly acceptedNonParkedJobs: {
-    readonly slotSourceIndex: number;
-    readonly isNested: boolean;
-    readonly record: DurableParkedExternalJobRecord;
-    readonly verifiedSafe: boolean;
-    readonly parentBatchCallKey?: string;
-    readonly batchItemIndex?: number;
-    provisionalNestedSettlement?: ToolSettlementItem;
-  }[] = [];
   private pendingCancelWakeupArmed = false;
   private fatalDispatchError?: { readonly error: unknown };
 
@@ -530,7 +508,6 @@ export class CausalToolScheduler {
   async finalizeStep(
     cleanCompletion: boolean,
     skipReason?: string,
-    isConvergenceStep = false,
   ): Promise<StepScheduleOutcome> {
     this.streamFinishedCleanly = cleanCompletion;
     for (const slot of this.orderedSlots()) {
@@ -802,82 +779,6 @@ export class CausalToolScheduler {
       }
     }
 
-    const stepCannotContinue =
-      !cleanCompletion ||
-      isConvergenceStep ||
-      Boolean(this.fatalDispatchError) ||
-      this.terminatingAfterCall ||
-      Boolean(this.durabilityBlock) ||
-      this.ctx.abortSignal.aborted ||
-      Boolean(this.ctx.isDispatchFenced?.());
-    if (stepCannotContinue && this.acceptedNonParkedJobs.length > 0) {
-      for (const entry of this.acceptedNonParkedJobs) {
-        const jobRec = entry.record;
-        const verifiedSafe = entry.verifiedSafe || jobRec.finalCommitEpochFenced === true;
-        const msg = `Accepted external job "${jobRec.jobId}" for tool "${jobRec.toolName}" remains unconfirmed because step terminated without recoverable durable park.`;
-        await this.ctx.onWriterStateUpdated?.({
-          callKey: jobRec.callKey,
-          jobId: jobRec.jobId,
-          effectOutcome: "uncertain",
-          writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-          ...(jobRec.finalCommitEpochFenced !== undefined
-            ? { finalCommitEpochFenced: jobRec.finalCommitEpochFenced }
-            : {}),
-        });
-        if (entry.isNested) {
-          if (!this.nestedUnconfirmedEffects.some((u) => u.callKey === jobRec.callKey)) {
-            this.nestedUnconfirmedEffects.push({
-              callKey: jobRec.callKey,
-              toolName: jobRec.toolName,
-              effectIdempotencyKey: jobRec.effectIdempotencyKey,
-              targetResources: jobRec.targetResources,
-              reason: msg,
-            });
-            if (entry.parentBatchCallKey !== undefined && entry.batchItemIndex !== undefined) {
-              this.nestedUnconfirmedMeta.push({
-                callKey: jobRec.callKey,
-                parentSlotSourceIndex: entry.slotSourceIndex,
-                parentBatchCallKey: entry.parentBatchCallKey,
-                batchItemIndex: entry.batchItemIndex,
-                reason: msg,
-              });
-            }
-          }
-          await this.ctx.onNestedToolSettled?.({
-            kind: "tool_settlement",
-            seq: this.ctx.nextSeq(),
-            callKey: jobRec.callKey,
-            providerCallId: jobRec.providerCallId,
-            toolName: jobRec.toolName,
-            status: "uncertain",
-            content: [{ type: "text", text: msg }],
-            isError: true,
-          });
-        } else {
-          const tSlot = this.slots.get(entry.slotSourceIndex);
-          if (tSlot?.identity && tSlot.closed) {
-            if (!tSlot.unconfirmed) {
-              tSlot.unconfirmed = {
-                callKey: jobRec.callKey,
-                toolName: jobRec.toolName,
-                effectIdempotencyKey: jobRec.effectIdempotencyKey,
-                targetResources: jobRec.targetResources,
-                reason: msg,
-              };
-            }
-            await this.recordSlotSettlement(
-              tSlot,
-              this.buildSettlement(tSlot.identity, tSlot.toolName ?? jobRec.toolName, {
-                status: "uncertain",
-                content: [{ type: "text", text: msg }],
-                isError: true,
-              }),
-            );
-          }
-        }
-      }
-    }
-
     for (const slot of ordered) {
       if (slot.isMetaBatchWrapper && slot.identity && slot.settlement) {
         const matchingNestedUncertain = this.nestedUnconfirmedMeta.filter(
@@ -983,24 +884,6 @@ export class CausalToolScheduler {
       ...(parkedExternalJobs.length > 0 ? { parkedExternalJobs } : {}),
       ...(deferredCalls.length > 0 ? { deferredCalls } : {}),
       ...(this.fatalDispatchError ? { fatalDispatchError: this.fatalDispatchError.error } : {}),
-      ...(!stepCannotContinue && this.acceptedNonParkedJobs.length > 0
-        ? {
-            unparkedAcceptedJobs: this.acceptedNonParkedJobs.map((e) => ({
-              record: e.record,
-              verifiedSafe: e.verifiedSafe,
-              ...(e.provisionalNestedSettlement
-                ? { provisionalNestedSettlement: e.provisionalNestedSettlement }
-                : {}),
-              ...(e.parentBatchCallKey !== undefined
-                ? {
-                    parentBatchCallKey: e.parentBatchCallKey,
-                    parentBatchResults: this.slots.get(e.slotSourceIndex)?.nestedBatchResults,
-                  }
-                : {}),
-              ...(e.batchItemIndex !== undefined ? { batchItemIndex: e.batchItemIndex } : {}),
-            })),
-          }
-        : {}),
     };
   }
 
@@ -1592,8 +1475,6 @@ export class CausalToolScheduler {
     const settled = await this.executeValidatedInvocation(invocation, {
       isNested: true,
       sourceIndex: parentSlot.sourceIndex,
-      parentBatchCallKey: parentIdentity.callKey,
-      batchItemIndex: nestedIndex,
       abortSignal: parentAbortSignal,
       execSlots,
       parentDataLease,
@@ -1616,9 +1497,7 @@ export class CausalToolScheduler {
         observe?.unconfirmed(record);
         this.nestedUnconfirmedEffects.push(record);
         this.nestedUnconfirmedMeta.push({
-          callKey: record.callKey,
           parentSlotSourceIndex: parentSlot.sourceIndex,
-          parentBatchCallKey: parentIdentity.callKey,
           batchItemIndex: nestedIndex,
           reason: record.reason,
         });
@@ -1626,13 +1505,6 @@ export class CausalToolScheduler {
       recordSettlement: async (settlement) => {
         recorded = settlement;
         observe?.settled(settlement);
-        const deferredEntry = this.acceptedNonParkedJobs.find(
-          (e) => e.isNested && e.record.callKey === settlement.callKey,
-        );
-        if (deferredEntry) {
-          deferredEntry.provisionalNestedSettlement = settlement;
-          return;
-        }
         await this.ctx.onNestedToolSettled?.(settlement);
       },
     });
@@ -1787,9 +1659,9 @@ export class CausalToolScheduler {
       );
       expectedResourceVersion = boundTicket.expectedResourceVersion;
 
-      const earlyOutcome = await this.ctx.tryConsumeBufferedApproval?.(boundTicket.requestId);
+      await this.ctx.onApprovalRequested?.(boundTicket);
+      const earlyOutcome = await this.ctx.tryConsumeBufferedApproval?.(boundTicket.requestId, boundTicket, mode.abortSignal);
       if (earlyOutcome) {
-        await this.ctx.onApprovalRequested?.(boundTicket);
         if (earlyOutcome.decision !== "approved") {
           const isDenied = earlyOutcome.decision === "denied";
           const notStartedReason = isDenied
@@ -1871,7 +1743,7 @@ export class CausalToolScheduler {
             editedTerminateAfterCall = true;
           }
         }
-      } else if (this.ctx.releaseStackOnDurablePark && this.ctx.isDurableJournal) {
+      } else if (this.ctx.isDurableJournal) {
         const parkedRecord: DurableParkedApprovalRecord = {
           sourceIndex: mode.sourceIndex,
           callKey,
@@ -1888,7 +1760,6 @@ export class CausalToolScheduler {
         };
         this.parkedApproval = boundTicket;
         if (mode.isNested) {
-          await this.ctx.onApprovalRequested?.(boundTicket);
           mode.onNestedPark?.({
             kind: "parked_approval",
             ticket: boundTicket,
@@ -1897,13 +1768,11 @@ export class CausalToolScheduler {
           return undefined;
         }
         await mode.onApprovalParked?.(boundTicket, parkedRecord);
-        await this.ctx.onApprovalRequested?.(boundTicket);
         await mode.onAfterEarlyExit?.();
         return undefined;
       } else {
         this.parkedApproval = boundTicket;
         await mode.onApprovalParked?.(boundTicket);
-        await this.ctx.onApprovalRequested?.(boundTicket);
         await this.ctx.onRunParked?.({
           reason: "awaiting_approval",
           requestIdOrJobId: boundTicket.requestId,
@@ -2039,8 +1908,6 @@ export class CausalToolScheduler {
 
     try {
       let pendingSettlementFields: SettlementFields | undefined;
-      let pendingParkedJobId: string | undefined;
-      let acceptedNonParkedRecord: DurableParkedExternalJobRecord | undefined;
       let parkedExternalJobRecord: DurableParkedExternalJobRecord | undefined;
       let nestedBatchParkedOutcome:
         | {
@@ -2401,65 +2268,16 @@ export class CausalToolScheduler {
                     : {}),
                   ...(terminateAfterCall ? { terminateAfterCall: true } : {}),
                 };
-                if (this.ctx.releaseStackOnDurablePark) {
-                  writerStateUpdateToPersist = {
-                    callKey,
-                    jobId: outcome.jobId,
-                    effectOutcome: "pending",
-                    writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-                    ...(outcome.finalCommitEpochFenced !== undefined
-                      ? { finalCommitEpochFenced: outcome.finalCommitEpochFenced }
-                      : {}),
-                  };
-                  parkedExternalJobRecord = acceptedJobRec;
-                } else if (stepAlreadyCannotContinue) {
-                  const unconfirmedReason = `Accepted external job "${outcome.jobId}" for tool "${spec.name}" remains unconfirmed because step terminated without recoverable park.`;
-                  writerStateUpdateToPersist = {
-                    callKey,
-                    jobId: outcome.jobId,
-                    effectOutcome: "uncertain",
-                    writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-                    ...(outcome.finalCommitEpochFenced !== undefined
-                      ? { finalCommitEpochFenced: outcome.finalCommitEpochFenced }
-                      : {}),
-                  };
-                  mode.onUnconfirmedEffect({
-                    callKey,
-                    toolName: spec.name,
-                    effectIdempotencyKey,
-                    targetResources: acceptedJobRec.targetResources,
-                    reason: unconfirmedReason,
-                  });
-                  pendingSettlementFields = {
-                    status: "uncertain",
-                    content: [{ type: "text", text: unconfirmedReason }],
-                    isError: true,
-                    ...(terminateAfterCall
-                      ? { triggeredTerminateAfterCall: true, terminateCallFailed: true }
-                      : {}),
-                  };
-                  if (terminateAfterCall) {
-                    triggerTerminateAfterCall = true;
-                    markTerminateFailed = true;
-                  }
-                } else {
-                  writerStateUpdateToPersist = {
-                    callKey,
-                    jobId: outcome.jobId,
-                    effectOutcome: "pending",
-                    writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-                    ...(outcome.finalCommitEpochFenced !== undefined
-                      ? { finalCommitEpochFenced: outcome.finalCommitEpochFenced }
-                      : {}),
-                  };
-                  pendingParkedJobId = outcome.jobId;
-                  acceptedNonParkedRecord = acceptedJobRec;
-                  pendingSettlementFields = {
-                    status: "ok",
-                    content: [{ type: "text", text: `Accepted external job ${outcome.jobId}` }],
-                    isError: false,
-                  };
-                }
+                writerStateUpdateToPersist = {
+                  callKey,
+                  jobId: outcome.jobId,
+                  effectOutcome: "pending",
+                  writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
+                  ...(outcome.finalCommitEpochFenced !== undefined
+                    ? { finalCommitEpochFenced: outcome.finalCommitEpochFenced }
+                    : {}),
+                };
+                parkedExternalJobRecord = acceptedJobRec;
               }
             } else {
               const isErr = outcome.isError === true;
@@ -2637,7 +2455,7 @@ export class CausalToolScheduler {
 
       if (writerStateUpdateToPersist) {
         const snapshotForWsu: ToolSettlementItem | undefined =
-          pendingSettlementFields && !parkedExternalJobRecord && pendingParkedJobId === undefined
+          pendingSettlementFields && !parkedExternalJobRecord
             ? {
                 kind: "tool_settlement",
                 seq: 0,
@@ -2665,24 +2483,6 @@ export class CausalToolScheduler {
         }
         await mode.onExternalJobParked?.(parkedExternalJobRecord, acceptedJobVerifiedSafe);
         return undefined;
-      }
-      if (pendingParkedJobId !== undefined) {
-        if (acceptedNonParkedRecord) {
-          this.acceptedNonParkedJobs.push({
-            slotSourceIndex: mode.sourceIndex,
-            isNested: mode.isNested,
-            record: acceptedNonParkedRecord,
-            verifiedSafe: acceptedJobVerifiedSafe,
-            ...(mode.parentBatchCallKey !== undefined
-              ? { parentBatchCallKey: mode.parentBatchCallKey }
-              : {}),
-            ...(mode.batchItemIndex !== undefined ? { batchItemIndex: mode.batchItemIndex } : {}),
-          });
-        }
-        await this.ctx.onRunParked?.({
-          reason: "awaiting_external_job",
-          requestIdOrJobId: pendingParkedJobId,
-        });
       }
       const finalSettlement = await settle(pendingSettlementFields!);
       if (triggerTerminateAfterCall) {

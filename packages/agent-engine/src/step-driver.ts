@@ -1,6 +1,5 @@
-import { openingInputIndex } from "./journal-state-reducer.js";
+import { UnconfirmedJournalAppend, JournalOperationFailure, openingInputIndex } from "./journal-state-reducer.js";
 import { limitSettlementOutput } from "./tool-invocation-pipeline.js";
-import { JournalStartFailure } from "./start-admission.js";
 import crypto from "node:crypto";
 import {
   isHardBudgetExceeded,
@@ -9,10 +8,8 @@ import {
 } from "./attempt-budget.js";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import {
-  type UnclosedStepAcceptedJobsRef,
   type UnmaterializedCheckpointRef,
   driveResumedCheckpoint,
-  materializeUnclosedStepAcceptedJobsOnFailure,
   materializeUnparkedStateOnFailure,
   parkDurableRunAndReleaseStack,
 } from "./checkpoint-driver.js";
@@ -119,7 +116,6 @@ export interface RunStepDriverDeps {
   readonly journal: JournalPort;
   readonly spillPort?: ArtifactSpillPort;
   readonly defaultLimits?: EngineRunSpec["limits"];
-  readonly autoResumeParked: boolean;
   readonly activeRuns: Map<string, ActiveRunContext>;
   readonly parkedWaiters: Map<string, ParkedRunWaiter>;
   readonly activeDrivers: Set<ActiveRunContext>;
@@ -136,7 +132,7 @@ export interface RunStepDriverDeps {
   readonly isRunAborted: (ctx: ActiveRunContext) => boolean;
   readonly notifyCancelPendingWaiters: (ctx: ActiveRunContext) => void;
   readonly waitWhileCancelPending: (ctx: ActiveRunContext) => Promise<void>;
-  readonly consumeBufferedApprovalLocked: (ctx: ActiveRunContext, requestId: string) => Promise<ApprovalWaitOutcome | undefined>;
+  readonly tryBufferedApproval: (ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal) => Promise<ApprovalWaitOutcome | undefined>;
   readonly waitForApprovalDecision: (
     ctx: ActiveRunContext,
     ticket: ApprovalTicketSpec,
@@ -152,7 +148,6 @@ export interface RunStepDriverDeps {
     ctx: ActiveRunContext,
     params: SealTerminalParams,
   ) => Promise<RunTerminal>;
-  readonly resumeRun: (runId: string, parkedEpoch: number) => Promise<unknown>;
 }
 
 export function createRunStepDriver(deps: RunStepDriverDeps): {
@@ -166,7 +161,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     journal,
     spillPort,
     defaultLimits,
-    autoResumeParked,
     activeRuns,
     parkedWaiters,
     activeDrivers,
@@ -180,12 +174,11 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     isRunAborted,
     notifyCancelPendingWaiters,
     waitWhileCancelPending,
-    consumeBufferedApprovalLocked,
+    tryBufferedApproval,
     waitForApprovalDecision,
     sealAndCloseTerminalLocked,
     teardownForegroundChildren,
     sealIrrevocableTerminal,
-    resumeRun,
   } = deps;
 
   const appendContextDeltaIfChanged = async (
@@ -212,7 +205,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     prefixEntries: readonly JournalRecord["entry"][] = [],
     opts?: {
       readonly catalogByName?: ReadonlyMap<string, EngineToolSpec>;
-      readonly failClosedWithoutQueue?: boolean;
       readonly pendingTerminalAfterTurn?: DurablePendingTerminalAfterTurn | null;
       readonly onCommittedExtra?: () => void;
     },
@@ -248,22 +240,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           },
         },
       );
-    }
-    if (opts?.failClosedWithoutQueue === true) {
-      await ctx.commitChannel.commitEntries(entries, {
-        onCanonical: (item) => {
-          const frozen = deepCloneAndFreeze(item);
-          ctx.items.push(frozen);
-          if (frozen.kind === "tool_settlement") {
-            committedSettlements.push(frozen);
-          }
-        },
-        onCommitted: () => {
-          ctx.settlements.push(...committedSettlements);
-          opts.onCommittedExtra?.();
-        },
-      });
-      return;
     }
     await ctx.commitChannel.commitKnownOutcome(entries, {
       onCanonical: (item) => {
@@ -662,13 +638,11 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       writerLiveness: ctx.writerLiveness,
       ensureDomainLocksReconstructed: (domain) =>
         recoveryOrchestrator.ensureDomainLocksReconstructed(domain),
-      releaseStackOnDurablePark: journal.isDurable && typeof journal.claimRun === "function",
       onLocalWriterActive: (callKey) =>
         recoveryOrchestrator.markLocalWriterActive(ctx.runId, callKey),
       onLocalWriterExited: (callKey) =>
         recoveryOrchestrator.unmarkLocalWriterActive(ctx.runId, callKey),
-      tryConsumeBufferedApproval: (requestId) =>
-        withRunControlLock(ctx.runId, () => consumeBufferedApprovalLocked(ctx, requestId)),
+      tryConsumeBufferedApproval: (_requestId, ticket, signal) => ticket && signal ? tryBufferedApproval(ctx, ticket, signal) : undefined,
       onToolDispatched: async (info) => {
         const isAbortedBeforeDispatch = (): boolean =>
           Boolean(info.shouldAbort?.()) ||
@@ -933,7 +907,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             },
           }
         : undefined;
-    let unclosedStepAcceptedJobs: UnclosedStepAcceptedJobsRef | undefined;
 
     const parkRunAndRelease = async (
       parkedState: DurableParkedRunState,
@@ -945,10 +918,9 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         extraEntries,
         activeRuns,
         parkedWaiters,
-        autoResumeParked,
         withRunControlLock,
         commitJournal: (c, entries) => commitJournal(c, entries),
-        resumeRun,
+        scheduleWake: (id, epoch) => durableControlPlane.scheduleParkWake(id, epoch),
       });
       parkedAndExited = true;
     };
@@ -1674,7 +1646,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             ctx.totalUsage = addNormalizedUsage(ctx.totalUsage, settlementRes.usageDelta);
           }
           // Unsent reservations have been settled. Keep storage and stale-writer failures on the run-level path.
-          if (!streamResult.streamStarted && streamResult.streamErrorFrame && !startRefusal) {
+          if (streamResult.streamErrorFrame && (streamResult.streamErrorFrame.error instanceof JournalOperationFailure || (!streamResult.streamStarted && !startRefusal))) {
             throw streamResult.streamErrorFrame.error;
           }
           const { hardBudgetExceededAfterSettle } = settlementRes;
@@ -1959,17 +1931,9 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               : !turnComplete
                 ? "truncated_before_turn_end"
                 : undefined,
-            isConvergenceStep,
           );
           if (ctx.activeScheduler === scheduler) ctx.activeScheduler = undefined;
           ctx.unconfirmedEffects.push(...schedOutcome.unconfirmedEffects);
-          unclosedStepAcceptedJobs =
-            schedOutcome.unparkedAcceptedJobs && schedOutcome.unparkedAcceptedJobs.length > 0
-              ? {
-                  jobs: schedOutcome.unparkedAcceptedJobs,
-                  rawSettlements: schedOutcome.settlements,
-                }
-              : undefined;
           if (schedOutcome.fatalDispatchError instanceof StaleWriterEpochError) {
             throw schedOutcome.fatalDispatchError;
           }
@@ -2013,7 +1977,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
                       : String(schedOutcome.fatalDispatchError),
                 },
               });
-              unclosedStepAcceptedJobs = undefined;
             } catch (commitErr) {
               if (commitErr instanceof StaleWriterEpochError) {
                 throw commitErr;
@@ -2054,7 +2017,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
                 metaBatchWrapperNames,
               ),
             };
-            unclosedStepAcceptedJobs = undefined;
             unmaterializedCheckpoint = {
               catalogByName,
               clearPersistedParkedState: false,
@@ -2093,53 +2055,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
                       ? { reason: "natural_end_turn" }
                       : undefined;
 
-          if (schedOutcome.unparkedAcceptedJobs && schedOutcome.unparkedAcceptedJobs.length > 0) {
-            const nestedOkFacts: JournalRecord["entry"][] = [];
-            for (const jobEntry of schedOutcome.unparkedAcceptedJobs) {
-              if (jobEntry.provisionalNestedSettlement) {
-                nestedOkFacts.push({
-                  kind: "fact",
-                  event: {
-                    channel: "fact",
-                    runId: ctx.runId,
-                    seq: ctx.commitChannel.nextSeq(),
-                    version: 0,
-                    type: "tool_settled",
-                    settlement: jobEntry.provisionalNestedSettlement,
-                  },
-                });
-              }
-            }
-            unclosedStepAcceptedJobs = {
-              assistantTurn,
-              rawSettlements: schedOutcome.settlements,
-              jobs: schedOutcome.unparkedAcceptedJobs,
-            };
-            await commitTurnAndSettlements(
-              ctx,
-              assistantTurn,
-              schedOutcome.settlements,
-              nestedOkFacts,
-              {
-                failClosedWithoutQueue: true,
-                ...(pendingTermAfterLiveTurn
-                  ? { pendingTerminalAfterTurn: pendingTermAfterLiveTurn }
-                  : {}),
-              },
-            );
-            unclosedStepAcceptedJobs = undefined;
-          } else {
-            await commitTurnAndSettlements(
-              ctx,
-              assistantTurn,
-              schedOutcome.settlements,
-              [],
-              pendingTermAfterLiveTurn
-                ? { pendingTerminalAfterTurn: pendingTermAfterLiveTurn }
-                : undefined,
-            );
-            unclosedStepAcceptedJobs = undefined;
-          }
+          await commitTurnAndSettlements(
+            ctx,
+            assistantTurn,
+            schedOutcome.settlements,
+            [],
+            pendingTermAfterLiveTurn ? { pendingTerminalAfterTurn: pendingTermAfterLiveTurn } : undefined,
+          );
 
           if (schedOutcome.durabilityRequired) {
             await sealIrrevocableTerminal(ctx, {
@@ -2254,6 +2176,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         await handleStaleWriterEpoch();
         return;
       }
+      if (unmaterializedCheckpoint && err instanceof UnconfirmedJournalAppend &&
+          err.attempt.entries.some(entry => entry.kind === "parked_state" && entry.state !== null)) {
+        // A possibly committed wait must stay recoverable. Only proven absence permits failed-park compensation.
+        if (activeRuns.get(ctx.runId) === ctx) activeRuns.delete(ctx.runId);
+        ctx.rejectTerminal(err);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (unmaterializedCheckpoint) {
         const snapshot = unmaterializedCheckpoint.getState();
@@ -2276,31 +2205,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           }
         }
       }
-      if (unclosedStepAcceptedJobs && unclosedStepAcceptedJobs.jobs.length > 0) {
-        const pendingStep = unclosedStepAcceptedJobs;
-        unclosedStepAcceptedJobs = undefined;
-        try {
-          await materializeUnclosedStepAcceptedJobsOnFailure({
-            ctx,
-            pendingStep,
-            errMsg: msg,
-            isDurableJournal: journal.isDurable,
-            commitTurnAndSettlements,
-          });
-        } catch (wsuErr) {
-          if (wsuErr instanceof StaleWriterEpochError) {
-            await handleStaleWriterEpoch();
-            return;
-          }
-        }
-      }
       const fallbackParams: SealTerminalParams = ctx.closingTerminalParams ?? {
         nominalStatus: "failed",
         finalOutputText: lastAssistantText,
         error: {
-          code: err instanceof JournalStartFailure ? "journal_error" : "model_error",
+          code: err instanceof JournalOperationFailure ? "journal_error" : "model_error",
           message: msg,
-          ...(err instanceof JournalStartFailure && err.cause instanceof Error && "code" in err.cause
+          ...(err instanceof JournalOperationFailure && err.cause instanceof Error && "code" in err.cause
             ? { details: { causeCode: String(err.cause.code) } } : {}),
         },
       };

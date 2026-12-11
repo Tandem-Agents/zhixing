@@ -20,6 +20,7 @@ import {
 } from "./contracts.js";
 import {
   applyJournalEntriesToState,
+  readRunRecords,
   applyRunOpening,
   dictionary,
   hasVerifiedWriterStop,
@@ -381,7 +382,7 @@ export class MemoryJournal implements JournalPort {
   async read(runId: JournalAddress, fromVersion = 0): Promise<readonly JournalRecord[]> {
     const state = this.stateAt(runId);
     if (!state) return deepCloneAndFreeze([]);
-    return deepCloneAndFreeze(state.records.filter((r) => r.version > fromVersion));
+    return deepCloneAndFreeze(readRunRecords(state, fromVersion));
   }
 
   async snapshot(runId: JournalAddress): Promise<JournalRunSnapshot | undefined> {

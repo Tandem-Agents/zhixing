@@ -1,4 +1,5 @@
-import { beginAtAuthority, JournalStartFailure } from "./start-admission.js";
+import { beginAtAuthority } from "./start-admission.js";
+import { JournalOperationFailure } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import {
   type AdmitStart,
@@ -1245,7 +1246,7 @@ function createBatchScope(
         error !== childFailure &&
         !(error instanceof BoundedToolAbortError) &&
         !(error instanceof StaleWriterEpochError) &&
-        !(error instanceof JournalStartFailure)
+        !(error instanceof JournalOperationFailure)
       );
     },
   };

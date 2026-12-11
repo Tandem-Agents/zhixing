@@ -1,8 +1,9 @@
-import { readJournalCommandReceipt } from "./journal-state-reducer.js";
+import { UnconfirmedJournalAppend, appendCommandBatch, definitiveAppendError, inspectOutcome, JournalOperationFailure, readJournalCommandReceipt, type JournalAppendAttempt } from "./journal-state-reducer.js";
 import {
   CommandAlreadyAdmittedExternallyError,
   IdempotencyConflictError,
   VersionConflictError,
+  StaleWriterEpochError,
   type CanonicalItem,
   type FactEvent,
   type JournalPort,
@@ -33,6 +34,8 @@ export interface PendingOutcomeCommit {
   readonly onCommitted?: () => void;
 }
 
+type QueuedOutcome = PendingOutcomeCommit & { attempted?: JournalAppendAttempt };
+
 /**
  * Single authoritative per-run serialized journal commit channel.
  *
@@ -51,7 +54,7 @@ export class RunCommitChannel {
   private _nextSeq = 0;
   private _closed = false;
   private _commitTail: Promise<void> = Promise.resolve();
-  private readonly _pendingOutcomes: PendingOutcomeCommit[] = [];
+  private readonly _pendingOutcomes: QueuedOutcome[] = [];
   private _eventHub?: DualSpeedEventHub;
   private _onExternalRecords?: (
     records: readonly JournalRecord[],
@@ -289,9 +292,36 @@ export class RunCommitChannel {
   private async drainPendingOutcomesInternal(): Promise<void> {
     while (this._pendingOutcomes.length > 0) {
       const head = this._pendingOutcomes[0]!;
-      await this.appendStampedBatch(head.entries, head.onCanonical);
+      await this.appendStampedBatch(head.entries, head.onCanonical, undefined, undefined, head);
       this._pendingOutcomes.shift();
       head.onCommitted?.();
+    }
+  }
+
+  private async checkAttempt(attempted: JournalAppendAttempt, failure?: unknown): Promise<"committed" | "absent"> {
+    let error: unknown = failure ?? new Error("Journal batch could not be confirmed at its original position.");
+    for (let read = 0; read < 3; read++) {
+      try {
+        const status = await inspectOutcome(this.journal, this.runId, attempted);
+        if (status !== "unknown") return status;
+        break;
+      } catch (cause) {
+        if (cause instanceof StaleWriterEpochError) throw cause;
+        error = failure ?? cause;
+      }
+    }
+    throw new UnconfirmedJournalAppend(error, attempted);
+  }
+
+  private publishBatch(version: number, entries: readonly JournalRecord["entry"][],
+    onCanonical?: (item: CanonicalItem) => void, onFactCommitted?: (fact: FactEvent) => void): void {
+    this._version = Math.max(this._version, version);
+    for (const entry of entries) {
+      if (entry.kind === "canonical") onCanonical?.(entry.item);
+      else if (entry.kind === "fact") {
+        this._eventHub?.publishFact(entry.event);
+        onFactCommitted?.(entry.event);
+      }
     }
   }
 
@@ -300,11 +330,18 @@ export class RunCommitChannel {
     onCanonical?: (item: CanonicalItem) => void,
     onFactCommitted?: (fact: FactEvent) => void,
     validateAfterExternalSync?: () => void,
+    outcome?: QueuedOutcome,
   ): Promise<void> {
-    let workingEntries: readonly JournalRecord["entry"][] = entries;
+    let retry = outcome?.attempted;
+    if (retry && await this.checkAttempt(retry) === "committed") {
+      this.publishBatch(retry.version + retry.entries.length, retry.entries, onCanonical, onFactCommitted);
+      return;
+    }
+    if (retry && retry.epoch !== this._writerEpoch) throw new StaleWriterEpochError(this.runId, retry.epoch, this._writerEpoch);
+    let workingEntries: readonly JournalRecord["entry"][] = retry?.entries ?? entries;
     const maxSyncRetries = 6;
     for (let attempt = 0; attempt <= maxSyncRetries; attempt++) {
-      const baseVersion = this._version;
+      const baseVersion = retry?.version ?? this._version;
       const stampedEntries: JournalRecord["entry"][] = workingEntries.map((entry, idx) => {
         if (entry.kind !== "fact") return entry;
         const entryVersion = baseVersion + idx + 1;
@@ -329,24 +366,29 @@ export class RunCommitChannel {
           },
         };
       });
+      if (outcome && stampedEntries.some(e => e.kind !== "fact" && e.kind !== "canonical") &&
+          stampedEntries.some(e => e.kind !== "parked_state" && e.kind !== "in_flight_turn" && e.kind !== "pending_terminal_after_turn")) {
+        // A confirmed result can include removable state transitions. A checkpoint alone has no such result.
+        stampedEntries[0] = { ...stampedEntries[0]!, confirmOutcome: true };
+      }
+      const actual = { version: baseVersion, epoch: this._writerEpoch, entries: stampedEntries };
+      const confirmOriginal = outcome !== undefined || stampedEntries.some(entry => entry.confirmOutcome);
+      const retryingOriginal = retry !== undefined;
+      retry = undefined;
+      if (outcome) outcome.attempted = actual;
+      let version: number;
       try {
-        const res = await this.journal.append(
-          this.runId,
-          baseVersion,
-          this._writerEpoch,
-          stampedEntries,
-        );
-        this._version = Math.max(this._version, res.version);
-        for (const entry of stampedEntries) {
-          if (entry.kind === "canonical") {
-            onCanonical?.(entry.item);
-          } else if (entry.kind === "fact") {
-            this._eventHub?.publishFact(entry.event);
-            onFactCommitted?.(entry.event);
-          }
-        }
-        return;
+        const result = confirmOriginal ? await this.journal.append(this.runId, baseVersion, actual.epoch, stampedEntries)
+          : await appendCommandBatch(this.journal, this.runId, baseVersion, actual.epoch, stampedEntries);
+        version = result.version;
       } catch (err) {
+        if (confirmOriginal && (!definitiveAppendError(err) || retryingOriginal)) {
+          if (await this.checkAttempt(actual, err) === "committed") {
+            this.publishBatch(baseVersion + stampedEntries.length, stampedEntries, onCanonical, onFactCommitted);
+            return;
+          }
+          if (!definitiveAppendError(err)) throw new JournalOperationFailure(err);
+        }
         if (!(err instanceof VersionConflictError) || attempt >= maxSyncRetries) {
           throw err;
         }
@@ -530,7 +572,10 @@ export class RunCommitChannel {
                   return entry;
                 });
         }
+        continue;
       }
+      this.publishBatch(version, stampedEntries, onCanonical, onFactCommitted);
+      return;
     }
   }
 }
@@ -557,7 +602,10 @@ function collectOrderedExternalFactsInWindow(
 
 function isSafeSameEpochExternalRecord(entry: JournalRecord["entry"]): boolean {
   if (
+    entry.kind === "compacted_outcome" ||
     entry.kind === "buffered_notification" ||
+    (entry.kind === "notification_consumed" && entry.slot?.kind === "approval" &&
+      entry.slot.requestId === entry.requestId && entry.commandId !== undefined) ||
     entry.kind === "command_receipt" ||
     entry.kind === "writer_state_update"
   ) {

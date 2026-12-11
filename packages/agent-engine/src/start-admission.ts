@@ -1,12 +1,5 @@
-import { recordedParent } from "./journal-state-reducer.js";
+import { JournalOperationFailure, recordedParent } from "./journal-state-reducer.js";
 import { StaleWriterEpochError, VersionConflictError, ExecutionStartRefusedError, type ExecutionStartRequest, type JournalRunSnapshot, type AdmitStart } from "./contracts.js";
-
-export class JournalStartFailure extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
-    this.name = "JournalStartFailure";
-  }
-}
 
 export function beginAtAuthority<T>(
   admit: AdmitStart | undefined, request: ExecutionStartRequest, signal: AbortSignal, begin: () => Promise<T>,
@@ -19,7 +12,7 @@ export function beginAtAuthority<T>(
       waiting = false;
       signal.removeEventListener("abort", cancel);
       reject(err instanceof ExecutionStartRefusedError || err instanceof StaleWriterEpochError || err instanceof VersionConflictError
-        ? err : new JournalStartFailure(err));
+        ? err : new JournalOperationFailure(err));
     };
     const cancel = () => deny(new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before execution."));
     signal.addEventListener("abort", cancel, { once: true });
