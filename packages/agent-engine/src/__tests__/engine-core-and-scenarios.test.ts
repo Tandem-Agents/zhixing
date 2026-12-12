@@ -36,6 +36,7 @@ import {
   type NormalizedTokenUsage,
   type PolicyGate,
   type ProgressEvent,
+  type RunHandle,
 } from "../index.js";
 import {
   createCodeModeOrchestrationStrategy,
@@ -1576,7 +1577,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       defaultLimits: { maxConcurrentTools: 1 },
       modelPort: makeScriptedModelPort([
         // Run A step 0: invokes non-cooperative writer on file:shared (timeoutMs=25) AND disjoint file:other in the SAME run with maxConcurrentTools=1!
-        // When writer A times out after grace, it MUST release its concurrency slot so disjoint file:other runs immediately, while retaining file:shared lock!
+        // Keep both writes in the original order. The queued write must not start after A becomes uncertain.
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
           yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "wa", name: "write_file" };
@@ -1640,9 +1641,15 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     );
     const termA = await runA.waitForTerminal();
     expect(termA.status).toBe("uncertain");
-    expect(termA.unconfirmedEffects.length).toBe(1);
-    // Disjoint file:other ran immediately inside the same concurrency=1 run while A was still live!
-    expect(directEvents).toEqual(["A-start", "run-file:other"]);
+    expect(termA.settlements).toMatchObject([
+      { providerCallId: "wa", status: "uncertain", executionStarted: true },
+      { providerCallId: "wc", status: "cancelled", notStartedReason: "predecessor_uncertain", isError: true },
+    ]);
+    expect(termA.settlements[1]?.executionStarted).toBeUndefined();
+    expect(termA.unconfirmedEffects).toMatchObject([
+      { callKey: termA.settlements[0]!.callKey, targetResources: ["file:shared"] },
+    ]);
+    expect(directEvents).toEqual(["A-start"]);
 
     // Same-key Run B MUST stay blocked until A settles!
     const runB = await directEngine.open(
@@ -1651,12 +1658,82 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       "in-b",
     );
     await new Promise((r) => setTimeout(r, 80));
-    expect(directEvents).toEqual(["A-start", "run-file:other"]); // B has NOT overlapped with live A!
+    expect(directEvents).toEqual(["A-start"]); // B has NOT overlapped with live A!
 
     releaseStuckDirect();
     const termB = await runB.waitForTerminal();
     expect(termB.status).toBe("completed");
-    expect(directEvents).toEqual(["A-start", "run-file:other", "A-settled", "run-file:shared"]);
+    expect(directEvents).toEqual(["A-start", "A-settled", "run-file:shared"]);
+    expect((await runA.getSnapshot())?.terminal).toMatchObject({
+      status: "uncertain", unconfirmedEffects: termA.unconfirmedEffects,
+    });
+
+    // With one slot the read becomes ready only after the timed-out writer's settlement.
+    // With two slots the other write starts before that settlement and finishes afterwards.
+    for (const capacity of [1, 2]) {
+      const slots = new ExecutionSlotLimiter(capacity);
+      const trace: string[] = [];
+      let stopWriter!: () => void;
+      let notifySettlement!: () => void;
+      const stopped = new Promise<void>((resolve) => { stopWriter = resolve; });
+      const settled = new Promise<void>((resolve) => { notifySettlement = resolve; });
+      const writer: EngineToolSpec = {
+        ...writeTool,
+        execute: async () => {
+          trace.push(`writer:${slots.activeSlots}`);
+          await stopped;
+          return "late";
+        },
+      };
+      const peer: EngineToolSpec = {
+        name: capacity === 1 ? "read_file" : "parallel_write",
+        schema: writeTool.schema,
+        effectClass: capacity === 1 ? "pure_read" : "stateful_local",
+        conflictDomain: "fs",
+        resolveResources: async (args) => {
+          if (capacity === 1) await settled;
+          return [String(args["key"])];
+        },
+        execute: async () => {
+          trace.push(`peer:${slots.activeSlots}`);
+          await settled;
+          trace.push("finished");
+          return "ok";
+        },
+      };
+      let seq = 0;
+      const scheduler = new CausalToolScheduler({
+        admitStart: (_request, begin) => begin(),
+        runId: `r2-slots-${capacity}`, attemptId: "att", writerEpoch: 1, isDurableJournal: false,
+        catalogByName: new Map([[writer.name, writer], [peer.name, peer]]),
+        policyGate: new DefaultPolicyGate({ allowedTools: [writer.name, peer.name] }),
+        lockCoordinator: new ResourceLockCoordinator(), slotLimiter: slots,
+        abortSignal: new AbortController().signal, nextSeq: () => ++seq,
+        onToolSettled: (s) => {
+          if (s.providerCallId !== "writer") return;
+          trace.push(s.status);
+          notifySettlement();
+        },
+      });
+      scheduler.onToolCallStart(0, "writer", writer.name);
+      scheduler.onToolCallDelta(0, "writer", '{"key":"file:shared"}');
+      await scheduler.onToolCallEnd(0, "writer");
+      scheduler.onToolCallStart(1, "peer", peer.name);
+      scheduler.onToolCallDelta(1, "peer", '{"key":"file:other"}');
+      await scheduler.onToolCallEnd(1, "peer");
+      const outcome = await scheduler.finalizeStep(true).finally(stopWriter);
+      expect(outcome.settlements).toMatchObject([
+        { providerCallId: "writer", status: "uncertain" },
+        { providerCallId: "peer", status: "ok", executionStarted: true },
+      ]);
+      expect(slots.activeSlots).toBe(0);
+      if (capacity === 1) {
+        expect(trace).toEqual(["writer:1", "uncertain", "peer:1", "finished"]);
+      } else {
+        expect(trace[1]).toMatch(/^(writer|peer):2$/);
+        expect(trace.slice(2)).toEqual(["uncertain", "finished"]);
+      }
+    }
 
     // Also verify writer_termination_proof unlocks a stuck writer after run close, AND CodeMode nested stuck writer retains lock!
     let nestedReleased = false;
@@ -1756,6 +1833,9 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     const termN2 = await runN2.waitForTerminal();
     expect(termN2.status).toBe("completed");
     expect(nestedEvents).toEqual(["nested-A-start", "nested-B-ran"]);
+    expect((await runN1.getSnapshot())?.terminal).toMatchObject({
+      status: "uncertain", unconfirmedEffects: termN1.unconfirmedEffects,
+    });
   });
 
   it("R2-#2: slow steerInFlight never blocks cancel behind run control lock, and throwing steerInFlight preserves accepted input without data loss", async () => {
@@ -2180,7 +2260,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
   });
 
   it("R3-#1: late Accepted(jobId) after timeout grace and bare void cancel() keep target resource lock until real termination while bounding cancel wait for disjoint keys", async () => {
-    // Branch A: stateful_local tool times out past 50ms grace -> disjoint C runs immediately ->
+    // Branch A: stateful_local tool times out past 50ms grace -> queued C stays unstarted ->
     // A late-returns Accepted(jobId, controlHandle: { onSettled }) -> same-key B MUST STILL WAIT until onSettled!
     let finishLateReturn!: () => void;
     let finishBackgroundJobA!: () => void;
@@ -2259,11 +2339,19 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     const hA = await engA.open("r3-1-a", { target: DEFAULT_TARGET, input: "A", tools: [lateAcceptedTool] }, "in-a");
     const tA = await hA.waitForTerminal();
     expect(tA.status).toBe("uncertain");
-    expect(logA).toEqual(["A-start", "ran:other"]); // Disjoint C already succeeded!
+    expect(tA.settlements).toMatchObject([
+      { providerCallId: "la1", status: "uncertain", executionStarted: true },
+      { providerCallId: "lc1", status: "cancelled", notStartedReason: "predecessor_uncertain", isError: true },
+    ]);
+    expect(tA.settlements[1]?.executionStarted).toBeUndefined();
+    expect(tA.unconfirmedEffects).toMatchObject([
+      { callKey: tA.settlements[0]!.callKey, targetResources: ["res:shared"] },
+    ]);
+    expect(logA).toEqual(["A-start"]);
 
     const hB = await engA.open("r3-1-b", { target: DEFAULT_TARGET, input: "B", tools: [lateAcceptedTool] }, "in-b");
     await new Promise((r) => setTimeout(r, 30));
-    expect(logA).toEqual(["A-start", "ran:other"]);
+    expect(logA).toEqual(["A-start"]);
 
     // Now A's execute() late-returns Accepted(jobId) AND cancel() acks void — B MUST STILL WAIT!
     finishLateReturn();
@@ -2277,9 +2365,13 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     const tB = await hB.waitForTerminal();
     expect(tB.status).toBe("completed");
     expect(logA.at(-1)).toBe("ran:shared");
+    expect(logA).not.toContain("ran:other");
+    expect((await hA.getSnapshot())?.terminal).toMatchObject({
+      status: "uncertain", unconfirmedEffects: tA.unconfirmedEffects,
+    });
 
     // Branch B: immediate Accepted(jobId) on non-durable journal with HUNG cancel() (never resolves)
-    // MUST still release concurrency slot within 50ms grace so disjoint C runs, while same-key B waits until writer_termination_proof(jobId)!
+    // Independent run C may still write while same-key B waits until writer_termination_proof(jobId).
     const logB: string[] = [];
     const engB = createAgentEngine({
       defaultLimits: { maxConcurrentTools: 1 },
@@ -2356,14 +2448,18 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     await new Promise((r) => setTimeout(r, 60));
     expect(logB).toEqual(["hung-A-accepted", "ran:disjoint"]); // Same-key B blocked!
 
-    await engB.submit(hHungA, "proof-job9", {
+    const proof = await engB.submit(hHungA, "proof-job9", {
       type: "writer_termination_proof",
       callKey: tHungA.unconfirmedEffects[0]!.callKey,
       jobId: "hung-cancel-job-9",
       evidence: "remote_job_reaped",
     });
+    expect(proof.status).toBe("consumed");
     expect((await hHungB.waitForTerminal()).status).toBe("completed");
     expect(logB).toEqual(["hung-A-accepted", "ran:disjoint", "ran:shared"]);
+    expect((await hHungA.getSnapshot())?.terminal).toMatchObject({
+      status: "uncertain", unconfirmedEffects: tHungA.unconfirmedEffects,
+    });
   });
 
   it("R3-#2: successful native steerInFlight is recorded once in canonical history, preserved on full replay, and NOT duplicated on stateful continuation", async () => {
@@ -4634,12 +4730,83 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     ).toBe(true);
   });
 
+  // R8/R10: keep the original serial batch as a negative control. To race two
+  // writers, give each single-leaf CodeMode call its actual target up front.
+  function concurrentJobBatches(policyGate: PolicyGate): NonNullable<EngineRunSpec["toolVisibilityStrategy"]> {
+    const codeMode = createCodeModeOrchestrationStrategy({ policyGate });
+    return {
+      id: "targeted-job-batches",
+      policyGate,
+      planVisibleTools(ctx) {
+        const plan = codeMode.planVisibleTools(ctx);
+        return {
+          ...plan,
+          metaTools: plan.metaTools!.map<EngineToolSpec>((batch) => ({
+            ...batch,
+            resolveResources: (args) =>
+              batch.describeBatch!(args)!.map(({ args }) => `res:${String(args["target"])}`),
+          })),
+        };
+      },
+    };
+  }
+
+  function* nestedJobPeers(name: string): Generator<ModelStreamFrame> {
+    for (const [sourceIndex, target] of ["B", "A"].entries()) {
+      const providerCallId = `batch-${target}`;
+      const frameSeq = 2 + sourceIndex * 3;
+      yield { type: "tool_call_start", frameSeq, sourceIndex, providerCallId, name: "run_tool_batch" };
+      yield {
+        type: "tool_call_delta", frameSeq: frameSeq + 1, sourceIndex, providerCallId,
+        argsFragment: JSON.stringify({ calls: [{ name, args: { target } }] }),
+      };
+      yield { type: "tool_call_end", frameSeq: frameSeq + 2, sourceIndex, providerCallId };
+    }
+  }
+
+  async function checkNestedJobPairs(
+    handle: RunHandle,
+    starts: readonly { target: string; callKey: string }[],
+    layout: "serial" | "inflight",
+  ) {
+    const term = await handle.waitForTerminal();
+    const snapshot = await handle.getSnapshot();
+    const leaves = snapshot!.facts.flatMap((f) =>
+      f.type === "tool_settled" && f.settlement.nested ? [f.settlement] : []);
+    expect(term.status).toBe("uncertain");
+    expect(term.settlements).toHaveLength(layout === "serial" ? 1 : 2);
+    expect(leaves).toHaveLength(2);
+    expect(new Set(leaves.map((leaf) => leaf.callKey)).size).toBe(2);
+    const parentB = term.settlements[0]!;
+    const parentA = layout === "serial" ? parentB : term.settlements[1]!;
+    const b = leaves.find((s) => s.nested!.parentCallKey === parentB.callKey && s.nested!.index === 0)!;
+    const a = leaves.find((s) => s !== b)!;
+    expect(b).toMatchObject({ status: "uncertain", executionStarted: true });
+    expect(a.nested).toEqual({ parentCallKey: parentA.callKey, index: layout === "serial" ? 1 : 0 });
+    if (layout === "serial") {
+      expect(starts).toEqual([{ target: "B", callKey: b.callKey }]);
+      expect(a).toMatchObject({ status: "cancelled", notStartedReason: "predecessor_uncertain" });
+      expect(a.executionStarted).toBeUndefined();
+      expect(snapshot!.facts.some((f) => f.type === "tool_dispatched" && f.callKey === a.callKey)).toBe(false);
+    } else {
+      expect(a).toMatchObject({ status: "uncertain", executionStarted: true });
+      expect(starts.map((s) => s.target).sort()).toEqual(["A", "B"]);
+      expect(starts).toContainEqual({ target: "A", callKey: a.callKey });
+      expect(starts).toContainEqual({ target: "B", callKey: b.callKey });
+    }
+    expect(term.unconfirmedEffects).toHaveLength(starts.length);
+    for (const { target, callKey } of starts) {
+      expect(term.unconfirmedEffects).toContainEqual(expect.objectContaining({ callKey, targetResources: [`res:${target}`] }));
+    }
+  }
+
   it("R8-#1: post-dispatch tool exception (direct, nested CodeMode, and post-timeout late reject) preserves jobId ambiguity, while unstarted or completed non-job calls allow sole-owner bare jobId promotion", async () => {
     // Branch 1: Direct post-dispatch throw (lost acceptance receipt) MUST NOT let bare jobId:"1" unlock res:A;
     // unrelated res:C proceeds freely; explicit (ckA, "1") unlocks res:A!
-    const runLostReceiptScenario = async (mode: "direct" | "nested" | "late_timeout") => {
+    const runLostReceiptScenario = async (mode: "direct" | "nested" | "nested_inflight" | "late_timeout") => {
       const locks = new ResourceLockCoordinator();
       const events: string[] = [];
+      const starts: { target: string; callKey: string }[] = [];
       let bStarted!: () => void;
       const bStartedP = new Promise<void>((r) => {
         bStarted = r;
@@ -4662,6 +4829,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         resolveResources: (a) => [`res:${String(a["target"])}`],
         async execute(a, ctx) {
           const tgt = String(a["target"]);
+          starts.push({ target: tgt, callKey: ctx.callKey });
           if (tgt === "A") {
             if (mode !== "nested") {
               await bStartedP;
@@ -4714,6 +4882,8 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
                   argsFragment: '{"calls":[{"name":"w_exec","args":{"target":"B"}},{"name":"w_exec","args":{"target":"A"}}]}',
                 };
                 yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "cb" };
+              } else if (mode === "nested_inflight") {
+                yield* nestedJobPeers("w_exec");
               } else {
                 yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "ca", name: "w_exec" };
                 yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "ca", argsFragment: '{"target":"A"}' };
@@ -4750,12 +4920,21 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           governance: { policyGate: allowAllGate },
           ...(mode === "nested"
             ? { toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: allowAllGate }) }
+            : mode === "nested_inflight"
+            ? { toolVisibilityStrategy: concurrentJobBatches(allowAllGate) }
             : {}),
         },
         `in-${mode}`,
       );
+      if (mode === "nested") {
+        await checkNestedJobPairs(hMain, starts, "serial");
+        return;
+      }
       await Promise.all([aAcceptedP, bStartedP]);
-      if (mode === "late_timeout" || mode === "nested") {
+      if (mode === "nested_inflight") {
+        releaseBThrow();
+        await checkNestedJobPairs(hMain, starts, "inflight");
+      } else if (mode === "late_timeout") {
         await hMain.waitForTerminal();
       }
       // Bare jobId "1" from executor B arrives while B is still running/timed out (or after nested B threw)!
@@ -4774,7 +4953,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       expect(events).toEqual([]);
 
       // Now B throws a transport exception (lost acceptance receipt) in direct/late_timeout modes!
-      if (mode !== "nested") {
+      if (mode !== "nested_inflight") {
         releaseBThrow();
       }
       const termMain = await hMain.waitForTerminal();
@@ -4806,6 +4985,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
 
     await runLostReceiptScenario("direct");
     await runLostReceiptScenario("nested");
+    await runLostReceiptScenario("nested_inflight");
     await runLostReceiptScenario("late_timeout");
 
     // Branch 2: Positive controls — explicitly NOT dispatched (denied by policy) AND synchronous completed non-job (isError:true)
@@ -5777,14 +5957,17 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
 
     // Helper: runs peer A (`Accepted(jobId: "1")` on `res:A`) + peer B (throwing custom evidence on `res:B`)
     // across direct, nested CodeMode (`run_tool_batch`), and late post-timeout rejection paths.
-    const runDualAxisScenario = async (opts: {
+    const runAxisCase = async (opts: {
       readonly id: string;
       readonly execPath: ExecPath;
       readonly buildBError: () => Error;
       readonly bareBeforeBSettles: boolean;
-    }) => {
+      readonly uncertainB?: "live" | "stopped";
+    }, inflightBatch = false) => {
       const locks = new ResourceLockCoordinator();
       const events: string[] = [];
+      const serialBatch = opts.execPath === "nested" && !inflightBatch;
+      const starts: { target: string; callKey: string }[] = [];
       let ckB = "";
       let aAccepted!: () => void;
       const aAcceptedP = new Promise<void>((r) => {
@@ -5807,8 +5990,9 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         ...(opts.execPath === "late_timeout" ? { timeoutMs: 15 } : {}),
         resolveResources: (a) => [`res:${String(a["target"])}`],
         async execute(a, ctx) {
+          starts.push({ target: String(a["target"]), callKey: ctx.callKey });
           if (a["target"] === "A") {
-            if (opts.execPath !== "nested") {
+            if (!serialBatch) {
               await bStartedP;
             }
             aAccepted();
@@ -5848,7 +6032,9 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             steps.set(req.runId, s);
             if (req.runId === `${opts.id}-main` && s === 1) {
               yield { type: "turn_start", frameSeq: 1 };
-              if (opts.execPath === "nested") {
+              if (inflightBatch) {
+                yield* nestedJobPeers("axis_w");
+              } else if (serialBatch) {
                 yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "nb", name: "run_tool_batch" };
                 yield {
                   type: "tool_call_delta",
@@ -5892,13 +6078,15 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           input: opts.id,
           tools: [worker],
           governance: { policyGate: gate },
-          ...(opts.execPath === "nested"
+          ...(inflightBatch
+            ? { toolVisibilityStrategy: concurrentJobBatches(gate) }
+            : serialBatch
             ? { toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: gate }) }
             : {}),
         },
         `in-${opts.id}`,
       );
-      if (opts.execPath === "nested") {
+      if (serialBatch) {
         await bStartedP;
       } else {
         await Promise.all([aAcceptedP, bStartedP]);
@@ -5912,7 +6100,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         `in-pb-${opts.id}`,
       );
       let hProbeA =
-        opts.execPath === "nested"
+        serialBatch
           ? undefined
           : await eng.open(
               `${opts.id}-pa`,
@@ -5932,8 +6120,22 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       }
 
       releaseB();
+      if (serialBatch && opts.uncertainB) {
+        await checkNestedJobPairs(hMain, starts, "serial");
+        if (opts.uncertainB === "live") {
+          expect(events).toEqual([]);
+          await eng.submit(hMain, `stop-b-${opts.id}`, {
+            type: "writer_termination_proof", callKey: ckB, evidence: "local-writer-stopped",
+          });
+        }
+        expect((await hProbeB.waitForTerminal()).status).toBe("completed");
+        expect(events).toEqual(["probe:B"]);
+        expect((await hMain.getSnapshot())?.terminal?.status).toBe("uncertain");
+        return;
+      }
       await aAcceptedP;
       const termMain = await hMain.waitForTerminal();
+      if (inflightBatch) await checkNestedJobPairs(hMain, starts, "inflight");
       if (!hProbeA) {
         hProbeA = await eng.open(
           `${opts.id}-pa`,
@@ -5962,6 +6164,14 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       }
 
       return { eng, hMain, hProbeA, hProbeB, termMain, bSettlement, events, ckA, ckB };
+    };
+
+    const runDualAxisScenario = async (opts: Parameters<typeof runAxisCase>[0]) => {
+      const needsPeers = opts.execPath === "nested" && opts.uncertainB !== undefined;
+      if (needsPeers) await runAxisCase(opts);
+      const pair = await runAxisCase(opts, needsPeers);
+      if (!pair) throw new Error(`Both job peers must start in ${opts.id}.`);
+      return pair;
     };
 
     // ─── R10-Gap1: `effectFailedCleanly:true, writerStopped:true` MUST NOT imply `noExternalJob:true`! ───
@@ -6058,6 +6268,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       const sNoStop = await runDualAxisScenario({
         id: `r10-g2-unstopped-${execPath}`,
         execPath,
+        uncertainB: "live",
         bareBeforeBSettles: execPath === "late_timeout",
         buildBError: () => Object.assign(new Error("local_writer_still_live_no_job"), { noExternalJob: true }),
       });
@@ -6081,6 +6292,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       const sStoppedCtrl = await runDualAxisScenario({
         id: `r10-g2-ctrl-${execPath}`,
         execPath,
+        uncertainB: "stopped",
         bareBeforeBSettles: false,
         buildBError: () =>
           Object.assign(new Error("stopped_uncertain_no_job"), {

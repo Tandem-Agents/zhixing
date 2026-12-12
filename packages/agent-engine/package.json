@@ -9,9 +9,21 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./durable": {
+      "types": "./dist/durable.d.ts",
+      "import": "./dist/durable.js"
+    },
     "./contracts": {
       "types": "./dist/contracts.d.ts",
       "import": "./dist/contracts.js"
+    },
+    "./schema": {
+      "types": "./dist/schema-validator.d.ts",
+      "import": "./dist/schema-validator.js"
+    },
+    "./file-lock": {
+      "types": "./dist/file-lock.d.ts",
+      "import": "./dist/file-lock.js"
     },
     "./strategies": {
       "types": "./dist/strategies.d.ts",

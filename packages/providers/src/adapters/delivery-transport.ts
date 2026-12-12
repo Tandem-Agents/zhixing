@@ -134,6 +134,51 @@ export interface ConnectionDeliveryTransport {
   readonly close: () => Promise<void>;
 }
 
+// Count decoded transport bytes before SDK line decoders, error readers or adapter state retain them.
+const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+export function boundedModelFetch(transport?: ConnectionDeliveryTransport): ConnectionDeliveryTransport["fetch"] {
+  const send = transport?.fetch ?? deliveryFetch;
+  return async (input, init) => {
+    const response = await send(input, init);
+    if (!response.body) return response;
+    let remaining = response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BODY_BYTES;
+    let eventBytes = 0;
+    let tail = 0;
+    let emptyReads = 0;
+    const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (!chunk.byteLength) {
+          if (++emptyReads > 1024) throw new Error("model_response_limit: repeated empty reads");
+          return;
+        }
+        emptyReads = 0;
+        if (!response.ok) {
+          controller.enqueue(chunk.byteLength > remaining ? chunk.slice(0, remaining) : chunk);
+          if ((remaining -= chunk.byteLength) <= 0) controller.terminate();
+          return;
+        }
+        if ((remaining -= chunk.byteLength) < 0) throw new Error("model_response_limit: response too large");
+        for (const byte of chunk) {
+          if (++eventBytes > MAX_SSE_EVENT_BYTES) throw new Error("model_response_limit: SSE event too large");
+          tail = (tail << 8) | byte;
+          if ((tail & 0xffff) === 0x0a0a || tail === 0x0d0a0d0a) {
+            eventBytes = 0;
+            tail = 0;
+          }
+        }
+        // A transport chunk may contain many small events. Bound each decoder input as well.
+        for (let start = 0; start < chunk.length; start += 65536) {
+          controller.enqueue(chunk.subarray(start, start + 65536));
+        }
+      },
+    }), { signal: init?.signal ?? (input instanceof Request ? input.signal : undefined) });
+    return new Response(body, response);
+  };
+}
+
 async function normalizeFetchInput(
   input: string | URL | Request,
   init?: RequestInit,

@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   CapabilityMismatchError,
-  type AssistantBlock,
+  isCompleteTurn,
+  isSameReasoningOrigin,
   type CanonicalItem,
   type CompactionCheckpointItem,
   type ContinuationHandle,
@@ -10,6 +12,8 @@ import {
   type MediaPart,
   type ModelOrigin,
   type ModelPort,
+  type PreparedModelInput,
+  type ToolVisibilityPlan,
   type ModelTargetDescriptor,
   type ProjectedModelMessage,
   type ProjectedToolDeclaration,
@@ -48,6 +52,7 @@ export interface ProjectSendViewInput {
   readonly catalogRev: string;
   readonly policyRev: string;
   readonly modelPort: ModelPort;
+  readonly catalog?: Pick<ToolVisibilityPlan, "visibleTools" | "inlineToolDeltas">;
   readonly lossyModalityPolicy: "reject" | "explicit_unread_placeholder";
   readonly systemPrompt?: string;
   /** When true, bypasses all ancestor continuation tokens and projects a clean full-history replay. */
@@ -59,6 +64,7 @@ interface CacheAnchor {
   readonly targetIdConstraintKey: string;
   readonly modelPort?: ModelPort;
   readonly activeItems: readonly CanonicalItem[];
+  readonly containsMedia: boolean;
   readonly itemCount: number;
   readonly compactionSeq: number;
   readonly projectedMessages: ProjectedModelMessage[];
@@ -71,7 +77,8 @@ interface PreviewIdCache {
   readonly modelPort?: ModelPort;
   readonly compactionSeq: number;
   readonly priorItems: readonly CanonicalItem[];
-  readonly turnSeq: number;
+  // A closed turn may be previewed before its final journal sequence is assigned.
+  readonly turnAttemptId: string;
   readonly turnCallIdsKey: string;
   readonly idMapForward: Map<string, string>;
   readonly idMapReverse: Map<string, string>;
@@ -80,21 +87,9 @@ interface PreviewIdCache {
 function computeTurnCallIdsKey(turn: Extract<CanonicalItem, { kind: "assistant_turn" }>): string {
   const callIds: string[] = [];
   for (const b of turn.blocks) {
-    if (b.type === "tool_call") callIds.push(b.providerCallId);
+    if (b.type === "tool_call") callIds.push(b.callKey, b.providerCallId);
   }
   return JSON.stringify(callIds);
-}
-
-function sameItemToolCallIdentity(a: CanonicalItem, b: CanonicalItem): boolean {
-  if (a === b) return true;
-  if (a.kind !== b.kind || a.seq !== b.seq) return false;
-  if (a.kind === "assistant_turn" && b.kind === "assistant_turn") {
-    return computeTurnCallIdsKey(a) === computeTurnCallIdsKey(b);
-  }
-  if (a.kind === "tool_settlement" && b.kind === "tool_settlement") {
-    return a.providerCallId === b.providerCallId;
-  }
-  return true;
 }
 
 function isSameCanonicalPrefix(
@@ -103,7 +98,7 @@ function isSameCanonicalPrefix(
 ): boolean {
   if (full.length < prefix.length) return false;
   for (let i = 0; i < prefix.length; i++) {
-    if (!sameItemToolCallIdentity(prefix[i]!, full[i]!)) return false;
+    if (prefix[i] !== full[i] && !isDeepStrictEqual(prefix[i], full[i])) return false;
   }
   return true;
 }
@@ -114,36 +109,24 @@ function compileStatelessPattern(pattern?: RegExp): RegExp | undefined {
 }
 
 function computeTargetIdConstraintKey(target: ModelTargetDescriptor): string {
-  const patKey = target.toolCallIdPattern
-    ? `${target.toolCallIdPattern.source}/${target.toolCallIdPattern.flags.replace(/[gy]/g, "").split("").sort().join("")}`
-    : "";
-  return `${computeModelOriginKey(target)}|${target.maxToolCallIdLength ?? ""}|${patKey}`;
+  return canonicalJsonStringify([computeModelOriginKey(target), target.maxToolCallIdLength, target.toolCallIdPattern]);
 }
 
 /**
  * Compute stable origin identity key for same-origin reasoning fidelity and compaction fences.
  */
 export function computeModelOriginKey(origin: ModelOrigin): string {
-  return `${origin.protocol}|${origin.provider}|${origin.endpoint}|${origin.authDomain}|${origin.model}`;
-}
-
-export function isSameReasoningOrigin(a: ModelOrigin, b: ModelOrigin): boolean {
-  return (
-    a.protocol === b.protocol &&
-    a.provider === b.provider &&
-    a.endpoint === b.endpoint &&
-    a.authDomain === b.authDomain &&
-    a.model === b.model
-  );
+  return JSON.stringify([origin.protocol, origin.provider, origin.endpoint, origin.authDomain, origin.model]);
 }
 
 /**
  * Compute the exact SHA-256 prefix digest covered by a stateful `ContinuationHandle`
- * (`systemPrompt` + `fullProjectedMessages.slice(0, count)`).
+ * (system prompt, effective tools and the full message prefix).
  */
 export function computeContinuationPrefixDigest(
   systemPrompt: string | undefined,
   prefixMessages: readonly ProjectedModelMessage[],
+  catalog?: ProjectSendViewInput["catalog"],
 ): string {
   return crypto
     .createHash("sha256")
@@ -151,6 +134,7 @@ export function computeContinuationPrefixDigest(
       canonicalJsonStringify({
         systemPrompt: systemPrompt ?? "",
         messages: prefixMessages,
+        tools: catalog?.visibleTools, inlineToolDeltas: catalog?.inlineToolDeltas,
       }),
       "utf8",
     )
@@ -170,6 +154,57 @@ export function computeCompactionBasePrefixDigest(
     .createHash("sha256")
     .update(canonicalJsonStringify(coveredPrefix), "utf8")
     .digest("hex");
+}
+
+/** A summary may replace only a closed prefix, never one half of an invocation. */
+function compactionCutError(items: readonly CanonicalItem[], cut: number, end: number) {
+  if (!Number.isSafeInteger(cut) || !items.length || cut <= items[0]!.seq || cut > end)
+    return "compaction_cutpoint_out_of_bounds";
+  const latest = findLatestCompaction(items);
+  if (latest && cut <= latest.cutBeforeSeq) return "compaction_cutpoint_regression";
+  const open = new Set<string>();
+  for (const item of items) {
+    if (item.seq >= cut) break;
+    if (item.kind === "assistant_turn") {
+      for (const block of item.blocks) if (block.type === "tool_call") open.add(block.callKey);
+    }
+    if (item.kind === "tool_settlement") open.delete(item.callKey);
+  }
+  return open.size ? "compaction_splits_tool_call_pair" : undefined;
+}
+
+/** Preserve the position of the first retained item across gaps in the source journal. */
+export function openingItems(history: readonly CanonicalItem[], firstSeq = 2): CanonicalItem[] {
+  const result: CanonicalItem[] = [];
+  for (const [index, item] of history.entries()) {
+    if (!Number.isSafeInteger(item.seq) || item.seq < 0 || (index && item.seq <= history[index - 1]!.seq))
+      throw new Error("Initial history requires increasing sequence numbers.");
+    const seq = firstSeq + index;
+    if (item.kind !== "compaction_checkpoint") {
+      result.push({ ...item, seq });
+      continue;
+    }
+    const prior = history.slice(0, index);
+    const issue = compactionCutError(prior, item.cutBeforeSeq, item.seq);
+    if (issue || !item.summaryText.trim() ||
+        computeCompactionBasePrefixDigest(prior, item.cutBeforeSeq) !== item.basePrefixDigest)
+      throw new Error(issue ?? "Invalid initial compaction summary or prefix digest.");
+    const cutBeforeSeq = firstSeq + history.findIndex(entry => entry.seq >= item.cutBeforeSeq);
+    result.push({ ...item, seq, cutBeforeSeq, basePrefixDigest: computeCompactionBasePrefixDigest(result, cutBeforeSeq) });
+  }
+  return result;
+}
+
+export function measuredInputTokens(value: number | PreparedModelInput | undefined): number | undefined {
+  const tokens = typeof value === "number" ? value : value?.tokenUpperBound;
+  return tokens !== undefined && Number.isFinite(tokens) && tokens >= 0 ? tokens : undefined;
+}
+
+/** A prepared view can spend less output room, never more. */
+export function measuredOutputLimit(requested: number, view: number | PreparedModelInput | undefined) {
+  const cap = typeof view === "object" ? view?.maxOutputTokens : undefined;
+  if (cap === undefined) return requested;
+  return Number.isSafeInteger(cap) && cap > 0 && cap <= requested ? cap : undefined;
 }
 
 export function requestContainsMediaParts(messages: readonly ProjectedModelMessage[]): boolean {
@@ -227,6 +262,8 @@ export function computeFrozenRequestUpperBoundTokens(input: {
  *     (forces full replay whenever compaction or prefix drift occurs!).
  */
 export class SendViewProjector {
+  constructor(private readonly openingIndex?: number) {}
+
   private anchor: CacheAnchor | undefined;
   private lastPreview: PreviewIdCache | undefined;
 
@@ -235,7 +272,7 @@ export class SendViewProjector {
    * so speculative/staged projection never mutates the live projector anchor before delivery.
    */
   clone(): SendViewProjector {
-    const copy = new SendViewProjector();
+    const copy = new SendViewProjector(this.openingIndex);
     if (this.anchor) {
       copy.anchor = {
         cacheKey: this.anchor.cacheKey,
@@ -243,6 +280,7 @@ export class SendViewProjector {
         ...(this.anchor.modelPort ? { modelPort: this.anchor.modelPort } : {}),
         activeItems: [...this.anchor.activeItems],
         itemCount: this.anchor.itemCount,
+        containsMedia: this.anchor.containsMedia,
         compactionSeq: this.anchor.compactionSeq,
         projectedMessages: [...this.anchor.projectedMessages],
         idMapForward: new Map(this.anchor.idMapForward),
@@ -255,7 +293,7 @@ export class SendViewProjector {
         ...(this.lastPreview.modelPort ? { modelPort: this.lastPreview.modelPort } : {}),
         compactionSeq: this.lastPreview.compactionSeq,
         priorItems: [...this.lastPreview.priorItems],
-        turnSeq: this.lastPreview.turnSeq,
+        turnAttemptId: this.lastPreview.turnAttemptId,
         turnCallIdsKey: this.lastPreview.turnCallIdsKey,
         idMapForward: new Map(this.lastPreview.idMapForward),
         idMapReverse: new Map(this.lastPreview.idMapReverse),
@@ -267,25 +305,29 @@ export class SendViewProjector {
   project(input: ProjectSendViewInput): ProjectedSendView {
     const latestCompaction = findLatestCompaction(input.items);
     const activeCompactionSeq = latestCompaction?.seq ?? 0;
-    const activeItems = sliceFromLatestAdoptedCompaction(input.items);
+    const activeItems = sliceFromLatestAdoptedCompaction(input.items, this.openingIndex);
     const targetIdConstraintKey = computeTargetIdConstraintKey(input.target);
-    const cacheKey = `${input.branchId}|${input.target.authDomain}|${targetIdConstraintKey}|${input.catalogRev}|${input.policyRev}|${input.lossyModalityPolicy}|${activeCompactionSeq}`;
+    const cacheKey = JSON.stringify([input.branchId, targetIdConstraintKey, input.target.supportedModalities,
+      input.target.forbidsMediaInErrorToolResult, input.catalogRev, input.policyRev, input.lossyModalityPolicy, activeCompactionSeq]);
 
     let startIndex = 0;
     let projected: ProjectedModelMessage[] = [];
     let idMapForward = new Map<string, string>();
     let idMapReverse = new Map<string, string>();
     let cacheHitPrefixCount = 0;
+    let containsMedia = false;
 
     if (
       this.anchor &&
       this.anchor.cacheKey === cacheKey &&
+      !(this.anchor.containsMedia && input.modelPort.supportsModality) &&
       this.anchor.modelPort === input.modelPort &&
       this.anchor.compactionSeq === activeCompactionSeq &&
       activeItems.length >= this.anchor.itemCount &&
       isSameCanonicalPrefix(this.anchor.activeItems, activeItems)
     ) {
       startIndex = this.anchor.itemCount;
+      containsMedia = this.anchor.containsMedia;
       projected = [...this.anchor.projectedMessages];
       idMapForward = new Map(this.anchor.idMapForward);
       idMapReverse = new Map(this.anchor.idMapReverse);
@@ -307,7 +349,7 @@ export class SendViewProjector {
       const nextTurn = activeItems[startIndex]!;
       if (
         nextTurn.kind === "assistant_turn" &&
-        nextTurn.seq === this.lastPreview.turnSeq &&
+        nextTurn.attemptId === this.lastPreview.turnAttemptId &&
         computeTurnCallIdsKey(nextTurn) === this.lastPreview.turnCallIdsKey
       ) {
         idMapForward = new Map(this.lastPreview.idMapForward);
@@ -316,9 +358,9 @@ export class SendViewProjector {
     }
 
     const supportedModalities = new Set(input.target.supportedModalities ?? []);
-    const mapToolCallId = (rawId: string): string =>
+    const mapToolCallId = (call: WireCall): string =>
       remapToolCallIdDeterministically(
-        rawId,
+        call,
         input.target,
         idMapForward,
         idMapReverse,
@@ -332,6 +374,7 @@ export class SendViewProjector {
           out.push(part);
           continue;
         }
+        containsMedia = true;
         const targetSupports = supportedModalities.has(part.modality);
         const transportSupports = input.modelPort.supportsModality
           ? input.modelPort.supportsModality(part.modality, part.media, input.target)
@@ -363,7 +406,7 @@ export class SendViewProjector {
       switch (item.kind) {
         case "compaction_checkpoint": {
           projected.push({
-            role: "user",
+            role: "user", compactionSummary: item.summaryText,
             blocks: [{ type: "text", text: `[Compacted context summary]\n${item.summaryText}` }],
           });
           break;
@@ -386,7 +429,7 @@ export class SendViewProjector {
           break;
         }
         case "assistant_turn": {
-          const outBlocks = projectAssistantTurnBlocks(item.blocks, input.target, mapToolCallId);
+          const outBlocks = projectAssistantTurnBlocks(item, input.target, mapToolCallId);
           if (outBlocks.length > 0) {
             projected.push({ role: "assistant", blocks: outBlocks });
           }
@@ -394,7 +437,7 @@ export class SendViewProjector {
         }
         case "tool_settlement": {
           const safeParts = projectPartsWithModalityGate(item.content);
-          const mappedId = mapToolCallId(item.providerCallId);
+          const mappedId = mapToolCallId(item);
           const splitErrorMedia =
             item.isError &&
             input.target.forbidsMediaInErrorToolResult === true &&
@@ -444,6 +487,7 @@ export class SendViewProjector {
       modelPort: input.modelPort,
       activeItems: [...activeItems],
       itemCount: activeItems.length,
+      containsMedia,
       compactionSeq: activeCompactionSeq,
       projectedMessages: [...projected],
       idMapForward,
@@ -467,25 +511,23 @@ export class SendViewProjector {
         const item = activeItems[i]!;
         if (item.kind === "assistant_turn") {
           const handle = item.continuationToken;
+          // After the last assistant turn every retained item projects to one
+          // message. An arbitrary shorter prefix is not proof of this turn.
+          const count = projected.length - (activeItems.length - 1 - i);
           if (
-            handle &&
-            handle.projectedItemCount > 0 &&
-            handle.projectedItemCount < projected.length &&
+            handle?.responseId && handle.prefixDigest && isCompleteTurn(item.stopReason) &&
+            count > 0 && count < projected.length && handle.projectedItemCount === count &&
             (handle.compactionSeq ?? 0) === activeCompactionSeq &&
             activeCompactionSeq <= item.seq &&
-            input.modelPort.canContinue(handle.origin, input.target)
+            isSameReasoningOrigin(item.origin, handle.origin) &&
+            isSameReasoningOrigin(handle.origin, input.target) &&
+            input.modelPort.canContinue(handle.origin, input.target) &&
+            handle.prefixDigest === computeContinuationPrefixDigest(input.systemPrompt, projected.slice(0, count), input.catalog)
           ) {
-            const currentPrefixDigest = computeContinuationPrefixDigest(
-              input.systemPrompt,
-              projected.slice(0, handle.projectedItemCount),
-            );
-            const prefixVerified =
-              handle.prefixDigest !== undefined
-                ? handle.prefixDigest === currentPrefixDigest
-                : activeCompactionSeq === 0;
-            if (prefixVerified) {
+            const suffix = nativeSuffix(item, activeItems.slice(i + 1), projected.slice(count), idMapReverse, input.target);
+            if (suffix) {
               continuationToken = handle;
-              transmittedMessages = projected.slice(handle.projectedItemCount);
+              transmittedMessages = suffix;
             }
           }
           break;
@@ -550,7 +592,7 @@ export class SendViewProjector {
     if (options?.historyItems !== undefined) {
       const latestCp = findLatestCompaction(options.historyItems);
       priorCompactionSeq = latestCp?.seq ?? 0;
-      activePrior = sliceFromLatestAdoptedCompaction(options.historyItems);
+      activePrior = sliceFromLatestAdoptedCompaction(options.historyItems, this.openingIndex);
     } else if (this.anchor !== undefined) {
       priorCompactionSeq = this.anchor.compactionSeq;
       activePrior = this.anchor.activeItems;
@@ -567,8 +609,8 @@ export class SendViewProjector {
 
     const idMapForward = new Map(anchorIsPrefix ? this.anchor!.idMapForward : []);
     const idMapReverse = new Map(anchorIsPrefix ? this.anchor!.idMapReverse : []);
-    const mapId = (rawId: string): string =>
-      remapToolCallIdDeterministically(rawId, target, idMapForward, idMapReverse, effectivePort);
+    const mapId = (call: WireCall): string =>
+      remapToolCallIdDeterministically(call, target, idMapForward, idMapReverse, effectivePort);
 
     const priorStartIndex = anchorIsPrefix ? this.anchor!.activeItems.length : 0;
     for (let i = priorStartIndex; i < activePrior.length; i++) {
@@ -576,22 +618,22 @@ export class SendViewProjector {
       if (hist.kind === "assistant_turn") {
         for (const b of hist.blocks) {
           if (b.type === "tool_call") {
-            mapId(b.providerCallId);
+            mapId(b);
           }
         }
       } else if (hist.kind === "tool_settlement") {
-        mapId(hist.providerCallId);
+        mapId(hist);
       }
     }
 
-    const outBlocks = projectAssistantTurnBlocks(item.blocks, target, mapId);
+    const outBlocks = projectAssistantTurnBlocks(item, target, mapId);
 
     this.lastPreview = {
       targetIdConstraintKey: targetConstraintKey,
       ...(effectivePort ? { modelPort: effectivePort } : {}),
       compactionSeq: priorCompactionSeq,
       priorItems: [...activePrior],
-      turnSeq: item.seq,
+      turnAttemptId: item.attemptId,
       turnCallIdsKey: computeTurnCallIdsKey(item),
       idMapForward: new Map(idMapForward),
       idMapReverse: new Map(idMapReverse),
@@ -638,29 +680,12 @@ export class SendViewProjector {
       return { valid: false, reason: "compaction_empty_summary" };
     }
 
-    const latestAdopted = findLatestCompaction(input.items);
-    if (latestAdopted && c.cutBeforeSeq <= latestAdopted.cutBeforeSeq) {
-      return { valid: false, reason: "compaction_cutpoint_regression" };
-    }
+    const issue = compactionCutError(input.items, c.cutBeforeSeq, (input.items.at(-1)?.seq ?? 0) + 1);
+    if (issue) return { valid: false, reason: issue };
 
-    const cutToolCallKeys = new Set<string>();
-    for (const item of input.items) {
-      if (item.seq < c.cutBeforeSeq && item.kind === "assistant_turn") {
-        for (const block of item.blocks) {
-          if (block.type === "tool_call") cutToolCallKeys.add(block.callKey);
-        }
-      }
-      if (item.seq >= c.cutBeforeSeq && item.kind === "tool_settlement") {
-        if (cutToolCallKeys.has(item.callKey)) {
-          return { valid: false, reason: "compaction_splits_tool_call_pair" };
-        }
-      }
-    }
-
+    const tailItems = retainedItems(input.items, c.cutBeforeSeq, Infinity, this.openingIndex);
+    if (tailItems.length >= input.items.length) return { valid: false, reason: "compaction_no_replaceable_prefix" };
     if (input.maxTailTokens !== undefined) {
-      const tailItems = input.items.filter(
-        (i) => i.kind !== "compaction_checkpoint" && i.seq >= c.cutBeforeSeq,
-      );
       const tailTokens =
         estimateTextTokens(c.summaryText) + estimateCanonicalItemsTokens(tailItems);
       if (tailTokens > input.maxTailTokens) {
@@ -709,32 +734,34 @@ function extractAnchoredLiteralSuffix(pattern?: RegExp): string | undefined {
   return match?.[1];
 }
 
-function remapToolCallIdDeterministically(
-  rawId: string,
-  target: ModelTargetDescriptor,
-  idMapForward: Map<string, string>,
-  idMapReverse: Map<string, string>,
-  modelPort?: ModelPort,
-): string {
-  const existing = idMapForward.get(rawId);
-  if (existing !== undefined) return existing;
+type WireCall = Pick<ToolCallItem, "callKey" | "providerCallId">;
 
-  const maxLen =
-    target.maxToolCallIdLength !== undefined
-      ? Math.max(1, Math.floor(target.maxToolCallIdLength))
-      : undefined;
+function targetCallIdRules(target: ModelTargetDescriptor) {
+  const maxLen = target.maxToolCallIdLength === undefined ? undefined : Math.max(1, Math.floor(target.maxToolCallIdLength));
   const pattern = compileStatelessPattern(target.toolCallIdPattern);
-
   const fitsTarget = (candidate: string): boolean => {
     if (candidate.length === 0) return false;
     if (maxLen !== undefined && candidate.length > maxLen) return false;
     if (pattern !== undefined && !pattern.test(candidate)) return false;
     return true;
   };
+  return { fitsTarget, maxLen, pattern };
+}
 
+function remapToolCallIdDeterministically(
+  { callKey, providerCallId: rawId }: WireCall,
+  target: ModelTargetDescriptor,
+  idMapForward: Map<string, string>,
+  idMapReverse: Map<string, string>,
+  modelPort?: ModelPort,
+): string {
+  const existing = idMapForward.get(callKey);
+  if (existing !== undefined) return existing;
+
+  const { fitsTarget, maxLen, pattern } = targetCallIdRules(target);
   if (fitsTarget(rawId) && !idMapReverse.has(rawId)) {
-    idMapForward.set(rawId, rawId);
-    idMapReverse.set(rawId, rawId);
+    idMapForward.set(callKey, rawId);
+    idMapReverse.set(rawId, callKey);
     return rawId;
   }
 
@@ -743,8 +770,8 @@ function remapToolCallIdDeterministically(
     for (let attempt = 0; attempt < 128; attempt++) {
       const custom = modelPort.formatToolCallId({ rawId, attempt, target });
       if (typeof custom === "string" && fitsTarget(custom) && !idMapReverse.has(custom)) {
-        idMapForward.set(rawId, custom);
-        idMapReverse.set(custom, rawId);
+        idMapForward.set(callKey, custom);
+        idMapReverse.set(custom, callKey);
         return custom;
       }
     }
@@ -858,16 +885,16 @@ function remapToolCallIdDeterministically(
           const probe0 = `${prefix}${makeBody(mode, `${rawId}|p=${prefix}|s=${suffix}|l=${bodyLen}|m=${mode}|try=0`, bodyLen)}${suffix}`;
           if (!fitsTarget(probe0)) continue;
           if (!idMapReverse.has(probe0)) {
-            idMapForward.set(rawId, probe0);
-            idMapReverse.set(probe0, rawId);
+            idMapForward.set(callKey, probe0);
+            idMapReverse.set(probe0, callKey);
             return probe0;
           }
           // Collision resolution under tight length constraints while preserving target regex compliance.
           for (let attempt = 1; attempt < 128; attempt++) {
             const cand = `${prefix}${makeBody(mode, `${rawId}|p=${prefix}|s=${suffix}|l=${bodyLen}|m=${mode}|try=${attempt}`, bodyLen)}${suffix}`;
             if (fitsTarget(cand) && !idMapReverse.has(cand)) {
-              idMapForward.set(rawId, cand);
-              idMapReverse.set(cand, rawId);
+              idMapForward.set(callKey, cand);
+              idMapReverse.set(cand, callKey);
               return cand;
             }
           }
@@ -987,31 +1014,88 @@ function findLatestCompaction(items: readonly CanonicalItem[]): CompactionCheckp
   return undefined;
 }
 
+/** Only facts already present at adoption can affect the retained prefix. */
+function retainedItems(
+  items: readonly CanonicalItem[], cut: number, checkpointSeq: number, openingIndex?: number,
+): CanonicalItem[] {
+  const constraints = new Map<string, CanonicalItem>();
+  let recent = Infinity;
+  if (openingIndex !== undefined) {
+    for (let i = openingIndex; i < items.length; i++) {
+      const item = items[i]!;
+      if (item.seq >= checkpointSeq) break;
+      if (item.kind === "context_delta") constraints.set(item.key, item);
+      if (item.kind === "assistant_turn" && item.blocks.some(b => b.type === "tool_call")) recent = item.seq;
+    }
+  }
+  return items.filter((item, index) => item.kind !== "compaction_checkpoint" &&
+    (item.seq >= cut || item.seq >= recent ||
+      (item.kind === "user_input" && openingIndex !== undefined && index >= openingIndex) ||
+      (item.kind === "context_delta" && constraints.get(item.key) === item)));
+}
+
 export function sliceFromLatestAdoptedCompaction(
-  items: readonly CanonicalItem[],
+  items: readonly CanonicalItem[], openingIndex?: number,
 ): readonly CanonicalItem[] {
   const checkpoint = findLatestCompaction(items);
   if (!checkpoint) return items;
-  return [
-    checkpoint,
-    ...items.filter((i) => i.kind !== "compaction_checkpoint" && i.seq >= checkpoint.cutBeforeSeq),
-  ];
+  return [checkpoint, ...retainedItems(items, checkpoint.cutBeforeSeq, checkpoint.seq, openingIndex)];
+}
+
+/** Full replay needs unique wire IDs. A continuation must answer the provider's original IDs instead. */
+function nativeSuffix(
+  turn: Extract<CanonicalItem, { kind: "assistant_turn" }>,
+  items: readonly CanonicalItem[],
+  messages: ProjectedModelMessage[],
+  byWireId: ReadonlyMap<string, string>,
+  target: ModelTargetDescriptor,
+): ProjectedModelMessage[] | undefined {
+  const { fitsTarget: fits } = targetCallIdRules(target);
+  const originals = new Map<string, string>();
+  const ids = new Set<string>();
+  for (const block of turn.blocks) {
+    if (block.type !== "tool_call") continue;
+    if (block.repairedFromText || !fits(block.providerCallId) || ids.has(block.providerCallId) ||
+        originals.has(block.callKey)) return undefined;
+    ids.add(block.providerCallId);
+    originals.set(block.callKey, block.providerCallId);
+  }
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    const blocks = [...message.blocks];
+    for (const [j, block] of blocks.entries()) {
+      if (block.type !== "tool_result") continue;
+      const key = byWireId.get(block.toolCallId);
+      if (key === undefined) return undefined;
+      const original = originals.get(key);
+      const source = items[i];
+      if (original === undefined || source?.kind !== "tool_settlement" ||
+          source.callKey !== key || source.providerCallId !== original) return undefined;
+      originals.delete(key);
+      if (original !== block.toolCallId) {
+        blocks[j] = { ...block, toolCallId: original };
+        messages[i] = { ...message, blocks };
+      }
+    }
+  }
+  return originals.size ? undefined : messages;
 }
 
 function projectAssistantTurnBlocks(
-  blocks: readonly AssistantBlock[],
+  turn: Extract<CanonicalItem, { kind: "assistant_turn" }>,
   target: ModelTargetDescriptor,
-  mapId: (rawId: string) => string,
+  mapId: (call: WireCall) => string,
 ): (TextPart | ReasoningBlock | ToolCallItem)[] {
   const outBlocks: (TextPart | ReasoningBlock | ToolCallItem)[] = [];
-  for (const block of blocks) {
+  const sameTurn = isSameReasoningOrigin(turn.origin, target);
+  for (const block of turn.blocks) {
     if (block.type === "reasoning") {
-      if (isSameReasoningOrigin(block.origin, target)) {
+      if (sameTurn && isSameReasoningOrigin(block.origin, target)) {
         outBlocks.push(block);
       }
     } else if (block.type === "text") {
       const sameOriginText =
-        block.origin !== undefined && isSameReasoningOrigin(block.origin, target);
+        sameTurn && block.origin !== undefined && isSameReasoningOrigin(block.origin, target);
       outBlocks.push(
         sameOriginText
           ? block
@@ -1024,13 +1108,9 @@ function projectAssistantTurnBlocks(
     } else if (block.type === "tool_call") {
       outBlocks.push({
         ...block,
-        providerCallId: mapId(block.providerCallId),
+        providerCallId: mapId(block),
       });
     }
   }
   return outBlocks;
-}
-
-export function extractReasoningBlocks(blocks: readonly AssistantBlock[]): readonly ReasoningBlock[] {
-  return blocks.filter((b): b is ReasoningBlock => b.type === "reasoning");
 }

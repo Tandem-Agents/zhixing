@@ -36,22 +36,18 @@ import {
 } from "@zhixing-ai/core";
 import type { ResolvedProvider } from "../types.js";
 import {
-  createConnectionDeliveryFetch,
-  deliveryFetch,
   newDelivery,
   withDelivery,
-  type ConnectionDeliveryTransport,
 } from "./delivery-transport.js";
 import { parseOpenAICompatibleUsage } from "./openai-usage.js";
 import { markResponseStreamInterrupted } from "@zhixing-ai/core/resilience";
 import {
+  AttemptMeter,
   buildThinkingProtocolState,
-  collectBoundSecrets,
-  isFiniteNonNegativeNumber,
+  bindAdapter,
+  isTokenCount,
   iterateWithAbort,
   normalizeAdapterError,
-  normalizeToolSpecSchema,
-  resolveAdapterProvenance,
   withOptionalStreamMetadata,
   type AdapterProvenance,
 } from "./protocol-helpers.js";
@@ -102,17 +98,9 @@ type DeepSeekAssistantMessage = OpenAI.ChatCompletionAssistantMessageParam & {
  * `ModelInfo` 形态，无需转换。网关型 provider 一般 declaredModels=[]；catalog 之外
  * 的 model 由 core/resolveModelInfo 走协议族默认（PROTOCOL_BUDGET_DEFAULTS["openai-compatible"]）兜底。
  */
-export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMProvider {
-  const connectionTransport: ConnectionDeliveryTransport | undefined =
-    provider.network !== undefined || provider.networkProxy !== undefined
-      ? createConnectionDeliveryFetch({
-          proxyPolicy: provider.network?.proxy ?? "inherit",
-          networkProxy: provider.networkProxy,
-          allowPrivateOrigin: provider.network?.allowPrivateOrigin,
-          confirmedOrigin: provider.baseUrl,
-        })
-      : undefined;
-  const boundFetch = connectionTransport?.fetch ?? deliveryFetch;
+export function createOpenAICompatibleProvider(input: ResolvedProvider): LLMProvider {
+  const { provider, provenance, boundFetch, connectionTransport, boundSecrets } =
+    bindAdapter(input, "openai-compatible");
 
   // SDK 在首次真正调用模型时才加载并构造，不进入宿主启动的模块图；加载失败下次重试。
   let client: Promise<OpenAI> | undefined;
@@ -140,8 +128,6 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
     return client;
   };
 
-  const provenance = resolveAdapterProvenance(provider, "openai-compatible");
-  const boundSecrets = collectBoundSecrets(provider);
   const thinkingDialect =
     provider.quirks.thinkingDialect === "anthropic" ||
     provider.quirks.thinkingDialect === "openai-responses" ||
@@ -153,9 +139,7 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
 
   return {
     id: provider.id,
-    protocol: "openai-compatible",
-    sourceConnectionId: provenance.sourceConnectionId,
-    sourceOriginKey: provenance.sourceOriginKey,
+    ...provenance,
     appendOnlyTurnContext: false,
     async close(): Promise<void> {
       await connectionTransport?.close();
@@ -167,6 +151,7 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      const meter = new AttemptMeter();
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const openaiMessages = convertMessages(
@@ -222,19 +207,17 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
 
       let frameSeq = 0;
       const nextSeq = (): number => frameSeq++;
-      let nextToolSourceIndex = 0;
       let responseId: string | undefined;
 
       yield { type: "message_start", frameSeq: nextSeq() };
 
-      let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
       let stopReason: StopReason = "end_turn";
       let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
       let receivedFinishReason = false;
-      let receivedUsageChunk = false;
-
-      // 追踪工具调用状态
-      const activeToolCalls = new Map<number, { id: string; name: string; sourceIndex: number }>();
+      const activeToolCalls = new Map<number, {
+        id?: string; name?: string; pending: string; started: boolean; hasArguments: boolean;
+      }>();
+      let incompleteCall = false;
 
       let inThinking = false;
       let responseStreamStarted = false;
@@ -247,25 +230,24 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         responseStreamStarted = true;
 
         for await (const chunk of iterateWithAbort(stream, request.abortSignal)) {
-          if (!responseId && typeof chunk.id === "string" && chunk.id.length > 0) {
+          if (chunk.usage && Object.keys(chunk.usage).length) {
+            const usage = parseOpenAICompatibleUsage(chunk.usage, provider.quirks.usageDialect);
+            meter.observe(usage, isAuthoritativeOpenAICompatibleUsage(chunk.usage, usage));
+          }
+          if (typeof chunk.id === "string" && chunk.id.length > 0) {
+            if (responseId && responseId !== chunk.id) throw new Error("Conflicting chat response identity.");
             responseId = chunk.id;
           }
           const choice = chunk.choices?.[0];
-
-          if (chunk.usage) {
-            const isAuthoritative = isAuthoritativeOpenAICompatibleUsage(chunk.usage);
-            if (isAuthoritative || !receivedUsageChunk) {
-              usage = parseOpenAICompatibleUsage(
-                chunk.usage,
-                provider.quirks.usageDialect,
-              );
-            }
-            if (isAuthoritative) {
-              receivedUsageChunk = true;
-            }
+          if (chunk.choices?.length && (chunk.choices.length !== 1 || !choice ||
+              (choice.index !== undefined && choice.index !== 0))) {
+            throw new Error("Conflicting chat completion choices.");
           }
 
+          // Usage-only trailers have no choice. A second choice after finish
+          // cannot turn an incomplete response into a completed one.
           if (!choice) continue;
+          if (receivedFinishReason) throw new Error("Conflicting chat completion after finish_reason.");
 
           const delta = choice.delta;
 
@@ -301,37 +283,36 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
               inThinking = false;
             }
             for (const tc of delta.tool_calls) {
-              const idx = tc.index;
-
-              if (tc.id && tc.function?.name) {
-                const sourceIndex =
-                  typeof idx === "number" && Number.isInteger(idx) && idx >= 0
-                    ? idx
-                    : nextToolSourceIndex++;
-                if (sourceIndex >= nextToolSourceIndex) {
-                  nextToolSourceIndex = sourceIndex + 1;
-                }
-                activeToolCalls.set(idx, { id: tc.id, name: tc.function.name, sourceIndex });
-                yield {
-                  type: "tool_call_start",
-                  id: tc.id,
-                  name: tc.function.name,
-                  sourceIndex,
-                  frameSeq: nextSeq(),
-                };
+              const sourceIndex = tc.index;
+              if (!isTokenCount(sourceIndex)) {
+                incompleteCall = true;
+                continue;
               }
-
-              if (tc.function?.arguments) {
-                const active = activeToolCalls.get(idx);
-                if (active) {
-                  yield {
-                    type: "tool_call_delta",
-                    id: active.id,
-                    argsFragment: tc.function.arguments,
-                    sourceIndex: active.sourceIndex,
-                    frameSeq: nextSeq(),
-                  };
-                }
+              const active = activeToolCalls.get(sourceIndex) ?? {
+                id: undefined, name: undefined, started: false, pending: "", hasArguments: false,
+              };
+              activeToolCalls.set(sourceIndex, active);
+              if ((tc.id && (typeof tc.id !== "string" || (active.id && active.id !== tc.id))) ||
+                  (tc.function?.name && (typeof tc.function.name !== "string" ||
+                    (active.name && active.name !== tc.function.name))) ||
+                  (tc.function?.arguments != null && typeof tc.function.arguments !== "string") ||
+                  (tc.type !== undefined && tc.type !== "function")) {
+                incompleteCall = true;
+                continue;
+              }
+              active.id ||= tc.id;
+              active.name ||= tc.function?.name;
+              active.pending += tc.function?.arguments ?? "";
+              if (!active.id || !active.name) continue;
+              if (!active.started) {
+                active.started = true;
+                yield { type: "tool_call_start", id: active.id, name: active.name, sourceIndex, frameSeq: nextSeq() };
+              }
+              if (active.pending) {
+                active.hasArguments = true;
+                yield { type: "tool_call_delta", id: active.id, argsFragment: active.pending,
+                  sourceIndex, frameSeq: nextSeq() };
+                active.pending = "";
               }
             }
           }
@@ -346,16 +327,12 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
               };
               inThinking = false;
             }
-            const orderedActive = [...activeToolCalls.values()].sort(
-              (a, b) => a.sourceIndex - b.sourceIndex,
-            );
-            for (const active of orderedActive) {
-              yield {
-                type: "tool_call_end",
-                id: active.id,
-                sourceIndex: active.sourceIndex,
-                frameSeq: nextSeq(),
-              };
+            for (const [sourceIndex, active] of [...activeToolCalls].sort(([a], [b]) => a - b)) {
+              if (!active.started || !active.hasArguments) {
+                incompleteCall = true;
+                continue;
+              }
+              yield { type: "tool_call_end", id: active.id!, sourceIndex, frameSeq: nextSeq() };
             }
             activeToolCalls.clear();
 
@@ -375,6 +352,7 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
           };
           return;
         }
+        if (incompleteCall) throw new Error("Incomplete chat tool call identity or arguments.");
         if (!receivedFinishReason || activeToolCalls.size > 0 || inThinking) {
           const reason = !receivedFinishReason
             ? "未收到协议终止标记（finish_reason）"
@@ -411,13 +389,13 @@ export function createOpenAICompatibleProvider(provider: ResolvedProvider): LLMP
         type: "message_end",
         stopReason,
         rawStopReason,
-        usage,
-        usageAuthoritative: receivedUsageChunk,
+        usage: meter.usage,
+        usageAuthoritative: meter.current?.authoritative ?? false,
         ...(responseId ? { responseId } : {}),
         frameSeq: nextSeq(),
       };
         })(),
-        request.includeStreamMetadata === true,
+        request.includeStreamMetadata === true, meter,
       );
     },
   };
@@ -579,7 +557,7 @@ function convertTools(tools: ToolSpec[]): OpenAI.ChatCompletionTool[] {
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: normalizeToolSpecSchema(tool.inputSchema) as unknown as Record<string, unknown>,
+      parameters: tool.inputSchema as unknown as Record<string, unknown>,
     },
   }));
 }
@@ -620,17 +598,20 @@ function mapRawFinishReason(
   }
 }
 
-function isAuthoritativeOpenAICompatibleUsage(raw: unknown): boolean {
+function isAuthoritativeOpenAICompatibleUsage(raw: unknown, usage: TokenUsage): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return false;
   }
   const u = raw as Record<string, unknown>;
-  const hasOutput = isFiniteNonNegativeNumber(u["completion_tokens"]);
+  const hasOutput = isTokenCount(u["completion_tokens"]);
   const hasInput =
-    isFiniteNonNegativeNumber(u["prompt_tokens"]) ||
-    (isFiniteNonNegativeNumber(u["prompt_cache_hit_tokens"]) &&
-      isFiniteNonNegativeNumber(u["prompt_cache_miss_tokens"]));
-  return hasInput && hasOutput;
+    isTokenCount(u["prompt_tokens"]) ||
+    (isTokenCount(u["prompt_cache_hit_tokens"]) &&
+      isTokenCount(u["prompt_cache_miss_tokens"]));
+  return hasInput && hasOutput &&
+    (u.total_tokens === undefined || u.total_tokens === usage.inputTokens + usage.outputTokens) &&
+    !(isTokenCount(u.prompt_cache_hit_tokens) && isTokenCount(u.prompt_cache_miss_tokens) &&
+      u.prompt_cache_hit_tokens + u.prompt_cache_miss_tokens !== usage.inputTokens);
 }
 
 function buildMaxTokensParam(

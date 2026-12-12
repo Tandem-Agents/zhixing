@@ -2,19 +2,17 @@
  * 四协议适配器共享的来源身份、协议状态构造、绑定秘密收集与错误规范化/脱敏辅助函数（单一规则源）。
  */
 
+import { mergeAttemptUsage, type NormalizedTokenUsage } from "@zhixing-ai/agent-engine/contracts";
 import {
-  normalizeJsonSchemaDeterministically,
-  type JsonSchemaObject,
-} from "@zhixing-ai/agent-engine";
-import {
+  getTotalInputTokens,
   isThinkingProtocolState,
   MAX_PROTOCOL_STATE_OPAQUE_BYTES,
-  type JsonSchema,
   type ModelAdapterId,
   type StreamEvent,
   type TextProtocolState,
   type ThinkingProtocolState,
   type ThinkingSourceTarget,
+  type TokenUsage,
 } from "@zhixing-ai/core";
 import {
   classifyProviderErrorDetail,
@@ -25,7 +23,12 @@ import {
 } from "@zhixing-ai/core/resilience";
 import { computeSourceOriginKey } from "../resolve.js";
 import type { ResolvedProvider } from "../types.js";
-import { provenUndelivered, type DeliveryRecord } from "./delivery-transport.js";
+import {
+  boundedModelFetch,
+  createConnectionDeliveryFetch,
+  provenUndelivered,
+  type DeliveryRecord,
+} from "./delivery-transport.js";
 
 export interface AdapterProvenance {
   readonly protocol: ModelAdapterId;
@@ -33,25 +36,27 @@ export interface AdapterProvenance {
   readonly sourceOriginKey: string;
 }
 
-export function resolveAdapterProvenance(
-  resolved: ResolvedProvider,
-  protocol: ModelAdapterId,
-): AdapterProvenance {
-  const sourceConnectionId = resolved.connectionId ?? resolved.id;
-  const sourceOriginKey =
-    resolved.sourceOriginKey ?? computeSourceOriginKey(resolved.baseUrl, protocol);
-  return { protocol, sourceConnectionId, sourceOriginKey };
-}
-
-/**
- * 收集当前连接实际绑定的秘密原值，用于在适配器错误边界精确脱敏（覆盖无厂商前缀的自定义 Key 与自定义认证头值）。
- */
-export function collectBoundSecrets(resolved: ResolvedProvider): readonly string[] {
-  const secrets: string[] = [];
-  if (typeof resolved.apiKey === "string" && resolved.apiKey.trim().length > 0) {
-    secrets.push(resolved.apiKey.trim());
-  }
-  return secrets;
+/** Capture the same connection for the lazy SDK, transport and history replay.
+ * A caller-supplied origin label is never evidence of the actual base URL. */
+export function bindAdapter(input: ResolvedProvider, protocol: ModelAdapterId) {
+  const provider = { ...input, quirks: { ...input.quirks } };
+  const { network, networkProxy, baseUrl } = provider;
+  const provenance: AdapterProvenance = {
+    protocol,
+    sourceConnectionId: provider.connectionId ?? provider.id,
+    sourceOriginKey: computeSourceOriginKey(baseUrl, protocol),
+  };
+  const connectionTransport = network !== undefined || networkProxy !== undefined
+    ? createConnectionDeliveryFetch({
+        proxyPolicy: network?.proxy ?? "inherit",
+        networkProxy,
+        allowPrivateOrigin: network?.allowPrivateOrigin,
+        confirmedOrigin: baseUrl,
+      })
+    : undefined;
+  const secret = provider.apiKey?.trim();
+  return { provider, provenance, connectionTransport, boundFetch: boundedModelFetch(connectionTransport),
+    boundSecrets: secret ? [secret] : [] };
 }
 
 export function buildThinkingProtocolState(
@@ -306,15 +311,6 @@ export function normalizeAdapterError(
 }
 
 /**
- * 不改语义的确定性工具 JSON Schema 规范化（复用 `@zhixing-ai/agent-engine` 单一实现）。
- */
-export function normalizeToolSpecSchema(schema: JsonSchema): JsonSchema {
-  return normalizeJsonSchemaDeterministically(
-    schema as unknown as JsonSchemaObject,
-  ) as unknown as JsonSchema;
-}
-
-/**
  * 从 HTTP Response.headers 或 SDK APIError（含 `retryAfterMs` / `headers`）提取服务端 `Retry-After`（毫秒）。
  */
 export function extractRetryAfterMs(source: unknown, nowMs = Date.now()): number | undefined {
@@ -417,8 +413,109 @@ export function racePromiseWithAbort<T>(
   });
 }
 
-export function isFiniteNonNegativeNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+export function isTokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** A zero breakdown has billing meaning. Invalid or absent counts stay unknown. */
+export function withReasoning(usage: TokenUsage, count: unknown): TokenUsage {
+  return isTokenCount(count) && count <= usage.outputTokens
+    ? { ...usage, reasoningTokens: count } : usage;
+}
+
+export function normalizeUsage(usage: TokenUsage, authoritative?: boolean): NormalizedTokenUsage {
+  const totalInputTokens = getTotalInputTokens(usage);
+  const cacheReadTokens = usage.cacheReadTokens ?? 0;
+  const cacheWriteTokens = usage.cacheWriteTokens ?? 0;
+  return {
+    totalInputTokens, cacheReadTokens, cacheWriteTokens,
+    uncachedInputTokens: Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens),
+    outputTokens: usage.outputTokens,
+    ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
+    authoritative: authoritative ?? (totalInputTokens > 0 || usage.outputTokens > 0),
+  };
+}
+
+/** Wire reports refer to one attempt, even when a conflicting terminal
+ * causes the adapter to return a stream error instead of a message end. */
+export class AttemptMeter {
+  current?: NormalizedTokenUsage;
+  usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+
+  observe(usage: TokenUsage, authoritative: boolean, replacesProgress = false): void {
+    if (replacesProgress) this.current = undefined;
+    const next = mergeAttemptUsage(this.current, normalizeUsage(usage, authoritative));
+    if (next === this.current) return;
+    this.usage = !this.current ? usage : {
+      inputTokens: usage.totalInputTokens === undefined ? next.totalInputTokens : next.uncachedInputTokens,
+      ...(usage.totalInputTokens !== undefined ? { totalInputTokens: next.totalInputTokens } : {}),
+      ...(next.cacheReadTokens ? { cacheReadTokens: next.cacheReadTokens } : {}),
+      ...(next.cacheWriteTokens ? { cacheWriteTokens: next.cacheWriteTokens } : {}),
+      ...(next.reasoningTokens !== undefined ? { reasoningTokens: next.reasoningTokens } : {}),
+      outputTokens: next.outputTokens,
+    };
+    this.current = next;
+  }
+}
+
+export type MeteredEvent = StreamEvent & { readonly attemptUsage?: NormalizedTokenUsage };
+
+/** Mixed item indices include text and reasoning. Delay only holes in the
+ * known prefix, never the completion of an already identified predecessor. */
+export class OutputOrder<T> {
+  private frontier = 0;
+  private waiting = new Map<number, T[]>();
+  nextToolIndex = 0;
+
+  // Consumers without an output index can hold only one open block at a time.
+  constructor(private readonly advanceOn?: (event: T) => boolean) {}
+
+  *accept(index: number, event: T): Generator<T> {
+    if (!isTokenCount(index)) throw new Error("Invalid output index.");
+    if (index < this.frontier) {
+      yield event;
+    } else if (index > this.frontier) {
+      const pending = this.waiting.get(index);
+      if (pending) pending.push(event);
+      else this.waiting.set(index, [event]);
+    } else {
+      yield event;
+      if (this.advanceOn && !this.advanceOn(event)) return;
+      this.frontier++;
+      while (this.waiting.has(this.frontier)) {
+        const ready = this.waiting.get(this.frontier)!;
+        this.waiting.delete(this.frontier);
+        yield* ready;
+        if (this.advanceOn && !ready.some(this.advanceOn)) return;
+        this.frontier++;
+      }
+    }
+  }
+
+  /** At EOF keep complete calls for pairing but leave a scheduler barrier
+   * for every unknown predecessor. Such a response can never unlock writes. */
+  *finish(): Generator<T> {
+    if (!this.waiting.size) return;
+    yield* this.drain();
+    throw new Error("Missing output item before end of response.");
+  }
+
+  // Preserve already received fragments on failure without declaring
+  // missing blocks finished or replacing the protocol's actual error.
+  *drain(): Generator<T> {
+    for (const index of [...this.waiting.keys()].sort((a, b) => a - b)) {
+      if (index > this.frontier) this.nextToolIndex++;
+      this.frontier = index + 1;
+      const events = this.waiting.get(index)!;
+      this.waiting.delete(index);
+      yield* events;
+    }
+  }
+
+  async *read(events: AsyncIterable<T>): AsyncGenerator<T> {
+    try { yield* events; }
+    catch (error) { yield* this.drain(); throw error; }
+  }
 }
 
 /**
@@ -429,15 +526,21 @@ export function isFiniteNonNegativeNumber(value: unknown): value is number {
 export async function* withOptionalStreamMetadata(
   events: AsyncGenerator<StreamEvent, void, undefined>,
   includeMetadata: boolean,
+  meter: AttemptMeter,
 ): AsyncGenerator<StreamEvent, void, undefined> {
   if (includeMetadata) {
-    yield* events;
+    for await (const event of events) {
+      const measured: MeteredEvent = meter.current && (event.type === "error" || event.type === "message_end")
+        ? { ...event, attemptUsage: meter.current } : event;
+      yield measured;
+    }
     return;
   }
   for await (const event of events) {
     if (
       "frameSeq" in event ||
       "sourceIndex" in event ||
+      "outputIndex" in event ||
       "responseId" in event ||
       "usageAuthoritative" in event ||
       "rawStopReason" in event
@@ -445,6 +548,7 @@ export async function* withOptionalStreamMetadata(
       const stripped = { ...event } as Record<string, unknown>;
       delete stripped["frameSeq"];
       delete stripped["sourceIndex"];
+      delete stripped["outputIndex"];
       delete stripped["responseId"];
       delete stripped["usageAuthoritative"];
       delete stripped["rawStopReason"];

@@ -100,7 +100,7 @@ import {
   type ModelTargetDescriptor,
   type NotificationSlotTarget,
   type PolicyGate,
-} from "../index.js";
+} from "../durable.js";
 import {
   createCodeModeOrchestrationStrategy,
   createOnDemandToolSearchStrategy,
@@ -127,12 +127,20 @@ const TEST_TARGET: ModelTargetDescriptor = {
   model: "mock-model-1",
 };
 
+function untilCut<T>(cut: Promise<T>, run: { waitForTerminal(): Promise<{ status: string }> }) {
+  return Promise.race([cut, run.waitForTerminal().then(terminal => {
+    throw new Error(`Run ended before the selected cut (${terminal.status}).`);
+  })]);
+}
+
 function makeScriptedModelPort(
   turns: readonly ((req: Parameters<ModelPort["stream"]>[0]) => AsyncIterable<ModelStreamFrame>)[],
+  inputUpperBound?: number,
 ): { readonly port: ModelPort; readonly requests: Parameters<ModelPort["stream"]>[0][] } {
   const requests: Parameters<ModelPort["stream"]>[0][] = [];
   let idx = 0;
   const port: ModelPort = {
+    ...(inputUpperBound !== undefined && { countInputTokensUpperBound: () => inputUpperBound }),
     canContinue: () => true,
     stream(req) {
       requests.push(req);
@@ -1132,6 +1140,37 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
     }
   }, 15_000);
 
+  // Exercise the actual atomic boundary. Both the root allocation and the
+  // run's unissued attempt must be present in that transaction.
+  function reservationCut(
+    journal: FileTransactionalJournal, scope: string, before: boolean, stop: () => Promise<void>,
+  ): NonNullable<JournalPort["commitMultiRun"]> {
+    let paused = false;
+    return async operations => {
+      const run = scope + "-g";
+      const hold = operations.find(op => op.runId === run)?.entries.find(entry =>
+        entry.kind === "budget_intent" && entry.status === "pending" && entry.undelivered);
+      const pause = !paused && hold?.kind === "budget_intent";
+      if (pause) {
+        const payment = operations.find(op => typeof op.runId === "object" &&
+          op.runId.coordinationId === "__coord__:root:" + scope + "-root")?.entries.find(e => e.kind === "coordination_state");
+        expect(payment).toMatchObject({ doc: { attempts: {
+          [hold.attemptId]: { runId: run, status: "reserved" },
+        } } });
+      }
+      // A conflicting first submission hasn't reached the post-commit cut.
+      if (pause && before) {
+        paused = true;
+        await stop();
+      }
+      await journal.commitMultiRun(operations);
+      if (pause && !before) {
+        paused = true;
+        await stop();
+      }
+    };
+  }
+
   // ─── 54. R11 #4 (P0): Post-Intent Lease Cutpoint, Self-Promotion Direct Check, Root-Budget PreDetach Inclusion & Cross-Instance External Slice Recovery ───
 
   it("R11 #4: enforces unified post-intent detach cutpoint (G and direct C) and includes root-budgets attempts in preDetachAttemptIds", async () => {
@@ -1155,37 +1194,18 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const gPendingAppendGate = new Promise<void>((r) => {
         releaseGPendingAppend = r;
       });
-      let pausedPendingOnce = false;
 
       const jPrimary: JournalPort = {
         isDurable: jReal.isDurable,
         authorityId: jReal.authorityId,
         listUnverifiedWritersInDomain: jReal.listUnverifiedWritersInDomain.bind(jReal),
         admitStart: jReal.admitStart.bind(jReal),
-      openRun: (i) => jReal.openRun(i),
-        append: async (r, v, e, entries) => {
-          if (
-            !pausedPendingOnce &&
-            typeof r === "object" && r.coordinationId === "__coord__:root:r11-4a1-root" &&
-            entries.some(
-              (en) =>
-                en.kind === "coordination_state" &&
-                Object.values(
-                  (
-                    en.doc as {
-                      attempts?: Record<string, { runId?: string; status?: string }>;
-                    }
-                  ).attempts ?? {},
-                ).some((a) => a.runId === "r11-4a1-g" && a.status === "reserved"),
-            )
-          ) {
-            pausedPendingOnce = true;
-            markGPausedAtPendingAppend();
-            await gPendingAppendGate;
-          }
-          return jReal.append(r, v, e, entries);
-        },
-        commitMultiRun: (ops) => jReal.commitMultiRun(ops),
+        openRun: (i) => jReal.openRun(i),
+        append: jReal.append.bind(jReal),
+        commitMultiRun: reservationCut(jReal, "r11-4a1", true, async () => {
+          markGPausedAtPendingAppend();
+          await gPendingAppendGate;
+        }),
         claimRun: (r, ep) => jReal.claimRun(r, ep),
         getCurrentWriterEpoch: (r) => jReal.getCurrentWriterEpoch(r),
         getCommandReceipt: (r, c) => jReal.getCommandReceipt(r, c),
@@ -1431,8 +1451,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       await hP.waitForTerminal();
     }
 
-    // 54B: Built-in root(500), C(100), G(30): pause G AFTER reserveSharedRootBudget durably persisted
-    //      G's 30 into `root-budgets/*.json` (BEFORE G's run-level `budget_intent` is written!), detach
+    // 54B: Built-in root(500), C(100), G(30): pause G after the root holds 30
+    //      and before the run is allowed to dispatch the attempt. Detach
     //      C(40), let G finish 30 -> C's subsequent 40-token step MUST complete!
     {
       const jDir = path.join(tmpDir, "journal-r11-4b-root-ledger-cut");
@@ -1445,38 +1465,18 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const gRootReturnGate = new Promise<void>((r) => {
         releaseGRootReturn = r;
       });
-      let pausedGRootOnce = false;
 
       const jPrimary: JournalPort = {
         isDurable: jPrimaryReal.isDurable,
         authorityId: jPrimaryReal.authorityId,
         listUnverifiedWritersInDomain: jPrimaryReal.listUnverifiedWritersInDomain.bind(jPrimaryReal),
         admitStart: jPrimaryReal.admitStart.bind(jPrimaryReal),
-      openRun: (i) => jPrimaryReal.openRun(i),
-        append: async (r, v, e, entries) => {
-          const res = await jPrimaryReal.append(r, v, e, entries);
-          if (
-            !pausedGRootOnce &&
-            typeof r === "object" && r.coordinationId === "__coord__:root:r11-4b-root" &&
-            entries.some(
-              (en) =>
-                en.kind === "coordination_state" &&
-                Object.values(
-                  (
-                    en.doc as {
-                      attempts?: Record<string, { runId?: string; status?: string }>;
-                    }
-                  ).attempts ?? {},
-                ).some((a) => a.runId === "r11-4b-g" && a.status === "reserved"),
-            )
-          ) {
-            pausedGRootOnce = true;
-            markGRootReserved();
-            await gRootReturnGate;
-          }
-          return res;
-        },
-        commitMultiRun: (ops) => jPrimaryReal.commitMultiRun(ops),
+        openRun: (i) => jPrimaryReal.openRun(i),
+        append: jPrimaryReal.append.bind(jPrimaryReal),
+        commitMultiRun: reservationCut(jPrimaryReal, "r11-4b", false, async () => {
+          markGRootReserved();
+          await gRootReturnGate;
+        }),
         claimRun: (r, ep) => jPrimaryReal.claimRun(r, ep),
         getCurrentWriterEpoch: (r) => jPrimaryReal.getCurrentWriterEpoch(r),
         getCommandReceipt: (r, c) => jPrimaryReal.getCommandReceipt(r, c),
@@ -1618,11 +1618,10 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const apprReqId = (await jPrimaryReal.getParkedState("r11-4b-c"))!.pendingApprovals[0]!.ticket
         .requestId;
 
-      // Wait until G's 30-token reservation is persisted in root-budgets/*.json, BEFORE run-level budget_intent!
       await gRootReserved;
-      expect(Object.keys((await jPrimaryReal.snapshot("r11-4b-g"))?.budgetIntents ?? {})).toHaveLength(
-        0,
-      );
+      const attempts = Object.values((await jPrimaryReal.snapshot("r11-4b-g"))?.budgetIntents ?? {});
+      expect(attempts).toMatchObject([{ status: "pending", undelivered: true, reservedTokens: 30 }]);
+      expect(attempts.filter(entry => !entry.undelivered)).toHaveLength(0);
 
       const engAux = createAgentEngine({
         modelPort: makeScriptedModelPort([]).port,
@@ -1702,6 +1701,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-obs",
+        resolveResources: () => ["res:obs"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -2099,38 +2099,18 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const gPendingReturnGate = new Promise<void>((r) => {
         releaseGPendingReturn = r;
       });
-      let pausedPendingOnce = false;
 
       const jPrimary: JournalPort = {
         isDurable: jReal.isDurable,
         authorityId: jReal.authorityId,
         listUnverifiedWritersInDomain: jReal.listUnverifiedWritersInDomain.bind(jReal),
         admitStart: jReal.admitStart.bind(jReal),
-      openRun: (i) => jReal.openRun(i),
-        append: async (r, v, e, entries) => {
-          const res = await jReal.append(r, v, e, entries);
-          if (
-            !pausedPendingOnce &&
-            typeof r === "object" && r.coordinationId === "__coord__:root:r12-4a1-root" &&
-            entries.some(
-              (en) =>
-                en.kind === "coordination_state" &&
-                Object.values(
-                  (
-                    en.doc as {
-                      attempts?: Record<string, { runId?: string; status?: string }>;
-                    }
-                  ).attempts ?? {},
-                ).some((a) => a.runId === "r12-4a1-g" && a.status === "reserved"),
-            )
-          ) {
-            pausedPendingOnce = true;
-            markGPendingCommitted();
-            await gPendingReturnGate;
-          }
-          return res;
-        },
-        commitMultiRun: (ops) => jReal.commitMultiRun(ops),
+        openRun: (i) => jReal.openRun(i),
+        append: jReal.append.bind(jReal),
+        commitMultiRun: reservationCut(jReal, "r12-4a1", false, async () => {
+          markGPendingCommitted();
+          await gPendingReturnGate;
+        }),
         claimRun: (r, ep) => jReal.claimRun(r, ep),
         getCurrentWriterEpoch: (r) => jReal.getCurrentWriterEpoch(r),
         getCommandReceipt: (r, c) => jReal.getCommandReceipt(r, c),
@@ -2785,6 +2765,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       schema: { type: "object", properties: {}, additionalProperties: false },
       effectClass: "external",
       conflictDomain: "dom-60",
+      resolveResources: () => ["res:60"],
       executionMode: "background_job",
       async execute(_args, ctx) {
         return {
@@ -3495,6 +3476,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-64",
+        resolveResources: () => ["res:64"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -4261,6 +4243,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-68a",
+        resolveResources: () => ["res:68a"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -4400,6 +4383,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-68b",
+        resolveResources: () => ["res:68b"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -4866,6 +4850,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           writerEpoch: 1,
         });
         expect(opened.created).toBe(true);
+        // An identity reservation alone is not runnable. Publish the opening before
+        // the stale marker is replayed, then verify it cannot revert the new index.
+        expect((await jRec.scanRunnable()).runIds).not.toContain("r15-69b-new");
+        await jRec.append("r15-69b-new", opened.version, opened.writerEpoch, [
+          { kind: "fact", event: { channel: "fact", runId: "r15-69b-new", type: "run_opened",
+            inputId: "in-69b-new", version: 1, seq: 1, initialHistoryLength: 0 } },
+          { kind: "canonical", item: { kind: "user_input", seq: 2, commandId: "in-69b-new", parts: [{ type: "text", text: "go" }] } },
+        ]);
 
         // Clear EBUSY and cold-reopen -> retired redo marker cleans up WITHOUT regressing runnable-index.json!
         holdMarkerBusy = false;
@@ -5138,6 +5130,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-notif-job",
+        resolveResources: () => ["res:notif-job"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -5305,6 +5298,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: "dom-adv",
+        resolveResources: () => ["res:adv"],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {
@@ -5494,7 +5488,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
   // ─── 78. R18 #5 (P1): Cutpoint 2 Approval Recovery + Same-ID Job, Dual-Backend `commandId` Binding & Lossless `getBufferedNotifications` ───
 
   it("R18 #5 P1: keeps typed approval slot on Cutpoint 2 crash recovery so subsequent same-ID job '42' completes, binds JournalPort.append notification_consumed by commandId across File & Memory backends, and disambiguates getBufferedNotifications losslessly", async () => {
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
 
     // 78A: Real child OS process SIGKILL after approved tool '42' started (before settlement) ->
     //      new engine reconciles approval '42' -> next turn parks external job '42' ->
@@ -5638,6 +5632,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         description: "external job with jobId 42",
         effectClass: "external",
         conflictDomain: "dom-r18-job",
+        resolveResources: () => ["res:job-42"],
         executionMode: "background_job",
         schema: { type: "object", properties: {} },
         async execute(_args, ctx) {
@@ -5811,6 +5806,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           description: "background job 42",
           effectClass: "external",
           conflictDomain: "dom-pc-42",
+          resolveResources: () => ["res:pc-42"],
           executionMode: "background_job",
           schema: { type: "object", properties: {} },
           async execute(_args, ctx) {
@@ -6133,6 +6129,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           description: "background job tool",
           effectClass: "external",
           conflictDomain: "dom-dup-bg",
+          resolveResources: () => ["res:dup-bg"],
           executionMode: "background_job",
           schema: { type: "object", properties: {} },
           async execute(_args, ctx) {
@@ -6652,6 +6649,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         description: "bg job tool",
         effectClass: "external",
         conflictDomain: "dom-p5-bg",
+        resolveResources: () => ["res:p5-bg"],
         executionMode: "background_job",
         schema: { type: "object", properties: {} },
         async execute(_args, ctx) {
@@ -7005,6 +7003,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         description: "hist job tool",
         effectClass: "external",
         conflictDomain: "dom-hist-42",
+        resolveResources: () => ["res:hist-42"],
         executionMode: "background_job",
         schema: { type: "object", properties: {} },
         async execute(_args, ctx) {
@@ -7215,7 +7214,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         description: "slot 0 tool",
         effectClass: "stateful_local",
         conflictDomain: "dom-r21-0",
-        resolveResources: () => [`file:${effectFile}`],
+        resolveResources: () => [sc.slot0Mode === "accepted_job" ? `job:task-1:${sc.id}` : `file:${effectFile}`],
         ...(sc.slot0Mode === "accepted_job" ? { executionMode: "background_job" as const } : {}),
         schema: { type: "object", properties: {} },
         async execute(_args, ctx) {
@@ -8476,10 +8475,15 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
   // ─── Test 89: R23 #5 P1 — Same-tool batch index isolation, `:nested:` runId, nested recovery cutpoints & waiter seq rebase ───
 
   it("R23 #5 P1: preserves per-item status on same-tool batch & `:nested:` runId, keeps nested recovery progress on resolveResources/reconcile faults, and rebases waiter terminal seqs on concurrent submit", async () => {
-    // 89A-1: `run_tool_batch` calling the SAME tool twice (`[A ok, B uncertain]` and `[B uncertain, A ok]`) on
-    //        FileTransactionalJournal with ZERO journal faults:
-    //        MUST preserve A's `"ok"` + `"a-finished"` and ONLY mark B `"uncertain"` in hot & cold compacted snapshots!
-    for (const order of ["a_then_b", "b_then_a"] as const) {
+    // 89A-1: Ordered batches retain completed A, but never start A after an uncertain B.
+    // Direct calls in a single turn can already be in flight when B settles.
+    for (const order of ["a_then_b", "b_then_a", "b_a_in_flight"] as const) {
+      const concurrent = order === "b_a_in_flight";
+      const started: string[] = [];
+      let markAStarted!: () => void;
+      let finishA!: () => void;
+      const aStarted = new Promise<void>(resolve => { markAStarted = resolve; });
+      const aHeld = new Promise<void>(resolve => { finishA = resolve; });
       const jDir = path.join(tmpDir, `journal-r23-5-sametool-${order}`);
       const fxDir = path.join(tmpDir, `fx-r23-5-sametool-${order}`);
       await fs.mkdir(fxDir, { recursive: true });
@@ -8498,7 +8502,12 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         },
         async execute(args) {
           const target = String(args["target"]);
+          started.push(target);
           if (target === "A") {
+            if (concurrent) {
+              markAStarted();
+              await aHeld;
+            }
             const p = path.join(fxDir, "A.txt");
             await fs.writeFile(p, "a-real-effect", "utf8");
             return {
@@ -8508,6 +8517,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               writeReceipt: { target: "res:dup:A", committed: true },
             };
           }
+          if (concurrent) await aStarted;
           throw new Error("b-effect-unconfirmed-boom");
         },
       };
@@ -8527,27 +8537,15 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           () =>
             (async function* () {
               yield { type: "turn_start", frameSeq: 1 } as const;
-              yield {
-                type: "tool_call_start",
-                frameSeq: 2,
-                sourceIndex: 0,
-                providerCallId: "pc-dup",
-                name: "run_tool_batch",
-              } as const;
-              yield {
-                type: "tool_call_delta",
-                frameSeq: 3,
-                sourceIndex: 0,
-                providerCallId: "pc-dup",
-                argsFragment: JSON.stringify({ calls }),
-              } as const;
-              yield {
-                type: "tool_call_end",
-                frameSeq: 4,
-                sourceIndex: 0,
-                providerCallId: "pc-dup",
-              } as const;
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" } as const;
+              const turn = concurrent ? calls : [{ name: "run_tool_batch", args: { calls } }];
+              let frameSeq = 2;
+              for (const [sourceIndex, call] of turn.entries()) {
+                const id = { sourceIndex, providerCallId: concurrent ? `pc-dup-${sourceIndex}` : "pc-dup" };
+                yield { type: "tool_call_start", frameSeq: frameSeq++, ...id, name: call.name } as const;
+                yield { type: "tool_call_delta", frameSeq: frameSeq++, ...id, argsFragment: JSON.stringify(call.args) } as const;
+                yield { type: "tool_call_end", frameSeq: frameSeq++, ...id } as const;
+              }
+              yield { type: "turn_end", frameSeq, stopReason: "tool_use" } as const;
             })(),
           () =>
             (async function* () {
@@ -8567,35 +8565,83 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           maxOutputTokens: 64,
           tools: [dupTool],
           governance: { policyGate: gate },
-          toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: gate }),
+          ...(!concurrent ? { toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: gate }) } : {}),
         },
         `in-dup-${order}`,
       );
+      if (concurrent) {
+        try {
+          await vi.waitFor(async () => {
+            expect((await j.read(runId, 0)).some(({ entry }) =>
+              entry.kind === "writer_state_update" && entry.effectOutcome === "uncertain" &&
+              entry.settledSnapshot?.providerCallId === "pc-dup-0",
+            )).toBe(true);
+          }, { timeout: 5_000 });
+        } finally {
+          markAStarted();
+          finishA();
+        }
+      }
       const term = await h.waitForTerminal();
-      expect(await fs.readFile(path.join(fxDir, "A.txt"), "utf8")).toBe("a-real-effect");
+      if (order === "b_then_a") {
+        expect(started).toEqual(["B"]);
+        expect(await fs.readdir(fxDir)).toEqual([]);
+      } else {
+        expect([...started].sort()).toEqual(["A", "B"]);
+        expect(await fs.readFile(path.join(fxDir, "A.txt"), "utf8")).toBe("a-real-effect");
+      }
       expect(term.status).toBe("uncertain");
       expect(term.unconfirmedEffects).toHaveLength(1);
       expect(term.unconfirmedEffects[0]?.targetResources).toEqual(["res:dup:B"]);
 
+      const hot = (await j.snapshot(runId))!;
       await j.compactRun(runId);
-      const coldSnap = await j.snapshot(runId);
-      for (const settlementsView of [term.settlements, coldSnap!.terminal!.settlements]) {
-        const batchSett = settlementsView.find((s) => s.toolName === "run_tool_batch");
-        expect(batchSett).toMatchObject({ status: "uncertain", isError: true });
-        const parsed = JSON.parse((batchSett!.content[0] as { readonly text: string }).text) as {
+      const cold = (await new FileTransactionalJournal({ rootDir: jDir }).snapshot(runId))!;
+      const idxA = order === "a_then_b" ? 0 : 1;
+      const idxB = 1 - idxA;
+      for (const snapshot of [hot, cold]) {
+        expect(snapshot.terminal).toEqual(term);
+        const settlements = snapshot.terminal!.settlements;
+        const leaves = concurrent ? settlements : snapshot.facts.flatMap(f =>
+          f.type === "tool_settled" && f.settlement.nested ? [f.settlement] : [],
+        );
+        expect(leaves).toHaveLength(2);
+        expect(leaves[idxB]).toMatchObject({
+          toolName: "dup_writer", status: "uncertain", callKey: term.unconfirmedEffects[0]!.callKey,
+          ...(concurrent ? { providerCallId: "pc-dup-0" } : { nested: { index: idxB } }),
+        });
+        expect(leaves[idxB]?.writeReceipt).toBeUndefined();
+        expect(leaves[idxB]?.content[0]).toMatchObject({ text: expect.stringContaining("b-effect-unconfirmed-boom") });
+        if (order === "b_then_a") {
+          expect(leaves[idxA]).toMatchObject({
+            nested: { index: idxA }, status: "cancelled", notStartedReason: "predecessor_uncertain",
+          });
+          expect(leaves[idxA]?.writeReceipt).toBeUndefined();
+        } else {
+          expect(leaves[idxA]).toMatchObject({
+            toolName: "dup_writer", status: "ok", content: [{ type: "text", text: "a-finished" }],
+            writeReceipt: { target: "res:dup:A", committed: true },
+            ...(concurrent ? { providerCallId: "pc-dup-1" } : { nested: { index: idxA } }),
+          });
+        }
+        if (concurrent) continue;
+        expect(settlements).toHaveLength(1);
+        const batchSett = settlements[0]!;
+        expect(batchSett).toMatchObject({ toolName: "run_tool_batch", status: "uncertain", isError: true });
+        const parsed = JSON.parse((batchSett.content[0] as { readonly text: string }).text) as {
           readonly results: readonly { readonly name: string; readonly status: string; readonly output: string }[];
           readonly batchResults?: unknown;
         };
         expect("batchResults" in parsed).toBe(false);
         const items = parsed.results;
         expect(items).toHaveLength(2);
-        const idxA = order === "a_then_b" ? 0 : 1;
-        const idxB = order === "a_then_b" ? 1 : 0;
-        expect(items[idxA]).toEqual({
-          name: "dup_writer",
-          status: "ok",
-          output: "a-finished",
-        });
+        if (order === "b_then_a") {
+          expect(items[idxA]).toMatchObject({
+            name: "dup_writer", status: "cancelled", notStartedReason: "predecessor_uncertain",
+          });
+        } else {
+          expect(items[idxA]).toEqual({ name: "dup_writer", status: "ok", output: "a-finished" });
+        }
         expect(items[idxB]?.name).toBe("dup_writer");
         expect(items[idxB]?.status).toBe("uncertain");
         expect(items[idxB]?.output).toContain("b-effect-unconfirmed-boom");
@@ -9412,8 +9458,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
 
     // 89C: Waiter mode (no `claimRun`) real job results racing with 3 concurrent external `append_input`
     //      submits on another engine:
-    //      `term.settlements` AND compacted `snapshot.terminal.settlements` MUST match the rebased canonical &
-    //      `tool_settled` seqs (NEVER stale pre-rebase seqs 10, 12)!
+    // Terminal rows must use the rebased canonical sequence. An earlier completion
+    // event identifies the same call and content, not a future canonical cursor.
     {
       const jDir = path.join(tmpDir, "journal-r23-5-waiter-rebase");
       const jBase = new FileTransactionalJournal({ rootDir: jDir });
@@ -9573,15 +9619,20 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       await jBase.compactRun(runId);
       const coldSnap = await jBase.snapshot(runId);
       const canonicalSetts = coldSnap!.items.filter((i) => i.kind === "tool_settlement");
-      const settledFactSeqs = coldSnap!.facts
-        .filter(
-          (f): f is Extract<FactEvent, { readonly type: "tool_settled" }> =>
-            f.type === "tool_settled",
-        )
-        .map((f) => f.settlement.seq);
-      const canonicalSeqs = canonicalSetts.map((s) => s.seq);
+      const completed = coldSnap!.facts.filter(f => f.type === "tool_settled");
+      const canonicalSeqs = canonicalSetts.map(s => s.seq);
       expect(canonicalSeqs).toHaveLength(2);
-      expect(settledFactSeqs).toEqual(canonicalSeqs);
+      expect(canonicalSeqs[0]).toBeLessThan(canonicalSeqs[1]!);
+      expect(completed).toHaveLength(2);
+      expect(completed[0]!.seq).toBeLessThan(completed[1]!.seq);
+      expect(completed.map(f => f.settlement.callKey)).toEqual(canonicalSetts.map(s => s.callKey));
+      for (const { settlement, seq } of completed) {
+        const canonical = canonicalSetts.find(s => s.callKey === settlement.callKey)!;
+        expect(settlement.seq).toBe(seq);
+        expect({ ...settlement, seq: canonical.seq }).toEqual(canonical);
+      }
+      const replay = await new FileTransactionalJournal({ rootDir: jDir }).snapshot(runId);
+      expect(replay!.facts.filter(f => f.type === "tool_settled")).toEqual(completed);
       expect(term.settlements.map((s) => s.seq)).toEqual(canonicalSeqs);
       expect(coldSnap!.terminal!.settlements.map((s) => s.seq)).toEqual(canonicalSeqs);
     }
@@ -9590,7 +9641,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
   // ─── 91. R24 #5 (P1): Real Child-Process SIGKILL Recovery of Settled Uncertain Liabilities & Orphan Batch Wrappers ───
 
   it("R24 #5 P1: preserves unconfirmed liabilities, model (tool_call, tool_result) pairs, writeReceipts, and single-wrapper settlements across all 4 SIGKILL cutpoints (with & without compactRun) and parked-prefix history", async () => {
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const distStrategiesUrl = pathToFileURL(path.resolve(__dirname, "../../dist/strategies.js")).href;
     const workerScript = path.join(tmpDir, "r24-5-sigkill-worker.mjs");
 
@@ -9941,16 +9992,21 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       }
     }
 
-    // 91B: Parked-prefix history (`已有停泊前缀`): nested leaf 0 settles `uncertain` (with active writer)
-    //      before leaf 1 parks on approval; cold resume (even after `compactRun`) preserves leaf 0's
-    //      unconfirmed liability, pairs `run_tool_batch` for the model, and seals `uncertain`!
-    {
-      const jDir = path.join(tmpDir, "j-r24-5-parked-prefix-unc");
-      const fxFile = path.join(tmpDir, "fx-r24-5-parked-prefix.txt");
+    // 91B: Only a disjoint read can reach approval after the uncertain leaf.
+    // Keep the original write as the control and resume the read after compaction.
+    for (const effectClass of ["stateful_local", "pure_read"] as const) {
+      const read = effectClass === "pure_read";
+      const runId = "run-parked-prefix-unc";
+      const jDir = path.join(tmpDir, `j-r24-5-parked-prefix-unc-${effectClass}`);
+      const fxFile = path.join(tmpDir, `fx-r24-5-parked-prefix-${effectClass}.txt`);
       const journal = new FileTransactionalJournal({ rootDir: jDir });
+      const locks = new ResourceLockCoordinator();
+      let approvals = 0;
+      let secondStarts = 0;
       const gate: PolicyGate = {
         async authorize(ctx) {
           if (ctx.toolName === "leaf_appr") {
+            approvals++;
             return {
               decision: "require_approval",
               policyRev: "p1",
@@ -9971,6 +10027,11 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           return { decision: "allow", policyRev: "p1" };
         },
       };
+      // Keep the real writer live across compaction and recovery, independent
+      // of how long file transactions take on this machine.
+      let finishWriter!: () => void;
+      const writerHeld = new Promise<void>(resolve => { finishWriter = resolve; });
+      onTestFinished(() => finishWriter());
       const leafUnc: EngineToolSpec = {
         name: "leaf_unc",
         schema: { type: "object", properties: {} },
@@ -9980,55 +10041,51 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         timeoutMs: 25,
         async execute() {
           await fs.appendFile(fxFile, "ONCE-PARKED\n", "utf8");
-          await new Promise((r) => setTimeout(r, 500));
-          return "unreachable";
+          await writerHeld;
+          return "completed after timeout";
         },
       };
       const leafAppr: EngineToolSpec = {
         name: "leaf_appr",
         schema: { type: "object", properties: {} },
-        effectClass: "stateful_local",
+        effectClass,
         conflictDomain: "dom-parked-appr",
         resolveResources: () => ["res:parked-appr"],
         async execute() {
+          secondStarts++;
           return "appr-ran";
         },
       };
+      const firstModel = makeScriptedModelPort([
+        async function* () {
+          const id = { sourceIndex: 0, providerCallId: "bp_unc" };
+          yield { type: "turn_start", frameSeq: 1 } as const;
+          yield { type: "tool_call_start", frameSeq: 2, ...id, name: "run_tool_batch" } as const;
+          yield {
+            type: "tool_call_delta",
+            frameSeq: 3,
+            ...id,
+            argsFragment: JSON.stringify({
+              calls: [
+                { name: "leaf_unc", args: {} },
+                { name: "leaf_appr", args: {} },
+              ],
+            }),
+          } as const;
+          yield { type: "tool_call_end", frameSeq: 4, ...id } as const;
+          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" } as const;
+        },
+      ]);
       const eng1 = createAgentEngine({
-        modelPort: makeScriptedModelPort([
-          () =>
-            (async function* () {
-              yield { type: "turn_start", frameSeq: 1 } as const;
-              yield {
-                type: "tool_call_start",
-                frameSeq: 2,
-                sourceIndex: 0,
-                providerCallId: "bp_unc",
-                name: "run_tool_batch",
-              } as const;
-              yield {
-                type: "tool_call_delta",
-                frameSeq: 3,
-                sourceIndex: 0,
-                providerCallId: "bp_unc",
-                argsFragment: JSON.stringify({
-                  calls: [
-                    { name: "leaf_unc", args: {} },
-                    { name: "leaf_appr", args: {} },
-                  ],
-                }),
-              } as const;
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "bp_unc" } as const;
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" } as const;
-            })(),
-        ]).port,
+        modelPort: firstModel.port,
         journal,
+        lockCoordinator: locks,
         defaultTools: [leafUnc, leafAppr],
         defaultGovernance: { policyGate: gate },
         autoResumeParked: false,
       });
-      await eng1.open(
-        "run-parked-prefix-unc",
+      let handle = await eng1.open(
+        runId,
         {
           target: TEST_TARGET,
           input: "parked-prefix",
@@ -10038,63 +10095,114 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         },
         "in-ppu",
       );
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
-        if (
-          (await journal.snapshot("run-parked-prefix-unc"))?.parked &&
-          eng1.getActiveDriverCount!() === 0
-        ) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      expect((await journal.snapshot("run-parked-prefix-unc"))?.parked).toBe(true);
-      await journal.compactRun("run-parked-prefix-unc");
-
+      await vi.waitFor(async () => {
+        const state = await journal.snapshot(runId);
+        expect(state?.parked || state?.closed).toBe(true);
+        expect(eng1.getActiveDriverCount!()).toBe(0);
+      }, { timeout: 5_000 });
+      expect(approvals).toBe(read ? 1 : 0);
+      expect((await journal.snapshot(runId))?.parked).toBe(read);
+      expect(locks.activeHoldCount).toBe(1);
+      await journal.compactRun(runId);
       const coldJ = new FileTransactionalJournal({ rootDir: jDir });
-      const allowGate = new DefaultPolicyGate({
-        allowedTools: ["leaf_unc", "leaf_appr", "run_tool_batch"],
-      });
-      const eng2 = createAgentEngine({
-        modelPort: makeScriptedModelPort([
-          () =>
-            (async function* () {
-              yield { type: "turn_start", frameSeq: 1 } as const;
-              yield { type: "text_delta", frameSeq: 2, text: "after-parked-unc" } as const;
-              yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" } as const;
-            })(),
-        ]).port,
-        journal: coldJ,
-        defaultTools: [leafUnc, leafAppr],
-        defaultGovernance: { policyGate: allowGate },
-        autoResumeParked: false,
-      });
-      await eng2.submit("run-parked-prefix-unc", "cmd-deny-ppu", {
-        type: "approval_decision",
-        requestId: "req-parked-unc-1",
-        approved: false,
-        reason: "do not proceed after uncertain",
-      });
-      const h2 = await eng2.resume("run-parked-prefix-unc", {
-        tools: [leafUnc, leafAppr],
-        governance: { policyGate: allowGate },
-        toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: allowGate }),
-      });
-      const term2 = await h2.waitForTerminal();
+      const resumedModel = makeScriptedModelPort([
+        async function* () {
+          yield { type: "turn_start", frameSeq: 1 } as const;
+          yield { type: "text_delta", frameSeq: 2, text: "after-parked-unc" } as const;
+          yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" } as const;
+        },
+      ]);
+      if (read) {
+        expect(firstModel.requests).toHaveLength(1);
+        expect(await coldJ.getParkedState(runId)).toMatchObject({
+          pendingApprovals: [{
+            toolName: "leaf_appr", effectClass, targetResources: ["res:parked-appr"],
+            ticket: { requestId: "req-parked-unc-1" },
+            nestedBatchContinuation: { priorResults: [{ name: "leaf_unc", status: "uncertain" }] },
+          }],
+          unconfirmedEffects: [{ toolName: "leaf_unc" }],
+        });
+        const allowGate = new DefaultPolicyGate({
+          allowedTools: ["leaf_unc", "leaf_appr", "run_tool_batch"],
+        });
+        const eng2 = createAgentEngine({
+          modelPort: resumedModel.port,
+          journal: coldJ,
+          lockCoordinator: locks,
+          defaultTools: [leafUnc, leafAppr],
+          defaultGovernance: { policyGate: allowGate },
+          autoResumeParked: false,
+        });
+        await eng2.submit(runId, "cmd-deny-ppu", {
+          type: "approval_decision",
+          requestId: "req-parked-unc-1",
+          approved: false,
+          reason: "do not proceed after uncertain",
+        });
+        handle = await eng2.resume(runId, {
+          tools: [leafUnc, leafAppr],
+          governance: { policyGate: allowGate },
+          toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate: allowGate }),
+        });
+      }
+      const term2 = await handle.waitForTerminal();
+      expect(secondStarts).toBe(0);
       expect(await fs.readFile(fxFile, "utf8")).toBe("ONCE-PARKED\n");
       expect(term2.status).toBe("uncertain");
       expect(term2.settlements).toHaveLength(1);
-      expect(term2.settlements[0]?.toolName).toBe("run_tool_batch");
+      const wrapper = term2.settlements[0]!;
+      expect(wrapper).toMatchObject({ toolName: "run_tool_batch", status: "uncertain", isError: true });
+      const second = read ? { status: "denied", notStartedReason: "approval_denied" }
+        : { status: "cancelled", notStartedReason: "predecessor_uncertain" };
+      expect(JSON.parse((wrapper.content[0] as { text: string }).text)).toMatchObject({
+        results: [{ name: "leaf_unc", status: "uncertain" }, { name: "leaf_appr", ...second }],
+      });
       expect(term2.unconfirmedEffects).toHaveLength(1);
       expect(term2.unconfirmedEffects[0]?.toolName).toBe("leaf_unc");
-      expect(await coldJ.listUnverifiedWritersInDomain("dom-parked-unc")).toHaveLength(1);
+      const callKey = term2.unconfirmedEffects[0]!.callKey;
+      const snapshot = (await coldJ.snapshot(runId))!;
+      const settled = snapshot.facts.flatMap(f => f.type === "tool_settled" ? [f.settlement] : []);
+      expect(settled).toHaveLength(3);
+      expect(settled.filter(s => s.nested)).toMatchObject([
+        { toolName: "leaf_unc", callKey, nested: { parentCallKey: wrapper.callKey, index: 0 }, status: "uncertain" },
+        { toolName: "leaf_appr", nested: { parentCallKey: wrapper.callKey, index: 1 }, ...second },
+      ]);
+      expect(snapshot.items.filter(item => item.kind === "tool_settlement")).toEqual([wrapper]);
+      if (read) {
+        expect((await coldJ.getCommandReceipt(runId, "cmd-deny-ppu"))?.receipt.status).toBe("consumed");
+        expect(resumedModel.requests).toHaveLength(1);
+      }
+      const request = read ? resumedModel.requests[0]! : firstModel.requests[1]!;
+      const blocks = request.messages.flatMap(m => m.blocks);
+      const calls = blocks.filter(b => b.type === "tool_call");
+      expect(calls).toMatchObject([{ name: "run_tool_batch", callKey: wrapper.callKey }]);
+      expect(blocks.filter(b => b.type === "tool_result")).toMatchObject([{
+        toolName: "run_tool_batch", toolCallId: calls[0]!.providerCallId, content: wrapper.content, isError: true,
+      }]);
+      expect(await coldJ.listUnverifiedWritersInDomain("dom-parked-unc")).toMatchObject([
+        { callKey, targetResources: ["res:parked-unc"] },
+      ]);
+      const contender = { keys: ["res:parked-unc"], mode: "write" } as const;
+      const early = locks.tryLocal(contender);
+      early?.release();
+      expect(early).toBeUndefined();
+      finishWriter();
+      await vi.waitFor(async () => {
+        expect(await coldJ.listUnverifiedWritersInDomain("dom-parked-unc")).toHaveLength(0);
+        expect(locks.activeHoldCount).toBe(0);
+      }, { timeout: 5_000 });
+      const afterStop = locks.tryLocal(contender);
+      afterStop?.release();
+      expect(afterStop).toBeDefined();
+      expect((await coldJ.snapshot(runId))?.terminal).toEqual(term2);
+      expect(await fs.readFile(fxFile, "utf8")).toBe("ONCE-PARKED\n");
     }
   }, 60_000);
 
   // ─── 92. R26 Comprehensive Root-Cause & Real Child-Process SIGKILL Recovery Suite ───
 
   it("R26: closes pre-dispatch/mid-batch SIGKILL windows (incl. double SIGKILL, external pre-settle, pure-text & invalid JSON), persists terminateAfterCall, enforces frozen stepToolSnapshots, unifies step/usage across orphan re-park, emits parked leaf facts, and isolates ordinary 'run_tool_batch' tools", async () => {
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const distStrategiesUrl = pathToFileURL(path.resolve(__dirname, "../../dist/strategies.js")).href;
     const workerScript = path.join(tmpDir, "r26-sigkill-worker.mjs");
 
@@ -11604,6 +11712,10 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
   }, 60_000);
 
   it("R27: closes strategy meta-tool outer admission & catalog freeze, default-lease detach ownership, pre-settle anchors, failure pairing & leaf writeReceipt preservation, and natural end_turn / empty-text recovery", async () => {
+    // Model the fixture's known input ceiling so the hard budget permits
+    // reaching the payment cuts, including the second tool continuation.
+    const metered = (turns: Parameters<typeof makeScriptedModelPort>[0]): ModelPort =>
+      makeScriptedModelPort(turns, 18).port;
     const mkControlledTools = (effectFile: string) => {
       const toolA: EngineToolSpec = {
         name: "A",
@@ -12149,7 +12261,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
 
     // ── Group 3 (P1): Built-in shared root crash after settleSharedRootBudget, external non-auth conservative exceed, and settle throw preserving usage/output ──
     {
-      // 3.1: Crash right after `settleSharedRootBudget` succeeds (before run doc settled commit)
+      // 3.1: Crash after the joint root settlement and turn checkpoint, before the run records its payment receipt.
       const jDir31 = path.join(tmpDir, "j-r27-g3-1");
       const fx31 = path.join(tmpDir, "fx-r27-g3-1.txt");
       const tools31 = mkControlledTools(fx31);
@@ -12164,28 +12276,18 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       });
       const proxyJ31 = new Proxy(baseJ31, {
         get(target, prop, receiver) {
-          if (prop === "append") {
-            return async (
-              runId: Parameters<FileTransactionalJournal["append"]>[0],
-              expectedVersion: number,
-              writerEpoch: number,
-              entries: Parameters<FileTransactionalJournal["append"]>[3],
-            ) => {
-              const res = await target.append(runId, expectedVersion, writerEpoch, entries);
-              if (
-                typeof runId === "object" && runId.coordinationId === "__coord__:root:root" &&
-                entries.some(
-                  (en) =>
-                    en.kind === "coordination_state" &&
-                    Object.values(
-                      (en.doc as { attempts?: Record<string, { status?: string }> }).attempts ?? {},
-                    ).some((a) => a.status === "settled"),
-                )
-              ) {
+          if (prop === "commitMultiRun") {
+            return async (ops: Parameters<FileTransactionalJournal["commitMultiRun"]>[0]) => {
+              await target.commitMultiRun(ops);
+              const turn = ops.find(op => op.runId === "run-r27-g3-1")?.entries.find(e => e.kind === "in_flight_turn");
+              const id = turn?.state?.attemptId;
+              if (id && ops.some(op =>
+                typeof op.runId === "object" && op.runId.coordinationId === "__coord__:root:root" &&
+                op.entries.some(e => e.kind === "coordination_state" &&
+                  (e.doc.attempts as Record<string, { status?: string }> | undefined)?.[id]?.status === "settled"))) {
                 markRootSettled();
                 await rootHold;
               }
-              return res;
             };
           }
           const v = Reflect.get(target, prop, receiver);
@@ -12362,7 +12464,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         }),
       };
       const eng32a = createAgentEngine({
-        modelPort: makeScriptedModelPort([
+        modelPort: metered([
           async function* () {
             yield { type: "turn_start", frameSeq: 1 } as const;
             yield {
@@ -12399,7 +12501,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               },
             } as const;
           },
-        ]).port,
+        ]),
         journal: proxyJ32,
       });
       const h32a = await eng32a.open(
@@ -12436,10 +12538,13 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       // 3.3: External `budgetLease.settle` throws after receiving authoritative 17 -> preserves reserved responsibility + usage 17 + closed output!
       const jDir33 = path.join(tmpDir, "j-r27-g3-3");
       const j33 = new FileTransactionalJournal({ rootDir: jDir33 });
+      const bills: string[] = [];
       const throwingExtLease: BudgetLease = {
+        authorityId: "r27-payment",
         reserve: async () => ({ granted: true, reservedTokens: 50 }),
-        settle: async () => {
-          throw new Error("remote settle ack lost");
+        settle: async bill => {
+          bills.push(bill.attemptId);
+          if (bills.length === 1) throw new Error("remote settle ack lost");
         },
         releaseUndelivered: async () => undefined,
         snapshot: () => ({
@@ -12452,7 +12557,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         }),
       };
       const eng33 = createAgentEngine({
-        modelPort: makeScriptedModelPort([
+        modelPort: metered([
           async function* () {
             yield { type: "turn_start", frameSeq: 1 } as const;
             yield { type: "text_delta", frameSeq: 2, text: "closed-answer" } as const;
@@ -12470,7 +12575,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               },
             } as const;
           },
-        ]).port,
+        ]),
         journal: j33,
       });
       const term33 = await (
@@ -12490,12 +12595,24 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       expect(term33.usage.totalInputTokens + term33.usage.outputTokens).toBe(17);
       await j33.compactRun("run-r27-g3-3");
       const snap33 = await j33.snapshot("run-r27-g3-3");
-      expect(Object.values(snap33!.budgetIntents ?? {})[0]).toMatchObject({
-        status: "reserved",
-        reservedTokens: 50,
-        actualTokens: 17,
+      // The billed amount replaces the estimate even while the external receipt is missing.
+      const debt = Object.values(snap33!.budgetIntents ?? {})[0]!;
+      expect(debt).toMatchObject({
+        status: "reserved", estimatedInputTokens: 50, reservedTokens: 17, actualTokens: 17, paymentPending: true,
+        paymentBasis: { usage: { totalInputTokens: 10, outputTokens: 7, authoritative: true }, terminalUsageMissing: false },
       });
       expect(snap33!.items.some((i) => i.kind === "assistant_turn")).toBe(true);
+      expect(bills).toEqual([debt.attemptId]);
+      for (let i = 0; i < 2; i++) {
+        const peer = createAgentEngine({ journal: new FileTransactionalJournal({ rootDir: jDir33 }),
+          modelPort: makeScriptedModelPort([]).port });
+        const handle = await peer.resume("run-r27-g3-3", { governance: { budgetLease: throwingExtLease } });
+        expect(await handle.waitForTerminal()).toEqual(term33);
+        const paid = (await j33.snapshot("run-r27-g3-3"))!.budgetIntents![debt.attemptId]!;
+        expect(paid.paymentPending).toBeUndefined();
+        expect(paid).toMatchObject({ status: "settled", actualTokens: 17 });
+        expect(bills).toEqual([debt.attemptId, debt.attemptId]);
+      }
     }
 
     // ── Group 4 (P1): Cold-resume failure pairing on A+B (`A` EIO, `B` EIO, `B` resolveResources throw) & parked batch leaf writeReceipt preservation ──
@@ -13006,7 +13123,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           text === "alpha" ? [{ name: "B", args: {} }] : undefined,
       };
       const eng5b1 = createAgentEngine({
-        modelPort: makeScriptedModelPort([
+        modelPort: metered([
           async function* () {
             yield { type: "turn_start", frameSeq: 1 } as const;
             yield { type: "text_delta", frameSeq: 2, text: "alpha" } as const;
@@ -13060,7 +13177,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               },
             } as const;
           },
-        ]).port,
+        ]),
         journal: proxyJ5b,
       });
       const h5b1 = await eng5b1.open(
@@ -13350,24 +13467,30 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           ...(strat ? { toolVisibilityStrategy: strat } : {}),
         });
         const term2 = await h2.waitForTerminal();
-        releaseHang();
-        await h1.waitForTerminal().catch(() => undefined);
-
-        expect(await fs.readFile(fx, "utf8")).toBe("a");
-        expect(term2.status).toBe("uncertain");
-        expect(term2.cancelAccepted).toBe(true);
-        expect(term2.unconfirmedEffects.length).toBe(1);
-        expect(term2.unconfirmedEffects[0]?.toolName).toBe("A");
-        const postWriters = await j2.listUnverifiedWritersInDomain("dom-a");
-        expect(postWriters.length).toBe(1);
-
-        await j2.compactRun(runId);
         const j3 = new FileTransactionalJournal({ rootDir: jDir });
-        const snapAfterCompact = await j3.snapshot(runId);
-        expect(snapAfterCompact?.terminal?.status).toBe("uncertain");
-        expect(snapAfterCompact?.terminal?.cancelAccepted).toBe(true);
-        expect(snapAfterCompact?.terminal?.unconfirmedEffects.length).toBe(1);
-        expect((await j3.listUnverifiedWritersInDomain("dom-a")).length).toBe(1);
+        // The original writer is still live. A replacement declaration and
+        // compaction cannot certify its retirement. Its later return can.
+        try {
+          expect(await fs.readFile(fx, "utf8")).toBe("a");
+          expect(term2.status).toBe("uncertain");
+          expect(term2.cancelAccepted).toBe(true);
+          expect(term2.unconfirmedEffects.length).toBe(1);
+          expect(term2.unconfirmedEffects[0]?.toolName).toBe("A");
+          const postWriters = await j2.listUnverifiedWritersInDomain("dom-a");
+          expect(postWriters.length).toBe(1);
+
+          await j2.compactRun(runId);
+          const snapAfterCompact = await j3.snapshot(runId);
+          expect(snapAfterCompact?.terminal?.status).toBe("uncertain");
+          expect(snapAfterCompact?.terminal?.cancelAccepted).toBe(true);
+          expect(snapAfterCompact?.terminal?.unconfirmedEffects.length).toBe(1);
+          expect((await j3.listUnverifiedWritersInDomain("dom-a")).length).toBe(1);
+        } finally {
+          releaseHang();
+          await h1.waitForTerminal().catch(() => undefined);
+        }
+        await waitForCondition(async () => (await j3.listUnverifiedWritersInDomain("dom-a")).length === 0);
+        expect((await j3.snapshot(runId))?.terminal).toEqual(term2);
       }
 
       // ── Group 2: Approved outer `run_tool_batch` & ordinary calls MUST enforce frozen schema & stateless PolicyGate.authorize ──
@@ -13796,7 +13919,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             maxNestedCallsPerBatch: 2,
           });
           const eng1 = createAgentEngine({
-            modelPort: makeScriptedModelPort([mkTwoCallStream(true, "g3b-park")]).port,
+            modelPort: makeScriptedModelPort([mkTwoCallStream(true, "g3b-park")], 10).port,
             journal: j1,
             autoResumeParked: false,
           });
@@ -13805,7 +13928,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             {
               target: TEST_TARGET,
               input: "go",
-              maxOutputTokens: 32,
+              maxOutputTokens: 30,
               tools: [toolA, toolB],
               governance: { policyGate: gatePark, budgetLease: extBudget },
               toolVisibilityStrategy: stratPark,
@@ -13822,7 +13945,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           consumedNow = 501;
           const j2 = new FileTransactionalJournal({ rootDir: jDir });
           const eng2 = createAgentEngine({
-            modelPort: makeScriptedModelPort([mkDoneStream("never")]).port,
+            modelPort: makeScriptedModelPort([mkDoneStream("never")], 10).port,
             journal: j2,
             autoResumeParked: false,
           });
@@ -13886,7 +14009,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             },
           });
           const eng1 = createAgentEngine({
-            modelPort: makeScriptedModelPort([mkTwoCallStream(isBatch, `g3b-${mode}`)]).port,
+            modelPort: makeScriptedModelPort([mkTwoCallStream(isBatch, `g3b-${mode}`)], 10).port,
             journal: proxyJ,
             autoResumeParked: false,
           });
@@ -13895,20 +14018,20 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             {
               target: TEST_TARGET,
               input: "go",
-              maxOutputTokens: 32,
+              maxOutputTokens: 30,
               tools: [toolA, toolB],
               governance: { policyGate: allowAllAB, budgetLease: extBudget },
               ...(strat ? { toolVisibilityStrategy: strat } : {}),
             },
             `in-${runId}`,
           );
-          await waitUnlocked;
+          await untilCut(waitUnlocked, h1);
 
           if (mode !== "control_ok") {
             consumedNow = 501;
           }
           const eng2 = createAgentEngine({
-            modelPort: makeScriptedModelPort([mkDoneStream("done")]).port,
+            modelPort: makeScriptedModelPort([mkDoneStream("done")], 10).port,
             journal: new FileTransactionalJournal({ rootDir: jDir }),
           });
           const h2 = await eng2.resume(runId, {
@@ -14220,46 +14343,25 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         const runId = "r28-g5a";
         const { toolA, toolB } = mkWriterTools(fx);
         const baseJ = new FileTransactionalJournal({ rootDir: jDir });
-        let hitPreSettle!: () => void;
-        const waitPreSettle = new Promise<void>((r) => {
+        let hitPreSettle!: (id: string) => void;
+        const waitPreSettle = new Promise<string>((r) => {
           hitPreSettle = r;
         });
         let releaseHold!: () => void;
         const holdPreSettle = new Promise<void>((r) => {
           releaseHold = r;
         });
-        const proxyJ = new Proxy(baseJ, {
-          get(target, prop, receiver) {
-            if (prop === "append") {
-              return async (
-                rId: string,
-                expVer: number,
-                ep: number,
-                entries: readonly JournalRecord["entry"][],
-              ) => {
-                const res = await target.append(rId, expVer, ep, entries);
-                if (
-                  entries.some(
-                    (e) =>
-                      e.kind === "in_flight_turn" &&
-                      e.state !== null &&
-                      e.state.mutationsUnlocked === false,
-                  )
-                ) {
-                  hitPreSettle();
-                  await holdPreSettle;
-                }
-                return res;
-              };
-            }
-            const v = Reflect.get(target, prop, receiver);
-            return typeof v === "function" ? v.bind(target) : v;
-          },
-        });
+        // Observe the actual external contact, after the joint checkpoint and before acknowledgement.
+        const calls: string[] = [];
         let seenUsageOnSettle = 0;
         const throwingExtBudget: BudgetLease = {
           reserve: async () => ({ granted: true, reservedTokens: 40 }),
           settle: async (inp) => {
+            calls.push(inp.attemptId);
+            if (calls.length === 1) {
+              hitPreSettle(inp.attemptId);
+              await holdPreSettle;
+            }
             if (inp.usage) {
               seenUsageOnSettle = inp.usage.totalInputTokens + inp.usage.outputTokens;
             }
@@ -14276,8 +14378,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           }),
         };
         const eng1 = createAgentEngine({
-          modelPort: makeScriptedModelPort([mkTwoCallStream(false, "g5a")]).port,
-          journal: proxyJ,
+          modelPort: makeScriptedModelPort([mkTwoCallStream(false, "g5a")], 10).port,
+          journal: baseJ,
           autoResumeParked: false,
         });
         const h1 = await eng1.open(
@@ -14285,17 +14387,23 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           {
             target: TEST_TARGET,
             input: "go",
-            maxOutputTokens: 32,
+            maxOutputTokens: 30,
             tools: [toolA, toolB],
             governance: { policyGate: allowAllAB, budgetLease: throwingExtBudget },
           },
           "in-g5a",
         );
-        await waitPreSettle;
+        const attemptId = await untilCut(waitPreSettle, h1);
+        const pending = await baseJ.snapshot(runId);
+        expect(pending?.inFlightTurn).toMatchObject({
+          attemptId, stopReason: "tool_use", budgetSettled: false, mutationsUnlocked: false,
+        });
+        expect(pending?.inFlightTurn?.assistantBlocks.map(b => b.type)).toEqual(["tool_call", "tool_call"]);
+        expect(pending?.budgetIntents?.[attemptId]?.paymentPending).toBe(true);
 
         const j2 = new FileTransactionalJournal({ rootDir: jDir });
         const eng2 = createAgentEngine({
-          modelPort: makeScriptedModelPort([mkDoneStream("never")]).port,
+          modelPort: makeScriptedModelPort([mkDoneStream("never")], 10).port,
           journal: j2,
         });
         const h2 = await eng2.resume(runId, {
@@ -14322,7 +14430,9 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             (s) => s.status === "cancelled" && s.notStartedReason === "dispatch_failed",
           ),
         ).toBe(true);
-        const bi = Object.values(snap3?.budgetIntents ?? {})[0];
+        expect(calls).toEqual([attemptId, attemptId]);
+        const bi = snap3?.budgetIntents?.[attemptId];
+        expect(bi?.paymentPending).toBe(true);
         expect(bi?.status).toBe("reserved");
         expect(bi?.actualTokens).toBe(17);
       }
@@ -14384,7 +14494,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           }),
         };
         const eng1 = createAgentEngine({
-          modelPort: makeScriptedModelPort([mkTwoCallStream(batchMode, runId)]).port,
+          modelPort: makeScriptedModelPort([mkTwoCallStream(batchMode, runId)], 10).port,
           journal: proxyJ,
           autoResumeParked: false,
         });
@@ -14393,14 +14503,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           {
             target: TEST_TARGET,
             input: "go",
-            maxOutputTokens: 32,
+            maxOutputTokens: 30,
             tools: [toolA, toolB],
             governance: { policyGate: allowAllAB, budgetLease: throwingExtBudget },
             ...(strat ? { toolVisibilityStrategy: strat } : {}),
           },
           `in-${runId}`,
         );
-        await waitFailTurn;
+        await untilCut(waitFailTurn, h1);
 
         const jCold = new FileTransactionalJournal({ rootDir: jDir });
         const submitter = createAgentEngine({
@@ -14603,6 +14713,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               return;
             }
           }
+          throw new Error(`Run ${h.runId} ended without a parking fact`);
         })(),
         (async () => {
           for (let i = 0; i < 200; i++) {
@@ -14906,13 +15017,13 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           modelPort: makeScriptedModelPort([
             mkTwoCallTurn(batchMode, `mem-${targetPos}`),
             mkDoneTurn("bad-step2", () => (step2Calls += 1)),
-          ]).port,
+          ], 10).port,
           journal: new MemoryJournal(),
         });
         const h = await eng.open(
           `r29-p02-mem-${targetPos}`,
           {
-            target: TEST_TARGET,
+            target: TEST_TARGET, maxOutputTokens: 30,
             input: "go",
             tools: [toolA, toolB],
             governance: { policyGate: gate, budgetLease: budget.lease },
@@ -14921,6 +15032,10 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           `in-mem-${targetPos}`,
         );
         await waitParked(eng, h);
+        const before = await h.getSnapshot();
+        expect(before?.facts.some(f => f.type === "approval_requested")).toBe(true);
+        expect(before?.facts.some(f => f.type === "run_parked")).toBe(true);
+        expect(before?.terminal).toBeUndefined();
         budget.flip();
         await eng.submit(`r29-p02-mem-${targetPos}`, `cmd-mem-${targetPos}`, {
           type: "approval_decision",
@@ -14987,14 +15102,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           },
         });
         const eng1 = createAgentEngine({
-          modelPort: makeScriptedModelPort([mkTwoCallTurn(batchMode, tag)]).port,
+          modelPort: makeScriptedModelPort([mkTwoCallTurn(batchMode, tag)], 10).port,
           journal: j1Proxy,
           autoResumeParked: false,
         });
         const h1 = await eng1.open(
           `r29-p02-cold-${tag}`,
           {
-            target: TEST_TARGET,
+            target: TEST_TARGET, maxOutputTokens: 30,
             input: "go",
             tools: [toolA, toolB],
             governance: { policyGate: allowGate, budgetLease: budget.lease },
@@ -15002,7 +15117,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           },
           `in-cold-${tag}`,
         );
-        await waitCrash;
+        await untilCut(waitCrash, h1);
 
         const j2Base = new FileTransactionalJournal({ rootDir: jDir });
         const j2Proxy = new Proxy(j2Base, {
@@ -15030,7 +15145,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           },
         });
         const eng2 = createAgentEngine({
-          modelPort: makeScriptedModelPort([mkDoneTurn("bad-step2")]).port,
+          modelPort: makeScriptedModelPort([mkDoneTurn("bad-step2")], 10).port,
           journal: j2Proxy,
         });
         const h2 = await eng2.resume(`r29-p02-cold-${tag}`, {
@@ -15042,6 +15157,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         await h1.waitForTerminal().catch(() => undefined);
         const term2 = await h2.waitForTerminal();
         await j2Base.compactRun(`r29-p02-cold-${tag}`);
+        expect(budget.isExceeded()).toBe(true);
         expect(term2.status).toBe("limit_exceeded");
         expect(await fs.readFile(fx, "utf8").catch(() => "")).toBe(expectedFile);
       }
@@ -15625,7 +15741,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         const h2 = await eng2.resume(runId, resumeOpts);
         await waitParked(eng2, h2);
         releaseOld();
-        await h1.waitForTerminal().catch(() => undefined);
+        // The old handle follows this same run. Its terminal needs the approval below.
+        const original = h1.waitForTerminal();
         await eng2.submit(runId, `cmd-reapp-${c.name}`, {
           type: "approval_decision",
           requestId: `again-${c.name}`,
@@ -15640,6 +15757,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         });
         const h3 = await eng3.resume(runId, resumeOpts);
         const term3 = await h3.waitForTerminal();
+        expect(await original).toEqual(term3);
         expect(term3.status).toBe("completed");
         expect(postResumeRequests).toBe(c.bind ? 0 : 1);
         expect(await fs.readFile(fx, "utf8").catch(() => "")).toBe(

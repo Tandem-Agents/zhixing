@@ -1,26 +1,21 @@
-import { verifyLiveToolIntegrity } from "./tool-invocation-pipeline.js";
-import { isHardBudgetExceeded } from "./attempt-budget.js";
+import { waitingChildren } from "./journal-state-reducer.js";
+import { isHardBudgetExceeded, paymentSnapshot } from "./retry-and-budget.js";
+import { settleRecordedAttempt } from "./attempt-budget.js";
 import {
-  DurabilityRequiredError,
-  StaleWriterEpochError,
-  emptyNormalizedUsage,
-  getNotificationSlotRawId,
+  getNotificationSlotRawId, StaleWriterEpochError,
   type ArtifactSpillPort,
-  type AssistantTurnItem,
+  type DurableInFlightTurnState,
   type DurableParkedRunState,
   type DurablePendingTerminalAfterTurn,
   type EngineToolSpec,
-  type FactEvent,
-  type FrozenStepToolSnapshot,
+  type ForegroundPort,
   type JournalRecord,
-  type NormalizedTokenUsage,
   type ToolSettlementItem,
   type ToolVisibilityPlan,
 } from "./contracts.js";
 import type {
   ActiveRunContext,
   ParkedRunWaiter,
-  SealTerminalParams,
 } from "./durable-control-plane.js";
 import {
   type DurableRecoveryOrchestrator,
@@ -29,29 +24,14 @@ import {
   type ReconstructedRunState,
 } from "./recovery-orchestrator.js";
 import type { CommandReceiptStore } from "./run-inbox.js";
+import { stepPolicy, verifiedPricing } from "./run-spec.js";
+import { finishCalls, recordToolOutcome, unlockTurn, type TurnProgress } from "./turn.js";
 import type { CausalToolScheduler } from "./scheduler.js";
-import {
-  summarizeNestedBatchResults,
-} from "./tool-invocation-pipeline.js";
 
 export interface UnmaterializedCheckpointRef {
   readonly catalogByName?: ReadonlyMap<string, EngineToolSpec>;
   readonly clearPersistedParkedState: boolean;
   readonly getState: () => RecoveryFailureMaterialization;
-}
-
-export interface CommitTurnAndSettlementsFn {
-  (
-    ctx: ActiveRunContext,
-    assistantTurn: AssistantTurnItem,
-    rawSettlements: readonly ToolSettlementItem[],
-    prefixEntries?: readonly JournalRecord["entry"][],
-    opts?: {
-      readonly catalogByName?: ReadonlyMap<string, EngineToolSpec>;
-      readonly pendingTerminalAfterTurn?: DurablePendingTerminalAfterTurn | null;
-      readonly onCommittedExtra?: () => void;
-    },
-  ): Promise<void>;
 }
 
 /**
@@ -60,6 +40,7 @@ export interface CommitTurnAndSettlementsFn {
  */
 export async function parkDurableRunAndReleaseStack(input: {
   readonly ctx: ActiveRunContext;
+  readonly stepTools?: ReadonlyMap<string, EngineToolSpec>;
   readonly parkedState: DurableParkedRunState;
   readonly extraEntries?: readonly JournalRecord["entry"][];
   readonly activeRuns: Map<string, ActiveRunContext>;
@@ -75,6 +56,8 @@ export async function parkDurableRunAndReleaseStack(input: {
   await input.withRunControlLock(ctx.runId, async () => {
     const parkFacts: JournalRecord["entry"][] = [];
     for (const app of parkedState.pendingApprovals) {
+      if (ctx.consumedApprovalIds.has(app.ticket.requestId) || extraEntries.some(entry =>
+        entry.kind === "notification_consumed" && entry.approval?.callKey === app.callKey)) continue;
       parkFacts.push({
         kind: "fact",
         event: {
@@ -97,8 +80,8 @@ export async function parkDurableRunAndReleaseStack(input: {
           seq: ctx.commitChannel.nextSeq(),
           version: 0,
           type: "run_parked",
-          reason: "awaiting_external_job",
-          requestIdOrJobId: job.jobId,
+          reason: job.foregroundChildId !== undefined ? "awaiting_subrun" : "awaiting_external_job",
+          requestIdOrJobId: job.foregroundChildId ?? job.jobId,
         },
       });
     }
@@ -109,12 +92,21 @@ export async function parkDurableRunAndReleaseStack(input: {
       ...parkFacts,
     ]);
 
+    const jobTools = new Map<string, EngineToolSpec>();
+    for (const { toolName, foregroundChildId } of parkedState.pendingExternalJobs) {
+      if (foregroundChildId !== undefined) continue;
+      const tool = ctx.checkpointBindings?.get(toolName) ?? input.stepTools?.get(toolName);
+      if (tool?.reconcile) jobTools.set(toolName, tool);
+    }
     input.parkedWaiters.set(ctx.runId, {
       parkedStateVersion: committedVersion - parkFacts.length,
+      waitingFor: waitingChildren(parkedState),
       writerEpoch: ctx.commitChannel.writerEpoch,
       runId: ctx.runId,
       inputId: ctx.inputId,
       spec: ctx.spec,
+      ...(jobTools.size ? { jobTools } : {}),
+      autoGrantStrategyMetaTools: ctx.autoGrantStrategyMetaTools,
       eventHub: ctx.eventHub,
       policyGate: ctx.policyGate,
       budgetLease: ctx.budgetLease,
@@ -136,336 +128,58 @@ export async function parkDurableRunAndReleaseStack(input: {
   input.scheduleWake(ctx.runId, ctx.commitChannel.writerEpoch);
 }
 
-/**
- * Materializes an unclosed durable checkpoint (`parkedState` or `inFlightTurn`) into canonical
- * `assistant_turn` + `tool_settlement` records upon an unrecoverable infrastructure error, using
- * ONLY `nestedBatchContinuation` / `isMetaWrapper === true` to identify meta batch wrappers (`[BUG-9.3]`).
- */
-export async function materializeUnparkedStateOnFailure(input: {
-  readonly ctx: ActiveRunContext;
-  readonly mat: RecoveryFailureMaterialization;
-  readonly catalogByName: ReadonlyMap<string, EngineToolSpec>;
-  readonly clearParkedStateEntry: boolean;
-  readonly errMsg: string;
-  readonly receipts: CommandReceiptStore;
-  readonly commitTurnAndSettlements: CommitTurnAndSettlementsFn;
-}): Promise<void> {
-  const { ctx, mat, clearParkedStateEntry, errMsg, receipts, commitTurnAndSettlements } = input;
-  const {
-    parkedState: ps,
-    extraEntries,
-    consumedCommandIds,
-    failingCallKey,
-    verifiedTerminatedJobCallKeys,
-  } = mat;
-  const seenUnconfirmed = new Set(ctx.unconfirmedEffects.map((u) => u.callKey));
-  for (const u of ps.unconfirmedEffects) {
-    if (!seenUnconfirmed.has(u.callKey)) {
-      seenUnconfirmed.add(u.callKey);
-      ctx.unconfirmedEffects.push(u);
-    }
+/** A failed wait has no authority to start anything. Re-feed its exact
+ * records to the normal stop pass, including any already accepted receipts. */
+export async function closeInterruptedCheckpoint(
+  ctx: ActiveRunContext, mat: RecoveryFailureMaterialization, failure: unknown,
+  scheduler: CausalToolScheduler, clearParkedState: boolean, publishing = false,
+): Promise<TurnProgress> {
+  const { parkedState: turn, extraEntries, consumedCommandIds } = mat;
+  await ctx.commitChannel.flushPendingOutcomes();
+  const head = await ctx.commitChannel.snapshot();
+  if (!head || head.writerEpoch !== ctx.commitChannel.writerEpoch || head.closed)
+    throw new StaleWriterEpochError(ctx.runId, ctx.commitChannel.writerEpoch, head?.writerEpoch ?? -1);
+  const known = new Map(turn.completedSettlements.map(result => [result.callKey, result]));
+  for (const event of head.facts) {
+    if (event.type === "tool_settled" && !known.has(event.settlement.callKey))
+      known.set(event.settlement.callKey, event.settlement);
   }
-  const settlementByCallKey = new Map<string, ToolSettlementItem>();
-  for (const s of ps.completedSettlements) {
-    settlementByCallKey.set(s.callKey, s);
-  }
-  const priorWriterUpdateByCallKey = new Map<
-    string,
-    Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }>
-  >();
-  const rawPrefixEntries: JournalRecord["entry"][] = [];
-  for (const e of extraEntries) {
-    if (e.kind === "writer_state_update") {
-      priorWriterUpdateByCallKey.set(e.callKey, e);
-    }
-    rawPrefixEntries.push(e);
-  }
-  if (clearParkedStateEntry) {
-    rawPrefixEntries.push({ kind: "parked_state", state: null });
-  }
-  for (const job of ps.pendingExternalJobs) {
-    const priorWsu = priorWriterUpdateByCallKey.get(job.callKey);
-    const verifiedSafe =
-      job.finalCommitEpochFenced === true ||
-      priorWsu?.writerLiveness === "terminated_verified" ||
-      verifiedTerminatedJobCallKeys?.has(job.callKey) === true;
-    if (!seenUnconfirmed.has(job.callKey)) {
-      seenUnconfirmed.add(job.callKey);
-      ctx.unconfirmedEffects.push({
-        callKey: job.callKey,
-        toolName: job.toolName,
-        effectIdempotencyKey: job.effectIdempotencyKey,
-        targetResources: job.targetResources,
-        reason: `Accepted external job "${job.jobId}" for tool "${job.toolName}" remains active without verified stop evidence when step failed before closing.`,
-      });
-    }
-    rawPrefixEntries.push({
-      kind: "writer_state_update",
-      callKey: job.callKey,
-      jobId: job.jobId,
-      effectOutcome: "uncertain",
-      writerLiveness: verifiedSafe ? "terminated_verified" : "alive",
-      ...(job.finalCommitEpochFenced !== undefined
-        ? { finalCommitEpochFenced: job.finalCommitEpochFenced }
-        : priorWsu?.finalCommitEpochFenced !== undefined
-          ? { finalCommitEpochFenced: priorWsu.finalCommitEpochFenced }
-          : {}),
-    });
-    const jobMsg = verifiedSafe
-      ? `Accepted external job "${job.jobId}" writer stopped/fenced before step failure, but job outcome remains unconfirmed without external_job_result.`
-      : `Accepted external job "${job.jobId}" remains unconfirmed: ${errMsg}`;
-    const cont = job.nestedBatchContinuation;
-    if (cont) {
-      const nestedSettlement: ToolSettlementItem = {
-        kind: "tool_settlement",
-        seq: ctx.commitChannel.nextSeq(),
-        callKey: job.callKey,
-        providerCallId: job.providerCallId,
-        toolName: job.toolName,
-        status: "uncertain",
-        content: [{ type: "text", text: jobMsg }],
-        isError: true,
-      };
-      rawPrefixEntries.push({
-        kind: "fact",
-        event: {
-          channel: "fact",
-          runId: ctx.runId,
-          seq: ctx.commitChannel.nextSeq(),
-          version: 0,
-          type: "tool_settled",
-          settlement: nestedSettlement,
-        },
-      });
-    }
-    const wrapperCallKey = cont?.batchCallKey ?? job.callKey;
-    const wrapperProviderCallId = cont?.batchProviderCallId ?? job.providerCallId;
-    const wrapperToolName = cont ? cont.batchToolName : job.toolName;
-    if (!settlementByCallKey.has(wrapperCallKey)) {
-      const batchResults = cont
-        ? [
-            ...cont.priorResults,
-            {
-              name: job.toolName,
-              status: "uncertain",
-              output: jobMsg,
-            },
-            ...cont.remainingCalls.map((r) => ({
-              name: r.name,
-              status: "cancelled",
-              output: "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason: "cancelled_before_dispatch",
-            })),
-          ]
-        : undefined;
-      settlementByCallKey.set(wrapperCallKey, {
-        kind: "tool_settlement",
-        seq: 0,
-        callKey: wrapperCallKey,
-        providerCallId: wrapperProviderCallId,
-        toolName: wrapperToolName,
-        status: "uncertain",
-        ...(cont !== undefined ? { isMetaWrapper: true } : {}),
-        content: batchResults
-          ? summarizeNestedBatchResults(batchResults).content
-          : [{ type: "text", text: jobMsg }],
-        isError: true,
-      });
-    }
-  }
-  for (const app of ps.pendingApprovals) {
-    const isCancelledPeer = failingCallKey !== undefined && app.callKey !== failingCallKey;
-    const status = isCancelledPeer ? ("cancelled" as const) : ("error" as const);
-    const notStartedReason = isCancelledPeer
-      ? ("cancelled_before_dispatch" as const)
-      : ("dispatch_failed" as const);
-    const appMsg = isCancelledPeer
-      ? "Cancelled before dispatch due to infrastructure failure."
-      : errMsg;
-    const cont = app.nestedBatchContinuation;
-    const wrapperCallKey = cont?.batchCallKey ?? app.callKey;
-    const wrapperProviderCallId = cont?.batchProviderCallId ?? app.providerCallId;
-    const wrapperToolName = cont ? cont.batchToolName : app.toolName;
-    if (!settlementByCallKey.has(wrapperCallKey)) {
-      const batchResults = cont
-        ? [
-            ...cont.priorResults,
-            {
-              name: app.toolName,
-              status,
-              output: appMsg,
-              notStartedReason,
-            },
-            ...cont.remainingCalls.map((r) => ({
-              name: r.name,
-              status: "cancelled",
-              output: "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason: "cancelled_before_dispatch",
-            })),
-          ]
-        : undefined;
-      const hasUncertain = batchResults?.some((r) => r.status === "uncertain") ?? false;
-      settlementByCallKey.set(wrapperCallKey, {
-        kind: "tool_settlement",
-        seq: 0,
-        callKey: wrapperCallKey,
-        providerCallId: wrapperProviderCallId,
-        toolName: wrapperToolName,
-        status: hasUncertain ? "uncertain" : status,
-        ...(cont !== undefined ? { isMetaWrapper: true } : {}),
-        content: batchResults
-          ? summarizeNestedBatchResults(batchResults).content
-          : [{ type: "text", text: appMsg }],
-        isError: true,
-        ...(!hasUncertain ? { notStartedReason } : {}),
-      });
-    }
-  }
-  for (const def of ps.deferredCalls) {
-    const isFailingDeferred = failingCallKey !== undefined && def.callKey === failingCallKey;
-    const status = isFailingDeferred ? ("error" as const) : ("cancelled" as const);
-    const notStartedReason = isFailingDeferred
-      ? ("dispatch_failed" as const)
-      : ("cancelled_before_dispatch" as const);
-    const defMsg = isFailingDeferred
-      ? errMsg
-      : "Cancelled before dispatch due to infrastructure failure.";
-    if (!settlementByCallKey.has(def.callKey)) {
-      const rawDefCalls = def.isMetaWrapper
-        ? mat.batchPlans?.get(def.callKey) ?? input.catalogByName.get(def.toolName)?.describeBatch?.(def.args)
-        : undefined;
-      settlementByCallKey.set(def.callKey, {
-        kind: "tool_settlement",
-        seq: 0,
-        callKey: def.callKey,
-        providerCallId: def.providerCallId,
-        toolName: def.toolName,
-        status,
-        ...(def.isMetaWrapper === true ? { isMetaWrapper: true } : {}),
-        content: rawDefCalls
-          ? summarizeNestedBatchResults(
-              rawDefCalls.map((c) => ({
-                name: typeof c?.name === "string" ? c.name : "unknown",
-                status,
-                output: defMsg,
-                notStartedReason,
-              })),
-            ).content
-          : [{ type: "text", text: defMsg }],
-        isError: true,
-        notStartedReason,
-      });
-    }
-  }
-  let assignedImplicitFailure =
-    failingCallKey !== undefined ||
-    ps.pendingApprovals.length > 0 ||
-    ps.pendingExternalJobs.length > 0;
-  for (const block of ps.assistantBlocks) {
-    if (block.type !== "tool_call" || settlementByCallKey.has(block.callKey)) {
-      continue;
-    }
-    const isFailingCall =
-      (failingCallKey !== undefined && block.callKey === failingCallKey) ||
-      (!assignedImplicitFailure && failingCallKey === undefined);
-    if (isFailingCall) {
-      assignedImplicitFailure = true;
-    }
-    const status = isFailingCall ? ("error" as const) : ("cancelled" as const);
-    const notStartedReason = isFailingCall
-      ? ("dispatch_failed" as const)
-      : ("cancelled_before_dispatch" as const);
-    const blockMsg = isFailingCall
-      ? errMsg
-      : "Cancelled before dispatch due to infrastructure failure.";
-    const rawNested = block.isMetaWrapper
-        ? mat.batchPlans?.get(block.callKey) ?? input.catalogByName.get(block.name)?.describeBatch?.(block.args)
-        : undefined;
-    settlementByCallKey.set(block.callKey, {
-      kind: "tool_settlement",
-      seq: 0,
-      callKey: block.callKey,
-      providerCallId: block.providerCallId,
-      toolName: block.name,
-      status,
-      ...(block.isMetaWrapper === true ? { isMetaWrapper: true } : {}),
-      content: rawNested
-        ? summarizeNestedBatchResults(
-            rawNested.map((c, idx) => ({
-              name: typeof c?.name === "string" ? c.name : "unknown",
-              status: isFailingCall && idx === 0 ? "error" : "cancelled",
-              output: isFailingCall && idx === 0
-                ? errMsg
-                : "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason:
-                isFailingCall && idx === 0 ? "dispatch_failed" : "cancelled_before_dispatch",
-            })),
-          ).content
-        : [{ type: "text", text: blockMsg }],
-      isError: true,
-      notStartedReason,
-    });
-  }
-  const latestWsuIdxByCallKey = new Map<string, number>();
-  rawPrefixEntries.forEach((e, idx) => {
-    if (e.kind === "writer_state_update") {
-      latestWsuIdxByCallKey.set(e.callKey, idx);
-    }
-  });
-  const prefixEntries = rawPrefixEntries.filter(
-    (e, idx) => e.kind !== "writer_state_update" || latestWsuIdxByCallKey.get(e.callKey) === idx,
-  );
-  const orderedSettlements: ToolSettlementItem[] = [];
-  for (const block of ps.assistantBlocks) {
-    if (block.type === "tool_call") {
-      const s = settlementByCallKey.get(block.callKey);
-      if (s) {
-        orderedSettlements.push(s);
-        settlementByCallKey.delete(block.callKey);
-      }
-    }
-  }
-  for (const s of settlementByCallKey.values()) {
-    orderedSettlements.push(s);
-  }
-  const materializedTurn: AssistantTurnItem = {
-    kind: "assistant_turn",
-    seq: ctx.commitChannel.nextSeq(),
-    attemptId: ps.attemptId,
-    origin: ps.origin,
-    blocks: ps.assistantBlocks,
-    stopReason: ps.stopReason,
-    ...(ps.usage ? { usage: ps.usage } : {}),
-    ...(ps.continuationToken ? { continuationToken: ps.continuationToken } : {}),
+  const calls = turn.assistantBlocks.filter(block => block.type === "tool_call");
+  const byParent = (record: { callKey: string; nestedBatchContinuation?: { batchCallKey: string } }) =>
+    record.nestedBatchContinuation?.batchCallKey ?? record.callKey;
+  const jobs = new Map(turn.pendingExternalJobs.map(job => [byParent(job), job]));
+  const approvals = new Map(turn.pendingApprovals.map(app => [byParent(app), app]));
+  const deferred = new Map(turn.deferredCalls.map(record => [record.callKey, record]));
+  await scheduler.restoreSlots(calls.map(call => ({
+    call, prior: known.get(call.callKey), job: jobs.get(call.callKey),
+    parkedApproval: approvals.get(call.callKey), deferred: deferred.get(call.callKey),
+  })), { ...mat, message: failure instanceof Error ? failure.message : String(failure) });
+  const outcome = await finishCalls(scheduler, turn, "dispatch_failed");
+  const unconfirmedEffects = [...turn.unconfirmedEffects, ...outcome.unconfirmedEffects];
+  // A rejected publication becomes immaterial only when no obligation
+  // remains to be parked and the original results are all available.
+  const resolved = publishing && jobs.size > 0 && !unconfirmedEffects.length && !approvals.size && !deferred.size &&
+    outcome.settlements.length === calls.length && outcome.settlements.every(result =>
+      known.has(result.callKey) || (jobs.has(result.callKey) && result.status !== "cancelled" && result.status !== "uncertain"));
+  return {
+    turn, extraEntries, consumedCommandIds, clearParkedState,
+    outcome: { ...outcome, unconfirmedEffects, ...(!resolved && { fatalDispatchError: failure }) },
   };
-  await commitTurnAndSettlements(ctx, materializedTurn, orderedSettlements, prefixEntries, {
-    catalogByName: input.catalogByName,
-    pendingTerminalAfterTurn: {
-      reason: "failed_after_turn",
-      errorMessage: errMsg,
-    },
-    onCommittedExtra: () => {
-      for (const cid of consumedCommandIds) {
-        receipts.markConsumed(ctx.runId, cid);
-      }
-    },
-  });
 }
 
-/**
- * Reconciles and advances a crashed or parked durable checkpoint (`inFlightTurn` / `parkedState`),
- * keeping `unconfirmedEffects` step progression 100% consistent across live execution and all
- * recovery cutpoints (`[BUG-9.4]`).
- */
 export async function driveResumedCheckpoint(input: {
+  readonly usageLimit?: import("./contracts.js").UsageLimitCode;
+  readonly revocationGrace: () => number;
+  readonly prepare: <T>(work: () => Promise<T>) => Promise<T>;
+  readonly foreground: ForegroundPort;
   readonly ctx: ActiveRunContext;
   readonly resumedFrom: ReconstructedRunState;
-  readonly maxSteps: number;
   readonly isDurableJournal: boolean;
+  readonly sharedJournal: boolean;
+  readonly waitForPendingCancel?: () => Promise<void>;
   readonly spillPort?: ArtifactSpillPort;
   readonly recoveryOrchestrator: DurableRecoveryOrchestrator;
   readonly receipts: CommandReceiptStore;
-  readonly isRunAborted: (ctx: ActiveRunContext) => boolean;
   readonly buildStepCatalogAndVisibility: (
     ctx: ActiveRunContext,
     step: number,
@@ -476,11 +190,6 @@ export async function driveResumedCheckpoint(input: {
     readonly metaToolNames: Set<string>;
     readonly metaBatchWrapperNames: Set<string>;
   };
-  readonly collectStepCatalogSnapshots: (
-    catalogByName: ReadonlyMap<string, EngineToolSpec>,
-    metaToolNames: ReadonlySet<string>,
-    metaBatchWrapperNames: ReadonlySet<string>,
-  ) => Readonly<Record<string, FrozenStepToolSnapshot>>;
   readonly createAttemptScheduler: (
     ctx: ActiveRunContext,
     attemptId: string,
@@ -496,25 +205,14 @@ export async function driveResumedCheckpoint(input: {
     ctx: ActiveRunContext,
     entries: readonly JournalRecord["entry"][],
   ) => Promise<number>;
-  readonly commitTurnAndSettlements: CommitTurnAndSettlementsFn;
   readonly setUnmaterializedCheckpoint: (ref: UnmaterializedCheckpointRef | undefined) => void;
-  readonly setLastAssistantText: (text: string) => void;
-  readonly getLastAssistantText: () => string;
-  readonly parkRun: (
-    parkedState: DurableParkedRunState,
-    extraEntries?: readonly JournalRecord["entry"][],
-  ) => Promise<void>;
-  readonly sealIrrevocableTerminal: (params: SealTerminalParams) => Promise<void>;
-  readonly sealForAbortOrDeadline: () => Promise<void>;
-  readonly trySealNaturalCompletedUnlessPendingInbox: () => Promise<boolean>;
-}): Promise<"parked" | "sealed" | "continue_loop"> {
+}): Promise<TurnProgress | DurablePendingTerminalAfterTurn | undefined> {
   const { ctx, resumedFrom } = input;
-  let effectiveResumed = resumedFrom;
   const resumeStepForCatalog = Math.max(
     1,
-    effectiveResumed.parkedState?.step ??
-      effectiveResumed.inFlightTurn?.step ??
-      effectiveResumed.currentStep,
+    resumedFrom.parkedState?.step ??
+      resumedFrom.inFlightTurn?.step ??
+      resumedFrom.currentStep,
   );
   const {
     catalogByName,
@@ -522,270 +220,86 @@ export async function driveResumedCheckpoint(input: {
     metaBatchWrapperNames: resumeMetaBatchNames,
   } = input.buildStepCatalogAndVisibility(ctx, resumeStepForCatalog, undefined);
 
-  if (!effectiveResumed.parkedState && effectiveResumed.inFlightTurn && input.isDurableJournal) {
-    let ift = effectiveResumed.inFlightTurn;
-    const matchingBudgetIntent = effectiveResumed.budgetIntents.find(
+  async function prepareTurn(ift: DurableInFlightTurnState): Promise<
+    { inFlightTurn: DurableInFlightTurnState; failure?: { cause: unknown } } | TurnProgress
+  > {
+    const matchingBudgetIntent = resumedFrom.budgetIntents.find(
       (b) => b.attemptId === ift.attemptId,
     );
-    const intentAlreadySettled =
-      matchingBudgetIntent !== undefined &&
-      (matchingBudgetIntent.status === "settled" ||
-        matchingBudgetIntent.conservativeSettled === true ||
-        ift.budgetSettled === true);
-    if (!ctx.budgetAuthorityMissing && !intentAlreadySettled) {
-      const authUsage = ift.usage?.authoritative === true;
-      try {
-        await ctx.budgetLease.settle({
-          runId: ctx.runId,
-          attemptId: ift.attemptId,
-          usage: ift.usage,
-          pricing: ctx.spec.pricing,
-          terminalUsageMissing: !authUsage,
-        });
-      } catch (resumeSettleErr) {
-        if (resumeSettleErr instanceof StaleWriterEpochError) {
-          throw resumeSettleErr;
-        }
-        const settleErrMsg =
-          resumeSettleErr instanceof Error ? resumeSettleErr.message : String(resumeSettleErr);
-        if (ift.lastAssistantText.length > 0) {
-          input.setLastAssistantText(ift.lastAssistantText);
-        }
-        const knownResumeUsage: NormalizedTokenUsage = ift.usage
-          ? ift.usage
-          : { ...emptyNormalizedUsage(), authoritative: false };
-        const failedResumeSettlements: ToolSettlementItem[] = [];
-        for (const blk of ift.assistantBlocks) {
-          if (blk.type !== "tool_call") continue;
-          const priorSettled =
-            effectiveResumed.settledFactsByCallKey.get(blk.callKey) ??
-            effectiveResumed.allIntentsByCallKey.get(blk.callKey)?.settledSnapshot;
-          if (priorSettled) {
-            failedResumeSettlements.push(priorSettled);
-          } else {
-            failedResumeSettlements.push({
-              kind: "tool_settlement",
-              seq: 0,
-              callKey: blk.callKey,
-              providerCallId: blk.providerCallId,
-              toolName: blk.name,
-              ...(blk.isMetaWrapper === true ? { isMetaWrapper: true } : {}),
-              status: "cancelled",
-              content: [
-                {
-                  type: "text",
-                  text: "Tool call was not executed because budget settlement failed.",
-                },
-              ],
-              isError: true,
-              notStartedReason: "dispatch_failed",
-            });
-          }
-        }
-        const failedResumeTurn: AssistantTurnItem = {
-          kind: "assistant_turn",
-          seq: ctx.commitChannel.nextSeq(),
-          attemptId: ift.attemptId,
-          origin: ift.origin,
-          blocks: ift.assistantBlocks,
-          stopReason: ift.stopReason,
-          usage: knownResumeUsage,
-          ...(ift.continuationToken ? { continuationToken: ift.continuationToken } : {}),
-        };
-        const resumeConservativeExtras: JournalRecord["entry"][] = [
-          {
-            kind: "budget_intent",
-            attemptId: ift.attemptId,
-            estimatedInputTokens: Math.max(0, matchingBudgetIntent?.reservedTokens ?? 0),
-            effectiveMaxOutputTokens: 0,
-            reservedTokens: matchingBudgetIntent?.reservedTokens ?? 0,
-            ...(matchingBudgetIntent?.reservedCostMicros !== undefined
-              ? { reservedCostMicros: matchingBudgetIntent.reservedCostMicros }
-              : {}),
-            ...(ift.usage
-              ? {
-                  actualTokens: ift.usage.totalInputTokens + ift.usage.outputTokens,
-                  ...(ift.usage.costMicros !== undefined
-                    ? { actualCostMicros: ift.usage.costMicros }
-                    : {}),
-                }
-              : {}),
-            writerEpoch: ctx.commitChannel.writerEpoch,
-            status: "reserved",
-          },
-        ];
-        input.setUnmaterializedCheckpoint(undefined);
-        try {
-          await input.commitTurnAndSettlements(
-            ctx,
-            failedResumeTurn,
-            failedResumeSettlements,
-            resumeConservativeExtras,
-            {
-              catalogByName,
-              pendingTerminalAfterTurn: {
-                reason: "failed_after_turn",
-                errorMessage: settleErrMsg,
-              },
-            },
-          );
-        } catch (persistErr) {
-          if (persistErr instanceof StaleWriterEpochError) {
-            throw persistErr;
-          }
-        }
-        throw resumeSettleErr;
-      }
-      const postSnap = ctx.budgetLease.snapshot();
-      const exceededNow = isHardBudgetExceeded(postSnap);
-      ift = {
-        ...ift,
-        budgetSettled: true,
-        ...(exceededNow ? { hardBudgetExceededAfterSettle: true, mutationsUnlocked: false } : {}),
+    const recoverPairs = (failure?: unknown) => {
+      const interrupted = ift.stopReason === "interrupted";
+      // A known interrupted outcome owns its terminal reason. Payment is a
+      // separate obligation and cannot turn dispatch evidence into non-start.
+      return {
+        inFlightTurn: !interrupted && ctx.budgetAuthorityMissing ? { ...ift, hardBudgetExceededAfterSettle: true } : ift,
+        failure: { cause: interrupted && resumedFrom.retry?.failure ? undefined : failure },
       };
-      await input.commitJournal(ctx, [
-        { kind: "in_flight_turn", state: ift },
-        {
-          kind: "fact",
-          event: {
-            channel: "fact",
-            runId: ctx.runId,
-            seq: ctx.commitChannel.nextSeq(),
-            version: 0,
-            type: "budget_updated",
-            snapshot: postSnap,
-          } satisfies FactEvent,
-        },
-        {
-          kind: "budget_intent",
-          attemptId: ift.attemptId,
-          estimatedInputTokens: Math.max(0, matchingBudgetIntent?.reservedTokens ?? 0),
-          effectiveMaxOutputTokens: 0,
-          reservedTokens: matchingBudgetIntent?.reservedTokens ?? 0,
-          ...(matchingBudgetIntent?.reservedCostMicros !== undefined
-            ? { reservedCostMicros: matchingBudgetIntent.reservedCostMicros }
-            : {}),
-          ...(authUsage && ift.usage
-            ? {
-                actualTokens: ift.usage.totalInputTokens + ift.usage.outputTokens,
-                ...(ift.usage.costMicros !== undefined
-                  ? { actualCostMicros: ift.usage.costMicros }
-                  : {}),
-              }
-            : {}),
-          writerEpoch: ctx.commitChannel.writerEpoch,
-          ...(authUsage ? {} : { conservativeSettled: true }),
-          status: authUsage ? "settled" : "reserved",
-        },
-      ]);
-    } else if (
-      !ctx.budgetAuthorityMissing &&
-      (ift.hardBudgetExceededAfterSettle === true || isHardBudgetExceeded(ctx.budgetLease.snapshot()))
-    ) {
-      if (!ift.hardBudgetExceededAfterSettle || ift.mutationsUnlocked) {
-        ift = { ...ift, hardBudgetExceededAfterSettle: true, mutationsUnlocked: false };
-        await input.commitJournal(ctx, [{ kind: "in_flight_turn", state: ift }]);
-      }
+    };
+    if (matchingBudgetIntent) {
+      const payment = await settleRecordedAttempt({
+        lease: ctx.budgetLease, hold: matchingBudgetIntent, source: resumedFrom, turn: ift, usageLimit: input.usageLimit,
+        channel: ctx.commitChannel, signal: ctx.abortController.signal, grace: input.revocationGrace,
+        pricing: verifiedPricing(ctx.spec), missingPayer: ctx.budgetAuthorityMissing,
+      });
+      if (payment.refusal || payment.blocked) return recoverPairs(ctx.abortController.signal.aborted ? undefined : payment.refusal?.failure);
+      ift = payment.turn ?? ift;
+    } else if (!ift.budgetSettled && ift.stopReason !== "interrupted") {
+      return recoverPairs(new Error("In-flight response has no original reservation."));
+    }
+    const hard = !ctx.budgetAuthorityMissing && !ift.hardBudgetExceededAfterSettle &&
+      isHardBudgetExceeded(await paymentSnapshot(ctx.budgetLease, ctx.runId));
+    if (hard || (input.usageLimit && ift.mutationsUnlocked)) {
+      ift = { ...ift, ...(hard && { hardBudgetExceededAfterSettle: true }), mutationsUnlocked: false };
+      await input.commitJournal(ctx, [{ kind: "in_flight_turn", state: ift }]);
     }
 
-    if (!ift.mutationsUnlocked) {
-      const turnComplete =
-        ift.stopReason === "tool_use" ||
-        ift.stopReason === "end_turn" ||
-        ift.stopReason === "stop_sequence";
-      const allowMutationsNow =
-        turnComplete &&
-        !ift.hardBudgetExceededAfterSettle &&
-        !ift.isConvergenceStep &&
-        !input.isRunAborted(ctx);
-      const hasExistingToolCalls = ift.assistantBlocks.some((b) => b.type === "tool_call");
-      const currentTurnText = ift.turnText ?? "";
-      if (
-        !hasExistingToolCalls &&
-        allowMutationsNow &&
-        currentTurnText.length > 0 &&
-        ctx.spec.contextTransform?.afterTextOnlyTurn
-      ) {
-        const {
-          catalogByName: stepCat,
-          metaToolNames: stepMeta,
-          metaBatchWrapperNames: stepMetaBatch,
-        } = input.buildStepCatalogAndVisibility(ctx, Math.max(1, ift.step), undefined);
-        const repaired = await ctx.spec.contextTransform.afterTextOnlyTurn({
-          step: ift.step,
-          text: currentTurnText,
-          target: ctx.spec.target,
-          allowedToolNames: new Set(stepCat.keys()),
-        });
-        if (repaired && repaired.length > 0) {
-          const tempSched = input.createAttemptScheduler(
-            ctx,
-            ift.attemptId,
-            stepCat,
-            stepMeta,
-            stepMetaBatch,
-          );
-          for (let rIdx = 0; rIdx < repaired.length; rIdx++) {
-            const prop = repaired[rIdx]!;
-            const repairId = `repaired_${ift.step}_${rIdx}`;
-            tempSched.onToolCallStart(rIdx, repairId, prop.name, { repairedFromText: true });
-            tempSched.onToolCallDelta(rIdx, repairId, JSON.stringify(prop.args));
-            await tempSched.onToolCallEnd(rIdx, repairId);
-          }
-          const repSnap = tempSched.peekClosedTurnCallsSnapshot();
-          const repFrozen = input.collectStepCatalogSnapshots(stepCat, stepMeta, stepMetaBatch);
-          ift = {
-            ...ift,
-            assistantBlocks: [...ift.assistantBlocks, ...repSnap.toolCalls],
-            mutationsUnlocked: !input.isRunAborted(ctx),
-            stepToolSnapshots: { ...repFrozen, ...ift.stepToolSnapshots },
-            ...(Object.keys(repSnap.invalidCallErrors).length > 0
-              ? {
-                  invalidCallErrors: {
-                    ...(ift.invalidCallErrors ?? {}),
-                    ...repSnap.invalidCallErrors,
-                  },
-                }
-              : {}),
-          };
-          await input.commitJournal(ctx, [{ kind: "in_flight_turn", state: ift }]);
-        }
-      } else if (allowMutationsNow && hasExistingToolCalls) {
-        ift = { ...ift, mutationsUnlocked: true };
+    if (ift.stopReason === "interrupted") return recoverPairs();
+
+    if (!ctx.budgetAuthorityMissing && !input.usageLimit && !ift.mutationsUnlocked) {
+      const stepCat = new Map([...catalogByName].filter(([name]) => Object.hasOwn(ift.stepToolSnapshots, name)));
+      const unlocked = await unlockTurn(ctx, ift, stepCat, () =>
+        input.createAttemptScheduler(ctx, ift.attemptId, stepCat, resumeMetaToolNames, resumeMetaBatchNames), input.prepare);
+      if ("outcome" in unlocked) return unlocked;
+      if (unlocked !== ift) {
+        ift = unlocked;
         await input.commitJournal(ctx, [{ kind: "in_flight_turn", state: ift }]);
       }
     }
-    effectiveResumed = { ...effectiveResumed, inFlightTurn: ift };
+    return { inFlightTurn: ift };
   }
 
-  let nestedScheduler: CausalToolScheduler | undefined;
+  const prepared = !resumedFrom.parkedState && resumedFrom.inFlightTurn && input.sharedJournal
+    ? await prepareTurn(resumedFrom.inFlightTurn) : undefined;
+  if (prepared && "outcome" in prepared) return prepared;
+
   const ckRes = await resumeDurableCheckpoint({
-    executionSlots:ctx.slotLimiter,
-    bindOrdinaryParent: (identity, observer) => {
-      if (!nestedScheduler) {
-        const frozen = effectiveResumed.parkedState?.stepToolSnapshots ?? effectiveResumed.inFlightTurn?.stepToolSnapshots;
-        const children = new Map([...catalogByName].filter(([toolName,spec]) => verifyLiveToolIntegrity({
-          toolName,spec,frozenSnapshot:frozen?.[toolName],activeStepToolSnapshots:frozen,
-          expectedVersion:effectiveResumed.persistedSpec?.toolVersions?.[toolName],isNested:true,expectMetaWrapper:false,
-          metaToolNames:resumeMetaToolNames,metaBatchWrapperNames:resumeMetaBatchNames,
-        }).ok));
-        nestedScheduler=input.createAttemptScheduler(ctx, effectiveResumed.parkedState?.attemptId ??
-          effectiveResumed.inFlightTurn?.attemptId ?? identity.callKey,children,resumeMetaToolNames,resumeMetaBatchNames);
-      }
-      return nestedScheduler.bindNestedCalls({identity,sourceIndex:identity.sourceIndex,nextNestedItemIndex:0,isMetaBatchWrapper:false},observer);
-    },
+    usageLimit: input.usageLimit,
+    foreground: input.foreground,
+    executionSlots: ctx.slotLimiter,
+    getLiveToolSpec: name => ctx.spec.tools?.find(tool => tool.name === name),
+    checkpointBindings: ctx.checkpointBindings,
+    isDurableJournal: input.isDurableJournal,
+    ...(input.waitForPendingCancel ? {
+      isCancelPending: () => ctx.cancelPendingCount > 0, waitForPendingCancel: input.waitForPendingCancel,
+    } : {}),
     orchestrator: input.recoveryOrchestrator,
     runId: ctx.runId,
-    reconstructed: effectiveResumed,
-    writerEpoch: ctx.commitChannel.writerEpoch,
+    reconstructed: prepared ? { ...resumedFrom, inFlightTurn: prepared.inFlightTurn } : resumedFrom,
+    failure: prepared?.failure,
+    get writerEpoch() { return ctx.commitChannel.writerEpoch; },
+    onRevocation: ctx.onRevocation,
+    admitStart: ctx.admitStart,
+    tryAcquireExecutionSlot: ctx.tryAcquireExecutionSlot,
     catalogByName,
     metaToolNames: resumeMetaToolNames,
     metaBatchWrapperNames: resumeMetaBatchNames,
-    policyGate: ctx.policyGate,
+    policyGate: stepPolicy(ctx, resumeMetaToolNames),
     lockCoordinator: ctx.lockCoordinator,
     writerLivenessGuard: ctx.writerLiveness,
     isCancelAccepted: () => ctx.cancelAccepted,
+    isDispatchFenced: () => ctx.closingTerminalParams !== undefined,
     isDeadlineExceeded: () => ctx.deadlineExceeded,
+    getDeadlineAtMs: () => ctx.overrideDeadlineAtMs,
     isGovernanceAuthorityMissing: () => Boolean(ctx.budgetAuthorityMissing),
     isHardBudgetExceeded: () =>
       !ctx.budgetAuthorityMissing && isHardBudgetExceeded(ctx.budgetLease.snapshot()),
@@ -802,7 +316,7 @@ export async function driveResumedCheckpoint(input: {
         delta,
       });
     },
-    ...(input.isDurableJournal ? {
+    ...(input.sharedJournal ? {
       persistBatchPlan: async (callKey: string, batchPlan: import("./contracts.js").NestedBatchPlan, incrementalBatchPlan?: true) => {
         await input.commitJournal(ctx, [{kind: "writer_state_update", callKey, batchPlan,...(incrementalBatchPlan ? {incrementalBatchPlan} : {})}]);
       },
@@ -810,47 +324,15 @@ export async function driveResumedCheckpoint(input: {
     commitDispatchIntent: async (intentEntry, fact, extraEntries = []) => {
       await input.commitJournal(ctx, [...extraEntries, intentEntry, { kind: "fact", event: fact }]);
       for (const extra of extraEntries) {
-        if (extra.kind === "notification_consumed" && extra.commandId) {
+        if (extra.kind === "notification_consumed" && extra.commandId !== undefined) {
           input.receipts.markConsumed(ctx.runId, extra.commandId);
         }
       }
     },
-    commitRecoveryAttempt: async ({ callKey, dispatchPermit, nextRecoveryAttemptCount, intent, previousWriterStopped }) => {
-      await input.commitJournal(ctx, [
-        {
-          kind: "dispatch_intent",
-          callKey,
-          providerCallId: intent.providerCallId,
-          sourceIndex: intent.sourceIndex,
-          toolName: intent.toolName,
-          ...(intent.toolVersion ? { toolVersion: intent.toolVersion } : {}),
-          effectClass: intent.effectClass,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-          argsDigest: intent.argsDigest,
-          args: intent.args,
-          ...(intent.expectedResourceVersion !== undefined
-            ? { expectedResourceVersion: intent.expectedResourceVersion }
-            : {}),
-          dispatchPermit,
-          ...(intent.terminateAfterCall ? { terminateAfterCall: true } : {}),
-          targetResources: intent.targetResources,
-          conflictDomain: intent.conflictDomain,
-          effectOutcome: "pending",
-          writerLiveness: "alive",
-          recoveryAttemptCount: nextRecoveryAttemptCount,
-          ...(previousWriterStopped ? { previousWriterStopped } : {}),
-        },
-      ]);
-    },
-    ...(input.isDurableJournal
+    replayChannel: ctx.commitChannel,
+    ...(input.sharedJournal
       ? {
-          commitPostCallOutcome: async (entries: readonly JournalRecord["entry"][]) => {
-            try {
-              await ctx.commitChannel.commitKnownOutcome(entries);
-            } catch {
-              // Retained in `commitChannel` pending outcomes; flushed before next commit or terminal seal.
-            }
-          },
+          commitPostCallOutcome: async entries => recordToolOutcome(ctx, entries),
         }
       : {}),
     onFailureStateSnapshot: (getter) => {
@@ -862,211 +344,23 @@ export async function driveResumedCheckpoint(input: {
     },
   });
 
-  if (ckRes.kind === "still_parked") {
-    const seenUncStill = new Set(ctx.unconfirmedEffects.map((u) => u.callKey));
-    for (const u of ckRes.unconfirmedEffects) {
-      if (!seenUncStill.has(u.callKey)) {
-        seenUncStill.add(u.callKey);
-        ctx.unconfirmedEffects.push(u);
-      }
-    }
-    const extraEntries: JournalRecord["entry"][] = [
-      ...ckRes.consumedNotifications.map((c) => ({
-        kind: "notification_consumed" as const,
-        requestId: getNotificationSlotRawId(c.slot),
-        slot: c.slot,
-        ...(c.commandId ? { commandId: c.commandId } : {}),
+  if (ckRes.kind === "nothing_pending") return undefined;
+  if (ckRes.kind === "pending_terminal") return ckRes.pending;
+
+  for (const settlement of ckRes.outcome.settlements) {
+    input.ingestDiscoveredToolsFromSettlement(settlement, ctx.discoveredTools);
+  }
+  return {
+    turn: ckRes.turn, outcome: ckRes.outcome, catalogByName, clearParkedState: Boolean(resumedFrom.parkedState),
+    extraEntries: [
+      ...ckRes.consumedNotifications.map(({ slot, commandId, approval }) => ({
+        kind: "notification_consumed" as const, requestId: getNotificationSlotRawId(slot), slot,
+        ...(commandId !== undefined ? { commandId } : {}),
+        ...(approval ? { approval } : {}),
       })),
       ...ckRes.writerUpdates,
-      ...ckRes.extraFactEvents.map((event) => ({ kind: "fact" as const, event })),
-    ];
-    const consumedCommandIds = [
-      ...new Set(
-        ckRes.consumedNotifications
-          .map((c) => c.commandId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ];
-    input.setUnmaterializedCheckpoint({
-      catalogByName,
-      clearPersistedParkedState: true,
-      getState: () => ({
-        parkedState: ckRes.parkedState,
-        extraEntries,
-        consumedCommandIds,
-      }),
-    });
-    await input.parkRun(ckRes.parkedState, extraEntries);
-    input.setUnmaterializedCheckpoint(undefined);
-    for (const cid of consumedCommandIds) {
-      input.receipts.markConsumed(ctx.runId, cid);
-    }
-    return "parked";
-  }
-
-  if (ckRes.kind === "turn_settled") {
-    for (const s of ckRes.settlements) {
-      input.ingestDiscoveredToolsFromSettlement(s, ctx.discoveredTools);
-    }
-    if (ckRes.assistantTurn) {
-      for (const blk of ckRes.assistantTurn.blocks) {
-        if (blk.type === "text" && blk.text.length > 0) {
-          input.setLastAssistantText(blk.text);
-        }
-      }
-    }
-    const seenUncSettled = new Set(ctx.unconfirmedEffects.map((u) => u.callKey));
-    for (const u of ckRes.unconfirmedEffects) {
-      if (!seenUncSettled.has(u.callKey)) {
-        seenUncSettled.add(u.callKey);
-        ctx.unconfirmedEffects.push(u);
-      }
-    }
-    const preEntries: JournalRecord["entry"][] = [
-      ...ckRes.consumedNotifications.map((c) => ({
-        kind: "notification_consumed" as const,
-        requestId: getNotificationSlotRawId(c.slot),
-        slot: c.slot,
-        ...(c.commandId ? { commandId: c.commandId } : {}),
-      })),
-      ...ckRes.writerUpdates,
-      ...ckRes.extraFactEvents.map((event) => ({ kind: "fact" as const, event })),
-      ...(resumedFrom.parkedState ? [{ kind: "parked_state" as const, state: null }] : []),
-    ];
-    const consumedCommandIds = [
-      ...new Set(
-        ckRes.consumedNotifications
-          .map((c) => c.commandId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ];
-    const pendingTermForResumed: DurablePendingTerminalAfterTurn | undefined =
-      ckRes.durabilityRequired
-        ? { reason: "durability_required", durabilityRequired: ckRes.durabilityRequired }
-        : ckRes.terminateAfterCallTriggered
-          ? {
-              reason: "terminate_after_call",
-              ...(ckRes.terminateCallFailed ? { terminateCallFailed: true } : {}),
-            }
-          : ckRes.hardBudgetExceededAfterSettle
-            ? { reason: "hard_budget_exceeded" }
-            : ckRes.isConvergenceStep
-              ? { reason: "convergence_step" }
-              : !ckRes.hadToolCalls
-                ? { reason: "natural_end_turn" }
-                : undefined;
-    input.setUnmaterializedCheckpoint(undefined);
-    if (ckRes.assistantTurn) {
-      await input.commitTurnAndSettlements(ctx, ckRes.assistantTurn, ckRes.settlements, preEntries, {
-        catalogByName,
-        ...(pendingTermForResumed ? { pendingTerminalAfterTurn: pendingTermForResumed } : {}),
-        onCommittedExtra: () => {
-          for (const cid of consumedCommandIds) {
-            input.receipts.markConsumed(ctx.runId, cid);
-          }
-        },
-      });
-    } else if (preEntries.length > 0) {
-      await ctx.commitChannel.commitKnownOutcome(preEntries, {
-        onCommitted: () => {
-          for (const cid of consumedCommandIds) {
-            input.receipts.markConsumed(ctx.runId, cid);
-          }
-        },
-      });
-    } else {
-      for (const cid of consumedCommandIds) {
-        input.receipts.markConsumed(ctx.runId, cid);
-      }
-    }
-
-    const finalOutputText = input.getLastAssistantText();
-    if (ckRes.failedAfterTurnError !== undefined) {
-      await input.sealIrrevocableTerminal({
-        nominalStatus: "failed",
-        finalOutputText,
-        error: {
-          code: "model_error",
-          message: ckRes.failedAfterTurnError,
-        },
-      });
-      return "sealed";
-    }
-    if (ckRes.durabilityRequired) {
-      await input.sealIrrevocableTerminal({
-        nominalStatus: "failed",
-        finalOutputText,
-        durabilityRequired: ckRes.durabilityRequired,
-        error: {
-          code: "durability_required",
-          message: new DurabilityRequiredError(
-            ckRes.durabilityRequired.reason,
-            ckRes.durabilityRequired.callKey,
-          ).message,
-        },
-      });
-      return "sealed";
-    }
-    if (ckRes.terminateAfterCallTriggered) {
-      await input.sealIrrevocableTerminal({
-        nominalStatus: ckRes.terminateCallFailed ? "failed" : "completed",
-        finalOutputText,
-        ...(ckRes.terminateCallFailed
-          ? {
-              error: {
-                code: "model_error",
-                message: "Call bound with terminateAfterCall failed.",
-              },
-            }
-          : {}),
-      });
-      return "sealed";
-    }
-    if (input.isRunAborted(ctx)) {
-      await input.sealForAbortOrDeadline();
-      return "sealed";
-    }
-    if (ckRes.hardBudgetExceededAfterSettle) {
-      await input.sealIrrevocableTerminal({
-        nominalStatus: "limit_exceeded",
-        finalOutputText,
-        error: {
-          code: "budget_exceeded",
-          message: "Authoritative usage exceeded hard budget cap.",
-        },
-      });
-      return "sealed";
-    }
-    if (ckRes.isConvergenceStep) {
-      await input.sealIrrevocableTerminal({
-        nominalStatus: "limit_exceeded",
-        finalOutputText,
-        error: {
-          code: "step_limit_exceeded",
-          message: `Reached maxSteps (${input.maxSteps}) convergence boundary.`,
-        },
-      });
-      return "sealed";
-    }
-    if (!ckRes.hadToolCalls) {
-      const sealedNatural = await input.trySealNaturalCompletedUnlessPendingInbox();
-      if (sealedNatural) {
-        return "sealed";
-      }
-    }
-  }
-
-  if (ctx.budgetAuthorityMissing) {
-    await input.sealIrrevocableTerminal({
-      nominalStatus: "limit_exceeded",
-      finalOutputText: input.getLastAssistantText(),
-      error: {
-        code: "budget_exceeded",
-        message: "External budget authority is required on cold resume; refusing new model spend.",
-      },
-    });
-    return "sealed";
-  }
-
-  return "continue_loop";
+      ...ckRes.extraFactEvents.map(event => ({ kind: "fact" as const, event })),
+    ],
+    consumedCommandIds: [...new Set(ckRes.consumedNotifications.flatMap(c => c.commandId !== undefined ? [c.commandId] : []))],
+  };
 }

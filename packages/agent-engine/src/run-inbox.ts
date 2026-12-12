@@ -7,9 +7,12 @@ import {
   type CommandReceipt,
   type FactEvent,
   type InputPart,
+  IdempotencyConflictError,
   type JournalRecord,
+  type JournalRunSnapshot,
   type ModelPort,
   type UnconsumedInputRecord,
+  type EngineCommand,
 } from "./contracts.js";
 import { raceBoolWithAbort, waitBoundedHandoffs } from "./stream-consumer.js";
 
@@ -20,6 +23,8 @@ export interface QueuedInput {
   readonly parts: readonly InputPart[];
   readonly metadata?: Readonly<Record<string, unknown>>;
   readonly digest?: string;
+  /** The authoritative receiver had already entered this request at admission. */
+  readonly activeAttemptId?: string;
   pendingInFlightAttemptId?: string;
 }
 
@@ -28,6 +33,7 @@ export interface AttemptHandoffTracker {
   readonly step: number;
   readonly windowAbort: AbortController;
   failedOrAborted: boolean;
+  preemptedBy?: string;
   windowClosed: boolean;
   hadInFlightSteerAttempt: boolean;
   unconfirmedSteerCount: number;
@@ -118,27 +124,68 @@ export class CommandReceiptStore {
   }
 }
 
-/**
- * Per-run input queue, staged delivery accounting, and 3-phase `steerInFlight` coordinator.
- *
- * Encapsulates all input/steer flags (`forceFullReplayUntilDispatched`, `activeAttemptSteerPreempted`,
- * `allowAppendDrainOnNextStep`, `stepAllowsTurnBoundaryAppend`, `activeAttemptId`, `activeAttemptAbort`,
- * and per-attempt `AttemptHandoffTracker` lifecycles) behind explicit invariant-preserving transitions.
- */
+export function assertInputCapacity(runId: string, used: number, limit: number): void {
+  if (used >= limit) throw new Error(`Input queue capacity (${limit}) exceeded for run "${runId}".`);
+}
+
+export function readQueuedInput(
+  fact: Extract<FactEvent, { type: "input_accepted" }>,
+  entry: { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> } | undefined,
+  admission?: JournalRunSnapshot["modelAdmission"],
+): QueuedInput {
+  const { commandId, seq, kind } = fact;
+  const payload = entry?.payload;
+  if (!entry || !payload || (entry.commandId !== undefined && entry.commandId !== commandId) ||
+      (payload.notificationKind !== undefined && payload.notificationKind !== "queued_input") ||
+      (payload.kind !== undefined && payload.kind !== kind) || !Array.isArray(payload.parts))
+    throw new Error(`Missing or mismatched queued input for "${commandId}".`);
+  return {
+    commandId, seq, kind, parts: payload.parts as readonly InputPart[],
+    activeAttemptId: admission
+      ? fact.version > admission.throughVersion ? admission.attemptId : undefined
+      : typeof payload.activeAttemptId === "string" ? payload.activeAttemptId : undefined,
+    ...(typeof payload.digest === "string" ? { digest: payload.digest } : {}),
+    ...(payload.metadata && typeof payload.metadata === "object"
+      ? { metadata: payload.metadata as Readonly<Record<string, unknown>> } : {}),
+  };
+}
+
+export function inputAdmission(
+  runId: string, commandId: string, digest: string,
+  command: Extract<EngineCommand, { type: "steer" | "append_input" }>,
+  seq: number, version: number, recordPending: boolean,
+) {
+  const fact: FactEvent = {
+    channel: "fact", runId, seq, version, type: "input_accepted", commandId, kind: command.type,
+  };
+  const receipt: CommandReceipt = { runId, commandId, status: "accepted_in_run", acceptedSeq: seq };
+  const entries: JournalRecord["entry"][] = [{ kind: "fact", event: fact }];
+  if (recordPending) entries.push({
+    kind: "buffered_notification", requestId: commandId, slot: { kind: "input", commandId }, commandId,
+    payload: {
+      notificationKind: "queued_input", kind: command.type, parts: command.parts, digest,
+      ...(command.metadata ? { metadata: command.metadata } : {}),
+    },
+  });
+  entries.push({ kind: "command_receipt", commandId, digest, receipt });
+  return { fact, receipt, entries };
+}
+
+/** Admission limits apply only to new commands. All committed inputs share the same delivery path. */
 export class RunInboxCoordinator {
   private readonly inbox: QueuedInput[] = [];
   private readonly knownCommandIds = new Set<string>();
   private readonly attemptHandoffs = new Map<string, AttemptHandoffTracker>();
   private activeAttemptId?: string;
   private activeAttemptAbort?: AbortController;
-  private activeAttemptSteerPreempted = false;
   private forceFullReplayUntilDispatched = false;
   private allowAppendDrainOnNextStep = false;
   private stepAllowsTurnBoundaryAppend = false;
+  private parkedAfterSeq?: number;
 
   constructor(
     readonly runId: string,
-    private readonly maxInputQueueSize: number,
+    private maxInputQueueSize: number,
     private readonly commitChannel: RunCommitChannel,
     private readonly receipts: CommandReceiptStore,
     private readonly withControlLock: <T>(fn: () => Promise<T>) => Promise<T>,
@@ -146,33 +193,35 @@ export class RunInboxCoordinator {
     private readonly recordPendingInputs = false,
   ) {}
 
-  private assertCapacityAvailable(): void {
-    if (this.inbox.length >= this.maxInputQueueSize) {
-      throw new Error(
-        `Input queue capacity (${this.maxInputQueueSize}) exceeded for run "${this.runId}".`,
-      );
-    }
+  narrowCapacity(limit: number): void {
+    this.maxInputQueueSize = Math.min(this.maxInputQueueSize, limit);
   }
 
-  /**
-   * Re-hydrates admitted-but-unconsumed inputs recovered from durable journal after crash/park
-   * so they are delivered on the next model step (or sealed into `unconsumedInputs[]` on cancel).
-   */
-  rehydrateQueuedInputs(entries: readonly QueuedInput[]): void {
-    for (const entry of entries) {
-      if (
-        this.knownCommandIds.has(entry.commandId) ||
-        this.inbox.some((existing) => existing.commandId === entry.commandId)
-      ) {
-        continue;
-      }
-      this.assertCapacityAvailable();
-      this.knownCommandIds.add(entry.commandId);
-      this.inbox.push({ ...entry });
-      if (entry.kind === "append_input") {
-        this.allowAppendDrainOnNextStep = true;
-      }
+  restore(source: {
+    readonly facts: readonly FactEvent[];
+    readonly items: readonly CanonicalItem[];
+    readonly unconsumedAcceptedInputs: readonly QueuedInput[];
+    readonly modelAdmission?: JournalRunSnapshot["modelAdmission"];
+    readonly interruptedAttemptId?: string;
+    readonly retry?: import("./contracts.js").RetryCheckpoint;
+  }): void {
+    const last = source.items.findLast(item => item.kind === "assistant_turn" || item.kind === "user_input");
+    const continuation = last?.kind === "assistant_turn" && last.blocks.some(block => block.type === "tool_call");
+    for (const fact of source.facts) {
+      if (fact.type === "run_parked" && fact.seq > (last?.seq ?? 0)) this.noteParked(fact.seq);
     }
+    for (const entry of source.unconsumedAcceptedInputs) this.enqueueCommitted(entry);
+    const first = source.unconsumedAcceptedInputs.find(entry => entry.kind === "append_input");
+    if (!first || !source.retry) return;
+    // Only the oldest unconsumed append can advance. Re-present a previously
+    // staged input, or accept a new follow-up after a lost initial request.
+    const staged = source.modelAdmission?.appendCommandId === first.commandId;
+    const lost = first.activeAttemptId !== undefined && first.activeAttemptId === source.interruptedAttemptId;
+    this.allowAppendDrainOnNextStep = staged || (lost && !continuation);
+  }
+
+  noteParked(seq: number): void {
+    this.parkedAfterSeq ??= seq;
   }
 
   hasUnsealedPendingInputsLocked(sealedUnconsumed: readonly UnconsumedInputRecord[]): boolean {
@@ -183,27 +232,8 @@ export class RunInboxCoordinator {
     return this.inbox.some((item) => !sealedIds.has(item.commandId));
   }
 
-  /**
-   * Merges an already-persisted cross-engine `input_accepted` into this active run's inbox
-   * (deduplicated by `commandId`), immediately returning a `NativeSteerPlan` if native
-   * `steerInFlight` is available on the active stream or preempting the active attempt otherwise!
-   */
-  admitExternalInputLocked(input: {
-    readonly commandId: string;
-    readonly seq: number;
-    readonly kind: "append_input" | "steer";
-    readonly parts: readonly InputPart[];
-    readonly digest?: string;
-    readonly metadata?: Readonly<Record<string, unknown>>;
-    readonly supportsNativeSteer: boolean;
-  }): { readonly newlyAdded: boolean; readonly steerPlan?: NativeSteerPlan } {
-    if (
-      this.knownCommandIds.has(input.commandId) ||
-      this.inbox.some((existing) => existing.commandId === input.commandId)
-    ) {
-      return { newlyAdded: false };
-    }
-    this.assertCapacityAvailable();
+  enqueueCommitted(input: QueuedInput, supportsNativeSteer = false): NativeSteerPlan | undefined {
+    if (this.knownCommandIds.has(input.commandId)) return;
     this.knownCommandIds.add(input.commandId);
     const initialReceipt: CommandReceipt = {
       runId: this.runId,
@@ -221,7 +251,7 @@ export class RunInboxCoordinator {
         : undefined;
     const canTryNativeSteer =
       input.kind === "steer" &&
-      input.supportsNativeSteer &&
+      supportsNativeSteer &&
       this.activeAttemptId !== undefined &&
       activeTracker !== undefined &&
       !activeTracker.windowClosed &&
@@ -238,42 +268,42 @@ export class RunInboxCoordinator {
       ...(input.metadata ? { metadata: input.metadata } : {}),
       ...(targetAttemptId ? { pendingInFlightAttemptId: targetAttemptId } : {}),
     };
-    this.inbox.push(queuedEntry);
-    if (input.kind === "append_input") {
-      this.allowAppendDrainOnNextStep = true;
-    }
+    const later = this.inbox.findIndex(queued => queued.seq > input.seq);
+    if (later < 0) this.inbox.push(queuedEntry);
+    else this.inbox.splice(later, 0, queuedEntry);
 
     if (targetAttemptId && activeTracker) {
       activeTracker.hadInFlightSteerAttempt = true;
       activeTracker.unconfirmedSteerCount += 1;
       return {
-        newlyAdded: true,
-        steerPlan: {
-          tracker: activeTracker,
-          targetAttemptId,
-          targetStep: activeTracker.step,
-          targetAttemptSignal: this.activeAttemptAbort?.signal,
-          queuedEntry,
-          acceptedSeq: input.seq,
-          commandId: input.commandId,
-          digest: input.digest ?? "",
-          initialReceipt,
-        },
+        tracker: activeTracker,
+        targetAttemptId,
+        targetStep: activeTracker.step,
+        targetAttemptSignal: this.activeAttemptAbort?.signal,
+        queuedEntry,
+        acceptedSeq: input.seq,
+        commandId: input.commandId,
+        digest: input.digest ?? "",
+        initialReceipt,
       };
     }
-
-    if (input.kind === "steer") {
-      this.preemptActiveAttemptForExternalSteer();
+    if (input.kind === "steer" && this.activeAttemptAbort && !this.activeAttemptAbort.signal.aborted) {
+      if (activeTracker) activeTracker.preemptedBy = input.commandId;
+      this.activeAttemptAbort.abort(new DOMException("Preempted by steer command", "AbortError"));
     }
-    return { newlyAdded: true };
   }
+
+  requireFullReplay(): void { this.forceFullReplayUntilDispatched = true; }
 
   get forceFullReplay(): boolean {
     return this.forceFullReplayUntilDispatched;
   }
 
   beginStep(isConvergenceStep: boolean): void {
-    this.stepAllowsTurnBoundaryAppend = this.allowAppendDrainOnNextStep && !isConvergenceStep;
+    const first = this.parkedAfterSeq === undefined ? undefined : this.inbox.find(q => q.kind === "append_input");
+    const afterPark = first !== undefined && first.seq > this.parkedAfterSeq!;
+    this.parkedAfterSeq = undefined;
+    this.stepAllowsTurnBoundaryAppend = !isConvergenceStep && (afterPark || this.allowAppendDrainOnNextStep);
     this.allowAppendDrainOnNextStep = false;
   }
 
@@ -293,20 +323,14 @@ export class RunInboxCoordinator {
    * Peek step-boundary queued inputs WITHOUT splicing inbox, writing `user_input`,
    * emitting `steer_absorbed`, or marking receipts consumed until verifiable stream delivery.
    */
-  async peekStagedInputsForStep(): Promise<readonly QueuedInput[]> {
+  async peekStagedInputsForStep() {
     return this.withControlLock(async () => {
-      const steers: QueuedInput[] = [];
-      for (const queued of this.inbox) {
-        if (queued.kind === "steer" && !queued.pendingInFlightAttemptId) {
-          steers.push(queued);
-        }
+      const inputs = this.inbox.filter(q => q.kind === "steer" && !q.pendingInFlightAttemptId);
+      if (!inputs.length && this.stepAllowsTurnBoundaryAppend) {
+        const append = this.inbox.find(q => q.kind === "append_input");
+        if (append) inputs.push(append);
       }
-      if (steers.length > 0) return steers;
-      if (this.stepAllowsTurnBoundaryAppend) {
-        const firstAppend = this.inbox.find((q) => q.kind === "append_input");
-        if (firstAppend) return [firstAppend];
-      }
-      return [];
+      return { inputs, version: this.commitChannel.version };
     });
   }
 
@@ -335,7 +359,6 @@ export class RunInboxCoordinator {
   async commitStagedInputsOnDelivery(input: {
     readonly attemptStagedInputs: readonly QueuedInput[];
     readonly step: number;
-    readonly onStagedSpliced?: () => void;
     readonly onAfterCommit: () => void;
   }): Promise<void> {
     if (input.attemptStagedInputs.length === 0) return;
@@ -352,7 +375,6 @@ export class RunInboxCoordinator {
       if (toCommit.length === 0) {
         return;
       }
-      input.onStagedSpliced?.();
 
       const batchEntries: JournalRecord["entry"][] = [];
       const consumedMeta: {
@@ -431,7 +453,7 @@ export class RunInboxCoordinator {
     });
   }
 
-  beginAttempt(attemptId: string, step: number): AttemptHandoffTracker {
+  beginAttempt(attemptId: string, step: number, runAbortSignal: AbortSignal) {
     const tracker: AttemptHandoffTracker = {
       attemptId,
       step,
@@ -443,31 +465,13 @@ export class RunInboxCoordinator {
       unconfirmedSteerHandoff: false,
       pendingHandoffs: new Set(),
     };
-    this.attemptHandoffs.set(attemptId, tracker);
-    this.activeAttemptId = attemptId;
-    this.activeAttemptSteerPreempted = false;
-    return tracker;
-  }
-
-  cleanupAttemptBeforeStream(attemptId: string): void {
-    const tracker = this.attemptHandoffs.get(attemptId);
-    if (tracker) {
-      tracker.windowClosed = true;
-      tracker.windowAbort.abort();
-      this.attemptHandoffs.delete(attemptId);
-    }
-    if (this.activeAttemptId === attemptId) {
-      this.activeAttemptId = undefined;
-    }
-  }
-
-  attachAttemptAbort(runAbortSignal: AbortSignal): {
-    readonly attemptAbort: AbortController;
-    readonly detach: () => void;
-    readonly alreadyAborted: boolean;
-  } {
     const attemptAbort = new AbortController();
-    this.activeAttemptAbort = attemptAbort;
+    // Only an admitted request can receive a native handoff or be preempted.
+    const onStart = () => {
+      this.attemptHandoffs.set(attemptId, tracker);
+      this.activeAttemptId = attemptId;
+      this.activeAttemptAbort = attemptAbort;
+    };
     const forwardRunAbort = (): void => attemptAbort.abort(runAbortSignal.reason);
     runAbortSignal.addEventListener("abort", forwardRunAbort, { once: true });
     const detach = (): void => {
@@ -476,12 +480,8 @@ export class RunInboxCoordinator {
         this.activeAttemptAbort = undefined;
       }
     };
-    if (runAbortSignal.aborted) {
-      attemptAbort.abort(runAbortSignal.reason);
-      detach();
-      return { attemptAbort, detach, alreadyAborted: true };
-    }
-    return { attemptAbort, detach, alreadyAborted: false };
+    if (runAbortSignal.aborted) forwardRunAbort();
+    return { tracker, attemptAbort, onStart, detach };
   }
 
   finishAttemptStream(
@@ -538,173 +538,40 @@ export class RunInboxCoordinator {
     return { unconfirmedSteerHandoff: tracker.unconfirmedSteerHandoff };
   }
 
-  noteAttemptCompletedCleanly(input: {
-    readonly remoteDelivered: boolean;
-    readonly receivedTurnEnd: boolean;
-    readonly hasStreamError: boolean;
-    readonly usedContinuationToken: boolean;
-    readonly unconfirmedSteerHandoff: boolean;
-  }): void {
-    if (
-      input.remoteDelivered &&
-      input.receivedTurnEnd &&
-      !input.hasStreamError &&
-      !input.usedContinuationToken &&
-      !input.unconfirmedSteerHandoff
-    ) {
-      this.forceFullReplayUntilDispatched = false;
-    }
+  finishReplay(required: boolean): void {
+    this.forceFullReplayUntilDispatched = required;
   }
 
-  consumeSteerPreempted(): boolean {
-    if (!this.activeAttemptSteerPreempted) return false;
-    this.activeAttemptSteerPreempted = false;
-    return true;
-  }
-
-  preemptActiveAttemptForExternalSteer(): void {
-    if (this.activeAttemptAbort && !this.activeAttemptAbort.signal.aborted) {
-      this.activeAttemptSteerPreempted = true;
-      this.activeAttemptAbort.abort(
-        new DOMException("Preempted by external steer command", "AbortError"),
-      );
-    }
-  }
-
-  /**
-   * Phase 1 of `submit(append_input | steer)` inside per-run control lock (ZERO external I/O!).
-   */
-  async admitInputLocked(input: {
-    readonly commandId: string;
-    readonly digest: string;
-    readonly kind: "append_input" | "steer";
-    readonly parts: readonly InputPart[];
-    readonly metadata?: Readonly<Record<string, unknown>>;
-    readonly supportsNativeSteer: boolean;
-  }): Promise<
-    | { readonly mode: "queued"; readonly receipt: CommandReceipt }
-    | { readonly mode: "native_steer"; readonly steerPlan: NativeSteerPlan }
-  > {
-    this.assertCapacityAvailable();
-
-    const acceptedSeq = this.commitChannel.nextSeq();
-    const fact: FactEvent = {
-      channel: "fact",
-      runId: this.runId,
-      seq: acceptedSeq,
-      version: 0,
-      type: "input_accepted",
-      commandId: input.commandId,
-      kind: input.kind,
-    };
-    const draftReceipt: CommandReceipt = {
-      runId: this.runId,
-      commandId: input.commandId,
-      status: "accepted_in_run",
-      acceptedSeq,
-    };
-    const admitEntries: JournalRecord["entry"][] = [{ kind: "fact", event: fact }];
-    if (this.recordPendingInputs) {
-      admitEntries.push(
-        {
-          kind: "buffered_notification",
-          requestId: input.commandId,
-          slot: { kind: "input", commandId: input.commandId },
-          commandId: input.commandId,
-          payload: {
-            notificationKind: "queued_input",
-            kind: input.kind,
-            parts: input.parts,
-            digest: input.digest,
-            ...(input.metadata ? { metadata: input.metadata } : {}),
-          },
-        },
-      );
-    }
-    admitEntries.push({ kind: "command_receipt", commandId: input.commandId, digest: input.digest, receipt: draftReceipt });
-    let committedAcceptedSeq = acceptedSeq;
+  async admitInputLocked(
+    commandId: string, digest: string,
+    command: Extract<EngineCommand, { type: "append_input" | "steer" }>,
+    supportsNativeSteer: boolean,
+  ): Promise<{ receipt: CommandReceipt; steerPlan?: NativeSteerPlan }> {
+    const { entries, receipt } = inputAdmission(
+      this.runId, commandId, digest, command, this.commitChannel.nextSeq(), 0, this.recordPendingInputs,
+    );
+    let acceptedSeq = receipt.acceptedSeq!;
     try {
-      await this.commitChannel.commitEntries(admitEntries, {
-        validateAfterExternalSync: () => this.assertCapacityAvailable(),
-        onFactCommitted: (committedFact) => {
-          if (
-            committedFact.type === "input_accepted" &&
-            committedFact.commandId === input.commandId
-          ) {
-            committedAcceptedSeq = committedFact.seq;
+      await this.commitChannel.commitEntries(entries, {
+        validateAdmission: () => {
+          const prior = this.receipts.get(this.runId, commandId);
+          if (prior) {
+            if (prior.digest !== digest) throw new IdempotencyConflictError(commandId);
+            throw new CommandAlreadyAdmittedExternallyError(commandId, prior.receipt);
           }
+          assertInputCapacity(this.runId, this.inbox.length, this.maxInputQueueSize);
         },
+        onFactCommitted: fact => { acceptedSeq = fact.seq; },
       });
     } catch (err) {
-      if (err instanceof CommandAlreadyAdmittedExternallyError) {
-        this.receipts.set(this.runId, input.commandId, input.digest, err.receipt);
-        return { mode: "queued", receipt: err.receipt };
-      }
-      throw err;
+      if (!(err instanceof CommandAlreadyAdmittedExternallyError)) throw err;
+      this.receipts.set(this.runId, commandId, digest, err.receipt);
+      return { receipt: err.receipt };
     }
-
-    const initialReceipt: CommandReceipt = {
-      ...draftReceipt,
-      acceptedSeq: committedAcceptedSeq,
-    };
-
-    const activeTracker =
-      this.activeAttemptId !== undefined
-        ? this.attemptHandoffs.get(this.activeAttemptId)
-        : undefined;
-    const canTryNativeSteer =
-      input.kind === "steer" &&
-      input.supportsNativeSteer &&
-      this.activeAttemptId !== undefined &&
-      activeTracker !== undefined &&
-      !activeTracker.windowClosed &&
-      this.activeAttemptAbort !== undefined &&
-      !this.activeAttemptAbort.signal.aborted;
-
-    const targetAttemptId = canTryNativeSteer ? this.activeAttemptId : undefined;
-    const queuedEntry: QueuedInput = {
-      commandId: input.commandId,
-      seq: committedAcceptedSeq,
-      kind: input.kind,
-      parts: input.parts,
-      digest: input.digest,
-      ...(input.metadata ? { metadata: input.metadata } : {}),
-      ...(targetAttemptId ? { pendingInFlightAttemptId: targetAttemptId } : {}),
-    };
-    this.knownCommandIds.add(input.commandId);
-    this.inbox.push(queuedEntry);
-
-    this.receipts.set(this.runId, input.commandId, input.digest, initialReceipt);
-
-    if (targetAttemptId && activeTracker) {
-      activeTracker.hadInFlightSteerAttempt = true;
-      activeTracker.unconfirmedSteerCount += 1;
-      return {
-        mode: "native_steer",
-        steerPlan: {
-          tracker: activeTracker,
-          targetAttemptId,
-          targetStep: activeTracker.step,
-          targetAttemptSignal: this.activeAttemptAbort?.signal,
-          queuedEntry,
-          acceptedSeq: committedAcceptedSeq,
-          commandId: input.commandId,
-          digest: input.digest,
-          initialReceipt,
-        },
-      };
-    }
-
-    if (
-      input.kind === "steer" &&
-      this.activeAttemptAbort &&
-      !this.activeAttemptAbort.signal.aborted
-    ) {
-      this.activeAttemptSteerPreempted = true;
-      this.activeAttemptAbort.abort(new DOMException("Preempted by steer command", "AbortError"));
-    }
-
-    return { mode: "queued", receipt: initialReceipt };
+    const steerPlan = this.enqueueCommitted({
+      commandId, digest, kind: command.type, seq: acceptedSeq, parts: command.parts, metadata: command.metadata,
+    }, supportsNativeSteer);
+    return { receipt: { ...receipt, acceptedSeq }, steerPlan };
   }
 
   /**
@@ -733,9 +600,8 @@ export class RunInboxCoordinator {
       let steered = false;
       try {
         steered = await raceBoolWithAbort(
-          Promise.resolve().then(() =>
-            deps.modelPort.steerInFlight!(targetAttemptId, queuedEntry.parts),
-          ),
+          Promise.resolve().then(() => deps.isRunStopping() || tracker.windowClosed || targetAttemptSignal?.aborted
+            ? false : deps.modelPort.steerInFlight!(targetAttemptId, queuedEntry.parts)),
           [deps.runAbortSignal, targetAttemptSignal, tracker.windowAbort.signal],
         );
       } catch {
@@ -836,7 +702,7 @@ export class RunInboxCoordinator {
           this.activeAttemptAbort &&
           !this.activeAttemptAbort.signal.aborted
         ) {
-          this.activeAttemptSteerPreempted = true;
+          tracker.preemptedBy = commandId;
           this.activeAttemptAbort.abort(
             new DOMException(
               "Preempted by steer fallback after unverified steerInFlight",
@@ -869,6 +735,7 @@ export class RunInboxCoordinator {
       seq: item.seq,
       kind: item.kind,
       parts: item.parts,
+      ...(item.metadata && {metadata:item.metadata}),
     }));
   }
 

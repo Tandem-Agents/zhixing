@@ -240,6 +240,11 @@ export function parseAndValidateToolArgs(
   rawJson: string,
   schema: JsonSchemaObject,
 ): ParsedToolArgsResult {
+  const parsed = decodeToolArgs(rawJson);
+  return parsed.ok ? validateToolArgsObject(parsed.value, schema) : parsed;
+}
+
+export function decodeToolArgs(rawJson: string): ParsedToolArgsResult {
   if (typeof rawJson !== "string" || rawJson.trim().length === 0) {
     return {
       ok: false,
@@ -253,7 +258,9 @@ export function parseAndValidateToolArgs(
     const detail = err instanceof Error ? err.message : String(err);
     return { ok: false, error: `Malformed tool arguments JSON: ${detail}` };
   }
-  return validateToolArgsObject(parsed, schema);
+  return isPlainObject(parsed)
+    ? { ok: true, value: parsed }
+    : { ok: false, error: "Tool arguments must be a JSON object." };
 }
 
 export function validateToolArgsObject(
@@ -285,8 +292,25 @@ export function normalizeJsonSchemaDeterministically<T extends JsonSchemaPropert
   schema: T,
 ): T {
   assertSupportedToolSchema(schema);
-  const defs = collectLocalDefs(schema);
-  const normalized = normalizeNode(schema, defs, new Set<string>());
+  const definitionsByRef = collectLocalDefs(schema);
+  // Inlining may move constraints into allOf. Keep the document's
+  // original structure whenever a pointer depends on a nested location.
+  const defs = containsRef(schema, ref => !definitionsByRef.has(ref))
+    ? new Map<string, JsonSchemaProperty>() : definitionsByRef;
+  const { $defs, definitions, ...constraints } = schema;
+  const normalized = normalizeNode(constraints as JsonSchemaProperty, defs, new Set<string>());
+  if (containsRef(normalized)) {
+    for (const [key, table] of Object.entries({ $defs, definitions })) {
+      if (!isPlainObject(table)) continue;
+      const retained: Record<string, JsonSchemaProperty> = {};
+      for (const [name, entry] of Object.entries(table)) {
+        if (!isPlainObject(entry)) continue;
+        const ref = `#/${key}/${name.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+        defineOwnDataProperty(retained, name, normalizeNode(entry, defs, new Set([ref])));
+      }
+      defineOwnDataProperty(normalized, key, retained);
+    }
+  }
   return canonicalizeKeys(normalized) as T;
 }
 
@@ -312,8 +336,13 @@ function resolveLocalRef(
     .map((s) => s.replaceAll("~1", "/").replaceAll("~0", "~"));
   let cursor: unknown = root;
   for (const seg of segments) {
-    if (!isPlainObject(cursor)) return undefined;
-    cursor = cursor[seg];
+    if (Array.isArray(cursor)) {
+      if (!/^(?:0|[1-9][0-9]*)$/u.test(seg) || !Object.hasOwn(cursor, seg)) return undefined;
+      cursor = cursor[Number(seg)];
+    } else {
+      if (!isPlainObject(cursor) || !Object.hasOwn(cursor, seg)) return undefined;
+      cursor = cursor[seg];
+    }
   }
   return isPlainObject(cursor) ? (cursor as JsonSchemaProperty) : undefined;
 }
@@ -574,7 +603,8 @@ function collectLocalDefs(root: JsonSchemaProperty): Map<string, JsonSchemaPrope
     if (isPlainObject(table)) {
       for (const [name, def] of Object.entries(table)) {
         if (isPlainObject(def)) {
-          map.set(`#/${bucket}/${name}`, def as JsonSchemaProperty);
+          const pointer = name.replaceAll("~", "~0").replaceAll("/", "~1");
+          map.set(`#/${bucket}/${pointer}`, def as JsonSchemaProperty);
         }
       }
     }
@@ -687,11 +717,12 @@ function normalizeNode(
     const nextVisiting = new Set(visiting);
     nextVisiting.add(node.$ref);
     const resolved = normalizeNode(target, defs, nextVisiting);
-    const siblingEntries = Object.entries(node).filter(([k]) => k !== "$ref");
-    if (siblingEntries.length === 0) return resolved;
-    const siblingObj = Object.fromEntries(siblingEntries) as JsonSchemaProperty;
-    const normalizedSibling = normalizeNode(siblingObj, defs, nextVisiting);
-    return intersectSchemas(resolved, normalizedSibling);
+    // Keep the edge into a recursive definition. Inlining even its first
+    // level would add another copy on every projection and transport pass.
+    if (!containsRef(resolved)) {
+      const { $ref: _ref, ...siblings } = node;
+      return intersectSchemas(resolved, normalizeNode(siblings, defs, visiting));
+    }
   }
 
   const working: Record<string, unknown> = { ...node };
@@ -744,48 +775,18 @@ function normalizeNode(
     }
   }
 
-  // Drop $defs/definitions AFTER child normalization once all local refs were cleanly inlined;
-  // if cyclic refs remain, deterministically normalize & sort retained definition entries.
-  if (defs.size > 0 && visiting.size === 0) {
-    const hasRemainingRef = containsRef(working);
-    if (!hasRemainingRef) {
-      delete working.$defs;
-      delete working.definitions;
-    } else {
-      for (const defsKey of ["$defs", "definitions"] as const) {
-        const rawDefs = working[defsKey];
-        if (isPlainObject(rawDefs)) {
-          const normDefs: Record<string, JsonSchemaProperty> = {};
-          for (const defName of Object.keys(rawDefs).sort()) {
-            const defVal = rawDefs[defName];
-            if (isPlainObject(defVal)) {
-              const defRef = `#/${defsKey}/${defName}`;
-              const defVisiting = new Set<string>([defRef]);
-              defineOwnDataProperty(
-                normDefs,
-                defName,
-                normalizeNode(defVal as JsonSchemaProperty, defs, defVisiting),
-              );
-            }
-          }
-          working[defsKey] = normDefs;
-        }
-      }
-    }
-  }
-
   return working as JsonSchemaProperty;
 }
 
-function containsRef(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(containsRef);
+function containsRef(value: unknown, matches: (ref: string) => boolean = () => true): boolean {
   if (!isPlainObject(value)) return false;
-  if (typeof value.$ref === "string") return true;
-  for (const [k, v] of Object.entries(value)) {
-    if (k === "$defs" || k === "definitions") continue;
-    if (containsRef(v)) return true;
-  }
-  return false;
+  if (typeof value.$ref === "string" && matches(value.$ref)) return true;
+  // Only visit schema positions, never examples, defaults or literal enum values.
+  const visit = (node: unknown) => containsRef(node, matches);
+  return [value.properties, value.$defs, value.definitions].some(obj =>
+    isPlainObject(obj) && Object.values(obj).some(visit)) ||
+    [value.items, value.not, value.propertyNames, value.additionalProperties].some(visit) ||
+    [value.prefixItems, value.allOf, value.anyOf, value.oneOf].some(list => Array.isArray(list) && list.some(visit));
 }
 
 function defineOwnDataProperty<T>(target: Record<string, T>, key: string, value: T): void {

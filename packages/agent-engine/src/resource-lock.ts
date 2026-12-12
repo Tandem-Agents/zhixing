@@ -1,4 +1,14 @@
-import { ExecutionStartRefusedError, type NormalizedResourceKey } from "./contracts.js";
+import { randomUUID } from "node:crypto";
+import { ExecutionStartRefusedError, type JournalPort, type JournalRunSnapshot, type NormalizedResourceKey } from "./contracts.js";
+import { assertToolCapacity, RUN_LIMITS } from "./run-limits.js";
+import { sleepAbortable } from "./retry-and-budget.js";
+import { racePromiseWithAbortSignal } from "./stream-consumer.js";
+
+export function nestedCycleError() {
+  return new ExecutionStartRefusedError(
+    "nested_resource_cycle", "denied", "A nested call would wait on its own parent's resource chain.",
+  );
+}
 
 export type ResourceLockMode = "read" | "write";
 
@@ -8,18 +18,229 @@ export interface ResourceLockLease {
   release(): void;
 }
 
+// A live journal keeps its local queue (including late writers) reachable. An authority
+// name alone must not keep old journals, engines or their recovery state alive.
+interface JournalResources {
+  authorityId?: string;
+  locks?: ResourceLockCoordinator;
+  /** Readers of live policy bindings; the ledger remains the epoch authority. */
+  policies?: Set<WeakRef<(id: string) => import("./run-spec.js").ParentAuthority | undefined>>;
+  /** The last local terminal consumer can request retirement at the current ledger cut. */
+  retainEphemeral?: (runId: string) => (() => boolean) | undefined;
+  confirmLateJob?: (runId: string, key: string, permit: string, job: string) => boolean;
+  memoryBudget?: (create: (rows: Map<string, import("./journal-state-reducer.js").ReducedRunJournalState>,
+    track: import("./memory-journal.js").MemoryJournal["trackLocalAttempt"]) =>
+      import("./budget-lineage.js").MemoryBudgetOwners) => import("./budget-lineage.js").MemoryBudgetOwners;
+}
+const ports = new WeakMap<JournalPort, JournalResources>();
+const named = new Map<string, WeakRef<JournalResources>>();
+const retired = new FinalizationRegistry<string>(id => {
+  if (!named.get(id)?.deref()) named.delete(id);
+});
+
+/** A declared identity may be absent but can never contradict a receipt. */
+export function verifiedAuthority(...ids: (string | undefined)[]): string | undefined {
+  const id = ids.find(value => value !== undefined);
+  if (ids.some(value => value !== undefined && value !== id))
+    throw new TypeError("The declared storage authority does not match the ledger.");
+  return id;
+}
+
+export function journalResources(journal: JournalPort, confirmedId?: string): JournalResources {
+  const cached = ports.get(journal);
+  const id = verifiedAuthority(confirmedId, journal.authorityId, cached?.authorityId);
+  if (cached && (id === undefined || cached.authorityId === id)) return cached;
+  let shared = id === undefined ? undefined : named.get(id)?.deref();
+  if (!shared) {
+    shared = cached ?? {};
+    if (id !== undefined) {
+      shared.authorityId = id;
+      named.set(id, new WeakRef(shared));
+      retired.register(shared, id);
+    }
+  } else if (cached?.locks && !journal.tryAcquireExecutionSlot) {
+    selectLocks(shared, cached.locks);
+  }
+  ports.set(journal, shared);
+  return shared;
+}
+
+export function journalAuthority(journal: JournalPort): string | JournalPort {
+  return ports.get(journal)?.authorityId ?? journal.authorityId ?? journal;
+}
+
+function selectLocks(shared: JournalResources, locks: ResourceLockCoordinator) {
+  if (shared.locks && shared.locks !== locks)
+    throw new TypeError("This journal authority is already bound to another resource lock coordinator.");
+  shared.locks = locks;
+}
+
+// A caller can select a local coordinator before its first receipt identifies
+// the ledger. Only an opaque, cloneable reference crosses the adapter.
+const lockIds = new WeakMap<ResourceLockCoordinator, string>();
+const coordinators = new Map<string, WeakRef<ResourceLockCoordinator>>();
+const retiredLocks = new FinalizationRegistry<string>(id => { coordinators.delete(id); });
+export function lockCoordinatorId(locks: ResourceLockCoordinator): string {
+  let id = lockIds.get(locks);
+  if (!id) {
+    id = randomUUID();
+    lockIds.set(locks, id);
+    coordinators.set(id, new WeakRef(locks));
+    retiredLocks.register(locks, id);
+  }
+  return id;
+}
+
+export function selectOpeningLocks(journal: JournalPort, authorityId: string, id: string): void {
+  const locks = coordinators.get(id)?.deref();
+  if (!locks) throw new TypeError("The selected local resource coordinator is no longer available.");
+  selectLocks(journalResources(journal, authorityId), locks);
+}
+
+export function writerKey(runId: string, callKey: string): string {
+  return JSON.stringify([runId, callKey]);
+}
+
+const executingCalls = new WeakMap<ResourceLockLease, string>();
+
+/** The ordinary execution slot ends independently of a late writer's data lease. */
+export async function acquireExecution(
+  coordinator: ResourceLockCoordinator,
+  keys: readonly NormalizedResourceKey[],
+  mode: ResourceLockMode,
+  signal: AbortSignal,
+  options: {
+    readonly slots?: ExecutionSlotLimiter;
+    readonly parentLease?: ResourceLockLease;
+    readonly prepare?: () => Promise<void>;
+    readonly beforeWait?: () => Promise<void>;
+    readonly retained?: () => ResourceLockLease | undefined;
+    readonly tryAcquireExecutionSlot?: JournalPort["tryAcquireExecutionSlot"];
+    readonly ownsPendingStart?: (callKey: string) => boolean;
+    readonly conflictDomain: string;
+    readonly replay?: { readonly writerEpoch: number; readonly effectIdempotencyKey: string };
+    readonly runId: string;
+    readonly callKey: string;
+    readonly writerEpoch: number;
+    readonly toolName: string;
+  },
+): Promise<{ lease: ResourceLockLease; releaseSlot: () => void | Promise<void> }> {
+  const { slots, parentLease, tryAcquireExecutionSlot, runId, callKey, writerEpoch, toolName } = options;
+  const parentCallKey = parentLease && executingCalls.get(parentLease);
+  const covered = parentCallKey !== undefined && mode === "read" && parentLease?.mode === "read" &&
+    resourceKeysWithin(parentLease.keys, keys);
+  signal.throwIfAborted();
+  const sharedLeaf = !!tryAcquireExecutionSlot && parentCallKey !== undefined && !covered;
+  const segmentId = tryAcquireExecutionSlot && !covered ? randomUUID() : undefined;
+  // A file-backed child cannot join a local wait queue before publishing
+  // its dependency. The journal already checks active and historical writers.
+  if (options.prepare && !sharedLeaf) {
+    await racePromiseWithAbortSignal(options.prepare(), signal);
+    signal.throwIfAborted();
+  }
+  let beforeWait = options.beforeWait;
+  let withdraw: (() => Promise<void>) | undefined;
+  const register = (release: () => Promise<void>) => {
+    if (signal.aborted) void release().catch(() => undefined);
+    else withdraw = release;
+  };
+  try {
+    for (let delay = 10; ; delay = Math.min(100, delay * 2)) {
+      let lease: ResourceLockLease | undefined;
+      let releaseLocal: (() => void) | undefined;
+      let granted = false;
+      try {
+        const held = options.retained?.();
+        if (held) {
+          releaseLocal = await slots?.acquire(signal);
+          if (options.retained?.() !== held) continue;
+          lease = coordinator.retain(held);
+        } else {
+          const admission: Admission = {
+            parentLease,
+            execution: slots && { slots, granted: release => { releaseLocal = release; } },
+          };
+          if (sharedLeaf || beforeWait) lease = coordinator.tryLocal({ keys, mode, ...admission });
+          if (!lease && !sharedLeaf) {
+            if (beforeWait) {
+              await beforeWait();
+              beforeWait = undefined;
+            }
+            lease = await coordinator.acquire(keys, mode, signal, admission);
+          }
+        }
+        if (lease && slots && !releaseLocal) throw new ExecutionStartRefusedError(
+          "execution_slot_unavailable", "denied", "The resource coordinator did not grant execution capacity.",
+        );
+        signal.throwIfAborted();
+        let releaseShared: (() => Promise<void>) | undefined;
+        if (tryAcquireExecutionSlot && !covered) {
+          const probe = tryAcquireExecutionSlot({
+            kind: "tool", runId, callKey, writerEpoch, toolName,
+            resources: !keys.length ? undefined : {
+              keys, mode, conflictDomain: options.conflictDomain, parentCallKey, replay: options.replay, segmentId,
+              ownsPendingStart: options.ownsPendingStart,
+              ...(sharedLeaf ? { waiting: {
+                register,
+                ...(!lease ? { localBlockers: () => coordinator.localBlockers(keys, mode, parentLease!) } : {}),
+              } } : {}),
+            },
+          });
+          const result = await racePromiseWithAbortSignal(probe, signal);
+          if (result.aborted || signal.aborted) {
+            void probe.then(release => release?.()).catch(() => undefined);
+            signal.throwIfAborted();
+          }
+          if (!result.aborted) releaseShared = result.value;
+          if (releaseShared) withdraw = undefined;
+        }
+        if (!lease && releaseShared) await releaseShared();
+        if (lease && (!tryAcquireExecutionSlot || covered || releaseShared)) {
+          granted = true;
+          const active = lease;
+          const holder = (active as RankedLease)[ownedHold];
+          if (holder) holder.segmentId = segmentId;
+          executingCalls.set(active, callKey);
+          return {
+            lease: active,
+            releaseSlot: () => {
+              executingCalls.delete(active);
+              if (holder && holder.segmentId === segmentId) holder.segmentId = undefined;
+              releaseLocal?.();
+              return releaseShared?.();
+            },
+          };
+        }
+      } finally {
+        if (!granted) {
+          lease?.release();
+          releaseLocal?.();
+        }
+      }
+      if (beforeWait) {
+        await beforeWait();
+        beforeWait = undefined;
+      }
+      await sleepAbortable(delay, signal);
+    }
+  } finally {
+    await withdraw?.();
+  }
+}
+
 interface ActiveHold {
   readonly id: number;
+  segmentId?: string;
   readonly keys: readonly NormalizedResourceKey[];
   readonly mode: ResourceLockMode;
-  readonly coHolderGroup?: string;
+  readonly coHolderGroup?: string | object;
   refCount: number;
 }
 
 const ownedHold = Symbol("resource hold");
 type RankedLease = ResourceLockLease & { readonly [ownedHold]?: ActiveHold };
 interface Admission {
-  readonly coHolderGroup?: string;
+  readonly coHolderGroup?: string | object;
   readonly execution?: {
     readonly slots: ExecutionSlotLimiter;
     readonly granted: (release: () => void) => void;
@@ -65,6 +286,15 @@ export function resourceKeysOverlap(
   return false;
 }
 
+/** A concrete key can be covered by a wildcard, never the converse. */
+export function resourceKeysWithin(
+  ceiling: readonly NormalizedResourceKey[], targets: readonly NormalizedResourceKey[],
+): boolean {
+  return targets.length > 0 && targets.every(key => ceiling.some(bound =>
+    bound === key || bound === "*" || bound === "domain:*:*" ||
+    (isDomainWildcardKey(bound) && extractDomain(bound) === extractDomain(key))));
+}
+
 function isDomainWildcardKey(key: NormalizedResourceKey): boolean {
   if (key.startsWith("domain:") && key.endsWith(":*")) {
     return true;
@@ -93,6 +323,11 @@ export function resourceKeySetsOverlap(
     }
   }
   return false;
+}
+
+type ResourceClaim = Pick<ResourceLockLease, "mode" | "keys">;
+export function resourcesConflict(a: ResourceClaim, b: ResourceClaim): boolean {
+  return (a.mode === "write" || b.mode === "write") && resourceKeySetsOverlap(a.keys, b.keys);
 }
 
 function extractDomain(
@@ -178,8 +413,7 @@ export class ResourceLockCoordinator {
   ): boolean {
     return (
       !(req.coHolderGroup !== undefined && req.coHolderGroup === other.coHolderGroup) &&
-      (req.mode === "write" || other.mode === "write") &&
-      resourceKeySetsOverlap(req.keys, other.keys)
+      resourcesConflict(req, other)
     );
   }
 
@@ -215,36 +449,49 @@ export class ResourceLockCoordinator {
     return lease;
   }
 
-  /** Only an executing parent can hold a lease while waiting for a child. Follow those real edges. */
-  private closesWaitCycle(req: PendingRequest): boolean {
-    const parent = (req.parentLease as RankedLease | undefined)?.[ownedHold];
-    if (!parent) return false;
-    const pending = [req],
-      seen = new Set<PendingRequest>();
-    while (pending.length) {
-      const waiter = pending.pop()!;
-      if (seen.has(waiter)) continue;
-      seen.add(waiter);
+  /** Test admission without entering a queue or waiting under a partial grant. */
+  tryLocal(request: RequestShape): ResourceLockLease | undefined {
+    return this.canGrant(request, this.queue.length) ? this.grant(request) : undefined;
+  }
+
+  /** Follow the actual holders, their waiting children and prior blockers.
+   * A local chain may end at a file-backed owner in another run. */
+  private blockers(request: RequestShape): Set<ActiveHold> {
+    const holds = new Set<ActiveHold>();
+    const pending = new Set([request]);
+    for (const waiter of pending) {
       for (const hold of this.active) {
-        if (!this.conflicts(waiter, hold)) continue;
-        if (hold === parent) return true;
+        if (holds.has(hold) || !this.conflicts(waiter, hold)) continue;
+        holds.add(hold);
         for (const downstream of this.queue) {
           if ((downstream.parentLease as RankedLease | undefined)?.[ownedHold] === hold)
-            pending.push(downstream);
+            pending.add(downstream);
         }
       }
       for (const earlier of this.queue) {
         if (earlier === waiter) break;
-        if (this.precedes(earlier, waiter)) pending.push(earlier);
+        if (this.precedes(earlier, waiter)) pending.add(earlier);
       }
     }
-    return false;
+    return holds;
+  }
+
+  private closesWaitCycle(req: PendingRequest): boolean {
+    const parent = (req.parentLease as RankedLease | undefined)?.[ownedHold];
+    return !!parent && this.blockers(req).has(parent);
+  }
+
+  localBlockers(keys: readonly NormalizedResourceKey[], mode: ResourceLockMode, parentLease: ResourceLockLease) {
+    const holds = this.blockers({ keys, mode, parentLease });
+    const parent = (parentLease as RankedLease)[ownedHold];
+    if (parent && holds.has(parent)) throw nestedCycleError();
+    return [...holds].flatMap(hold => hold.segmentId ? [hold.segmentId] : []);
   }
 
   private grantImmediate(
     keys: readonly NormalizedResourceKey[],
     mode: ResourceLockMode,
-    coHolderGroup?: string,
+    coHolderGroup?: string | object,
   ): ResourceLockLease {
     let hold: ActiveHold | undefined;
     if (coHolderGroup !== undefined) {
@@ -309,13 +556,7 @@ export class ResourceLockCoordinator {
         i = 0;
       } else if (this.closesWaitCycle(req)) {
         this.removeRequest(i);
-        req.reject(
-          new ExecutionStartRefusedError(
-            "nested_resource_cycle",
-            "denied",
-            "The nested request would wait on its own parent's resource chain.",
-          ),
-        );
+        req.reject(nestedCycleError());
         i = 0;
       } else {
         i += 1;
@@ -331,18 +572,55 @@ export class ResourceLockCoordinator {
 export class ExecutionSlotLimiter {
   private inUse = 0;
   private readonly listeners = new Map<() => void, number>();
+  protected parent?: ExecutionSlotLimiter;
+  private unsubscribe?: () => void;
 
-  get available(): boolean {
-    return this.inUse < this.maxSlots && this.waiters.length === 0;
+  constructor(protected ceiling: number = RUN_LIMITS.maxConcurrentTools) {
+    assertToolCapacity(ceiling);
   }
 
+  get maxSlots(): number {
+    return this.ceiling;
+  }
+
+  get available(): boolean {
+    return this.inUse < this.maxSlots && (!this.parent || this.parent.available);
+  }
+
+  // The resource coordinator probes and charges the entire path without yielding.
   takeAvailable(): () => void {
     if (!this.available) throw new Error("No execution slot is available.");
-    this.inUse++;
-    return this.makeReleaser();
+    for (let node: ExecutionSlotLimiter | undefined = this; node; node = node.parent) node.inUse++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.release(1);
+    };
+  }
+
+  protected release(count: number): void {
+    this.inUse -= count;
+    if (this.parent) this.parent.release(count);
+    else this.notify();
+  }
+
+  private readonly notify = () => {
+    if (this.available) for (const listener of [...this.listeners.keys()]) listener();
+  };
+
+  protected unlinkParent(): void {
+    const parent = this.parent;
+    if (!parent) return;
+    this.parent = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    if (this.inUse) parent.release(this.inUse);
+    this.notify();
   }
 
   onAvailable(listener: () => void): () => void {
+    this.unsubscribe ??= this.parent?.onAvailable(this.notify);
     this.listeners.set(listener, (this.listeners.get(listener) ?? 0) + 1);
     let active = true;
     return () => {
@@ -351,18 +629,11 @@ export class ExecutionSlotLimiter {
       const count = (this.listeners.get(listener) ?? 0) - 1;
       if (count > 0) this.listeners.set(listener, count);
       else this.listeners.delete(listener);
+      if (!this.listeners.size) {
+        this.unsubscribe?.();
+        this.unsubscribe = undefined;
+      }
     };
-  }
-  private readonly waiters: {
-    readonly resolve: (release: () => void) => void;
-    readonly reject: (err: Error) => void;
-    cleanupAbort?: () => void;
-  }[] = [];
-
-  constructor(readonly maxSlots: number = 4) {
-    if (!Number.isSafeInteger(maxSlots) || maxSlots < 1) {
-      throw new RangeError(`maxSlots must be >= 1, got ${maxSlots}`);
-    }
   }
 
   get activeSlots(): number {
@@ -375,40 +646,82 @@ export class ExecutionSlotLimiter {
     }
     if (this.available) return Promise.resolve(this.takeAvailable());
     return new Promise<() => void>((resolve, reject) => {
-      const waiter: {
-        readonly resolve: (release: () => void) => void;
-        readonly reject: (err: Error) => void;
-        cleanupAbort?: () => void;
-      } = { resolve, reject };
-      if (abortSignal) {
-        const onAbort = (): void => {
-          const idx = this.waiters.indexOf(waiter);
-          if (idx >= 0) {
-            this.waiters.splice(idx, 1);
-            reject(new DOMException("Execution slot acquisition aborted.", "AbortError"));
-          }
-        };
-        abortSignal.addEventListener("abort", onAbort, { once: true });
-        waiter.cleanupAbort = () => abortSignal.removeEventListener("abort", onAbort);
-      }
-      this.waiters.push(waiter);
+      const onAbort = () => {
+        remove();
+        reject(new DOMException("Execution slot acquisition aborted.", "AbortError"));
+      };
+      const remove = this.onAvailable(() => {
+        if (!this.available || abortSignal?.aborted) return;
+        remove();
+        abortSignal?.removeEventListener("abort", onAbort);
+        resolve(this.takeAvailable());
+      });
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
+}
 
-  private makeReleaser(): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = this.waiters.shift();
-      if (next) {
-        next.cleanupAbort?.();
-        next.resolve(this.makeReleaser());
-      } else {
-        this.inUse = Math.max(0, this.inUse - 1);
-      }
-      if (this.available) for (const listener of [...this.listeners.keys()]) listener();
-    };
+// Sharing follows the journal authority, never a budget lease or a process-wide quota.
+type Authority = string | JournalPort;
+const liveSlots = new Map<Authority, Map<string, RunExecutionSlots>>();
+
+export class RunExecutionSlots extends ExecutionSlotLimiter {
+  private users = 0;
+  protected declare parent?: RunExecutionSlots;
+
+  constructor(private readonly authority: Authority, private readonly runId: string, ceiling?: number) {
+    super(ceiling);
+  }
+
+  /** Only active drivers and their foreground descendants keep a scope alive. */
+  enter(parentId?: string, ancestors?: readonly JournalRunSnapshot[]): RunExecutionSlots {
+    const active = liveSlots.get(this.authority) ?? new Map<string, RunExecutionSlots>();
+    let parent = !ancestors && parentId !== undefined ? active.get(parentId) : undefined;
+    for (const snap of ancestors?.toReversed() ?? []) {
+      parent = active.get(snap.runId) ?? new RunExecutionSlots(this.authority, snap.runId,
+        snap.persistedSpec?.limits?.maxConcurrentTools).attach(active, parent);
+    }
+    const scope = active.get(this.runId) ?? this.attach(active, parent);
+    scope.ceiling = Math.min(scope.ceiling, this.ceiling);
+    scope.users++;
+    liveSlots.set(this.authority, active);
+    return scope;
+  }
+
+  private attach(active: Map<string, RunExecutionSlots>, parent?: RunExecutionSlots): this {
+    if (parent) parent.users++;
+    this.parent = parent;
+    active.set(this.runId, this);
+    return this;
+  }
+
+  static promote(journal: JournalPort, runId: string): void {
+    liveSlots.get(journalAuthority(journal))?.get(runId)?.detach();
+  }
+
+  private detach(): void {
+    const parent = this.parent;
+    this.unlinkParent();
+    parent?.leave();
+  }
+
+  leave(): void {
+    this.users--;
+    this.retireIfIdle();
+  }
+
+  protected override release(count: number): void {
+    super.release(count);
+    this.retireIfIdle();
+  }
+
+  private retireIfIdle(): void {
+    if (this.users || this.activeSlots) return;
+    const active = liveSlots.get(this.authority);
+    if (active?.get(this.runId) !== this) return;
+    active.delete(this.runId);
+    if (!active.size) liveSlots.delete(this.authority);
+    this.detach();
   }
 }
 

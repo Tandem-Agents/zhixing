@@ -9,7 +9,9 @@ Install the full Zhixing CLI via `npm install -g zhixing`, or embed this standal
 ## Entrypoints
 
 - `@zhixing-ai/agent-engine`: `createAgentEngine`, `runAgent`, `MemoryJournal`, `ResourceLockCoordinator`, `InMemoryBudgetLease`, `DefaultPolicyGate`, and structured errors.
+- `@zhixing-ai/agent-engine/durable` adds `FileTransactionalJournal`, `FileArtifactSpillStore`, recovery and shared budget utilities to the same runtime. Import file-backed hosts from this entry. A default `runAgent` call through the root entry loads none of those modules.
 - `@zhixing-ai/agent-engine/contracts`: pure language-agnostic data contracts and narrow port interfaces.
+- `@zhixing-ai/agent-engine/schema` and `@zhixing-ai/agent-engine/file-lock` let adapters use schema checks and file operations without loading the execution engine.
 - `@zhixing-ai/agent-engine/strategies`: detachable `ToolVisibilityStrategy` and `ContextTransformPort` implementations.
 
 ## Model and tool startup
@@ -37,6 +39,40 @@ Before a second dispatch, a proof can identify the writer by `callKey` alone. Af
 Forward the `initialEntries` supplied to a durable journal's `openRun`. The built-in journal publishes the original input, frozen history and initial context together. Set `initialEntriesCommitted` on a successful creation receipt only when that entire batch was committed. The engine verifies older adapters through their journal state. A foreground child publishes that same opening in its parent's creation transaction. A ready run can be claimed immediately. A journal adapter that implements `claimRun` should forward its claim ID and retain the corresponding `writer_claim` record until the active epoch ends. Without `claimRun`, the engine claims through a version-checked append. A lost acknowledgement can then be tied to the original caller without taking over a peer. An older reservation that contains only an identity needs the matching original `open` request to supply the input.
 
 An explicit history and unattended approval policy are part of the request identity. A repeated `fork_prefix` spawn uses the prefix committed for the original child. On recovery, that prefix remains available to the model while step, settlement and usage accounting start at the child's own request. Inbox delivery is counted only after the opening input. A queued command can therefore reuse an ID from the opening or its inherited history. If a legacy opening boundary is ambiguous and the retained records cannot resolve it, recovery reports the missing evidence before claiming the run.
+
+A forwarding journal preserves the authority identity from real opening and claim receipts and nonempty snapshots. This lets distinct facades over the same store share locks, capacity and accounting. An in-process adapter forwards the opening preconditions and, for single-stream budget reservations, the active-run condition on the coordination entry. Empty reads have no registration side effects. Explicit local lock choices for a shared memory authority must agree.
+
+For cross-process limits, a journal adapter must also forward `tryAcquireExecutionSlot` to the same storage authority. The built-in file journal serializes grants across processes. In-memory slots are shared by engines using the same in-process journal authority.
+
+A named opening binds the caller's policy ceiling and budget declaration. Repeat the original request to retrieve its result. Use `resume` to rebind implementations or narrow access. A child can inherit rates only when the provider, endpoint, protocol, account domain and model still match. Supply verified `pricing` with a different target when a monetary hard limit applies. Missing rates prevent a billable start.
+
+## Foreground delegation
+
+`spawnSubRun` is a host operation. Watching a child's handle does not release a running tool's execution slot. A tool that waits on such a handle can exhaust a saturated tree. Register a foreground delegation when the child should complete the tool's work.
+
+```ts
+const delegate: EngineToolSpec = {
+  name: "delegate",
+  version: "1",
+  schema: { type: "object" },
+  effectClass: "pure_read",
+  conflictDomain: "reports",
+  executionMode: "foreground",
+  async execute() {
+    return { kind: "delegate", input: "Read the latest report", allowedTools: ["read_report"] }
+  },
+}
+```
+
+The registered domain or resolved resources must cover the delegated work. A read-only delegation cannot start a write. The tool returns data and exits. The engine owns the child identity, execution capacity, approval waits, cancellation and result pairing. It inherits the original authority and may further narrow it. Register the permitted child tools in the parent catalog. Do not return a callback, a target, a history grant or a second tool catalog. Ordinary JavaScript nested calls cannot suspend a caller's continuation. Use a top-level invocation or a declared batch for a delegating tool.
+
+A registered tool may supply a pure `projectForegroundResult` function to format the child's final text, status, usage and tool count. Return only text. Keep the projection deterministic and bump the tool version when changing it. The same projection can run during recovery. The engine retains authority over status, effect receipts and output limits. A missing or incompatible required projection produces a status-only response.
+
+The engine validates execution capacity before creating a run or replacing its writer. Use a positive safe integer for `maxConcurrentTools`. Anonymous in-memory runs release their generated foreground descendants together after pairing and closure. Named runs and unresolved responsibilities retain their identities.
+
+## Tool catalogs on handoff
+
+Supply `catalogRev` to freeze the set of tool declarations. After `updateToolCatalog`, await its acknowledgment before handing a shared run to another engine. The replacement affects subsequent model snapshots. Rebinding implementations cannot restore a removed entry. An unversioned host may bind a new name on a later step within the original policy ceiling. An incompatible replacement cannot inherit a pending approval. Change the tool version when changing a callback's semantics.
 
 ## Durable budget recovery
 

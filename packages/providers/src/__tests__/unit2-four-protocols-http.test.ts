@@ -203,7 +203,7 @@ describe("Unit 2 · OpenAI Responses real HTTP adapter", () => {
     expect(msgEnd1).toEqual({
       type: "message_end",
       stopReason: "tool_use",
-      usage: { inputTokens: 120, outputTokens: 35, cacheReadTokens: 80 },
+      usage: { inputTokens: 120, outputTokens: 35, reasoningTokens: 12, cacheReadTokens: 80 },
     });
 
     // 2. Same-source tool roundtrip replays exact order: reasoning(id+encrypted) -> message(phase="commentary") -> function_call -> function_call_output
@@ -527,7 +527,7 @@ describe("Unit 2 · Google Interactions real HTTP adapter (GA step contract)", (
     expect(msgEnd1).toEqual({
       type: "message_end",
       stopReason: "tool_use",
-      usage: { inputTokens: 90, outputTokens: 35, cacheReadTokens: 40 },
+      usage: { inputTokens: 90, outputTokens: 35, reasoningTokens: 15, cacheReadTokens: 40 },
     });
 
     // Build persisted history preserving BOTH thought steps (including empty summary!) and replay on SAME source with DIFFERENT model (gemini-3.5-flash)

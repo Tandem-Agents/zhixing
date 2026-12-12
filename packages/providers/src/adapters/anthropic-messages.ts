@@ -10,6 +10,7 @@
  * - 不做重试 / Failover —— 那是 Resilience 层的职责
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type Anthropic from "@anthropic-ai/sdk";
 import type {
   ChatRequest,
@@ -28,21 +29,18 @@ import {
 } from "@zhixing-ai/core";
 import type { ResolvedProvider } from "../types.js";
 import {
-  createConnectionDeliveryFetch,
-  deliveryFetch,
   newDelivery,
   withDelivery,
-  type ConnectionDeliveryTransport,
 } from "./delivery-transport.js";
 import { markResponseStreamInterrupted } from "@zhixing-ai/core/resilience";
 import {
+  AttemptMeter,
+  OutputOrder,
   buildThinkingProtocolState,
-  collectBoundSecrets,
-  isFiniteNonNegativeNumber,
+  bindAdapter,
+  isTokenCount,
   iterateWithAbort,
   normalizeAdapterError,
-  normalizeToolSpecSchema,
-  resolveAdapterProvenance,
   validateInboundThinkingProtocolState,
   withOptionalStreamMetadata,
   type AdapterProvenance,
@@ -67,21 +65,13 @@ type BlockState =
   | { type: "text" }
   | { type: "thinking"; signature: string }
   | { type: "redacted_thinking"; data: string }
-  | { type: "tool_use"; id: string; name: string; sourceIndex: number; argsJson: string };
+  | { type: "tool_use"; id: string; name: string; sourceIndex: number; argsJson: string; input: unknown };
 
 // ─── 工厂函数 ───
 
-export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider {
-  const connectionTransport: ConnectionDeliveryTransport | undefined =
-    resolved.network !== undefined || resolved.networkProxy !== undefined
-      ? createConnectionDeliveryFetch({
-          proxyPolicy: resolved.network?.proxy ?? "inherit",
-          networkProxy: resolved.networkProxy,
-          allowPrivateOrigin: resolved.network?.allowPrivateOrigin,
-          confirmedOrigin: resolved.baseUrl,
-        })
-      : undefined;
-  const boundFetch = connectionTransport?.fetch ?? deliveryFetch;
+export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
+  const { provider: resolved, provenance, boundFetch, connectionTransport, boundSecrets } =
+    bindAdapter(input, "anthropic-messages");
 
   // SDK 在首次真正调用模型时才加载并构造，不进入宿主启动的模块图；加载失败下次重试。
   let client: Promise<Anthropic> | undefined;
@@ -108,14 +98,10 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
     return client;
   };
 
-  const provenance = resolveAdapterProvenance(resolved, "anthropic-messages");
-  const boundSecrets = collectBoundSecrets(resolved);
 
   return {
     id: resolved.id,
-    protocol: "anthropic-messages",
-    sourceConnectionId: provenance.sourceConnectionId,
-    sourceOriginKey: provenance.sourceOriginKey,
+    ...provenance,
     appendOnlyTurnContext: false,
     models: resolved.declaredModels,
 
@@ -128,6 +114,7 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      const meter = new AttemptMeter();
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const messages = convertMessages(request.messages, provenance);
@@ -218,19 +205,41 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
 
       let frameSeq = 0;
       const nextSeq = (): number => frameSeq++;
-      let nextToolSourceIndex = 0;
+      const order = new OutputOrder<Anthropic.Messages.RawMessageStreamEvent>(
+        request.includeStreamMetadata ? undefined : frame => frame.type === "content_block_stop",
+      );
       let responseId: string | undefined;
 
       yield { type: "message_start", frameSeq: nextSeq() };
 
-      let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+      // Each delta is cumulative only for the fields it carries. Null or
+      // absent cache counts must not erase an earlier observed component.
+      const counts: Partial<AnthropicUsageLike> = {};
+      let billed = false, disputed = false;
+      const observe = (raw: Anthropic.Messages.Usage | Anthropic.Messages.MessageDeltaUsage, final: boolean) => {
+        let changed = false;
+        for (const key of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] as const) {
+          const value = raw[key];
+          if (value == null) continue;
+          if (!isTokenCount(value)) { disputed = true; continue; }
+          if (value < (counts[key] ?? 0)) disputed = true;
+          counts[key] = value;
+          changed = true;
+        }
+        if (!changed && !disputed) return;
+        const usage = extractUsage({ input_tokens: 0, output_tokens: 0, ...counts });
+        const closed = final && isTokenCount(raw.output_tokens);
+        meter.observe(usage, !disputed && closed && counts.input_tokens !== undefined, !billed && !disputed);
+        billed ||= closed;
+      };
       let stopReason: StopReason = "end_turn";
       let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
       let responseStreamStarted = false;
-      let receivedMessageStartUsage = false;
-      let receivedMessageDeltaUsage = false;
+      let receivedMessageStart = false;
       let receivedMessageStop = false;
+      let receivedStopReason = false;
       const blocks = new Map<number, BlockState>();
+      const started = new Set<number>();
       const openBlockIndices = new Set<number>();
 
       const delivery = newDelivery();
@@ -241,75 +250,88 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
         ));
         responseStreamStarted = true;
 
-        for await (const event of iterateWithAbort(stream, request.abortSignal)) {
+        const orderedEvents = async function* () {
+          for await (const frame of iterateWithAbort(stream, request.abortSignal)) {
+            if (frame.type === "message_start" && frame.message?.usage) observe(frame.message.usage, false);
+            if (frame.type === "message_delta" && frame.usage)
+              observe(frame.usage, frame.delta?.stop_reason != null || receivedStopReason);
+            if ("index" in frame) yield* order.accept(frame.index, frame);
+            else {
+              if (frame.type === "message_stop" || (frame.type === "message_delta" && frame.delta?.stop_reason))
+                yield* order.finish();
+              yield frame;
+            }
+          }
+          yield* order.finish();
+        };
+        for await (const event of order.read(orderedEvents())) {
+          if (receivedMessageStop || (receivedStopReason && event.type !== "message_stop" && event.type !== "message_delta")) {
+            throw new Error("Conflicting Messages event after stop.");
+          }
           switch (event.type) {
             case "message_start": {
+              if (receivedMessageStart || started.size) throw new Error("Repeated Messages start.");
+              receivedMessageStart = true;
               if (typeof event.message?.id === "string" && event.message.id.length > 0) {
                 responseId = event.message.id;
-              }
-              if (event.message?.usage) {
-                const rawUsage = event.message.usage as unknown as Record<string, unknown>;
-                usage = extractUsage(event.message.usage);
-                if (isFiniteNonNegativeNumber(rawUsage["input_tokens"])) {
-                  receivedMessageStartUsage = true;
-                }
               }
               break;
             }
 
             case "content_block_start": {
               const cb = event.content_block;
+              if (!isTokenCount(event.index) || started.has(event.index)) throw new Error("Repeated Messages block.");
+              started.add(event.index);
+              openBlockIndices.add(event.index);
               if (cb.type === "text") {
+                if (cb.text != null && typeof cb.text !== "string") throw new Error("Invalid Messages text.");
                 blocks.set(event.index, { type: "text" });
-                openBlockIndices.add(event.index);
+                if (cb.text) yield { type: "text_delta", outputIndex: event.index, text: cb.text, frameSeq: nextSeq(),
+                  ...(request.includeStreamMetadata ? { blockId: `anth-text-${event.index}` } : {}) };
               } else if (cb.type === "thinking") {
-                blocks.set(event.index, { type: "thinking", signature: "" });
-                openBlockIndices.add(event.index);
-                yield { type: "thinking_block_start", frameSeq: nextSeq() };
+                if ((cb.signature != null && typeof cb.signature !== "string") ||
+                    (cb.thinking != null && typeof cb.thinking !== "string")) throw new Error("Invalid Messages thinking.");
+                blocks.set(event.index, { type: "thinking", signature: cb.signature ?? "" });
+                yield { type: "thinking_block_start", outputIndex: event.index, frameSeq: nextSeq() };
+                if (cb.thinking) yield { type: "thinking_delta", outputIndex: event.index, thinking: cb.thinking, frameSeq: nextSeq() };
               } else if (cb.type === "redacted_thinking") {
-                const redactedData =
-                  typeof (cb as { data?: unknown }).data === "string"
-                    ? (cb as { data: string }).data
-                    : "";
-                if (redactedData) {
-                  blocks.set(event.index, {
-                    type: "redacted_thinking",
-                    data: redactedData,
-                  });
-                  openBlockIndices.add(event.index);
-                  yield { type: "thinking_block_start", frameSeq: nextSeq() };
-                }
+                if (typeof cb.data !== "string" || !cb.data) throw new Error("Missing Messages redacted data.");
+                blocks.set(event.index, { type: "redacted_thinking", data: cb.data });
+                yield { type: "thinking_block_start", outputIndex: event.index, frameSeq: nextSeq() };
               } else if (cb.type === "tool_use") {
-                const sourceIndex = nextToolSourceIndex++;
+                if (!cb.id || !cb.name || typeof cb.id !== "string" || typeof cb.name !== "string") {
+                  throw new Error("Incomplete Messages call identity.");
+                }
+                const sourceIndex = order.nextToolIndex++;
                 blocks.set(event.index, {
                   type: "tool_use",
                   id: cb.id,
                   name: cb.name,
                   sourceIndex,
                   argsJson: "",
+                  input: cb.input,
                 });
-                openBlockIndices.add(event.index);
                 yield {
-                  type: "tool_call_start",
+                  type: "tool_call_start", outputIndex: event.index,
                   id: cb.id,
                   name: cb.name,
                   sourceIndex,
                   frameSeq: nextSeq(),
                 };
               }
-              // 未识别 block 类型(redacted_thinking / server_tool_use 等)
-              // 不 set BlockState,后续 delta 自然 fall-through 静默丢弃。
               break;
             }
 
             case "content_block_delta": {
+              if (!openBlockIndices.has(event.index)) throw new Error("Orphan Messages delta.");
               const block = blocks.get(event.index);
               if (!block) break;
 
               const delta = event.delta;
               if (delta.type === "text_delta" && block.type === "text") {
+                if (typeof delta.text !== "string") throw new Error("Invalid Messages text.");
                 yield {
-                  type: "text_delta",
+                  type: "text_delta", outputIndex: event.index,
                   text: delta.text,
                   ...(request.includeStreamMetadata === true
                     ? { blockId: `anth-text-${event.index}` }
@@ -320,14 +342,16 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
                 delta.type === "thinking_delta" &&
                 block.type === "thinking"
               ) {
-                yield { type: "thinking_delta", thinking: delta.thinking, frameSeq: nextSeq() };
+                if (typeof delta.thinking !== "string") throw new Error("Invalid Messages thinking.");
+                yield { type: "thinking_delta", outputIndex: event.index, thinking: delta.thinking, frameSeq: nextSeq() };
               } else if (
                 delta.type === "input_json_delta" &&
                 block.type === "tool_use"
               ) {
+                if (typeof delta.partial_json !== "string") throw new Error("Invalid Messages arguments.");
                 block.argsJson += delta.partial_json;
                 yield {
-                  type: "tool_call_delta",
+                  type: "tool_call_delta", outputIndex: event.index,
                   id: block.id,
                   argsFragment: delta.partial_json,
                   sourceIndex: block.sourceIndex,
@@ -340,13 +364,16 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
                 // Extended thinking 加密签名(块末到达)。累积后于
                 // content_block_stop 随 thinking_block_end 一次性带出,供消息
                 // 组装写入 ThinkingBlock.signature 以支持多轮原样回传。
+                if (typeof delta.signature !== "string") throw new Error("Invalid Messages signature.");
                 block.signature += delta.signature;
+              } else if (delta.type !== "citations_delta" || block.type !== "text") {
+                throw new Error("Conflicting Messages block type.");
               }
               break;
             }
 
             case "content_block_stop": {
-              openBlockIndices.delete(event.index);
+              if (!openBlockIndices.delete(event.index)) throw new Error("Orphan Messages stop.");
               const block = blocks.get(event.index);
               blocks.delete(event.index);
               if (block?.type === "thinking") {
@@ -370,7 +397,7 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
                   return;
                 }
                 yield {
-                  type: "thinking_block_end",
+                  type: "thinking_block_end", outputIndex: event.index,
                   signature: sig,
                   protocolState,
                   frameSeq: nextSeq(),
@@ -398,13 +425,22 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
                   return;
                 }
                 yield {
-                  type: "thinking_block_end",
+                  type: "thinking_block_end", outputIndex: event.index,
                   protocolState,
                   frameSeq: nextSeq(),
                 };
               } else if (block?.type === "tool_use") {
+                const initial = block.input;
+                if (!block.argsJson) {
+                  if (initial == null) throw new Error("Missing Messages call arguments.");
+                  yield { type: "tool_call_delta", outputIndex: event.index, id: block.id, argsFragment: JSON.stringify(initial),
+                    sourceIndex: block.sourceIndex, frameSeq: nextSeq() };
+                } else if (initial != null && !(typeof initial === "object" && !Array.isArray(initial) &&
+                    Object.keys(initial).length === 0) && !isDeepStrictEqual(initial, JSON.parse(block.argsJson))) {
+                  throw new Error("Conflicting Messages call arguments.");
+                }
                 yield {
-                  type: "tool_call_end",
+                  type: "tool_call_end", outputIndex: event.index,
                   id: block.id,
                   sourceIndex: block.sourceIndex,
                   frameSeq: nextSeq(),
@@ -418,15 +454,12 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
                 event.delta?.stop_reason !== undefined &&
                 event.delta?.stop_reason !== null
               ) {
+                if (receivedStopReason && rawStopReason !== mapRawStopReason(event.delta.stop_reason)) {
+                  throw new Error("Conflicting Messages stop_reason.");
+                }
+                receivedStopReason = true;
                 stopReason = mapStopReason(event.delta.stop_reason);
                 rawStopReason = mapRawStopReason(event.delta.stop_reason);
-              }
-              if (event.usage) {
-                const rawDeltaUsage = event.usage as unknown as Record<string, unknown>;
-                if (isFiniteNonNegativeNumber(rawDeltaUsage["output_tokens"])) {
-                  usage.outputTokens = rawDeltaUsage["output_tokens"];
-                  receivedMessageDeltaUsage = true;
-                }
               }
               break;
             }
@@ -482,13 +515,13 @@ export function createAnthropicProvider(resolved: ResolvedProvider): LLMProvider
         type: "message_end",
         stopReason,
         rawStopReason,
-        usage,
-        usageAuthoritative: receivedMessageStartUsage && receivedMessageDeltaUsage,
+        usage: meter.usage,
+        usageAuthoritative: meter.current?.authoritative ?? false,
         ...(responseId ? { responseId } : {}),
         frameSeq: nextSeq(),
       };
         })(),
-        request.includeStreamMetadata === true,
+        request.includeStreamMetadata === true, meter,
       );
     },
   };
@@ -612,18 +645,10 @@ function convertContentBlock(
 // ─── 工具格式转换 ───
 
 function convertSingleTool(tool: ToolSpec): Anthropic.Messages.Tool {
-  const normalizedSchema = normalizeToolSpecSchema(tool.inputSchema);
   return {
     name: tool.name,
     description: tool.description,
-    input_schema: {
-      type: "object" as const,
-      properties: normalizedSchema.properties ?? {},
-      ...(normalizedSchema.required ? { required: normalizedSchema.required } : {}),
-      ...(normalizedSchema.additionalProperties !== undefined
-        ? { additionalProperties: normalizedSchema.additionalProperties }
-        : {}),
-    },
+    input_schema: tool.inputSchema,
     ...(tool.deferLoading === true ? { defer_loading: true } : {}),
   } as Anthropic.Messages.Tool;
 }
@@ -684,12 +709,12 @@ export interface AnthropicUsageLike {
  * 导出供 usage-conformance 测试做契约校验（纯函数，契约本就是公开关注点）。
  */
 export function extractUsage(apiUsage: AnthropicUsageLike): TokenUsage {
-  const inputTokens = isFiniteNonNegativeNumber(apiUsage.input_tokens) ? apiUsage.input_tokens : 0;
-  const outputTokens = isFiniteNonNegativeNumber(apiUsage.output_tokens) ? apiUsage.output_tokens : 0;
-  const cacheRead = isFiniteNonNegativeNumber(apiUsage.cache_read_input_tokens)
+  const inputTokens = isTokenCount(apiUsage.input_tokens) ? apiUsage.input_tokens : 0;
+  const outputTokens = isTokenCount(apiUsage.output_tokens) ? apiUsage.output_tokens : 0;
+  const cacheRead = isTokenCount(apiUsage.cache_read_input_tokens)
     ? apiUsage.cache_read_input_tokens
     : 0;
-  const cacheWrite = isFiniteNonNegativeNumber(apiUsage.cache_creation_input_tokens)
+  const cacheWrite = isTokenCount(apiUsage.cache_creation_input_tokens)
     ? apiUsage.cache_creation_input_tokens
     : 0;
 

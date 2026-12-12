@@ -47,6 +47,54 @@ describe("@zhixing-ai/agent-engine architectural boundaries", () => {
     });
   });
 
+  it("runs the default entry without loading file, recovery, or lineage modules", async () => {
+    const { execFileSync } = await import("node:child_process");
+    // An isolated module cache catches transitive barrel exports in the packaged ESM graph.
+    const script = `
+      import { registerHooks } from "node:module";
+      const modules = new Set();
+      const hook = registerHooks({ load(url, context, next) {
+        const result = next(url, context);
+        if (url.startsWith("file:") && result.source) {
+          for (const match of Buffer.from(result.source).toString().matchAll(/^\\/\\/ src\\/(.+)\\.ts$/gm)) modules.add(match[1]);
+        }
+        return result;
+      }});
+      const { runAgent } = await import("./dist/index.js");
+      let turns = 0;
+      const terminal = await runAgent({
+        canContinue: () => false,
+        async *stream() {
+          if (turns++ === 0) {
+            const call = { sourceIndex: 0, providerCallId: "read" };
+            yield { ...call, type: "tool_call_start", name: "read" };
+            yield { ...call, type: "tool_call_delta", argsFragment: "{}" };
+            yield { ...call, type: "tool_call_end" };
+            yield { type: "turn_end", stopReason: "tool_use" };
+          } else {
+            yield { type: "text_delta", text: "done" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          }
+        }
+      }, {
+        target: { provider: "mock", protocol: "openai-responses", endpoint: "local", authDomain: "test", model: "m" },
+        input: "read",
+        tools: [{ name: "read", effectClass: "pure_read", schema: { type: "object" }, execute: async () => "ok" }]
+      });
+      hook.deregister();
+      console.log(JSON.stringify({ modules: [...modules], turns, status: terminal.status, read: terminal.settlements[0]?.status }));
+    `;
+    const result = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: PACKAGE_ROOT, encoding: "utf8", timeout: 8_000,
+    }));
+    expect(result).toMatchObject({ turns: 2, status: "completed", read: "ok" });
+    expect(result.modules).toContain("scheduler");
+    for (const module of ["durable-journal", "artifact-spill", "file-lock", "run-file",
+      "recovery-orchestrator", "checkpoint-driver", "budget-lineage", "run-tree"]) {
+      expect(result.modules).not.toContain(module);
+    }
+  });
+
   it("has zero AsyncLocalStorage, zero reverse workspace imports, and zero business-layer terms", async () => {
     const files = await listProductionTsFiles(SRC_ROOT);
     expect(files.length).toBeGreaterThanOrEqual(8);

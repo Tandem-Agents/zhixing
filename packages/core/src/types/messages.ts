@@ -278,10 +278,41 @@ export interface ToolUseBlock {
  * 工具结果块 — 工具执行的返回值。
  * 出现在 user 消息中，紧跟包含 tool_use 的 assistant 消息之后。
  */
+export interface ToolOutputRef {
+  readonly callKey: string;
+  readonly sha256: string;
+  readonly totalBytes: number;
+  readonly inlineBytes: number;
+}
+
+/** Only tool results in the committed turn can publish output references. */
+export interface PublishedToolOutput {
+  readonly toolUseId: string;
+  readonly spillRef: ToolOutputRef;
+}
+
+export function publishedToolOutputs(messages: readonly Message[]): PublishedToolOutput[] {
+  return messages.flatMap(message => message.content.flatMap(block =>
+    block.type === "tool_result" && block.spillRef
+      ? [{ toolUseId: block.toolUseId, spillRef: block.spillRef }] : []));
+}
+
+export function isToolOutputRef(value: unknown): value is ToolOutputRef {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const ref = value as Record<string, unknown>;
+  return Object.keys(ref).sort().join(",") === "callKey,inlineBytes,sha256,totalBytes" &&
+    typeof ref.callKey === "string" && ref.callKey.length > 0 && ref.callKey.length <= 2048 &&
+    typeof ref.sha256 === "string" && /^[a-f0-9]{64}$/u.test(ref.sha256) &&
+    Number.isSafeInteger(ref.totalBytes) && Number.isSafeInteger(ref.inlineBytes) &&
+    Number(ref.inlineBytes) >= 0 && Number(ref.totalBytes) >= Number(ref.inlineBytes);
+}
+
 export interface ToolResultBlock {
   type: "tool_result";
   /** 对应的 ToolUseBlock.id */
   toolUseId: string;
+  /** 续接请求可能只带结果，须保留原调用的名称。 */
+  toolName?: string;
   content: string;
   isError?: boolean;
   /**
@@ -289,6 +320,8 @@ export interface ToolResultBlock {
    * 缺省即常规执行（含旧记录），不从 content 原文推断。
    */
   disposition?: ToolResultDisposition;
+  /** 引用仅用于定位，不授予读取权限，存储标识只从原运行账本取得。 */
+  spillRef?: ToolOutputRef;
 }
 
 /** 封闭联合：目前只有“同批选了独占控制调用，本调用未启动”。 */

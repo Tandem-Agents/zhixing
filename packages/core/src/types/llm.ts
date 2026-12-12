@@ -53,7 +53,10 @@ export interface TokenUsage {
    * {@link getTotalInputTokens}。
    */
   inputTokens: number;
+  /** 总输出，包含推理。 */
   outputTokens: number;
+  /** 总输出中的推理部分。未报告时留空，显式 0 表示无推理。 */
+  reasoningTokens?: number;
   /**
    * 模型本次请求实际处理的**全量输入** token（fresh + cache-read + cache-write），
    * provider 无关的规范口径。
@@ -106,6 +109,10 @@ export function getTotalInputTokens(usage: TokenUsage): number {
 
 /** 合并两个 TokenUsage（累加） */
 export function mergeUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  const reasoningKnown =
+    (a.reasoningTokens !== undefined || b.reasoningTokens !== undefined) &&
+    (a.outputTokens === 0 || a.reasoningTokens !== undefined) &&
+    (b.outputTokens === 0 || b.reasoningTokens !== undefined);
   const cacheReadTokens =
     a.cacheReadTokens || b.cacheReadTokens
       ? (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0)
@@ -120,6 +127,7 @@ export function mergeUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
     // 与 inputTokens 累加正交 —— 既有读 inputTokens 的消费方逐字节不变。
     totalInputTokens: getTotalInputTokens(a) + getTotalInputTokens(b),
     outputTokens: a.outputTokens + b.outputTokens,
+    ...(reasoningKnown ? { reasoningTokens: (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) } : {}),
     ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
     ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
   };
@@ -298,23 +306,15 @@ export interface ChatRequest {
  * Provider 实现将厂商特定的流事件统一转换为这些类型。
  * 使用判别联合，消费方可通过 switch(event.type) 做穷尽匹配。
  *
- * 事件时序：
- *   message_start →
- *     (thinking_block_start → thinking_delta* → thinking_block_end)?
- *     → (text_delta | tool_call_*)*
- *     → message_end
- *
- * Block 边界事件设计:
- *   - tool_call_start/end:并行多 tool 调用,事件用 id 字段配对
- *   - thinking_block_start/end:单一 thinking 块/message,无 id 配对需求
- *     (anthropic 协议 thinking 块每 message 最多 1 个;openai-compatible reasoning_content
- *     是连续单一逻辑块)
+ * message_start 与 message_end 间可以交错多个文本、思考和工具块。
+ * includeStreamMetadata 开启时，outputIndex 表示协议原始混排位置，
+ * sourceIndex 单独表示工具序号。无块位置的协议按连接内开场顺序处理。
  *
  * 异常路径约定:
  *   - catch err → yield error event + return,**不** emit 任何未关闭的 block_end
  *     (与 tool_call_end 同模式);消费方在 error / dispose 时自行 cleanup 悬挂状态
  */
-export type StreamEvent =
+export type StreamEvent = { outputIndex?: number } & (
   | StreamMessageStart
   | StreamTextDelta
   | StreamThinkingBlockStart
@@ -324,7 +324,8 @@ export type StreamEvent =
   | StreamToolCallDelta
   | StreamToolCallEnd
   | StreamMessageEnd
-  | StreamError;
+  | StreamError
+);
 
 export interface StreamMessageStart {
   type: "message_start";
@@ -347,10 +348,6 @@ export interface StreamTextDelta {
  *
  * 消费方据此知道"thinking 流即将开始"(开 segment / 准备 UI / 累积 buffer 等),
  * 不需要从 thinking_delta 首次出现自行推断,避免边界状态隐式化。
- *
- * thinking 块在 anthropic 协议下 message 内最多一个;openai-compatible 路径下
- * reasoning_content 也是连续单一逻辑块。因此不需要 id 字段配对
- * (与 tool_call_start 多并行场景不同)。
  */
 export interface StreamThinkingBlockStart {
   type: "thinking_block_start";
@@ -591,6 +588,58 @@ export interface ResolvedRoleThinking {
 export interface TextCallLLMResult {
   readonly text: string;
   readonly usage?: TokenUsage;
+}
+
+/** A text or schema answer becomes usable only after exactly one normal terminal frame. */
+export async function collectModelCompletion(
+  stream: AsyncIterable<StreamEvent>,
+  signal?: AbortSignal,
+  schemaToolName?: string,
+): Promise<TextCallLLMResult & { toolCall?: { name: string; input: object } }> {
+  const text: string[] = [];
+  let end: StreamMessageEnd | undefined;
+  let pending: { id: string; name: string; fragments: string[] } | undefined;
+  let toolCall: { name: string; input: object } | undefined;
+  signal?.throwIfAborted();
+  for await (const frame of stream) {
+    signal?.throwIfAborted();
+    if (frame.type === "error") throw frame.error;
+    if (end) throw new Error("Unexpected model data after message_end");
+    switch (frame.type) {
+      case "text_delta":
+        text.push(frame.text);
+        break;
+      case "tool_call_start":
+        if (pending || toolCall || !schemaToolName || frame.name !== schemaToolName)
+          throw new Error("Unexpected model tool submission");
+        pending = { id: frame.id, name: frame.name, fragments: [] };
+        break;
+      case "tool_call_delta":
+        if (!pending || pending.id !== frame.id) throw new Error("Unmatched model tool arguments");
+        pending.fragments.push(frame.argsFragment);
+        break;
+      case "tool_call_end": {
+        if (!pending || pending.id !== frame.id) throw new Error("Unmatched model tool submission");
+        const input: unknown = JSON.parse(pending.fragments.join(""));
+        if (!input || typeof input !== "object" || Array.isArray(input))
+          throw new Error("Expected an object from the model");
+        toolCall = { name: pending.name, input };
+        pending = undefined;
+        break;
+      }
+      case "message_end":
+        end = frame;
+    }
+  }
+  signal?.throwIfAborted();
+  const reason = end?.rawStopReason ?? end?.stopReason;
+  if (!end || pending || (toolCall ? reason !== "tool_use" : reason !== "end_turn" && reason !== "stop_sequence"))
+    throw new Error(`Incomplete model response (${reason ?? "missing message_end"})`);
+  return {
+    text: text.join(""),
+    ...(toolCall ? { toolCall } : {}),
+    ...(end.usageAuthoritative !== false && end.usage ? { usage: end.usage } : {}),
+  };
 }
 
 export type TextCallLLMFn = (

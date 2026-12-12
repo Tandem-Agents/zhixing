@@ -106,6 +106,13 @@ export interface RequiredUserContext {
 }
 
 export interface TurnContext {
+  /** Frozen by the issuing owner before the assignment is signed. */
+  readonly ownerContext?: {
+    readonly scheduler?: import("../context/turn-context.js").TurnContextSection;
+    readonly tasks?: import("../context/turn-context.js").TurnContextSection;
+    readonly inProgress: boolean;
+    readonly acceptance?: string;
+  };
   /** 产品应用投影的当前可停止委托，仅供本次运行定位，不产生授权。 */
   worksceneTasks?: readonly import("../workscene/continuation.js").WorksceneTaskReference[];
   /** 指派投影里宿主为本次运行裁决的必需上下文（如推进执行运行的原任务与契约），运行体必须注入。 */
@@ -170,6 +177,8 @@ export interface JsonSchemaProperty {
 export interface JsonSchema {
   type: "object";
   properties?: Record<string, JsonSchemaProperty>;
+  minProperties?: number;
+  maxProperties?: number;
   required?: string[];
   additionalProperties?: boolean;
   description?: string;
@@ -236,6 +245,8 @@ export interface ToolExecutionContext {
 
   /** 当前工具调用 id，用于把工具内部派生的子活动关联回父工具调用。 */
   toolCallId?: string;
+  /** 引擎授权并锁定的目标，用于效果端提交前复验。 */
+  readonly targetResources?: readonly string[];
   /** 可选目标资源预期版本（用于文件写入/编辑 CAS 校验，防止审批等待期或外部改写覆盖新版）。 */
   readonly expectedResourceVersion?: string;
   /** 可选跨恢复稳定效果幂等键（用于持久化本地写回执与重启对账防重）。 */
@@ -511,6 +522,8 @@ export interface ToolResult {
     readonly finalCommitEpochFenced?: boolean;
     readonly noExternalJob?: boolean;
     readonly casMismatch?: boolean;
+    /** An explicit refusal before any operation on the requested target. */
+    readonly permissionDenied?: boolean;
     readonly processProof?: {
       readonly rootPid?: number;
       readonly rootExited: boolean;

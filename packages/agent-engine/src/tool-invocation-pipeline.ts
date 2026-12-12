@@ -1,24 +1,35 @@
-import { beginAtAuthority } from "./start-admission.js";
-import { JournalOperationFailure } from "./journal-state-reducer.js";
+import { requiresClosedTurn } from "./attempt-actions.js";
+import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
+import { readWhileActive } from "./stream-consumer.js";
+import { boundedSpillPort } from "./tool-output.js";
+import { deepCloneAndFreeze, isEffectWriter, JournalOperationFailure } from "./journal-state-reducer.js";
+import { assertToolCapacity, isRunLimit, scheduleDeadline } from "./run-limits.js";
 import crypto from "node:crypto";
 import {
   type AdmitStart,
   ExecutionStartRefusedError,
   StaleWriterEpochError,
   type ApprovalTicketSpec,
+  type FactEvent,
+  type JournalRecord,
   type ArtifactSpillPort,
   type EngineToolSpec,
+  type DurableParkedExternalJobRecord,
+  type ForegroundPort,
   type FrozenStepToolSnapshot,
   type InputPart,
   type NestedBatchItemResult,
   type NestedToolInvocationOutcome,
   type NormalizedResourceKey,
+  type PolicyAuthorizationContext,
   type PolicyDecision,
   type PolicyGate,
-  type ToolCompletedOutcome,
+  type ToolDelegateOutcome,
   type ToolEffectClass,
   type ToolExecutionOutcome,
+  type ToolExecutionRuntimeContext,
   type ToolSettlementItem,
+  type UnconfirmedEffectRecord,
 } from "./contracts.js";
 import {
   canonicalJsonStringify,
@@ -27,6 +38,7 @@ import {
 } from "./schema-validator.js";
 import {
   BoundedToolAbortError,
+  completedFields,
   NON_COOPERATIVE_ABORT_GRACE_MS,
   type LateToolExecutionResult,
 } from "./writer-liveness.js";
@@ -54,6 +66,9 @@ export function computeFrozenToolSnapshot(
     ...(spec.version !== undefined ? { version: spec.version } : {}),
     effectClass: spec.effectClass ?? "external",
     conflictDomain: spec.conflictDomain ?? "*",
+    ...(spec.executionMode === "foreground" ? { foreground: true } : {}),
+    ...(spec.projectForegroundResult ? { projectsForegroundResult: true } : {}),
+    ...(spec.foregroundSystemPrompt !== undefined && { foregroundPromptDigest: sha256Hex(spec.foregroundSystemPrompt) }),
     schemaDigest,
     ...(spec.maxOutputBytes !== undefined ? {maxOutputBytes: spec.maxOutputBytes} : {}),
     ...(opts?.isMetaTool ? { isMetaTool: true } : {}),
@@ -73,6 +88,7 @@ export type LiveToolIntegrityCheckResult =
 export function verifyLiveToolIntegrity(input: {
   readonly toolName: string;
   readonly spec: EngineToolSpec | undefined;
+  readonly changedBinding?: boolean;
   readonly frozenSnapshot?: FrozenStepToolSnapshot;
   readonly activeStepToolSnapshots?: Readonly<Record<string, FrozenStepToolSnapshot>>;
   readonly expectedVersion?: string;
@@ -93,7 +109,8 @@ export function verifyLiveToolIntegrity(input: {
     metaToolNames,
     metaBatchWrapperNames,
   } = input;
-  const frozenSnap = input.frozenSnapshot ?? activeStepToolSnapshots?.[toolName];
+  const frozenSnap = input.frozenSnapshot ?? (activeStepToolSnapshots && Object.hasOwn(activeStepToolSnapshots, toolName)
+    ? activeStepToolSnapshots[toolName] : undefined);
 
   if (
     (activeStepToolSnapshots !== undefined &&
@@ -111,6 +128,10 @@ export function verifyLiveToolIntegrity(input: {
   }
 
   if (!spec) {
+    if (input.changedBinding) return {
+      ok: false, status: "denied", notStartedReason: "tool_changed",
+      text: `The implementation of "${toolName}" does not match the recorded catalog.`,
+    };
     return {
       ok: false,
       status: "denied",
@@ -141,8 +162,12 @@ export function verifyLiveToolIntegrity(input: {
     });
     const definitionMismatch =
       (expectMetaWrapper && frozenSnap.isMetaWrapper !== true) ||
-      spec.version !== frozenSnap.version ||
+      liveFrozen.version !== frozenSnap.version ||
+      liveFrozen.maxOutputBytes !== frozenSnap.maxOutputBytes ||
       liveFrozen.effectClass !== frozenSnap.effectClass ||
+      liveFrozen.foreground !== frozenSnap.foreground ||
+      liveFrozen.projectsForegroundResult !== frozenSnap.projectsForegroundResult ||
+      liveFrozen.foregroundPromptDigest !== frozenSnap.foregroundPromptDigest ||
       liveFrozen.conflictDomain !== frozenSnap.conflictDomain ||
       liveFrozen.schemaDigest !== frozenSnap.schemaDigest ||
       (!expectMetaWrapper &&
@@ -202,58 +227,30 @@ export function checkLiveCatalogSpecUnchanged(
       reason: `Tool "${frozenSpec.name}" was removed from the live catalog before execution.`,
     };
   }
-  if ((liveSpec.version ?? "") !== (frozenSpec.version ?? "")) {
-    return {
-      ok: false,
-      code: "tool_changed",
-      reason: `Tool "${frozenSpec.name}" version changed from "${frozenSpec.version ?? ""}" to "${liveSpec.version ?? ""}" before execution.`,
-    };
-  }
-  if ((liveSpec.effectClass ?? "external") !== (frozenSpec.effectClass ?? "external")) {
-    return {
-      ok: false,
-      code: "tool_changed",
-      reason: `Tool "${frozenSpec.name}" effectClass changed before execution.`,
-    };
-  }
-  if ((liveSpec.conflictDomain ?? "*") !== (frozenSpec.conflictDomain ?? "*")) {
-    return {
-      ok: false,
-      code: "tool_changed",
-      reason: `Tool "${frozenSpec.name}" conflictDomain changed before execution.`,
-    };
-  }
-  const prevSchema = canonicalJsonStringify(normalizeJsonSchemaDeterministically(frozenSpec.schema));
-  const liveSchema = canonicalJsonStringify(normalizeJsonSchemaDeterministically(liveSpec.schema));
-  if (prevSchema !== liveSchema) {
-    return {
-      ok: false,
-      code: "tool_changed",
-      reason: `Tool "${frozenSpec.name}" schema changed before execution.`,
-    };
-  }
-  return { ok: true };
+  if (liveSpec === frozenSpec) return { ok: true };
+  const check = verifyLiveToolIntegrity({
+    toolName: frozenSpec.name, spec: liveSpec, frozenSnapshot: computeFrozenToolSnapshot(frozenSpec),
+  });
+  return check.ok ? { ok: true } : { ok: false, code: check.notStartedReason, reason: check.text };
 }
 
 export async function resolveToolTargetResources(
   spec: EngineToolSpec,
   args: Readonly<Record<string, unknown>>,
   conflictDomain: string,
-  mode: "fallback_domain_wildcard" | "propagate_error" = "fallback_domain_wildcard",
+  phase: "locate" | "verify" = "locate",
 ): Promise<readonly NormalizedResourceKey[]> {
-  if (!spec.resolveResources) {
-    return [`domain:${conflictDomain}:*`];
+  if (spec.resolveResources) {
+    try {
+      const resolved = await spec.resolveResources(args);
+      if (resolved.length) return [...new Set(resolved)].sort();
+    } catch (error) {
+      // A read may wait behind a conservative barrier. Validation under lock
+      // still has to resolve the target before the operation can start.
+      if (phase === "verify" || spec.effectClass !== "pure_read") throw error;
+    }
   }
-  if (mode === "propagate_error") {
-    const resolved = await spec.resolveResources(args);
-    return resolved.length > 0 ? [...new Set(resolved)].sort() : [`domain:${conflictDomain}:*`];
-  }
-  try {
-    const resolved = await spec.resolveResources(args);
-    return resolved.length > 0 ? [...new Set(resolved)].sort() : [`domain:${conflictDomain}:*`];
-  } catch {
-    return [`domain:${conflictDomain}:*`];
-  }
+  return [`domain:${conflictDomain}:*`];
 }
 
 export function sameNormalizedResourceKeySet(
@@ -301,6 +298,7 @@ export async function bindInspectedResourceVersionToTicket(
   spec: EngineToolSpec,
   args: Readonly<Record<string, unknown>>,
   ticket: ApprovalTicketSpec,
+  signal: AbortSignal,
 ): Promise<ApprovalTicketSpec> {
   if (ticket.expectedResourceVersion !== undefined || !spec.inspectResourceVersion) {
     return ticket;
@@ -309,6 +307,7 @@ export async function bindInspectedResourceVersionToTicket(
     const inspectedVersion = await spec.inspectResourceVersion(args);
     if (
       inspectedVersion !== undefined &&
+      !signal.aborted &&
       (await canAutoBindInspectedVersion(spec, args, inspectedVersion))
     ) {
       return {
@@ -322,7 +321,7 @@ export async function bindInspectedResourceVersionToTicket(
   return ticket;
 }
 
-export function tightenEffectiveApprovalTicket(
+function tightenEffectiveApprovalTicket(
   approved: ApprovalTicketSpec,
   fresh?: ApprovalTicketSpec,
 ): ApprovalTicketSpec {
@@ -349,7 +348,7 @@ export function tightenEffectiveApprovalTicket(
   };
 }
 
-export function isApprovalTicketCoveringFreshTicket(
+function isApprovalTicketCoveringFreshTicket(
   approved: ApprovalTicketSpec,
   fresh: ApprovalTicketSpec,
   isDurableJournal: boolean,
@@ -361,6 +360,10 @@ export function isApprovalTicketCoveringFreshTicket(
   if (!isDurableJournal && fresh.requiresCrossRestartDurability !== false) {
     return false;
   }
+  return coversApprovalScope(approved, fresh);
+}
+
+export function coversApprovalScope(approved: ApprovalTicketSpec, fresh: ApprovalTicketSpec): boolean {
   if (fresh.toolName !== approved.toolName) return false;
   if (fresh.toolVersion !== undefined && fresh.toolVersion !== approved.toolVersion) {
     return false;
@@ -380,7 +383,59 @@ export function isApprovalTicketCoveringFreshTicket(
   return true;
 }
 
+// Only the leaf that repeats authorize() can mark an approval as reusable.
+// Wrappers may implement reauthorizeOnAcquire even when their leaves do not.
+const repeatedAuthorization = Symbol("repeatedAuthorization");
+// Composition gates already recheck each authority they wrap.
+export const composedPolicy = Symbol("composedPolicy");
+
+export async function recheckPolicy(
+  gate: PolicyGate,
+  ctx: PolicyAuthorizationContext & { readonly approvedRequestId?: string },
+): Promise<PolicyDecision> {
+  if (composedPolicy in gate && gate.reauthorizeOnAcquire) return gate.reauthorizeOnAcquire(ctx);
+  const { approvedRequestId: _id, ...authorization } = ctx;
+  const current = await gate.authorize(authorization);
+  if (current.decision === "deny") return current;
+  const grant = current.decision === "require_approval" ? { ...current, [repeatedAuthorization]: true } : current;
+  if (!gate.reauthorizeOnAcquire) return grant;
+  // The acquire hook can narrow a current grant. It cannot replace an
+  // approval, even on a resumed call with a ticket issued by a prior port.
+  const acquired = await gate.reauthorizeOnAcquire(ctx);
+  return intersectPolicyDecisions(grant, acquired, acquired.policyRev);
+}
+
+export function intersectPolicyDecisions(
+  parent: PolicyDecision,
+  child: PolicyDecision,
+  policyRev: string,
+): PolicyDecision {
+  if (parent.decision === "deny") return parent;
+  if (child.decision === "deny") return child;
+  const binding = parent.terminateAfterCall || child.terminateAfterCall ? { terminateAfterCall: true } : {};
+  if (parent.decision === "allow") return { ...child, policyRev, ...binding };
+  if (child.decision === "allow") return { ...parent, policyRev, ...binding };
+
+  // A single receipt can settle only one jointly requested approval. Different
+  // checks of that same request may narrow its lifetime or add a precondition.
+  const a = parent.ticket;
+  const b = child.ticket;
+  const ticket = {
+    ...tightenEffectiveApprovalTicket(a, b),
+    subject: a.subject ?? b.subject,
+    toolVersion: a.toolVersion ?? b.toolVersion,
+    requiresCrossRestartDurability: a.requiresCrossRestartDurability !== false || b.requiresCrossRestartDurability !== false,
+  };
+  if (a.requestId !== b.requestId || !coversApprovalScope(ticket, a) || !coversApprovalScope(ticket, b)) {
+    return { decision: "deny", policyRev, reason: "The policies require distinct approvals." };
+  }
+  const request = repeatedAuthorization in parent ? child : parent;
+  return { ...request, ticket, policyRev, ...binding };
+}
+
 export async function revalidateEditedApprovalArgs(input: {
+  readonly attempt?: PolicyAuthorizationContext["attempt"];
+  readonly signal: AbortSignal;
   readonly runId: string;
   readonly callKey: string;
   readonly writerEpoch: number;
@@ -393,7 +448,6 @@ export async function revalidateEditedApprovalArgs(input: {
   readonly isDurableJournal?: boolean;
   readonly previousTargetResources?: readonly NormalizedResourceKey[];
   readonly previousExpectedResourceVersion?: string;
-  readonly resolveResourcesMode?: "fallback_domain_wildcard" | "propagate_error";
 }): Promise<
   | {
       readonly ok: true;
@@ -429,10 +483,11 @@ export async function revalidateEditedApprovalArgs(input: {
     input.spec,
     newArgs,
     input.conflictDomain,
-    input.resolveResourcesMode ?? "fallback_domain_wildcard",
+    "verify",
   );
 
   let nextExpectedVersion: string | undefined;
+  input.signal.throwIfAborted();
   if (
     input.previousExpectedResourceVersion !== undefined &&
     input.previousTargetResources !== undefined &&
@@ -444,6 +499,7 @@ export async function revalidateEditedApprovalArgs(input: {
       const candidate = await input.spec.inspectResourceVersion(newArgs);
       if (
         candidate !== undefined &&
+        !input.signal.aborted &&
         (await canAutoBindInspectedVersion(input.spec, newArgs, candidate))
       ) {
         nextExpectedVersion = candidate;
@@ -454,8 +510,10 @@ export async function revalidateEditedApprovalArgs(input: {
   }
 
   let decision: PolicyDecision;
+  input.signal.throwIfAborted();
   try {
     decision = await input.policyGate.authorize({
+      attempt: input.attempt,
       runId: input.runId,
       callKey: input.callKey,
       toolName: input.spec.name,
@@ -492,7 +550,6 @@ export async function revalidateEditedApprovalArgs(input: {
   }
 
   let refreshedApprovedTicket = candidateRefreshedTicket;
-  let terminateAfterCall = false;
   if (decision.decision === "deny") {
     return {
       ok: false,
@@ -522,8 +579,6 @@ export async function revalidateEditedApprovalArgs(input: {
       decision.ticket,
     );
     nextExpectedVersion = refreshedApprovedTicket.expectedResourceVersion ?? nextExpectedVersion;
-  } else {
-    terminateAfterCall = decision.terminateAfterCall === true && input.effectClass !== "pure_read";
   }
 
   return {
@@ -531,28 +586,11 @@ export async function revalidateEditedApprovalArgs(input: {
     args: newArgs,
     argsDigest: newArgsDigest,
     targetResources: newTargetResources,
-    terminateAfterCall,
+    terminateAfterCall: decision.terminateAfterCall === true && input.effectClass !== "pure_read",
     ...(nextExpectedVersion !== undefined ? { expectedResourceVersion: nextExpectedVersion } : {}),
     ...(refreshedApprovedTicket ? { refreshedApprovedTicket } : {}),
   };
 }
-
-export type PostAcquirePolicyMode =
-  | { readonly kind: "post_allow_acquire" }
-  | {
-      readonly kind: "post_approval_acquire";
-      readonly approvedTicket: ApprovalTicketSpec;
-      readonly wasEdited: boolean;
-      readonly isDurableJournal: boolean;
-      readonly nowMs?: number;
-      readonly getNowMs?: () => number;
-    }
-  | {
-      readonly kind: "cold_unapproved_acquire";
-      readonly alreadyDispatchedBeforeCrash: boolean;
-      readonly allowParkOnApproval: boolean;
-      readonly initialAuthorizeDenyReason?: "policy_denied" | "policy_denied_on_acquire";
-    };
 
 export type PostAcquirePolicyEvaluation =
   | {
@@ -561,16 +599,12 @@ export type PostAcquirePolicyEvaluation =
       readonly expectedResourceVersion?: string;
       readonly effectiveApprovalTicket?: ApprovalTicketSpec;
     }
-  | {
-      readonly ok: false;
-      readonly kind: "park_approval";
-      readonly ticket: ApprovalTicketSpec;
-      readonly terminateAfterCall: boolean;
-    }
+
   | {
       readonly ok: false;
       readonly kind: "denied";
       readonly status: "denied" | "cancelled";
+      readonly firstApproval?: { ticket: ApprovalTicketSpec; terminateAfterCall: boolean };
       readonly notStartedReason:
         | "policy_gate_error"
         | "policy_denied"
@@ -581,7 +615,10 @@ export type PostAcquirePolicyEvaluation =
     };
 
 export async function evaluatePostAcquirePolicy(input: {
-  readonly mode: PostAcquirePolicyMode;
+  readonly attempt?: PolicyAuthorizationContext["attempt"];
+  readonly approvedTicket?: ApprovalTicketSpec;
+  readonly isDurableJournal: boolean;
+  readonly getNowMs?: () => number;
   readonly runId: string;
   readonly callKey: string;
   readonly writerEpoch: number;
@@ -596,283 +633,54 @@ export async function evaluatePostAcquirePolicy(input: {
   readonly priorTerminateAfterCall: boolean;
   readonly policyGate: PolicyGate;
 }): Promise<PostAcquirePolicyEvaluation> {
-  const isNonRead = input.effectClass !== "pure_read";
-  let terminateAfterCall = input.priorTerminateAfterCall && isNonRead;
-  let effectiveExpectedVersion = input.expectedResourceVersion;
-
-  const baseCtx = {
-    runId: input.runId,
-    callKey: input.callKey,
-    toolName: input.toolName,
-    toolVersion: input.toolVersion,
-    effectClass: input.effectClass,
-    conflictDomain: input.conflictDomain,
-    targetResources: input.targetResources,
-    args: input.args,
-    argsDigest: input.argsDigest,
-    writerEpoch: input.writerEpoch,
-    ...(effectiveExpectedVersion !== undefined
-      ? { expectedResourceVersion: effectiveExpectedVersion }
-      : {}),
-  };
-
-  if (input.mode.kind === "post_allow_acquire") {
-    let reauth: PolicyDecision;
-    try {
-      reauth = input.policyGate.reauthorizeOnAcquire
-        ? await input.policyGate.reauthorizeOnAcquire(baseCtx)
-        : await input.policyGate.authorize(baseCtx);
-    } catch (err) {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "policy_gate_error",
-        text: `Policy reauthorization error: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    if (reauth.decision === "deny") {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "policy_denied_on_acquire",
-        text: `Permission denied on acquire: ${reauth.reason}`,
-      };
-    }
-    if (reauth.decision === "require_approval") {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "reauthorization_requires_approval",
-        text: `Reauthorization on acquire requires fresh approval (${reauth.ticket.requestId}); refused fail-closed without executing.`,
-      };
-    }
-    if (reauth.terminateAfterCall === true && isNonRead) {
-      terminateAfterCall = true;
-    }
+  const { policyGate, priorTerminateAfterCall, isDurableJournal, getNowMs = Date.now,
+    approvedTicket, ...ctx } = input;
+  const expired = () => ({
+    ok: false, kind: "denied", status: "cancelled", notStartedReason: "approval_expired",
+    text: `Approval request "${approvedTicket!.requestId}" expired before execution.`,
+  } as const);
+  if (isApprovalTicketExpired(approvedTicket, getNowMs())) return expired();
+  if (approvedTicket && !coversApprovalScope({ ...approvedTicket, ...ctx }, approvedTicket)) {
     return {
-      ok: true,
-      terminateAfterCall,
-      ...(effectiveExpectedVersion !== undefined
-        ? { expectedResourceVersion: effectiveExpectedVersion }
-        : {}),
+      ok: false, kind: "denied", status: "denied", notStartedReason: "reauthorization_requires_approval",
+      text: "The approval does not cover the invocation to be dispatched.",
     };
   }
-
-  if (input.mode.kind === "post_approval_acquire") {
-    const { approvedTicket, isDurableJournal, nowMs, getNowMs } = input.mode;
-    const readNow = (): number => (getNowMs ? getNowMs() : (nowMs ?? Date.now()));
-    if (isApprovalTicketExpired(approvedTicket, readNow())) {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "cancelled",
-        notStartedReason: "approval_expired",
-        text: `Approval request "${approvedTicket.requestId}" expired before execution.`,
-      };
-    }
-    const authWithReqId = {
-      ...baseCtx,
-      approvedRequestId: approvedTicket.requestId,
-    };
-    if (input.policyGate.reauthorizeOnAcquire) {
-      let reauth: PolicyDecision;
-      try {
-        reauth = await input.policyGate.reauthorizeOnAcquire(authWithReqId);
-      } catch (err) {
-        return {
-          ok: false,
-          kind: "denied",
-          status: "denied",
-          notStartedReason: "policy_gate_error",
-          text: `Policy reauthorization error: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-      if (reauth.decision === "deny") {
-        return {
-          ok: false,
-          kind: "denied",
-          status: "denied",
-          notStartedReason: "policy_denied_on_acquire",
-          text: `Permission denied on acquire: ${reauth.reason}`,
-        };
-      }
-      if (isApprovalTicketExpired(approvedTicket, readNow())) {
-        return {
-          ok: false,
-          kind: "denied",
-          status: "cancelled",
-          notStartedReason: "approval_expired",
-          text: `Approval request "${approvedTicket.requestId}" expired before execution.`,
-        };
-      }
-      if (reauth.decision === "require_approval") {
-        return {
-          ok: false,
-          kind: "denied",
-          status: "denied",
-          notStartedReason: "reauthorization_requires_approval",
-          text: `Reauthorization on acquire requires fresh approval (${reauth.ticket.requestId}); refused fail-closed without executing.`,
-        };
-      }
-      if (reauth.terminateAfterCall === true && isNonRead) {
-        terminateAfterCall = true;
-      }
-      return {
-        ok: true,
-        terminateAfterCall,
-        effectiveApprovalTicket: approvedTicket,
-        ...(effectiveExpectedVersion !== undefined
-          ? { expectedResourceVersion: effectiveExpectedVersion }
-          : {}),
-      };
-    }
-
-    let fallbackAuth: PolicyDecision;
-    try {
-      fallbackAuth = await input.policyGate.authorize(baseCtx);
-    } catch (err) {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "policy_gate_error",
-        text: `Policy reauthorization error: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    if (fallbackAuth.decision === "deny") {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "policy_denied_on_acquire",
-        text: `Permission denied on acquire: ${fallbackAuth.reason}`,
-      };
-    }
-    const postAuthNow = readNow();
-    if (isApprovalTicketExpired(approvedTicket, postAuthNow)) {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "cancelled",
-        notStartedReason: "approval_expired",
-        text: `Approval request "${approvedTicket.requestId}" expired before execution.`,
-      };
-    }
-    if (fallbackAuth.decision === "allow") {
-      if (fallbackAuth.terminateAfterCall === true && isNonRead) {
-        terminateAfterCall = true;
-      }
-      return {
-        ok: true,
-        terminateAfterCall,
-        effectiveApprovalTicket: approvedTicket,
-        ...(effectiveExpectedVersion !== undefined
-          ? { expectedResourceVersion: effectiveExpectedVersion }
-          : {}),
-      };
-    }
-    if (
-      !isApprovalTicketCoveringFreshTicket(
-        approvedTicket,
-        fallbackAuth.ticket,
-        isDurableJournal,
-        postAuthNow,
-      )
-    ) {
-      return {
-        ok: false,
-        kind: "denied",
-        status: "denied",
-        notStartedReason: "reauthorization_requires_approval",
-        text: `Reauthorization on acquire requires fresh approval (${fallbackAuth.ticket.requestId}) not covered by "${approvedTicket.requestId}"; refused fail-closed without executing.`,
-      };
-    }
-    const effectiveApprovalTicket = tightenEffectiveApprovalTicket(
-      approvedTicket,
-      fallbackAuth.ticket,
-    );
-    effectiveExpectedVersion =
-      effectiveApprovalTicket.expectedResourceVersion ?? effectiveExpectedVersion;
-    return {
-      ok: true,
-      terminateAfterCall,
-      effectiveApprovalTicket,
-      ...(effectiveExpectedVersion !== undefined
-        ? { expectedResourceVersion: effectiveExpectedVersion }
-        : {}),
-    };
-  }
-
-  const { alreadyDispatchedBeforeCrash, allowParkOnApproval, initialAuthorizeDenyReason } =
-    input.mode;
-  let reauthorizeRan = false;
   let decision: PolicyDecision;
   try {
-    if (alreadyDispatchedBeforeCrash && input.policyGate.reauthorizeOnAcquire) {
-      reauthorizeRan = true;
-      decision = await input.policyGate.reauthorizeOnAcquire(baseCtx);
-    } else {
-      decision = await input.policyGate.authorize(baseCtx);
-      if (decision.decision === "allow") {
-        if (decision.terminateAfterCall === true && isNonRead) {
-          terminateAfterCall = true;
-        }
-        if (input.policyGate.reauthorizeOnAcquire) {
-          reauthorizeRan = true;
-          decision = await input.policyGate.reauthorizeOnAcquire(baseCtx);
-        }
-      }
-    }
+    decision = await recheckPolicy(policyGate, approvedTicket ? { ...ctx, approvedRequestId: approvedTicket.requestId } : ctx);
   } catch (err) {
     return {
-      ok: false,
-      kind: "denied",
-      status: "denied",
-      notStartedReason: "policy_gate_error",
+      ok: false, kind: "denied", status: "denied", notStartedReason: "policy_gate_error",
       text: `Policy reauthorization error: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  if (decision.decision === "require_approval" && allowParkOnApproval) {
-    return {
-      ok: false,
-      kind: "park_approval",
-      ticket: decision.ticket,
-      terminateAfterCall,
     };
   }
   if (decision.decision === "deny") {
     return {
-      ok: false,
-      kind: "denied",
-      status: "denied",
-      notStartedReason: reauthorizeRan
-        ? "policy_denied_on_acquire"
-        : (initialAuthorizeDenyReason ?? "policy_denied_on_acquire"),
+      ok: false, kind: "denied", status: "denied", notStartedReason: "policy_denied_on_acquire",
       text: `Permission denied on acquire: ${decision.reason}`,
     };
   }
+  const now = getNowMs();
+  if (isApprovalTicketExpired(approvedTicket, now)) return expired();
+  const terminateAfterCall = input.effectClass !== "pure_read" && (priorTerminateAfterCall || decision.terminateAfterCall === true);
+  let ticket = approvedTicket;
   if (decision.decision === "require_approval") {
-    return {
-      ok: false,
-      kind: "denied",
-      status: "denied",
-      notStartedReason: "reauthorization_requires_approval",
-      text: `Reauthorization on acquire required fresh approval (${decision.ticket.requestId}).`,
-    };
-  }
-  if (decision.terminateAfterCall === true && isNonRead) {
-    terminateAfterCall = true;
+    // A first request can leave the lock for approval. An existing approval cannot authorize a different ticket.
+    if (!(repeatedAuthorization in decision) || !ticket || !isApprovalTicketCoveringFreshTicket(ticket, decision.ticket, isDurableJournal, now)) {
+      return {
+        ok: false, kind: "denied", status: "denied", notStartedReason: "reauthorization_requires_approval",
+        ...(!ticket ? { firstApproval: { ticket: decision.ticket, terminateAfterCall } } : {}),
+        text: `Reauthorization on acquire requires fresh approval (${decision.ticket.requestId}).`,
+      };
+    }
+    ticket = tightenEffectiveApprovalTicket(ticket, decision.ticket);
   }
   return {
     ok: true,
     terminateAfterCall,
-    ...(effectiveExpectedVersion !== undefined
-      ? { expectedResourceVersion: effectiveExpectedVersion }
-      : {}),
+    expectedResourceVersion: ticket?.expectedResourceVersion ?? input.expectedResourceVersion,
+    effectiveApprovalTicket: ticket,
   };
 }
 
@@ -881,6 +689,7 @@ export async function verifyExpectedResourceVersionPrecondition(
   effectClass: ToolEffectClass,
   args: Readonly<Record<string, unknown>>,
   expectedResourceVersion: string | undefined,
+  signal: AbortSignal,
 ): Promise<
   | { readonly ok: true }
   | {
@@ -934,7 +743,7 @@ export async function verifyExpectedResourceVersionPrecondition(
       }
     }
   }
-  if (expectedResourceVersion !== undefined && spec.inspectResourceVersion) {
+  if (expectedResourceVersion !== undefined && spec.inspectResourceVersion && !signal.aborted) {
     try {
       const liveVersion = await spec.inspectResourceVersion(args);
       if (liveVersion !== undefined && liveVersion !== expectedResourceVersion) {
@@ -950,6 +759,182 @@ export async function verifyExpectedResourceVersionPrecondition(
     }
   }
   return { ok: true };
+}
+
+export type StartBlock = {
+  readonly blocked: true;
+  readonly status: "cancelled" | "denied";
+  readonly notStartedReason: string;
+  readonly text: string;
+};
+
+/** Only a gate that actually composes parent decisions can attest those epochs. */
+export const resolveAuthority = Symbol("resolveAuthority");
+export interface AuthorityView {
+  readonly gate: PolicyGate;
+  readonly parents?: Readonly<Record<string, number>>;
+  current(): boolean;
+}
+
+export interface ToolStartControl {
+  readonly usageLimit?: import("./contracts.js").UsageLimitCode;
+  readonly attemptView?: () => PolicyAuthorizationContext["attempt"];
+  readonly getDeadlineAtMs?: () => number | undefined;
+  readonly admitStart?: AdmitStart;
+  readonly isDurableJournal: boolean;
+  readonly policyGate: PolicyGate & { [resolveAuthority]?: () => AuthorityView; [composedPolicy]?: true };
+  readonly isDispatchFenced?: () => boolean;
+  readonly isToolRevoked?: (name: string) => boolean;
+  readonly onRevocation?: (check: () => void) => () => void;
+  readonly isGovernanceAuthorityMissing?: () => boolean;
+  readonly isHardBudgetExceeded?: () => boolean;
+  readonly getNowMs?: () => number;
+  readonly getLiveToolSpec?: (name: string) => EngineToolSpec | undefined;
+  readonly isTerminating?: () => boolean;
+  readonly isDurabilityBlocked?: () => boolean;
+  readonly isCancelPending?: () => boolean;
+  readonly waitForPendingCancel?: () => Promise<void>;
+  readonly mutationsLocked?: boolean;
+}
+
+interface InvocationScope {
+  readonly limitApproval?: (ticket?: ApprovalTicketSpec) => void;
+  readonly isMetaTool?: boolean;
+  readonly isMetaBatchWrapper?: boolean;
+  readonly readOnlyParent?: boolean;
+  readonly ordinaryChild?: boolean;
+  readonly blockedByPredecessor?: () => boolean;
+}
+
+/** These decisions can change while a start is waiting outside the execution segment. */
+export function withdrawnStart(
+  control: ToolStartControl, toolName: string, blockedByPredecessor?: () => boolean,
+): StartBlock | undefined {
+  if (control.isTerminating?.()) return {
+    blocked: true, status: "cancelled", notStartedReason: "terminated_by_peer_call",
+    text: "A sibling call stopped further dispatch.",
+  };
+  if (control.usageLimit) return {
+    blocked: true, status: "cancelled", notStartedReason: control.usageLimit,
+    text: "Reported model usage exceeded the run limit before dispatch.",
+  };
+  if (control.isDurabilityBlocked?.()) return {
+    blocked: true, status: "cancelled", notStartedReason: "durability_required",
+    text: "A sibling call requires a durable journal.",
+  };
+  if (blockedByPredecessor?.()) return {
+    blocked: true, status: "cancelled", notStartedReason: "predecessor_uncertain",
+    text: "Only independent reads can proceed while a preceding effect is uncertain.",
+  };
+  if (control.isToolRevoked?.(toolName)) return {
+    blocked: true, status: "denied", notStartedReason: "permission_revoked", text: `Permission revoked for tool "${toolName}".`,
+  };
+}
+
+function evaluateToolStart(
+  control: ToolStartControl, spec: EngineToolSpec, signal: AbortSignal, scope: InvocationScope,
+  ticket?: ApprovalTicketSpec,
+): StartBlock | { readonly blocked: false } {
+  const toolName = spec.name;
+  const isMutation = requiresClosedTurn(spec.effectClass, scope.isMetaBatchWrapper);
+  const withdrawn = withdrawnStart(control, toolName, scope.blockedByPredecessor);
+  if (withdrawn) return withdrawn;
+  if (signal.aborted && signal.reason instanceof ExecutionStartRefusedError) {
+    const { reason, status, message } = signal.reason;
+    return { blocked: true, status, notStartedReason: reason, text: message };
+  }
+  const deadline = control.getDeadlineAtMs?.();
+  if (deadline !== undefined && Date.now() >= deadline) return {
+    blocked: true, status: "cancelled", notStartedReason: "deadline_exceeded", text: "The run deadline elapsed before execution.",
+  };
+  if (scope.ordinaryChild && (spec.executionMode === "foreground" || spec.executionMode === "background_job")) return {
+    blocked: true, status: "denied", notStartedReason: spec.executionMode === "foreground"
+      ? "foreground_requires_declarative_batch" : "background_requires_declarative_batch",
+    text: "A nested handoff requires a declared batch.",
+  };
+  if (isMutation && scope.readOnlyParent) return {
+    blocked: true, status: "denied", notStartedReason: "read_only_parent",
+    text: "A pure read cannot invoke a tool with side effects.",
+  };
+  if (!control.isDurableJournal &&
+    (spec.executionMode === "background_job" || spec.durabilityRequirement === "durable_journal_required")) return {
+    blocked: true, status: "denied", notStartedReason: "durability_required",
+    text: "This tool requires a durable journal.",
+  };
+  if (signal.aborted || control.isDispatchFenced?.()) return {
+    blocked: true, status: "cancelled", notStartedReason: "cancelled_before_dispatch", text: "Cancelled before tool execution started.",
+  };
+  if (control.isGovernanceAuthorityMissing?.()) return {
+    blocked: true, status: "denied", notStartedReason: "governance_authority_missing",
+    text: "Required external governance or budget authority is unavailable.",
+  };
+  if (!scope.isMetaTool && control.getLiveToolSpec) {
+    const check = checkLiveCatalogSpecUnchanged(spec, control.getLiveToolSpec(toolName), false);
+    if (!check.ok) return { blocked: true, status: "denied", notStartedReason: check.code, text: check.reason };
+  }
+  if (ticket && isApprovalTicketExpired(ticket, control.getNowMs?.())) return {
+    blocked: true, status: "cancelled", notStartedReason: "approval_expired",
+    text: `Approval request "${ticket.requestId}" expired before execution.`,
+  };
+  if (isMutation && control.isHardBudgetExceeded?.()) return {
+    blocked: true, status: "cancelled", notStartedReason: "budget_exceeded",
+    text: "Tool call was not started because hard budget was already exceeded.",
+  };
+  if (isMutation && control.mutationsLocked) return {
+    blocked: true, status: "cancelled", notStartedReason: "truncated_before_turn_end",
+    text: "The model turn has not released mutations.",
+  };
+  if (!control.admitStart) {
+    const error = ExecutionStartRefusedError.unavailable();
+    return { blocked: true, status: error.status, notStartedReason: error.reason, text: error.message };
+  }
+  return { blocked: false };
+}
+
+export function refusedFields(block: { status: StartBlock["status"] | "error"; notStartedReason: string; text: string }) {
+  return {
+    status: block.status, notStartedReason: block.notStartedReason,
+    content: [{ type: "text" as const, text: block.text }], isError: isNotStartedErrorFlag(block.notStartedReason),
+  };
+}
+
+type DispatchIntent = Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>;
+export function dispatchApproval(ticket: ApprovalTicketSpec): NonNullable<DispatchIntent["approval"]> {
+  const { requestId, deadlineMs, subject, requiresCrossRestartDurability } = ticket;
+  return {
+    requestId, deadlineMs,
+    ...(subject !== undefined ? { subject } : {}),
+    ...(requiresCrossRestartDurability !== undefined ? { requiresCrossRestartDurability } : {}),
+  };
+}
+
+export type DispatchInfo = Omit<DispatchIntent, "kind" | "effectOutcome" | "writerLiveness" | "effectClass" | "argsDigest"> & {
+  readonly writerEpoch?: number;
+  readonly foregroundSnapshot?: FrozenStepToolSnapshot;
+  readonly effectClass: ToolEffectClass;
+  readonly argsDigest: string;
+  readonly abortSignal?: AbortSignal;
+  readonly shouldAbort?: () => boolean;
+};
+
+export function dispatchEntries(info: DispatchInfo, runId: string, writerEpoch: number, seq: number) {
+  const { shouldAbort: _check, abortSignal: _signal, writerEpoch: _epoch, foregroundSnapshot, ...call } = info;
+  const intent: DispatchIntent = {
+    ...call, kind: "dispatch_intent",
+    effectOutcome: info.isMetaWrapper ? "committed" : "pending",
+    writerLiveness: isEffectWriter(info) ? "alive" : "terminated_verified",
+  };
+  const fact: FactEvent = {
+    channel: "fact", runId, seq, version: 0, type: "tool_dispatched", writerEpoch,
+    callKey: info.callKey, dispatchPermit: info.dispatchPermit, toolName: info.toolName,
+    ...(info.isMetaWrapper ? { isMetaWrapper: true } : {}),
+    providerCallId: info.providerCallId,
+    ...(info.nested ? { nested: info.nested } : { args: info.args, atMs: Date.now() }),
+    ...(info.foreground ? { foreground: true } : {}),
+    ...(foregroundSnapshot ? { foregroundSnapshot } : {}),
+    effectClass: info.effectClass, targetResources: info.targetResources, effectIdempotencyKey: info.effectIdempotencyKey,
+  };
+  return { intent, fact };
 }
 
 export function applyCallTerminateBinding(
@@ -973,71 +958,27 @@ export function applyCallTerminateBinding(
   };
 }
 
-/** Limit the final inline text independently from the full artifact and its effect receipt. */
-export async function enforceToolMaxOutputBytes(
-  spec: Pick<EngineToolSpec, "maxOutputBytes"> | undefined, outcome: ToolCompletedOutcome, spillPort?: ArtifactSpillPort,
-): Promise<ToolCompletedOutcome> {
-  const limit = spec?.maxOutputBytes;
-  if (limit === undefined || !Number.isFinite(limit)) return outcome;
-  const cap = Math.max(0, Math.floor(limit));
-  const text = typeof outcome.content === "string";
-  const parts: readonly InputPart[] = typeof outcome.content === "string" ? [{type:"text",text:outcome.content}] : outcome.content;
-  const bytes = parts.map(p => p.type === "text" ? Buffer.from(p.text,"utf8") : undefined);
-  const total = bytes.reduce((n,b) => n + (b?.length ?? 0), 0);
-  if (total <= cap) return outcome;
-  let remaining = cap;
-  const view = parts.map((part,i): InputPart => {
-    const chunk = bytes[i];
-    if (!chunk) return part;
-    if (chunk.length <= remaining) { remaining -= chunk.length; return part; }
-    const prefix = new TextDecoder("utf-8", {ignoreBOM:true}).decode(chunk.subarray(0,remaining), {stream:true});
-    remaining = 0;
-    return {type:"text",text:prefix};
-  });
-  const clipped: ToolCompletedOutcome = {...outcome, content:text && view[0]?.type === "text" ? view[0].text : view, outputTruncated:true};
-  if (outcome.outputTruncated || outcome.spillRef || outcome.spillStatus) return clipped;
-  const chunks = bytes.filter((b): b is NonNullable<typeof b> => b !== undefined);
-  const hash = crypto.createHash("sha256");
-  for (const chunk of chunks) hash.update(chunk);
-  const full = {...clipped, outputSha256:hash.digest("hex"), totalOutputBytes:total};
-  if (!spillPort) return full;
-  try {
-    const spillRef = await spillPort.writeSpill({chunks,totalBytes:total,sha256:full.outputSha256});
-    return {...full,spillStatus:"spilled",spillRef};
-  } catch (err) {
-    return {...full,spillStatus:"spill_failed",spillError:err instanceof Error ? err.message : String(err)};
-  }
-}
-
-export async function limitSettlementOutput(
-  settlement: ToolSettlementItem, maxOutputBytes?: number, spillPort?: ArtifactSpillPort,
-): Promise<ToolSettlementItem> {
-  if (maxOutputBytes === undefined) return settlement;
-  const out = await enforceToolMaxOutputBytes({maxOutputBytes}, {...settlement,kind:"completed"}, spillPort);
-  if (out.content === settlement.content) return settlement;
-  const {kind: _kind, content, ...metadata} = out;
-  return {...settlement,...metadata,content:typeof content === "string" ? [{type:"text",text:content}] : content};
-}
-
-/**
- * Shared bounded-abort tool execution wrapper used identically across live `CausalToolScheduler`
- * and `DurableRecoveryOrchestrator` so `spec.timeoutMs`, 50ms non-cooperative cancellation grace,
- * `emitProgress`, and kernel `maxOutputBytes` truncation/spill never drift between live and recovery.
- */
 export interface ParentToolDelegation {
   invoke(
     name: string,
     args: Readonly<Record<string, unknown>>,
     signal: AbortSignal,
     lease?: import("./resource-lock.js").ResourceLockLease,
+    declaredBatch?: boolean,
+    finalLeaf?: boolean,
   ): Promise<NestedToolInvocationOutcome>;
   drain(): Promise<void>;
 }
 
 interface BoundedExecutionInput {
+  readonly deadlineAtMs?: number;
+  readonly approvalDeadlineMs?: number;
+  readonly targetResources?: readonly NormalizedResourceKey[];
   readonly parentDelegation?: ParentToolDelegation;
   readonly dataLease?: import("./resource-lock.js").ResourceLockLease;
   readonly admitStart?: AdmitStart;
+  readonly parentEpochs?: Readonly<Record<string, number>>;
+  readonly strategyTool?: true;
   readonly checkLocalStart?: () => void;
   readonly runId: string;
   readonly writerEpoch: number;
@@ -1052,13 +993,188 @@ interface BoundedExecutionInput {
   readonly spillPort?: ArtifactSpillPort;
   readonly isMetaBatchWrapper?: boolean;
   readonly onToolProgress?: (callKey: string, delta: string) => void;
-  readonly onAboutToInvoke?: () => void;
+  readonly onAboutToInvoke?: (deadline: number) => void;
   readonly invokeNestedTool?: (name: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal) => Promise<ToolSettlementItem>;
   readonly nestedPlan?: import("./contracts.js").NestedBatchPlan;
   readonly incrementalBatchPlan?: true;
   readonly persistPlan?: (plan: import("./contracts.js").NestedBatchPlan, incremental?: true) => Promise<void>;
   readonly invokeNestedToolWithPark?: (name: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal,
-    index: number, remaining: import("./contracts.js").NestedBatchPlan, prior: readonly NestedBatchItemResult[]) => Promise<NestedToolInvocationOutcome>;
+    index: number, remaining: import("./contracts.js").NestedBatchPlan, prior: readonly NestedBatchItemResult[],
+    declaredBatch?: boolean, finalLeaf?: boolean) => Promise<NestedToolInvocationOutcome>;
+}
+
+type AcquiredApproval = Extract<PostAcquirePolicyEvaluation, { ok: true }>;
+type ApprovalRequest = NonNullable<Extract<PostAcquirePolicyEvaluation, { ok: false }>["firstApproval"]>;
+
+export class FirstApprovalRequired extends ExecutionStartRefusedError {
+  constructor(readonly request: ApprovalRequest, text: string) {
+    super("reauthorization_requires_approval", "denied", text);
+  }
+}
+
+/** One admission for a new execution, including a retry after an old effect has been reconciled. */
+export function toolAdmission(
+  control: ToolStartControl, spec: EngineToolSpec, signal: AbortSignal, scope: InvocationScope = {},
+) {
+  const check = (ticket?: ApprovalTicketSpec) => evaluateToolStart(control, spec, signal, scope, ticket);
+  const cancelled: StartBlock = {
+    blocked: true, status: "cancelled", notStartedReason: "cancelled_before_dispatch",
+    text: "Cancelled before tool execution started.",
+  };
+  const wait = async (ticket?: ApprovalTicketSpec) => {
+    let failures = 0;
+    for (;;) {
+      const gate = check(ticket);
+      if (gate.blocked || !control.isCancelPending?.()) return gate;
+      if (!control.waitForPendingCancel) return cancelled;
+      try {
+        await readWhileActive(signal, control.waitForPendingCancel);
+        failures = 0;
+      } catch {
+        if (++failures > 8) return cancelled;
+      }
+    }
+  };
+  /** Every effect, including the first execution of a recovered intent, must
+   * pass live authorization before it can queue for a target or execution slot. */
+  async function prepare(
+    call: Pick<PolicyAuthorizationContext, "runId" | "callKey" | "writerEpoch" | "conflictDomain" |
+      "targetResources" | "args" | "argsDigest" | "expectedResourceVersion">,
+    previous?: { readonly approvedTicket?: ApprovalTicketSpec },
+  ): Promise<StartBlock | { blocked: false; authorization: Exclude<PolicyDecision, { decision: "deny" }> }> {
+    const gate = await wait(previous?.approvedTicket);
+    if (gate.blocked) return gate;
+    let decision: PolicyDecision | undefined;
+    try {
+      decision = await readWhileActive(signal, () => control.policyGate.authorize({
+        runId: call.runId, callKey: call.callKey, writerEpoch: call.writerEpoch,
+        args: call.args, argsDigest: call.argsDigest, conflictDomain: call.conflictDomain, targetResources: call.targetResources,
+        attempt: control.attemptView?.(), toolName: spec.name, toolVersion: spec.version, effectClass: spec.effectClass ?? "external",
+        ...(call.expectedResourceVersion !== undefined && { expectedResourceVersion: call.expectedResourceVersion }),
+      }));
+    } catch (err) {
+      return { blocked: true, status: "denied", notStartedReason: "policy_gate_error",
+        text: `Policy gate error: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const current = check(previous?.approvedTicket);
+    if (current.blocked) return current;
+    if (!decision || signal.aborted) return cancelled;
+    if (decision.decision === "deny") return {
+      blocked: true, status: "denied", notStartedReason: "policy_denied", text: `Permission denied: ${decision.reason}`,
+    };
+    if (previous && decision.decision === "require_approval" && (!previous.approvedTicket ||
+      !isApprovalTicketCoveringFreshTicket(previous.approvedTicket, decision.ticket, control.isDurableJournal, control.getNowMs?.()))) {
+      return { blocked: true, status: "denied", notStartedReason: "reauthorization_requires_approval",
+        text: "The original approval does not cover the requested effect." };
+    }
+    return { blocked: false, authorization: decision };
+  }
+
+  function refuse(block: Omit<StartBlock, "blocked">): never {
+    throw new ExecutionStartRefusedError(block.notStartedReason, block.status, block.text);
+  }
+  const start = async (
+    execution: Omit<BoundedExecutionInput, "checkLocalStart" | "admitStart" | "spec" | "parentAbortSignal" | "isMetaBatchWrapper">,
+    identity: {
+      readonly argsDigest: string;
+      readonly targetResources: readonly NormalizedResourceKey[];
+      readonly conflictDomain: string;
+      readonly approvedTicket?: ApprovalTicketSpec;
+      readonly terminateAfterCall?: boolean;
+    },
+    commit?: (decision: AcquiredApproval, shouldAbort: () => boolean) => Promise<void | false>,
+  ): Promise<ToolExecutionOutcome> => {
+    const { runId, callKey, writerEpoch, args, expectedResourceVersion } = execution;
+    const { argsDigest, targetResources, conflictDomain } = identity;
+    const effectClass = spec.effectClass ?? "external";
+    let ticket = identity.approvedTicket;
+    const ready = async () => {
+      const gate = await wait(ticket);
+      if (gate.blocked) refuse(gate);
+    };
+    const read = async <T>(fn: () => Promise<T>): Promise<T> => {
+      const value = await readWhileActive(signal, fn);
+      if (value === undefined) {
+        const gate = check(ticket);
+        refuse(gate.blocked ? gate : cancelled);
+      }
+      return value;
+    };
+    // Retry only the checks preceding the first invocation. An intent that
+    // has already committed retains its permit and cannot be committed twice.
+    let committed: AcquiredApproval | undefined;
+    const stale = new ExecutionStartRefusedError("parent_authority_unavailable", "denied", "Authorization changed before execution.");
+    for (let pass = 0; pass < 8; pass++) {
+      await ready();
+      if (spec.resolveResources || ticket) {
+        const current = await read(() => resolveToolTargetResources(spec, args, conflictDomain, "verify"));
+        if (!sameNormalizedResourceKeySet(targetResources, current)) refuse({
+          status: "denied", notStartedReason: "resource_identity_changed",
+          text: "The locked target no longer matches the authorized invocation.",
+        });
+        await ready();
+      }
+      const view = control.policyGate[resolveAuthority]?.();
+      const gate = view?.gate ?? control.policyGate;
+      const revision = gate.policyRev?.();
+      const changed = () => view?.current() === false || revision !== gate.policyRev?.();
+      const decision = await read(() => evaluatePostAcquirePolicy({
+        attempt: control.attemptView?.(),
+        approvedTicket: ticket, isDurableJournal: control.isDurableJournal, getNowMs: control.getNowMs,
+        runId, callKey, writerEpoch, toolName: spec.name, toolVersion: spec.version,
+        effectClass, conflictDomain, targetResources, args, argsDigest, expectedResourceVersion,
+        priorTerminateAfterCall: identity.terminateAfterCall === true, policyGate: gate,
+      }));
+      if (changed()) continue;
+      if (!decision.ok) {
+        if (!committed && decision.firstApproval) throw new FirstApprovalRequired(decision.firstApproval, decision.text);
+        refuse(decision);
+      }
+      ticket = decision.effectiveApprovalTicket;
+      scope.limitApproval?.(ticket);
+      await ready();
+      const cas = await read(() => verifyExpectedResourceVersionPrecondition(
+        spec, effectClass, args, decision.expectedResourceVersion, signal,
+      ));
+      if (!cas.ok) refuse(cas);
+      await ready();
+      if (changed()) continue;
+      if (!committed) {
+        if (await commit?.(decision, () => check(ticket).blocked) === false) {
+          const gate = check(ticket);
+          refuse(gate.blocked ? gate : cancelled);
+        }
+        committed = decision;
+      } else if (committed.terminateAfterCall !== decision.terminateAfterCall ||
+          committed.expectedResourceVersion !== decision.expectedResourceVersion) {
+        refuse({ status: "denied", notStartedReason: "dispatch_superseded", text: "The committed execution binding changed." });
+      }
+      if (control.isCancelPending?.()) await ready();
+      if (changed()) continue;
+      let entered = false;
+      try {
+        return await runBoundedToolExecution({
+          ...execution, spec, targetResources, parentAbortSignal: signal, isMetaBatchWrapper: scope.isMetaBatchWrapper,
+          deadlineAtMs: control.getDeadlineAtMs?.(), approvalDeadlineMs: ticket?.deadlineMs,
+          isPeerTerminating: control.isTerminating,
+          expectedResourceVersion: decision.expectedResourceVersion, admitStart: control.admitStart,
+          parentEpochs: view?.parents, ...(scope.isMetaTool && { strategyTool: true as const }),
+          checkLocalStart: () => {
+            const gate = check(ticket);
+            if (gate.blocked) refuse(gate);
+            if (changed()) throw stale;
+            if (control.isCancelPending?.()) refuse(cancelled);
+            entered = true;
+          },
+        });
+      } catch (error) {
+        if (entered || !(error instanceof ExecutionStartRefusedError) ||
+            error.reason !== stale.reason || (error !== stale && !changed())) throw error;
+      }
+    }
+    throw stale;
+  };
+  return { wait, prepare, start };
 }
 
 export function runBoundedToolExecution(
@@ -1077,29 +1193,32 @@ export function runBoundedToolExecution(
       runId: input.runId,
       writerEpoch: input.writerEpoch,
       toolName: input.spec.name,
+      effectClass: input.spec.effectClass,
+      callKey: input.callKey, dispatchPermit: input.dispatchPermit,
+      ...(input.parentEpochs && { parentEpochs: input.parentEpochs }),
+      ...(input.strategyTool && { strategyTool: true }),
+      deadlineAtMs: input.deadlineAtMs, approvalDeadlineMs: input.approvalDeadlineMs,
     },
     input.parentAbortSignal,
-    () => {
-      input.checkLocalStart?.();
+    deadline => {
       const scope = input.parentDelegation;
       return executeBoundedNow(
         scope
           ? {
               ...input,
-              invokeNestedToolWithPark: (name, args, signal) =>
-                scope.invoke(name, args, signal, input.dataLease),
+              invokeNestedToolWithPark: (name, args, signal, _index, _remaining, _prior, declared, finalLeaf) =>
+                scope.invoke(name, args, signal, input.dataLease, declared, finalLeaf),
             }
-          : input,
+          : input, deadline,
       );
     },
   );
   return input.parentDelegation ? started.finally(() => input.parentDelegation!.drain()) : started;
 }
 
-function nestedSettlement(outcome:NestedToolInvocationOutcome,name:string):ToolSettlementItem {
-  if (outcome.kind==="settled") return outcome.settlement;
-  return {kind:"tool_settlement",seq:0,callKey:outcome.record.callKey,providerCallId:outcome.record.providerCallId,
-    toolName:name,status:"cancelled",content:[{type:"text",text:"Nested tool parked durably."}],isError:true,notStartedReason:"cancelled_before_dispatch"};
+function nestedSettlement(outcome: NestedToolInvocationOutcome): ToolSettlementItem {
+  if (outcome.kind !== "settled") throw new Error("An ordinary call cannot resume a parked tool.");
+  return outcome.settlement;
 }
 
 /** Maps a declarative wrapper's actual calls to one durable sequence on both hot and cold entry. */
@@ -1113,7 +1232,7 @@ function createBatchScope(
   const results: NestedBatchItemResult[] = [];
   const requested: Array<Plan[number]> = [];
   let declared = false;
-  let parked = false;
+  let parked: NonNullable<import("./contracts.js").ToolNestedBatchOutcome["parked"]> | undefined;
   let childFailure: unknown;
   let closed = false;
   let pendingHooks = 0;
@@ -1128,7 +1247,7 @@ function createBatchScope(
   let tail = Promise.resolve();
   const sameLeaf = (a: Plan[number], b: Plan[number]) =>
     a.name === b.name && computeArgsDigest(a.args) === computeArgsDigest(b.args);
-  function dispatch(entry: Plan[number], remaining: Plan): Promise<NestedToolInvocationOutcome> {
+  function dispatch(entry: Plan[number], remaining: Plan, canPark: boolean): Promise<NestedToolInvocationOutcome> {
     if (closed) return Promise.reject(new Error("The wrapper has already returned."));
     const index = requested.length;
     requested.push(entry);
@@ -1147,10 +1266,12 @@ function createBatchScope(
           index,
           remaining,
           [...results],
+          canPark,
+          declared && remaining.length === 0,
         );
         if (outcome.kind === "settled")
           results.push(toNestedBatchItemResult(entry.name, outcome.settlement));
-        else parked = true;
+        else parked = { outcome, remainingCalls: remaining };
         return outcome;
       } catch (err) {
         childFailure = err;
@@ -1161,10 +1282,10 @@ function createBatchScope(
     void tail.catch(() => undefined);
     return work;
   }
-  const legacy = (name: string, args: Readonly<Record<string, unknown>>) => {
+  const legacy = (name: string, args: Readonly<Record<string, unknown>>, canPark: boolean) => {
     if (declared || (input.nestedPlan && !input.incrementalBatchPlan))
       throw new Error("Nested calls cannot extend a declared batch.");
-    return dispatch({ name, args }, []);
+    return dispatch({ name, args }, [], canPark);
   };
   const hooks: Pick<
     import("./contracts.js").ToolExecutionRuntimeContext,
@@ -1184,7 +1305,7 @@ function createBatchScope(
       if (!input.nestedPlan) await persist(calls);
       for (const [index, entry] of calls.entries()) {
         const remaining = calls.slice(index + 1);
-        const outcome = await dispatch(entry, remaining);
+        const outcome = await dispatch(entry, remaining, true);
         if (outcome.kind !== "settled")
           return {
             kind: "nested_batch",
@@ -1198,8 +1319,8 @@ function createBatchScope(
         ...(signal.aborted ? { wrapperError: "Batch execution stopped." } : {}),
       };
     },
-    invokeNestedToolWithPark: legacy,
-    invokeNestedTool: async (name,args) => nestedSettlement(await legacy(name,args),name),
+    invokeNestedToolWithPark: (name, args) => legacy(name, args, true),
+    invokeNestedTool: async (name, args) => nestedSettlement(await legacy(name, args, false)),
   };
   function track<T>(start: () => Promise<T>): Promise<T> {
     if (closed) throw new Error("The wrapper has already returned.");
@@ -1232,6 +1353,13 @@ function createBatchScope(
     close() {
       closed = true;
     },
+    waiting(outcome?: string | ToolExecutionOutcome): ToolExecutionOutcome | undefined {
+      if (!parked) return;
+      const returned = typeof outcome === "object" && outcome.kind === "nested_batch" ? outcome.parked : undefined;
+      const remainingCalls = !declared && returned?.outcome.record.callKey === parked.outcome.record.callKey
+        ? returned.remainingCalls : parked.remainingCalls;
+      return { kind: "nested_batch", results: [...results], parked: { outcome: parked.outcome, remainingCalls } };
+    },
     checkReturned(outcome: string | ToolExecutionOutcome) {
       if (pendingHooks && !signal.aborted)
         throw new Error("The wrapper returned before its nested calls settled.");
@@ -1252,13 +1380,12 @@ function createBatchScope(
   };
 }
 
-async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExecutionOutcome> {
+async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: number): Promise<ToolExecutionOutcome> {
   if (input.parentAbortSignal.aborted) throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before tool startup.");
   const toolAbort = new AbortController();
   let abortKind: "timeout" | "peer_terminated" | "run_abort" | undefined;
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let cancelTimeout: (() => void) | undefined;
   let graceHandle: ReturnType<typeof setTimeout> | undefined;
-  let execSettled = false;
   let triggerGrace!: (reason: BoundedToolAbortError) => void;
 
   const graceRace = new Promise<never>((_, reject) => {
@@ -1277,17 +1404,9 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
     rejectExec = reject;
   });
   const onExecOutcome: Promise<LateToolExecutionResult> = execPromise.then(
-    (outcome) => {
-      execSettled = true;
-      return { kind: "resolved" as const, outcome };
-    },
-    (error) => {
-      execSettled = true;
-      return { kind: "rejected" as const, error };
-    },
+    outcome => ({ kind: "resolved" as const, outcome }),
+    error => ({ kind: "rejected" as const, error }),
   );
-
-  const isStillRunning = (): boolean => !execSettled;
 
   const onParentAbort = (): void => {
     abortKind = input.isPeerTerminating?.() === true ? "peer_terminated" : "run_abort";
@@ -1297,7 +1416,6 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
         : `Tool "${input.spec.name}" aborted.`,
       abortKind,
       onExecOutcome,
-      isStillRunning,
     );
     toolAbort.abort(err);
     triggerGrace(err);
@@ -1308,18 +1426,18 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
     onParentAbort();
   }
 
+  const deadline = input.spec.timeoutMs && input.spec.timeoutMs > 0 ? Date.now() + input.spec.timeoutMs : Infinity;
   if (input.spec.timeoutMs !== undefined && input.spec.timeoutMs > 0) {
-    timeoutHandle = setTimeout(() => {
+    cancelTimeout = scheduleDeadline(deadline, () => {
       abortKind = "timeout";
       const err = new BoundedToolAbortError(
         `Tool "${input.spec.name}" timed out after ${input.spec.timeoutMs}ms.`,
         "timeout",
         onExecOutcome,
-        isStillRunning,
       );
       toolAbort.abort(err);
       triggerGrace(err);
-    }, input.spec.timeoutMs);
+    });
   }
 
   let parentReturned = false;
@@ -1343,34 +1461,39 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
     batch?.close();
     childAbort?.abort(new DOMException("Parent invocation ended.", "AbortError"));
   };
-  input.onAboutToInvoke?.();
-
   try {
-    const invoked = input.spec.execute(input.args, {
+    const execute = input.spec.execute;
+    const runtime: ToolExecutionRuntimeContext = {
       runId: input.runId,
       callKey: input.callKey,
       writerEpoch: input.writerEpoch,
       dispatchPermit: input.dispatchPermit,
       effectIdempotencyKey: input.effectIdempotencyKey,
       abortSignal: toolAbort.signal,
-      ...(input.spillPort ? { spillPort: input.spillPort } : {}),
+      targetResources: input.targetResources?.slice(),
+      deferOutput: true,
+      ...(input.spillPort ? { spillPort: boundedSpillPort(input.spillPort, childSignal(), deadline) } : {}),
       ...(input.expectedResourceVersion !== undefined
         ? { expectedResourceVersion: input.expectedResourceVersion }
         : {}),
       emitProgress: (delta) => input.onToolProgress?.(input.callKey, delta),
-      ...(batch ? batch.hooks : {
+      ...(input.spec.executionMode === "foreground" ? {} : batch ? batch.hooks : {
         ...(input.invokeNestedToolWithPark ? {
           invokeNestedToolWithPark: (name:string,args:Readonly<Record<string,unknown>>) =>
             input.invokeNestedToolWithPark!(name,args,childSignal(),0,[],[]),
           invokeNestedTool: async (name:string,args:Readonly<Record<string,unknown>>) =>
-            nestedSettlement(await input.invokeNestedToolWithPark!(name,args,childSignal(),0,[],[]),name),
+            nestedSettlement(await input.invokeNestedToolWithPark!(name,args,childSignal(),0,[],[])),
         } : input.invokeNestedTool ? {
           invokeNestedTool:(name:string,args:Readonly<Record<string,unknown>>) => input.invokeNestedTool!(name,args,childSignal()),
         } : {}),
       }),
-    });
+    };
+    input.checkLocalStart?.();
+    assertStartDeadline(deadlineAtMs, input.approvalDeadlineMs);
+    input.onAboutToInvoke?.(deadline);
+    const invoked = execute.call(input.spec, input.args, runtime);
     if (
-      (batch || input.invokeNestedTool || input.invokeNestedToolWithPark) &&
+      (batch || input.invokeNestedTool || input.invokeNestedToolWithPark || input.spillPort) &&
       invoked &&
       typeof invoked === "object" &&
       "then" in invoked
@@ -1388,17 +1511,21 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
   let rawOutcome: ToolExecutionOutcome | string;
   try {
     rawOutcome = await Promise.race([execPromise, graceRace]);
+    // The driver still owns a result returned inside grace. Preserve the
+    // accepted identity so a committed receipt can win over a concurrent stop.
+    if (abortKind === "timeout" && typeof rawOutcome !== "string" && rawOutcome.kind === "accepted")
+      rawOutcome = { ...rawOutcome, deadlineMs: Math.min(deadline, rawOutcome.deadlineMs) };
+    const waiting = batch?.waiting(rawOutcome);
+    if (waiting) return waiting;
     batch?.checkReturned(rawOutcome);
   } catch (err) {
-    if (!(err instanceof BoundedToolAbortError)) {
-      execSettled = true;
-    }
+    const waiting = batch?.waiting();
+    if (waiting) return waiting;
     if (abortKind === "timeout" && !(err instanceof BoundedToolAbortError) && !batch?.canSettleFailure(err)) {
       throw new BoundedToolAbortError(
         `Tool "${input.spec.name}" timed out after ${input.spec.timeoutMs}ms.`,
         "timeout",
-        onExecOutcome,
-        isStillRunning,
+        undefined,
         err,
       );
     }
@@ -1406,7 +1533,7 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
     rawOutcome = {kind:"nested_batch", results:batch.results, wrapperError:err instanceof Error ? err.message : String(err)};
   } finally {
     closeChildren();
-    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    cancelTimeout?.();
     if (graceHandle !== undefined) clearTimeout(graceHandle);
     input.parentAbortSignal.removeEventListener("abort", onParentAbort);
   }
@@ -1416,13 +1543,139 @@ async function executeBoundedNow(input: BoundedExecutionInput): Promise<ToolExec
       ? { kind: "completed", content: rawOutcome, isError: false }
       : rawOutcome;
 
+  if (input.spec.executionMode === "foreground") {
+    toolAbort.signal.throwIfAborted();
+    if (input.isMetaBatchWrapper || normalized.kind !== "delegate") {
+      throw new Error("A foreground tool must return a single delegate request.");
+    }
+    return validateDelegate(normalized);
+  }
+  if (normalized.kind === "delegate") {
+    throw new Error(`Tool "${input.spec.name}" returned a delegate without foreground authority.`);
+  }
   if (normalized.kind === "nested_batch" && !input.isMetaBatchWrapper) {
     throw new Error(`Tool "${input.spec.name}" returned a nested batch without wrapper authority.`);
   }
-  if (normalized.kind === "completed" && !input.isMetaBatchWrapper) {
-    return enforceToolMaxOutputBytes(input.spec, normalized, input.spillPort);
-  }
   return normalized;
+}
+
+function validateDelegate(request: ToolDelegateOutcome): ToolDelegateOutcome {
+  const invalid = () => { throw new TypeError("Invalid foreground delegate request."); };
+  function data(value: object, accepts: (key: string) => boolean, array = false) {
+    if (!value || typeof value !== "object") return invalid();
+    const proto = Object.getPrototypeOf(value);
+    if (array ? !Array.isArray(value) || proto !== Array.prototype : proto !== Object.prototype && proto !== null) return invalid();
+    for (const key of Reflect.ownKeys(value)) {
+      if (array && key === "length") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (typeof key !== "string" || !accepts(key) || !descriptor?.enumerable || !("value" in descriptor)) invalid();
+    }
+  }
+  data(request, key => ["kind", "input", "allowedTools", "limits", "budgetSlice"].includes(key));
+  if (typeof request.input !== "string") invalid();
+  if (request.allowedTools !== undefined) {
+    const {length} = request.allowedTools;
+    data(request.allowedTools, key => /^(0|[1-9]\d*)$/.test(key) && Number(key) < length, true);
+    for (const name of request.allowedTools) if (typeof name !== "string") invalid();
+  }
+  for (const part of ["limits", "budgetSlice"] as const) {
+    const values = request[part];
+    if (values === undefined) continue;
+    data(values, key => part === "limits" ? isRunLimit(key)
+      : key === "maxTotalTokens" || key === "maxCostMicros");
+    for (const value of Object.values(values)) if (!Number.isSafeInteger(value) || value < 0) invalid();
+  }
+  assertToolCapacity(request.limits?.maxConcurrentTools);
+  return structuredClone(request);
+}
+
+type ForegroundCall = Pick<DurableParkedExternalJobRecord, "sourceIndex" | "callKey" | "providerCallId" |
+  "toolName" | "effectIdempotencyKey" | "conflictDomain" | "targetResources" | "terminateAfterCall"> & {
+  readonly args: Readonly<Record<string, unknown>>;
+};
+
+export function interruptedForeground(childRunId: string) {
+  return {
+    status: "cancelled" as const, executionStarted: true as const, isError: true,
+    content: [{type: "text" as const, text: `Stopped waiting for foreground child "${childRunId}".`}],
+  };
+}
+
+/** Reuse the bound child's facts even when the parent has already persisted its formatted result. */
+export async function inspectForeground(
+  port: ForegroundPort, runId: string, callKey: string, childRunId: string,
+  signal: AbortSignal, unconfirmed: (effect: UnconfirmedEffectRecord) => void,
+) {
+  const state = await port.inspect(runId, callKey, childRunId, signal);
+  if (state !== "waiting" && state !== "detached") {
+    if (state.runId !== childRunId) throw new Error("Mismatched foreground terminal.");
+    for (const effect of state.unconfirmedEffects) unconfirmed(effect);
+  }
+  return state;
+}
+
+function foregroundError({ code, message, details }: import("./contracts.js").StructuredEngineError) {
+  const { category, status, kind, timeoutMs, framesReceived, idleMs } = details ?? {};
+  const safe = {
+    ...(typeof category === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(category) && { category }),
+    ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { status }),
+    ...(code === "deadline_exceeded" && kind === "model_idle_timeout" &&
+      [timeoutMs, framesReceived, idleMs].every(v => typeof v === "number" && Number.isSafeInteger(v) && v >= 0) &&
+      { kind, timeoutMs, framesReceived, idleMs }),
+  };
+  return { code, message, ...(Object.keys(safe).length && { details: safe }) };
+}
+
+/** Neither restoration nor completion of a bound child calls the original tool. */
+export async function readForeground(
+  port: ForegroundPort, runId: string, ownerEpoch: number, call: ForegroundCall,
+  childRunId: string, signal: AbortSignal, unconfirmed: (effect: UnconfirmedEffectRecord) => void,
+  project: EngineToolSpec["projectForegroundResult"] | null,
+  inspectOnly = false,
+) {
+  const state = await inspectForeground(port, runId, call.callKey, childRunId,
+    inspectOnly ? AbortSignal.abort() : signal, unconfirmed);
+  if (state === "waiting") {
+    if (signal.aborted) return { fields: interruptedForeground(childRunId) };
+    const {sourceIndex, callKey, providerCallId, toolName, effectIdempotencyKey, conflictDomain, targetResources} = call;
+    const job: DurableParkedExternalJobRecord = {
+      sourceIndex, callKey, providerCallId, toolName, effectIdempotencyKey, conflictDomain, targetResources,
+      ...(call.terminateAfterCall ? { terminateAfterCall: true } : {}),
+      foregroundChildId: childRunId, jobId: childRunId, ownerEpoch, deadlineMs: 0,
+    };
+    return { job };
+  }
+  if (state === "detached") return {
+    fields: completedFields({kind: "completed", content: JSON.stringify({status: state, childRunId})}),
+  };
+  const status = state.unconfirmedEffects.length ? "uncertain" : state.status;
+  let content: string;
+  let isError = status !== "completed";
+  if (project === undefined) {
+    content = status === "completed" ? state.finalOutputText :
+      JSON.stringify({childRunId, status, code: state.error?.code, message: state.error?.message});
+  } else {
+    // A missing or failed formatter may have been filtering the output. Never reveal the raw fallback.
+    content = JSON.stringify({ childRunId, status, projection: "unavailable" });
+    try {
+      const text: unknown = project?.(deepCloneAndFreeze({
+        args: call.args, providerCallId: call.providerCallId, runId: childRunId, status,
+        cancelAccepted: state.cancelAccepted, finalOutputText: state.finalOutputText,
+        usage: state.usage, toolUses: state.settlements.filter(s => s.executionStarted).length,
+        ...(state.error ? { error: foregroundError(state.error) } : {}),
+        ...(state.durationMs !== undefined ? { durationMs: state.durationMs } : {}),
+      }));
+      if (typeof text === "string") content = text;
+      else if (text instanceof Promise) void text.catch(() => undefined);
+      else if (text && typeof text === "object" && "isError" in text && text.isError === true &&
+        "text" in text && typeof text.text === "string") {
+        content = text.text;
+        isError = true;
+      }
+    } catch { /* Keep only the independently established status. */ }
+  }
+  const fields = completedFields({ kind: "completed", isError, content });
+  return { fields: status === "uncertain" ? { ...fields, status: "uncertain" as const } : fields };
 }
 
 export function extractSettlementText(settlement: ToolSettlementItem): string {

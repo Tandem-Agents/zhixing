@@ -13,6 +13,7 @@ import {
   type ToolSettlementItem,
 } from "./contracts.js";
 import type { DualSpeedEventHub } from "./memory-journal.js";
+import { paymentAction } from "./attempt-state.js";
 
 export { CommandAlreadyAdmittedExternallyError } from "./contracts.js";
 
@@ -28,7 +29,10 @@ export class ExternalStateInvalidatedTerminalError extends Error {
   }
 }
 
+export type JointOutcome = (run: import("./contracts.js").JournalTransactionOperation) => Promise<void>;
+
 export interface PendingOutcomeCommit {
+  readonly commitWith?: JointOutcome;
   readonly entries: readonly JournalRecord["entry"][];
   readonly onCanonical?: (item: CanonicalItem) => void;
   readonly onCommitted?: () => void;
@@ -52,6 +56,8 @@ export class RunCommitChannel {
   private _writerEpoch: number;
   private _version: number;
   private _nextSeq = 0;
+  // Drafts reserve numbers before entering the queue. A later reservation can commit first.
+  private committedSeq = 0;
   private _closed = false;
   private _commitTail: Promise<void> = Promise.resolve();
   private readonly _pendingOutcomes: QueuedOutcome[] = [];
@@ -59,6 +65,7 @@ export class RunCommitChannel {
   private _onExternalRecords?: (
     records: readonly JournalRecord[],
     snap: JournalRunSnapshot,
+    previousVersion: number,
   ) => void;
   private _shouldInvalidateTerminal?: (snap: JournalRunSnapshot, draft: RunTerminal) => boolean;
 
@@ -69,6 +76,7 @@ export class RunCommitChannel {
     initialVersion: number,
     eventHub: DualSpeedEventHub,
     private readonly withControlLock: <T>(fn: () => Promise<T>) => Promise<T>,
+    readonly observe?: (listener: (state?: JournalRunSnapshot) => void) => () => void,
   ) {
     this._writerEpoch = initialWriterEpoch;
     this._version = initialVersion;
@@ -76,7 +84,7 @@ export class RunCommitChannel {
   }
 
   setOnExternalRecords(
-    handler: (records: readonly JournalRecord[], snap: JournalRunSnapshot) => void,
+    handler: (records: readonly JournalRecord[], snap: JournalRunSnapshot, previousVersion: number) => void,
   ): void {
     this._onExternalRecords = handler;
   }
@@ -118,6 +126,23 @@ export class RunCommitChannel {
     this._version = input.version;
     this._writerEpoch = input.writerEpoch;
     this._nextSeq = input.nextSeq;
+    this.committedSeq = input.nextSeq;
+  }
+
+  private observeSequence(seq: number): void {
+    if (seq > this.committedSeq) this.committedSeq = seq;
+    if (seq > this._nextSeq) this._nextSeq = seq;
+  }
+
+  snapshot() {
+    return this.journal.snapshot(this.runId);
+  }
+
+  /** The outcome stays queued on failure. A newer owner may already hold the
+   * journal, in which case the caller must forward any verified stop separately. */
+  async commitWriterOutcome(entries: readonly JournalRecord["entry"][]): Promise<void | false> {
+    try { await this.commitKnownOutcome(entries); }
+    catch { return false; }
   }
 
   /**
@@ -137,9 +162,7 @@ export class RunCommitChannel {
       this._version = newVersion;
     }
     for (const fact of facts) {
-      if (fact.seq > this._nextSeq) {
-        this._nextSeq = fact.seq;
-      }
+      this.observeSequence(fact.seq);
       this._eventHub?.publishFact(fact);
     }
   }
@@ -157,31 +180,21 @@ export class RunCommitChannel {
     if (snap.version <= prevVersion) {
       return;
     }
-    const clampedDelta = rawDelta.filter(
-      (rec) => rec.version > prevVersion && rec.version <= snap.version,
-    );
     this._version = snap.version;
-    let maxExternalSeq = 0;
-    for (const item of snap.items) {
-      if (item.seq > maxExternalSeq) maxExternalSeq = item.seq;
-    }
+    for (const item of snap.items) this.observeSequence(item.seq);
     for (const fact of snap.facts) {
-      if (fact.version <= snap.version && fact.seq > maxExternalSeq) {
-        maxExternalSeq = fact.seq;
-      }
+      if (fact.version <= snap.version) this.observeSequence(fact.seq);
     }
-    for (const fact of collectOrderedExternalFactsInWindow(prevVersion, snap, clampedDelta)) {
-      if (fact.seq > maxExternalSeq) maxExternalSeq = fact.seq;
+    for (const fact of collectOrderedExternalFactsInWindow(prevVersion, snap, rawDelta)) {
+      this.observeSequence(fact.seq);
       this._eventHub?.publishFact(fact);
-    }
-    if (maxExternalSeq > this._nextSeq) {
-      this._nextSeq = maxExternalSeq;
     }
   }
 
-  nextSeq(): number {
-    this._nextSeq += 1;
-    return this._nextSeq;
+  nextSeq(count = 1): number {
+    const first = this._nextSeq + 1;
+    this._nextSeq += count;
+    return first;
   }
 
   markClosed(): void {
@@ -201,7 +214,7 @@ export class RunCommitChannel {
     entries: readonly JournalRecord["entry"][],
     commitOpts?: {
       readonly abortIf?: () => boolean;
-      readonly validateAfterExternalSync?: () => void;
+      readonly validateAdmission?: () => void;
       readonly onCanonical?: (item: CanonicalItem) => void;
       readonly onFactCommitted?: (fact: FactEvent) => void;
       readonly onCommitted?: () => void;
@@ -221,7 +234,7 @@ export class RunCommitChannel {
           entries,
           commitOpts?.onCanonical,
           commitOpts?.onFactCommitted,
-          commitOpts?.validateAfterExternalSync,
+          commitOpts?.validateAdmission,
         );
       }
       commitOpts?.onCommitted?.();
@@ -237,17 +250,10 @@ export class RunCommitChannel {
    */
   commitKnownOutcome(
     entries: readonly JournalRecord["entry"][],
-    opts?: {
-      readonly onCanonical?: (item: CanonicalItem) => void;
-      readonly onCommitted?: () => void;
-    },
+    opts?: Omit<PendingOutcomeCommit, "entries">,
   ): Promise<number> {
     if (entries.length > 0) {
-      this._pendingOutcomes.push({
-        entries,
-        ...(opts?.onCanonical ? { onCanonical: opts.onCanonical } : {}),
-        ...(opts?.onCommitted ? { onCommitted: opts.onCommitted } : {}),
-      });
+      this._pendingOutcomes.push({ entries, ...opts });
     } else {
       opts?.onCommitted?.();
     }
@@ -266,17 +272,33 @@ export class RunCommitChannel {
   }
 
   /**
-   * Append a single fact under the per-run control lock without ever propagating unhandled
+   * Append a fact and its optional evidence under the per-run control lock without propagating unhandled
    * rejections during post-terminal budget reconciliation.
    */
-  async appendFactLocked(buildFact: (seq: number) => FactEvent): Promise<void> {
+  async appendFactLocked(buildFact: (seq: number) => FactEvent, evidence?: JournalRecord["entry"]): Promise<void> {
     try {
       await this.withControlLock(async () => {
         const fact = buildFact(this.nextSeq());
-        await this.commitEntries([{ kind: "fact", event: fact }]);
+        await this.commitEntries([{ kind: "fact", event: fact }, ...(evidence ? [evidence] : [])]);
       });
     } catch {
-      // Journal write failure on post-terminal reconciliation cannot throw unhandled rejection.
+      if (evidence?.kind !== "budget_intent") return;
+      // Releasing an anonymous handle or a later writer can advance the sealed version.
+      // Only append a missing receipt for the original hold. Never recreate an evicted run.
+      for (let retry = 0; retry < 3; retry++) {
+        try {
+          const snap = await this.journal.snapshot(this.runId);
+          const hold = snap?.budgetIntents?.[evidence.attemptId];
+          if (!snap?.closed || !hold || hold.writerEpoch !== evidence.writerEpoch ||
+              paymentAction(hold) === "none") return;
+          const seq = Math.max(this._nextSeq, snap.facts.at(-1)?.seq ?? 0) + 1;
+          const event = { ...buildFact(seq), version: snap.version + 1 };
+          await this.journal.append(this.runId, snap.version, snap.writerEpoch, [{ kind: "fact", event }, evidence]);
+          return;
+        } catch {
+          // A dropped acknowledgement is checked against the same attempt before retrying.
+        }
+      }
     }
   }
 
@@ -302,7 +324,14 @@ export class RunCommitChannel {
     let error: unknown = failure ?? new Error("Journal batch could not be confirmed at its original position.");
     for (let read = 0; read < 3; read++) {
       try {
-        const status = await inspectOutcome(this.journal, this.runId, attempted);
+        // A historical match proves the batch was written. Only the current
+        // writer may continue from it (including starting an external payment).
+        const records = await this.journal.read(this.runId, attempted.version);
+        const snapshot = await this.journal.snapshot(this.runId);
+        if (!snapshot) break;
+        if (snapshot.writerEpoch !== this._writerEpoch)
+          throw new StaleWriterEpochError(this.runId, this._writerEpoch, snapshot.writerEpoch);
+        const status = await inspectOutcome(this.journal, this.runId, attempted, { records, snapshot });
         if (status !== "unknown") return status;
         break;
       } catch (cause) {
@@ -317,19 +346,77 @@ export class RunCommitChannel {
     onCanonical?: (item: CanonicalItem) => void, onFactCommitted?: (fact: FactEvent) => void): void {
     this._version = Math.max(this._version, version);
     for (const entry of entries) {
-      if (entry.kind === "canonical") onCanonical?.(entry.item);
-      else if (entry.kind === "fact") {
+      if (entry.kind === "canonical") {
+        this.observeSequence(entry.item.seq);
+        onCanonical?.(entry.item);
+      } else if (entry.kind === "fact") {
+        this.observeSequence(entry.event.seq);
         this._eventHub?.publishFact(entry.event);
         onFactCommitted?.(entry.event);
       }
     }
   }
 
+  /** Stamp in journal order. Only displaced identities need their paired references updated. */
+  private stampBatch(entries: readonly JournalRecord["entry"][], baseVersion: number): JournalRecord["entry"][] {
+    let cursor = this.committedSeq;
+    let accepted: Map<string, number> | undefined;
+    let settlements: Map<string, ToolSettlementItem> | undefined;
+    let checkpoints: Map<number, Extract<CanonicalItem, { kind: "compaction_checkpoint" }>> | undefined;
+    const stamped = entries.map((entry, index): JournalRecord["entry"] => {
+      if (entry.kind === "canonical") {
+        cursor = Math.max(cursor + 1, entry.item.seq);
+        if (cursor === entry.item.seq) return entry;
+        const item = { ...entry.item, seq: cursor };
+        if (item.kind === "tool_settlement") (settlements ??= new Map()).set(item.callKey, item);
+        if (item.kind === "compaction_checkpoint") (checkpoints ??= new Map()).set(entry.item.seq, item);
+        return { ...entry, item };
+      }
+      if (entry.kind !== "fact") return entry;
+      const fact = entry.event;
+      cursor = Math.max(cursor + 1, fact.seq);
+      const seq = cursor;
+      const version = baseVersion + index + 1;
+      if (seq !== fact.seq && (fact.type === "input_accepted" || fact.type === "cancel_accepted")) {
+        (accepted ??= new Map()).set(fact.commandId, seq);
+      }
+      if (fact.type === "tool_settled" && fact.settlement.seq === 0) {
+        return { ...entry, event: { ...fact, seq, version, settlement: { ...fact.settlement, seq } } };
+      }
+      if (fact.type === "run_terminal") {
+        const terminal = { ...fact.terminal, terminalSeq: seq, version };
+        return { ...entry, event: { ...fact, seq, version, terminal } };
+      }
+      return { ...entry, event: { ...fact, seq, version } };
+    });
+    this._nextSeq = Math.max(this._nextSeq, cursor);
+    if (!accepted && !settlements && !checkpoints) return stamped;
+    for (const [index, entry] of stamped.entries()) {
+      if (entry.kind === "command_receipt" && entry.receipt.acceptedSeq !== undefined) {
+        const acceptedSeq = accepted?.get(entry.commandId);
+        if (acceptedSeq !== undefined) stamped[index] = { ...entry, receipt: { ...entry.receipt, acceptedSeq } };
+      } else if (entry.kind === "fact") {
+        const event = entry.event;
+        if (event.type === "tool_settled" && event.settlement.seq !== event.seq) {
+          const settlement = settlements?.get(event.settlement.callKey);
+          if (settlement) stamped[index] = { ...entry, event: { ...event, settlement } };
+        } else if (event.type === "compaction_adopted") {
+          const checkpoint = checkpoints?.get(event.checkpoint.seq);
+          if (checkpoint) stamped[index] = { ...entry, event: { ...event, checkpoint } };
+        } else if (event.type === "run_terminal" && settlements) {
+          const paired = event.terminal.settlements.map(item => settlements?.get(item.callKey) ?? item);
+          stamped[index] = { ...entry, event: { ...event, terminal: { ...event.terminal, settlements: paired } } };
+        }
+      }
+    }
+    return stamped;
+  }
+
   private async appendStampedBatch(
     entries: readonly JournalRecord["entry"][],
     onCanonical?: (item: CanonicalItem) => void,
     onFactCommitted?: (fact: FactEvent) => void,
-    validateAfterExternalSync?: () => void,
+    validateAdmission?: () => void,
     outcome?: QueuedOutcome,
   ): Promise<void> {
     let retry = outcome?.attempted;
@@ -338,35 +425,14 @@ export class RunCommitChannel {
       return;
     }
     if (retry && retry.epoch !== this._writerEpoch) throw new StaleWriterEpochError(this.runId, retry.epoch, this._writerEpoch);
-    let workingEntries: readonly JournalRecord["entry"][] = retry?.entries ?? entries;
+
     const maxSyncRetries = 6;
     for (let attempt = 0; attempt <= maxSyncRetries; attempt++) {
+      validateAdmission?.();
       const baseVersion = retry?.version ?? this._version;
-      const stampedEntries: JournalRecord["entry"][] = workingEntries.map((entry, idx) => {
-        if (entry.kind !== "fact") return entry;
-        const entryVersion = baseVersion + idx + 1;
-        if (entry.event.type === "run_terminal") {
-          return {
-            kind: "fact",
-            event: {
-              ...entry.event,
-              version: entryVersion,
-              terminal: {
-                ...entry.event.terminal,
-                version: entryVersion,
-              },
-            },
-          };
-        }
-        return {
-          kind: "fact",
-          event: {
-            ...entry.event,
-            version: entryVersion,
-          },
-        };
-      });
-      if (outcome && stampedEntries.some(e => e.kind !== "fact" && e.kind !== "canonical") &&
+      // A previously attempted batch keeps its exact payload and CAS position through readback.
+      const stampedEntries = retry ? retry.entries.slice() : this.stampBatch(entries, baseVersion);
+      if (!retry && outcome && stampedEntries.some(e => e.kind !== "fact" && e.kind !== "canonical") &&
           stampedEntries.some(e => e.kind !== "parked_state" && e.kind !== "in_flight_turn" && e.kind !== "pending_terminal_after_turn")) {
         // A confirmed result can include removable state transitions. A checkpoint alone has no such result.
         stampedEntries[0] = { ...stampedEntries[0]!, confirmOutcome: true };
@@ -378,9 +444,15 @@ export class RunCommitChannel {
       if (outcome) outcome.attempted = actual;
       let version: number;
       try {
-        const result = confirmOriginal ? await this.journal.append(this.runId, baseVersion, actual.epoch, stampedEntries)
-          : await appendCommandBatch(this.journal, this.runId, baseVersion, actual.epoch, stampedEntries);
-        version = result.version;
+        if (outcome?.commitWith) {
+          await outcome.commitWith({ runId: this.runId, expectedVersion: baseVersion,
+            writerEpoch: actual.epoch, entries: stampedEntries });
+          version = baseVersion + stampedEntries.length;
+        } else {
+          const result = confirmOriginal ? await this.journal.append(this.runId, baseVersion, actual.epoch, stampedEntries)
+            : await appendCommandBatch(this.journal, this.runId, baseVersion, actual.epoch, stampedEntries);
+          version = result.version;
+        }
       } catch (err) {
         if (confirmOriginal && (!definitiveAppendError(err) || retryingOriginal)) {
           if (await this.checkAttempt(actual, err) === "committed") {
@@ -406,41 +478,24 @@ export class RunCommitChannel {
           snap.closed ||
           snap.writerEpoch !== this._writerEpoch ||
           snap.version <= baseVersion ||
-          (workingEntries.some((e) => e.kind === "fact" && e.event.type === "run_opened") &&
+          (entries.some((e) => e.kind === "fact" && e.event.type === "run_opened") &&
             snap.facts.some((f) => f.type === "run_opened")) ||
           !delta.every((rec) => isSafeSameEpochExternalRecord(rec.entry))
         ) {
           throw err;
         }
-        this._version = snap.version;
-        let maxExternalSeq = 0;
-        for (const item of snap.items) {
-          if (item.seq > maxExternalSeq) maxExternalSeq = item.seq;
-        }
-        for (const fact of snap.facts) {
-          if (fact.version <= snap.version && fact.seq > maxExternalSeq) {
-            maxExternalSeq = fact.seq;
-          }
-        }
-        for (const fact of collectOrderedExternalFactsInWindow(baseVersion, snap, delta)) {
-          if (fact.seq > maxExternalSeq) maxExternalSeq = fact.seq;
-          this._eventHub?.publishFact(fact);
-        }
-        if (maxExternalSeq >= this._nextSeq) {
-          this._nextSeq = maxExternalSeq;
-        }
         // Merge external control-plane state (from BOTH `delta` AND compacted `snap`) BEFORE deciding!
-        this._onExternalRecords?.(delta, snap);
-        validateAfterExternalSync?.();
+        this._onExternalRecords?.(delta, snap, baseVersion);
+        this.syncExternalSnapshot(snap, delta);
 
         // If this batch is an initial command admission (has `command_receipt`, no `canonical` or
         // `notification_consumed`), re-check authoritative command ownership on disk BEFORE retrying
         // so concurrent same-ID submits NEVER double-admit or mask digest conflicts!
-        const isPostConsumptionUpdate = workingEntries.some(
+        const isPostConsumptionUpdate = entries.some(
           (entry) => entry.kind === "canonical" || entry.kind === "notification_consumed",
         );
         if (!isPostConsumptionUpdate) {
-          const cmdReceiptEntry = workingEntries.find(
+          const cmdReceiptEntry = entries.find(
             (entry): entry is Extract<JournalRecord["entry"], { kind: "command_receipt" }> =>
               entry.kind === "command_receipt",
           );
@@ -464,7 +519,7 @@ export class RunCommitChannel {
 
         // If this batch was attempting to seal `run_terminal` and external same-epoch state (in
         // `delta` OR surviving in `snap` after `compactRun`!) invalidated the draft, NEVER commit!
-        const terminalEntry = workingEntries.find(
+        const terminalEntry = entries.find(
           (
             entry,
           ): entry is {
@@ -486,92 +541,6 @@ export class RunCommitChannel {
           throw new ExternalStateInvalidatedTerminalError(this.runId);
         }
 
-        // If ANY entry in this batch has `seq <= maxExternalSeq`, rebase ALL seq-bearing entries
-        // in strict batch order AND keep paired `tool_settled.settlement.seq`, `run_terminal.terminalSeq`,
-        // AND `command_receipt.receipt.acceptedSeq` 100% identical to their authoritative facts/items!
-        const needsSeqRebase = workingEntries.some(
-          (entry) =>
-            (entry.kind === "canonical" && entry.item.seq <= maxExternalSeq) ||
-            (entry.kind === "fact" && entry.event.seq <= maxExternalSeq),
-        );
-        if (needsSeqRebase) {
-          const rebasedSettlementByCallKey = new Map<string, ToolSettlementItem>();
-          const rebasedAcceptedSeqByCmdId = new Map<string, number>();
-          const pass1 = workingEntries.map((entry) => {
-            if (entry.kind === "canonical") {
-              const newSeq = this.nextSeq();
-              const nextItem: CanonicalItem = {
-                ...entry.item,
-                seq: newSeq,
-              };
-              if (nextItem.kind === "tool_settlement") {
-                rebasedSettlementByCallKey.set(nextItem.callKey, nextItem);
-              }
-              return {
-                kind: "canonical" as const,
-                item: nextItem,
-              };
-            }
-            if (entry.kind === "fact") {
-              const newSeq = this.nextSeq();
-              if (entry.event.type === "input_accepted" || entry.event.type === "cancel_accepted") {
-                rebasedAcceptedSeqByCmdId.set(entry.event.commandId, newSeq);
-              }
-              if (entry.event.type === "tool_settled") {
-                const updatedSettlement =
-                  rebasedSettlementByCallKey.get(entry.event.settlement.callKey) ??
-                  entry.event.settlement;
-                return {
-                  kind: "fact" as const,
-                  event: {
-                    ...entry.event,
-                    seq: newSeq,
-                    settlement: updatedSettlement,
-                  },
-                };
-              }
-              if (entry.event.type === "run_terminal") {
-                return {
-                  kind: "fact" as const,
-                  event: {
-                    ...entry.event,
-                    seq: newSeq,
-                    terminal: {
-                      ...entry.event.terminal,
-                      terminalSeq: newSeq,
-                    },
-                  },
-                };
-              }
-              return {
-                kind: "fact" as const,
-                event: {
-                  ...entry.event,
-                  seq: newSeq,
-                },
-              };
-            }
-            return entry;
-          });
-          workingEntries =
-            rebasedAcceptedSeqByCmdId.size === 0
-              ? pass1
-              : pass1.map((entry) => {
-                  if (entry.kind === "command_receipt") {
-                    const newAcceptedSeq = rebasedAcceptedSeqByCmdId.get(entry.commandId);
-                    if (newAcceptedSeq !== undefined && entry.receipt.acceptedSeq !== undefined) {
-                      return {
-                        ...entry,
-                        receipt: {
-                          ...entry.receipt,
-                          acceptedSeq: newAcceptedSeq,
-                        },
-                      };
-                    }
-                  }
-                  return entry;
-                });
-        }
         continue;
       }
       this.publishBatch(version, stampedEntries, onCanonical, onFactCommitted);
@@ -603,6 +572,7 @@ function collectOrderedExternalFactsInWindow(
 function isSafeSameEpochExternalRecord(entry: JournalRecord["entry"]): boolean {
   if (
     entry.kind === "compacted_outcome" ||
+    (entry.kind === "budget_intent" && entry.status === "pending" && entry.undelivered === true) ||
     entry.kind === "buffered_notification" ||
     (entry.kind === "notification_consumed" && entry.slot?.kind === "approval" &&
       entry.slot.requestId === entry.requestId && entry.commandId !== undefined) ||

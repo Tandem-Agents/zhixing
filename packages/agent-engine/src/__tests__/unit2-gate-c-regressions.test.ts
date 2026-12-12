@@ -5,7 +5,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isHardBudgetExceeded } from "../attempt-budget.js";
+import { isHardBudgetExceeded } from "../retry-and-budget.js";
 import { FileArtifactSpillStore } from "../artifact-spill.js";
 import {
   ExecutionStartRefusedError,
@@ -220,6 +220,9 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
               : { state: "not_started", writerStopped: true },
           execute: async (_args, ctx) => {
             parents++;
+            expect((await journal.snapshot("r"))?.recoveredWriters?.p).toMatchObject({
+              dispatchPermit: ctx.dispatchPermit, recoveryAttemptCount: 1, writerLiveness: "alive",
+            });
             await ctx.invokeNestedTool!("child", {});
             return returnsJob
               ? {
@@ -231,16 +234,6 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
                 }
               : "done";
           },
-        },
-        commitRecoveryAttempt: async ({ dispatchPermit, nextRecoveryAttemptCount, intent }) => {
-          await journal.append("r", (await journal.snapshot("r"))!.version, 1, [
-            {
-              kind: "dispatch_intent",
-              ...intent,
-              dispatchPermit,
-              recoveryAttemptCount: nextRecoveryAttemptCount,
-            },
-          ]);
         },
         firstExecution: {
           slots,
@@ -274,6 +267,8 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       expect([parents, children, drains]).toEqual(
         admitted ? [1, 1, 1] : [0, 0, 0],
       );
+      expect((await journal.read("r")).flatMap(({ entry }) =>
+        entry.kind === "dispatch_intent" ? [entry.recoveryAttemptCount] : [])).toEqual(admitted ? [0, 1] : []);
       if (returnsJob) {
         expect(result.parkedJob?.jobId).toBe("fresh");
         expect(locks.activeHoldCount).toBe(mode === "same-job" ? 0 : 1);
@@ -326,7 +321,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
         if (!firstStopped) {
           const locks = new ResourceLockCoordinator();
           const narrow: JournalPort = {
-            isDurable: true, authorityId: "cold-" + runId,
+            isDurable: true, authorityId: peer.authorityId,
             openRun: peer.openRun.bind(peer), snapshot: peer.snapshot.bind(peer), read: peer.read.bind(peer),
             claimRun: peer.claimRun.bind(peer), append: peer.append.bind(peer),
             listUnverifiedWritersInDomain: peer.listUnverifiedWritersInDomain.bind(peer),
@@ -1262,7 +1257,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     // Strictly narrow custom `JournalPort` with the shared transactional primitives and the backing start authority.
     const customNarrowJournal: JournalPort = {
       isDurable: true,
-      authorityId: "custom-narrow-authority",
+      authorityId: backing.authorityId,
       listUnverifiedWritersInDomain: backing.listUnverifiedWritersInDomain.bind(backing),
       admitStart: backing.admitStart.bind(backing),
       openRun: (input) => backing.openRun(input),
@@ -2523,21 +2518,9 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     receipts.deleteRun("r-tmp");
     expect(receipts.get("r-tmp", "c1")).toBeUndefined();
 
-    // 3. [BUG-10.3]: Non-durable `MemoryJournal` (`!journal.isDurable`) skips `persistedSpec`,
-    //    `dispatch_intent`, and `writer_state_update` entries completely!
-    const fastMem = new MemoryJournal();
-    const recordedEntries: JournalRecord["entry"][] = [];
-    const origAppend = fastMem.append.bind(fastMem);
-    let openPersistedSpec: unknown = "unset";
-    const origOpenRun = fastMem.openRun.bind(fastMem);
-    fastMem.openRun = async (input) => {
-      openPersistedSpec = input.persistedSpec;
-      return origOpenRun(input);
-    };
-    fastMem.append = async (r, v, e, entries) => {
-      recordedEntries.push(...entries);
-      return origAppend(r, v, e, entries);
-    };
+    // Only an engine-owned journal is private. An injected journal can be handed to a second engine.
+    const openSpy = vi.spyOn(MemoryJournal.prototype, "openRun");
+    const appendSpy = vi.spyOn(MemoryJournal.prototype, "append");
 
     const fastWriteTool: EngineToolSpec = {
       name: "fast_write",
@@ -2550,7 +2533,6 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
         mkToolTurn([{ id: "fw1", name: "fast_write", args: {} }]),
         mkUsageTextTurn("fast-done", 5, 5),
       ]).port,
-      journal: fastMem,
     });
     const hFast = await engFast.open(
       "r-bug10-fast",
@@ -2558,7 +2540,10 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       "in-fast",
     );
     expect((await hFast.waitForTerminal()).status).toBe("completed");
-    expect(openPersistedSpec).toBeUndefined();
+    const opened = openSpy.mock.calls.find(([input]) => input.runId === "r-bug10-fast");
+    expect(opened).toBeDefined();
+    expect(opened![0].persistedSpec).toBeUndefined();
+    const recordedEntries = appendSpy.mock.calls.filter(([id]) => id === "r-bug10-fast").flatMap(call => call[3]);
     expect(recordedEntries.filter((e) => e.kind === "dispatch_intent")).toHaveLength(0);
     expect(recordedEntries.filter((e) => e.kind === "writer_state_update")).toHaveLength(0);
     expect(

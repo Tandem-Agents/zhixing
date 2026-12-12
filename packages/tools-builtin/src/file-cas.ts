@@ -7,8 +7,8 @@ import {
   atomicWriteTextFile,
   normalizeFilesystemPathKey,
   withCrossProcessFileLock,
-  type ReconcileResult,
-} from "@zhixing-ai/agent-engine";
+} from "@zhixing-ai/agent-engine/file-lock";
+import type { ReconcileResult } from "@zhixing-ai/agent-engine/contracts";
 import { runWin32KernelCasWrite } from "@zhixing-ai/core/interrupt";
 
 export const ABSENT_FILE_VERSION = "absent" as const;

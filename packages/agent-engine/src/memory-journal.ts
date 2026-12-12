@@ -1,4 +1,9 @@
-import { admitExecutionStart } from "./start-admission.js";
+import { randomUUID } from "node:crypto";
+import { journalResources, selectOpeningLocks, verifiedAuthority } from "./resource-lock.js";
+import { RUN_LIMITS } from "./run-limits.js";
+import { type InMemoryBudgetLease, onLocalAttemptResolved } from "./retry-and-budget.js";
+import type { MemoryBudgetOwners } from "./budget-lineage.js";
+import { admitExecutionStart, rootBudgetCoordStreamId } from "./start-admission.js";
 import {
   IdempotencyConflictError,
   MemoryJournalCapacityError,
@@ -20,10 +25,12 @@ import {
 } from "./contracts.js";
 import {
   applyJournalEntriesToState,
+  chargesAt,
   readRunRecords,
   applyRunOpening,
   dictionary,
   hasVerifiedWriterStop,
+  confirmLateJob,
   assertJournalPreconditions,
   buildSnapshotFromReducedState,
   projectOpening,
@@ -46,7 +53,14 @@ export interface MemoryJournalOptions {
   readonly maxCompactedClosedRuns?: number;
 }
 
-let nextMemoryAuthorityId = 1;
+export interface EphemeralRun {
+  readonly root: boolean;
+  consumers?: number;
+  releaseRoot?: ReducedRunJournalState;
+  recheckPayment?: () => void;
+  localAttempts?: Map<string, { lease: InMemoryBudgetLease; writerEpoch: number }>;
+}
+export { rootBudgetCoordStreamId };
 
 // A proxy can override append() while still passing instanceof. Only the concrete
 // in-memory instance may omit the entries observed by other journal implementations.
@@ -64,21 +78,38 @@ export function isDirectMemoryJournal(journal: JournalPort): journal is MemoryJo
  */
 export class MemoryJournal implements JournalPort {
   readonly isDurable = false as const;
-  readonly authorityId: string;
+  private readonly storageId = `memory:${randomUUID()}`;
+  get authorityId(): string { return this.storageId; }
   private readonly runs = new Map<string, ReducedRunJournalState>();
   private readonly coordination = new Map<string, ReducedRunJournalState>();
+  private budgetOwners?: MemoryBudgetOwners;
 
   private stateAt(key: JournalAddress) {
     return typeof key === "string" ? this.runs.get(key) : this.coordination.get(key.coordinationId);
   }
   private readonly closedRunIds = new Set<string>();
-  private readonly ephemeralIds = new Set<string>();
+  private readonly ephemeralIds = new Map<string, EphemeralRun>();
+  private awaitingCoordination?: Map<string, Set<ReducedRunJournalState>>;
+  private awaitingPayment?: Set<ReducedRunJournalState>;
+  private ephemeralRoots = 0;
   private readonly maxClosedRuns: number;
   private readonly capacity: number;
 
   constructor(options: MemoryJournalOptions = {}) {
     if (new.target === MemoryJournal) directJournals.add(this);
-    this.authorityId = `memory:${nextMemoryAuthorityId++}`;
+    const resources = journalResources(this);
+    resources.confirmLateJob = (runId, key, permit, job) => confirmLateJob(this.runs.get(runId), key, permit, job);
+    resources.retainEphemeral = runId => {
+      const run = this.ephemeralIds.get(runId);
+      if (!run?.root) return;
+      run.consumers = (run.consumers ?? 0) + 1;
+      return () => --run.consumers! === 0 && this.ephemeralIds.get(runId) === run;
+    };
+    resources.memoryBudget = create => {
+      const owners = this.budgetOwners ??= create(this.coordination, this.trackLocalAttempt.bind(this));
+      owners.retryRetirement ??= () => this.retryRetirement();
+      return owners;
+    };
     this.maxClosedRuns =
       options.maxClosedRuns === undefined
         ? DEFAULT_MAX_CLOSED_RUNS
@@ -105,15 +136,81 @@ export class MemoryJournal implements JournalPort {
     return this.closedRunIds.size;
   }
 
-  /** Immediately deletes an ephemeral closed run slot (e.g. anonymous `engine.run()` completion). */
-  private deleteRun(runId: string): boolean {
-    const state = this.runs.get(runId);
-    if (!this.ephemeralIds.has(runId) || !state?.closed) {
-      return false;
+  /** Local leases keep exact attempt keys only until the anonymous run can retire. */
+  trackLocalAttempt(runId: string, id: string, lease: InMemoryBudgetLease, writerEpoch: number): void {
+    const run = this.ephemeralIds.get(runId);
+    if (run && !run.localAttempts?.has(id)) (run.localAttempts ??= new Map()).set(id, { lease, writerEpoch });
+  }
+
+  private retryRetirement(): void {
+    for (const root of this.awaitingPayment ?? []) this.releaseEphemeral(root);
+  }
+
+  /** Pairing and budget reconciliation can still read closed children until the root seals. */
+  private releaseEphemeral(root: ReducedRunJournalState): boolean {
+    if (this.runs.get(root.runId) !== root) return false;
+    const owner = this.ephemeralIds.get(root.runId)!;
+    const family = new Map([[root, owner]]);
+    for (const [state, run] of family) {
+      run.releaseRoot = root;
+      if (run.consumers || !state.closed || !state.terminal || state.terminal.status === "uncertain" ||
+          state.terminal.unconfirmedEffects.length || Object.keys(state.activeWriters).length ||
+          state.detachedTransferIds.length) return false;
+      for (const [id, attempt] of run.localAttempts ?? []) {
+        const intent = state.budgetIntents[id];
+        if (state.persistedSpec?.budgetSpec && intent?.writerEpoch !== attempt.writerEpoch) return false;
+        if (!attempt.lease.canRetireLocalAttempt(id, intent)) {
+          (this.awaitingPayment ??= new Set()).add(root);
+          // Keep one callback alive exactly as long as the original root.
+          owner.recheckPayment ??= () => this.releaseEphemeral(root);
+          attempt.lease[onLocalAttemptResolved](id, owner.recheckPayment);
+          return false;
+        }
+      }
+      if (this.ephemeralIds.size === this.ephemeralRoots) break;
+      const paired = new Set<string>();
+      for (let i = state.facts.length - 1; i >= 0; i--) {
+        const fact = state.facts[i]!;
+        if (fact.type === "tool_settled" && fact.settlement.status !== "uncertain") paired.add(fact.settlement.callKey);
+        if (fact.type !== "subrun_spawned" || fact.parentCallKey === undefined) continue;
+        const child = this.runs.get(fact.childRunId);
+        const delegate = this.ephemeralIds.get(fact.childRunId);
+        if (!paired.has(fact.parentCallKey) || delegate?.root !== false ||
+            !child || child.parentRunId !== state.runId || child.openInputId !== fact.childInputId) return false;
+        family.set(child, delegate);
+      }
     }
-    this.closedRunIds.delete(runId);
-    this.ephemeralIds.delete(runId);
-    return this.runs.delete(runId);
+    const budget = root.persistedSpec?.budgetSpec;
+    if (budget?.externalAuthorityRequired) {
+      for (const state of family.keys()) {
+        if (Object.values(chargesAt(state.budgetIntents, Date.now())).some(i =>
+          i.status === "reserved" || i.status === "pending" || i.paymentPending)) {
+          (this.awaitingPayment ??= new Set()).add(root);
+          return false;
+        }
+      }
+      // A metered root can have other live runs. Retire only this family in the shared ledger below.
+      if (budget.rootLeaseId === undefined && family.size > 1 && this.budgetOwners && !this.budgetOwners.retireExternal(family)) return false;
+    }
+    if (budget?.rootLeaseId !== undefined) {
+      const stream = rootBudgetCoordStreamId(budget.rootLeaseId);
+      let waiting = this.awaitingCoordination?.get(stream);
+      if (!this.budgetOwners?.retire(budget.rootLeaseId, root, family)) {
+        if (!waiting) (this.awaitingCoordination ??= new Map()).set(stream, waiting = new Set());
+        waiting.add(root);
+        return false;
+      }
+      if (waiting?.delete(root) && !waiting.size) this.awaitingCoordination!.delete(stream);
+    }
+    this.awaitingPayment?.delete(root);
+    for (const [{ runId }, run] of family) {
+      this.closedRunIds.delete(runId);
+      for (const [id, { lease }] of run.localAttempts ?? []) lease.retireLocalAttempt(id);
+      this.ephemeralIds.delete(runId);
+      this.runs.delete(runId);
+    }
+    this.ephemeralRoots--;
+    return true;
   }
 
   /** Compact closed histories while retaining the facts and terminal needed for replay. */
@@ -142,7 +239,11 @@ export class MemoryJournal implements JournalPort {
             r => r.entry.kind === "fact" || r.entry.kind === "command_receipt");
           state.items = [];
           state.intentStates = dictionary();
-          state.budgetIntents = {};
+          if (!this.ephemeralIds.has(runId)) {
+            for (const [id, hold] of Object.entries(state.budgetIntents)) {
+              if (!hold.paymentPending && (hold.status === "settled" || hold.status === "released")) delete state.budgetIntents[id];
+            }
+          }
           state.compactedThroughVersion = state.version;
         }
         this.closedRunIds.delete(runId);
@@ -154,6 +255,8 @@ export class MemoryJournal implements JournalPort {
   }
 
   async openRun(input: {
+    readonly expectedAuthorityId?: string;
+    readonly localLockId?: string;
     readonly runId: JournalAddress;
     readonly inputId: string;
     readonly payloadDigest: string;
@@ -161,7 +264,9 @@ export class MemoryJournal implements JournalPort {
     readonly initialEntries?: readonly import("./contracts.js").RunOpeningEntry[];
     readonly persistedSpec?: PersistedRunSpecHeader;
     readonly ephemeral?: boolean;
-  }): Promise<{ readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }> {
+  }): Promise<{ readonly authorityId?: string; readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }> {
+    verifiedAuthority(this.storageId, input.expectedAuthorityId);
+    if (input.localLockId !== undefined) selectOpeningLocks(this, this.storageId, input.localLockId);
     const runId = journalAddressId(input.runId);
     const isCoord = typeof input.runId !== "string";
     const existing = this.stateAt(input.runId);
@@ -171,7 +276,7 @@ export class MemoryJournal implements JournalPort {
           throw new IdempotencyConflictError(input.inputId);
         }
         return {
-          created: false,
+          authorityId: this.storageId, created: false,
           version: existing.version,
           writerEpoch: existing.writerEpoch,
         };
@@ -182,7 +287,11 @@ export class MemoryJournal implements JournalPort {
       );
     }
 
-    const used = input.ephemeral ? this.ephemeralIds.size : this.runs.size - this.ephemeralIds.size;
+    if (input.ephemeral && this.ephemeralRoots >= this.capacity && this.awaitingPayment?.size) {
+      this.budgetOwners?.closeExpiredUnreconciled(Date.now());
+      if (!this.budgetOwners) this.retryRetirement();
+    }
+    const used = input.ephemeral ? this.ephemeralRoots : this.runs.size - this.ephemeralIds.size;
     if (!isCoord && used >= this.capacity) throw new MemoryJournalCapacityError(this.capacity);
     const createdState = createInitialReducedRunState({
       runId: input.runId,
@@ -192,21 +301,30 @@ export class MemoryJournal implements JournalPort {
       ...(input.persistedSpec ? { persistedSpec: input.persistedSpec } : {}),
     });
     if (input.initialEntries) applyRunOpening(createdState, input.initialEntries);
-    if (isCoord) this.coordination.set(runId, createdState);
-    else this.runs.set(runId, createdState);
-    if (input.ephemeral) this.ephemeralIds.add(runId);
+    if (isCoord) {
+      this.budgetOwners?.restore(createdState);
+      this.coordination.set(runId, createdState);
+    }
+    else {
+      this.runs.set(runId, createdState);
+      if (input.ephemeral) {
+        this.ephemeralIds.set(runId, { root: true });
+        this.ephemeralRoots++;
+      }
+    }
     return {
-      created: true,
+      authorityId: this.storageId, created: true,
         ...(input.initialEntries?.length ? { initialEntriesCommitted: true as const } : {}),
       version: createdState.version,
       writerEpoch: input.writerEpoch,
     };
   }
 
-  admitStart(request: ExecutionStartRequest, begin: () => void): void {
+  admitStart(request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void): void {
     const admission = admitExecutionStart(request, begin);
     let hop = admission.next();
-    while (!hop.done) hop = admission.next(this.runs.get(hop.value));
+    while (!hop.done) hop = admission.next(this.stateAt(hop.value));
+    if (hop.value) this.runs.get(request.runId)!.modelAdmission = hop.value;
   }
 
   async peekRunVersionHint(runId: string): Promise<number | undefined> {
@@ -243,13 +361,15 @@ export class MemoryJournal implements JournalPort {
     runId: string,
     requestedWriterEpoch?: number,
     claimId?: string,
-  ): Promise<{ readonly version: number; readonly writerEpoch: number; readonly closed: boolean }> {
+    maxInputQueueSize?: number,
+  ): Promise<{ readonly authorityId?: string; readonly version: number; readonly writerEpoch: number; readonly closed: boolean }> {
     const state = this.runs.get(runId);
     if (!state) {
       throw new VersionConflictError(runId, 0, -1);
     }
     if (state.closed && requestedWriterEpoch === undefined) {
       return {
+        authorityId: this.storageId,
         version: state.version,
         writerEpoch: state.writerEpoch,
         closed: true,
@@ -260,10 +380,11 @@ export class MemoryJournal implements JournalPort {
       throw new StaleWriterEpochError(runId, nextEpoch, state.writerEpoch);
     }
     if (claimId !== undefined) {
-      applyJournalEntriesToState(state, nextEpoch, [{ kind: "writer_claim", claimId, previousWriterEpoch: state.writerEpoch }]);
+      applyJournalEntriesToState(state, nextEpoch, [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
     }
     state.writerEpoch = nextEpoch;
     return {
+        authorityId: this.storageId,
       version: state.version,
       writerEpoch: state.writerEpoch,
       closed: state.closed,
@@ -293,12 +414,22 @@ export class MemoryJournal implements JournalPort {
     return out;
   }
 
+  private checkReservation(entries: readonly JournalRecord["entry"][]): void {
+    for (const entry of entries) {
+      if (entry.kind !== "coordination_state" || !entry.requireActive) continue;
+      const { runId, expectedVersion, writerEpoch } = entry.requireActive;
+      const run = this.runs.get(runId);
+      if (!run || run.closed || run.version !== expectedVersion || run.writerEpoch !== writerEpoch)
+        throw new VersionConflictError(runId, expectedVersion, run?.version ?? -1);
+    }
+  }
+
   async append(
     key: JournalAddress,
     expectedVersion: number,
     writerEpoch: number,
     entries: readonly JournalRecord["entry"][],
-  ): Promise<{ readonly version: number }> {
+  ): Promise<{ readonly version: number; readonly released?: boolean }> {
     const runId = journalAddressId(key);
     const state = this.stateAt(key);
     if (!state) {
@@ -307,6 +438,7 @@ export class MemoryJournal implements JournalPort {
     if (writerEpoch < state.writerEpoch) {
       throw new StaleWriterEpochError(runId, writerEpoch, state.writerEpoch);
     }
+    if (state.coordination) this.checkReservation(entries);
     assertJournalPreconditions(state, entries, writerEpoch);
     if (state.version !== expectedVersion) {
       throw new VersionConflictError(runId, expectedVersion, state.version);
@@ -315,14 +447,15 @@ export class MemoryJournal implements JournalPort {
     const wasClosed = state.closed;
     state.writerEpoch = writerEpoch;
     applyJournalEntriesToState(state, writerEpoch, entries);
-    this.finishAppend(state, wasClosed, entries);
-    return { version: state.version };
+    const released = this.finishAppend(state, wasClosed, entries);
+    return { version: state.version, ...(released !== undefined && { released }) };
   }
 
   async commitMultiRun(ops: readonly JournalTransactionOperation[]): Promise<void> {
     const seen = new Set<string>();
     const states = new Map<JournalTransactionOperation, ReducedRunJournalState>();
     let namedCreations = 0;
+    let delegates: string[] | undefined;
     for (const op of ops) {
       const key = journalAddressKey(op.runId);
       const id = journalAddressId(op.runId);
@@ -339,15 +472,30 @@ export class MemoryJournal implements JournalPort {
           if (!op.entries.length) continue;
           throw new VersionConflictError(id, op.expectedVersion, -1);
         }
+        // An absent generated root may have been used and retired while this grant waited.
+        if (typeof op.runId !== "string" && this.budgetOwners) {
+          const epoch = this.budgetOwners.creationEpoch(id);
+          if (epoch > op.writerEpoch) throw new VersionConflictError(id, op.writerEpoch, epoch);
+        }
         state = createInitialReducedRunState({
           runId: op.runId,
           writerEpoch: op.writerEpoch,
           ...op.create,
         });
-        if (typeof op.runId === "string") namedCreations++;
+        if (typeof op.runId === "string") {
+          // Only an engine-bound creation shares the anonymous root's identity slot.
+          const { parentRunId, openInputId } = state;
+          if (parentRunId !== undefined && this.ephemeralIds.has(parentRunId) &&
+              ops.find(owner => owner.runId === parentRunId)?.entries.some(e =>
+                e.kind === "fact" && e.event.type === "subrun_spawned" && e.event.parentCallKey !== undefined &&
+                e.event.childRunId === id && e.event.childInputId === openInputId)) {
+            (delegates ??= []).push(id);
+          } else namedCreations++;
+        }
       }
       if (op.writerEpoch < state.writerEpoch)
         throw new StaleWriterEpochError(id, op.writerEpoch, state.writerEpoch);
+      if (state.coordination) this.checkReservation(op.entries);
       assertJournalPreconditions(state, op.entries, op.writerEpoch);
       validateNotificationSlotsBeforeApply(state, op.entries);
       states.set(op, state);
@@ -358,25 +506,48 @@ export class MemoryJournal implements JournalPort {
     ) {
       throw new MemoryJournalCapacityError(this.capacity);
     }
+    if (delegates) for (const id of delegates) this.ephemeralIds.set(id, { root: false });
+    const releases = new Set<ReducedRunJournalState>();
+    const closedBefore = this.closedRunIds.size;
     for (const [op, state] of states) {
-      if (op.create) (state.coordination ? this.coordination : this.runs).set(state.runId, state);
+      if (op.create) {
+        if (state.coordination) this.budgetOwners?.restore(state);
+        (state.coordination ? this.coordination : this.runs).set(state.runId, state);
+      }
       if (!op.entries.length) continue;
       const wasClosed = state.closed;
       state.writerEpoch = op.writerEpoch;
       applyJournalEntriesToState(state, op.writerEpoch, op.entries);
-      this.finishAppend(state, wasClosed, op.entries);
+      this.finishAppend(state, wasClosed, op.entries, releases);
     }
+    // A later operation in this commit can still replace the coordination document.
+    for (const root of releases) this.releaseEphemeral(root);
+    if (this.closedRunIds.size > closedBefore) this.pruneClosedRuns(this.maxClosedRuns);
   }
 
-  private finishAppend(state: ReducedRunJournalState, wasClosed: boolean, entries: readonly JournalRecord["entry"][]): void {
-    if (state.coordination) return;
-    if (this.ephemeralIds.has(state.runId) && entries.some((e) => e.kind === "release_ephemeral")) {
-      if (this.deleteRun(state.runId)) return;
+  private finishAppend(state: ReducedRunJournalState, wasClosed: boolean,
+    entries: readonly JournalRecord["entry"][], releases?: Set<ReducedRunJournalState>): boolean | undefined {
+    if (state.coordination) {
+      const waiting = this.awaitingCoordination?.get(state.runId);
+      if (waiting) for (const root of waiting) {
+        if (releases) releases.add(root);
+        else this.releaseEphemeral(root);
+      }
+      return;
     }
-    if (!wasClosed && state.closed) {
+    if (!state.closed) return;
+    const release = entries.some(e => e.kind === "release_ephemeral");
+    const run = this.ephemeralIds.get(state.runId);
+    const root = release && run?.root ? state : run?.releaseRoot;
+    if (root) {
+      if (releases) releases.add(root);
+      else if (this.releaseEphemeral(root)) return release ? true : undefined;
+    }
+    if (!wasClosed) {
       this.closedRunIds.add(state.runId);
-      this.pruneClosedRuns(this.maxClosedRuns);
+      if (!releases) this.pruneClosedRuns(this.maxClosedRuns);
     }
+    return release ? false : undefined;
   }
 
   async read(runId: JournalAddress, fromVersion = 0): Promise<readonly JournalRecord[]> {
@@ -385,11 +556,47 @@ export class MemoryJournal implements JournalPort {
     return deepCloneAndFreeze(readRunRecords(state, fromVersion));
   }
 
-  async snapshot(runId: JournalAddress): Promise<JournalRunSnapshot | undefined> {
+  async snapshot(runId: JournalAddress, options?: { readonly checkpoint?: boolean }): Promise<JournalRunSnapshot | undefined> {
     const state = this.stateAt(runId);
     if (!state) return undefined;
-    return buildSnapshotFromReducedState(state);
+    return buildSnapshotFromReducedState(state, { authorityId: this.storageId, checkpoint: options?.checkpoint });
   }
+}
+
+/** A single reader owns the cursor. Closing also releases requests behind a suspended read. */
+export function serializeObservation(
+  source: AsyncIterator<ObservedEventEnvelope>,
+): AsyncIterator<ObservedEventEnvelope> {
+  type Result = IteratorResult<ObservedEventEnvelope>;
+  const done: Result = { done: true, value: undefined };
+  const pending: Array<{ resolve: (item: Result) => void; reject: (error: unknown) => void }> = [];
+  let closed = false;
+  function close(): void {
+    if (closed) return;
+    closed = true;
+    for (const reader of pending) reader.resolve(done);
+    pending.length = 0;
+    void source.return?.().catch(() => undefined);
+  }
+  async function read(): Promise<void> {
+    while (pending.length) {
+      try {
+        const item = await source.next();
+        pending.shift()?.resolve(item);
+        if (item.done) close();
+      } catch (error) {
+        pending.shift()?.reject(error);
+        close();
+      }
+    }
+  }
+  return {
+    next: () => closed ? Promise.resolve(done) : new Promise<Result>((resolve, reject) => {
+      pending.push({ resolve, reject });
+      if (pending.length === 1) void read();
+    }),
+    async return() { close(); return done; },
+  };
 }
 
 interface BufferedProgressEntry {
@@ -406,9 +613,6 @@ interface SubscriberQueue {
   closed: boolean;
   notify?: () => void;
 }
-
-const DEFAULT_MAX_PROGRESS_EVENT_BYTES = 16 * 1024;
-const DEFAULT_MAX_PROGRESS_BUFFER_BYTES = 64 * 1024;
 
 export interface DualSpeedEventHubOptions {
   readonly maxProgressBufferSize?: number;
@@ -429,37 +633,57 @@ export class DualSpeedEventHub {
   private readonly subscribers = new Set<SubscriberQueue>();
   private nextSubscriberId = 1;
   private finished = false;
-  private readonly maxProgressBufferSize: number;
-  private readonly maxProgressEventBytes: number;
-  private readonly maxProgressBufferBytes: number;
+  private maxProgressBufferSize: number;
+  private maxProgressEventBytes: number;
+  private maxProgressBufferBytes: number;
 
-  constructor(optionsOrSize: number | DualSpeedEventHubOptions = 256) {
+  constructor(optionsOrSize: number | DualSpeedEventHubOptions = RUN_LIMITS.maxProgressBufferSize) {
     if (typeof optionsOrSize === "number") {
       this.maxProgressBufferSize = Math.max(1, Math.floor(optionsOrSize));
-      this.maxProgressEventBytes = DEFAULT_MAX_PROGRESS_EVENT_BYTES;
+      this.maxProgressEventBytes = RUN_LIMITS.maxProgressEventBytes;
       this.maxProgressBufferBytes = Math.max(
         this.maxProgressEventBytes,
-        Math.min(DEFAULT_MAX_PROGRESS_BUFFER_BYTES, this.maxProgressBufferSize * 8192),
+        Math.min(RUN_LIMITS.maxProgressBufferBytes, this.maxProgressBufferSize * 8192),
       );
     } else {
       this.maxProgressBufferSize = Math.max(
         1,
-        Math.floor(optionsOrSize.maxProgressBufferSize ?? 256),
+        Math.floor(optionsOrSize.maxProgressBufferSize ?? RUN_LIMITS.maxProgressBufferSize),
       );
       this.maxProgressEventBytes = Math.max(
         256,
-        Math.floor(optionsOrSize.maxProgressEventBytes ?? DEFAULT_MAX_PROGRESS_EVENT_BYTES),
+        Math.floor(optionsOrSize.maxProgressEventBytes ?? RUN_LIMITS.maxProgressEventBytes),
       );
       this.maxProgressBufferBytes = Math.max(
         this.maxProgressEventBytes,
         Math.floor(
           optionsOrSize.maxProgressBufferBytes ??
             Math.min(
-              DEFAULT_MAX_PROGRESS_BUFFER_BYTES,
+              RUN_LIMITS.maxProgressBufferBytes,
               this.maxProgressBufferSize * this.maxProgressEventBytes,
             ),
         ),
       );
+    }
+  }
+
+  /** A new holder can narrow the live stream. Never trim a committed fact. */
+  tightenProgressLimits(options: DualSpeedEventHubOptions): void {
+    const size = Math.min(this.maxProgressBufferSize, Math.max(1, Math.floor(options.maxProgressBufferSize ?? Infinity)));
+    const bytes = Math.min(this.maxProgressEventBytes, Math.max(256, Math.floor(options.maxProgressEventBytes ?? Infinity)));
+    const total = Math.min(this.maxProgressBufferBytes, Math.max(bytes, Math.floor(options.maxProgressBufferBytes ?? Infinity)));
+    if (size === this.maxProgressBufferSize && bytes === this.maxProgressEventBytes && total === this.maxProgressBufferBytes) return;
+    this.maxProgressBufferSize = size;
+    this.maxProgressEventBytes = bytes;
+    this.maxProgressBufferBytes = total;
+    for (const sub of this.subscribers) {
+      const buffer = sub.progressBuffer;
+      const start = Math.max(buffer.length - size, buffer.findLastIndex(e => e.bytes > bytes) + 1);
+      const keep = buffer.length - start;
+      while (buffer.length > keep || sub.totalBufferedBytes > total) {
+        sub.totalBufferedBytes -= buffer.shift()!.bytes;
+        sub.droppedProgress = true;
+      }
     }
   }
 
@@ -567,7 +791,7 @@ export class DualSpeedEventHub {
             };
           });
 
-        return {
+        return serializeObservation({
           async next(): Promise<IteratorResult<ObservedEventEnvelope>> {
             while (!sub.closed) {
               if (sub.factCursor < hub.facts.length) {
@@ -606,13 +830,14 @@ export class DualSpeedEventHub {
             hub.subscribers.delete(sub);
             return { done: true, value: undefined };
           },
-        };
+        });
       },
     };
   }
 }
 
 function measureProgressPayloadBytes(event: ProgressEvent): number {
+  if (event.type === "model_idle_warning") return 3 * Float64Array.BYTES_PER_ELEMENT;
   if (event.type === "text_delta" || event.type === "reasoning_delta") {
     return Buffer.byteLength(event.text, "utf8");
   }
@@ -646,6 +871,7 @@ function clipProgressEventToBytes(
   event: ProgressEvent,
   maxBytes: number,
 ): { readonly event: ProgressEvent; readonly bytes: number; readonly clipped: boolean } {
+  if (event.type === "model_idle_warning") return { event, bytes: measureProgressPayloadBytes(event), clipped: false };
   if (event.type === "text_delta" || event.type === "reasoning_delta") {
     const c = clipUtf8String(event.text, maxBytes);
     const out: ProgressEvent = c.clipped ? { ...event, text: c.text, progressGap: true } : event;

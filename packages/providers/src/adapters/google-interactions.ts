@@ -12,6 +12,7 @@
  *   同来源历史（含同来源换型号）按原 `thought` step 形状重传，跨连接/改址/跨协议/来源不明旧记录诚实省略。
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type {
   ChatRequest,
   ContentBlock,
@@ -33,28 +34,24 @@ import {
 } from "@zhixing-ai/core/resilience";
 import type { ResolvedProvider } from "../types.js";
 import {
-  createConnectionDeliveryFetch,
-  deliveryFetch,
   newDelivery,
   withDelivery,
-  type ConnectionDeliveryTransport,
 } from "./delivery-transport.js";
 import {
+  AttemptMeter,
+  OutputOrder,
   buildThinkingProtocolState,
-  collectBoundSecrets,
+  bindAdapter,
   extractRetryAfterMs,
-  isFiniteNonNegativeNumber,
+  isTokenCount,
   normalizeAdapterError,
-  normalizeToolSpecSchema,
   racePromiseWithAbort,
-  resolveAdapterProvenance,
   validateInboundThinkingProtocolState,
   withOptionalStreamMetadata,
+  withReasoning,
   type AdapterProvenance,
 } from "./protocol-helpers.js";
 import { buildGoogleInteractionsThinkingParams } from "./thinking-params.js";
-
-const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 export function resolveGoogleInteractionsUrl(baseUrl: string): string {
   const clean = baseUrl.replace(/\/+$/u, "");
@@ -71,7 +68,6 @@ interface ActiveThoughtStep {
   readonly kind: "thought";
   signature: string;
   summaryItems: Record<string, unknown>[];
-  started: boolean;
 }
 
 interface ActiveModelOutputStep {
@@ -84,7 +80,7 @@ interface ActiveFunctionCallStep {
   name: string;
   sourceIndex: number;
   started: boolean;
-  emittedArgs: boolean;
+  fragments?: string;
   initialArguments?: unknown;
 }
 
@@ -94,27 +90,15 @@ type ActiveStepState =
   | ActiveFunctionCallStep;
 
 export function createGoogleInteractionsProvider(
-  resolved: ResolvedProvider,
+  input: ResolvedProvider,
 ): LLMProvider {
-  const connectionTransport: ConnectionDeliveryTransport | undefined =
-    resolved.network !== undefined || resolved.networkProxy !== undefined
-      ? createConnectionDeliveryFetch({
-          proxyPolicy: resolved.network?.proxy ?? "inherit",
-          networkProxy: resolved.networkProxy,
-          allowPrivateOrigin: resolved.network?.allowPrivateOrigin,
-          confirmedOrigin: resolved.baseUrl,
-        })
-      : undefined;
-  const boundFetch = connectionTransport?.fetch ?? deliveryFetch;
-  const provenance = resolveAdapterProvenance(resolved, "google-interactions");
-  const boundSecrets = collectBoundSecrets(resolved);
+  const { provider: resolved, provenance, boundFetch, connectionTransport, boundSecrets } =
+    bindAdapter(input, "google-interactions");
   const endpointUrl = resolveGoogleInteractionsUrl(resolved.baseUrl);
 
   return {
     id: resolved.id,
-    protocol: "google-interactions",
-    sourceConnectionId: provenance.sourceConnectionId,
-    sourceOriginKey: provenance.sourceOriginKey,
+    ...provenance,
     appendOnlyTurnContext: false,
     models: resolved.declaredModels,
 
@@ -127,6 +111,7 @@ export function createGoogleInteractionsProvider(
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
+      const meter = new AttemptMeter();
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const inputSteps = convertMessagesToInteractionSteps(
@@ -199,17 +184,18 @@ export function createGoogleInteractionsProvider(
 
       let frameSeq = 0;
       const nextSeq = (): number => frameSeq++;
-      let nextToolSourceIndex = 0;
+      const order = new OutputOrder<{ eventType: string; payload: Record<string, unknown> }>(
+        request.includeStreamMetadata ? undefined : frame => frame.eventType === "step.stop",
+      );
+      const closed = new Set<number>();
       let responseId: string | undefined;
 
       yield { type: "message_start", frameSeq: nextSeq() };
 
-      let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
       let stopReason: StopReason = "end_turn";
       let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
       let hasToolCalls = false;
       let receivedTerminalEvent = false;
-      let receivedUsage = false;
       let responseStreamStarted = false;
       const activeSteps = new Map<number, ActiveStepState>();
 
@@ -219,6 +205,7 @@ export function createGoogleInteractionsProvider(
         delivery: ReturnType<typeof newDelivery>,
       ): Generator<StreamEvent, boolean, undefined> {
         activeSteps.delete(index);
+        closed.add(index);
         if (step.kind === "thought") {
           const thoughtPayload: Record<string, unknown> = { type: "thought" };
           if (step.signature) thoughtPayload.signature = step.signature;
@@ -246,37 +233,26 @@ export function createGoogleInteractionsProvider(
             return false;
           }
           yield {
-            type: "thinking_block_end",
+            type: "thinking_block_end", outputIndex: index,
             ...(step.signature ? { signature: step.signature } : {}),
             protocolState,
             frameSeq: nextSeq(),
           };
           return true;
         } else if (step.kind === "function_call") {
-          if (!step.started) {
-            step.started = true;
-            yield {
-              type: "tool_call_start",
-              id: step.id,
-              name: step.name,
-              sourceIndex: step.sourceIndex,
-              frameSeq: nextSeq(),
-            };
+          if (!step.started) throw new Error("Missing Google call identity.");
+          const initial = step.initialArguments;
+          if (!step.fragments && initial === undefined) throw new Error("Missing Google arguments.");
+          if (step.fragments && initial !== undefined && !isDeepStrictEqual(initial, {}) &&
+              !isDeepStrictEqual(typeof initial === "string" ? JSON.parse(initial) : initial, JSON.parse(step.fragments))) {
+            throw new Error("Conflicting Google call arguments.");
           }
-          if (!step.emittedArgs && step.initialArguments !== undefined) {
-            yield {
-              type: "tool_call_delta",
-              id: step.id,
-              argsFragment:
-                typeof step.initialArguments === "string"
-                  ? step.initialArguments
-                  : JSON.stringify(step.initialArguments),
-              sourceIndex: step.sourceIndex,
-              frameSeq: nextSeq(),
-            };
+          if (!step.fragments) {
+            yield { type: "tool_call_delta", outputIndex: index, id: step.id, sourceIndex: step.sourceIndex, frameSeq: nextSeq(),
+              argsFragment: typeof initial === "string" ? initial : JSON.stringify(initial) };
           }
           yield {
-            type: "tool_call_end",
+            type: "tool_call_end", outputIndex: index,
             id: step.id,
             sourceIndex: step.sourceIndex,
             frameSeq: nextSeq(),
@@ -284,6 +260,42 @@ export function createGoogleInteractionsProvider(
         }
         return true;
       };
+
+      function* acceptCall(index: number, raw: Record<string, unknown>, start: boolean): Generator<StreamEvent> {
+        let step = activeSteps.get(index);
+        if (!step) {
+          step = { kind: "function_call", id: "", name: "", sourceIndex: order.nextToolIndex++, started: false };
+          activeSteps.set(index, step);
+        }
+        if (step.kind !== "function_call" ||
+            (raw.id && (typeof raw.id !== "string" || (step.id && step.id !== raw.id))) ||
+            (raw.name && (typeof raw.name !== "string" || (step.name && step.name !== raw.name)))) {
+          throw new Error("Conflicting Google call identity.");
+        }
+        hasToolCalls = true;
+        if (typeof raw.id === "string") step.id ||= raw.id;
+        if (typeof raw.name === "string") step.name ||= raw.name;
+        if (!step.started && step.id && step.name) {
+          step.started = true;
+          yield { type: "tool_call_start", outputIndex: index, id: step.id, name: step.name, sourceIndex: step.sourceIndex, frameSeq: nextSeq() };
+          if (step.fragments) yield { type: "tool_call_delta", outputIndex: index, id: step.id, argsFragment: step.fragments,
+            sourceIndex: step.sourceIndex, frameSeq: nextSeq() };
+        }
+        const args = raw.arguments;
+        if (args == null) return;
+        if (typeof args === "string" && !start) {
+          step.fragments = (step.fragments ?? "") + args;
+          if (step.started) yield { type: "tool_call_delta", outputIndex: index, id: step.id, argsFragment: args,
+            sourceIndex: step.sourceIndex, frameSeq: nextSeq() };
+        } else {
+          const initial = step.initialArguments;
+          if (initial !== undefined && !isDeepStrictEqual(initial, {}) &&
+              !isDeepStrictEqual(typeof initial === "string" ? JSON.parse(initial) : initial, args)) {
+            throw new Error("Conflicting Google call arguments.");
+          }
+          if (args !== "") step.initialArguments = args;
+        }
+      }
 
       const delivery = newDelivery();
       try {
@@ -321,29 +333,44 @@ export function createGoogleInteractionsProvider(
 
         responseStreamStarted = true;
 
-        for await (const frame of readSseFrames(response.body, request.abortSignal)) {
-          if (frame.data === "[DONE]") break;
-          let payload: Record<string, unknown>;
-          try {
-            payload = JSON.parse(frame.data) as Record<string, unknown>;
-          } catch {
-            continue;
+        const orderedEvents = async function* (body: ReadableStream<Uint8Array>) {
+          for await (const frame of readSseFrames(body, request.abortSignal)) {
+            if (frame.data === "[DONE]") break;
+            const payload = asRecord(JSON.parse(frame.data));
+            if (!payload) throw new Error("Invalid Google stream event.");
+            const eventType = typeof payload.event_type === "string" ? payload.event_type : frame.event;
+            if (!eventType) throw new Error("Missing Google event type.");
+            if (eventType === "interaction.completed" || eventType === "interaction.failed") {
+              observeGoogleUsage(meter, asRecord(payload.interaction)?.usage);
+            }
+            if (receivedTerminalEvent) throw new Error("Conflicting event after Google completion.");
+            if (eventType.startsWith("step.")) {
+              yield* order.accept(readStepIndex(payload.index), { eventType, payload });
+            } else {
+              if (eventType === "interaction.completed") yield* order.finish();
+              if (eventType === "interaction.failed" || eventType === "error") yield* order.drain();
+              yield { eventType, payload };
+            }
           }
-
-          const eventType =
-            typeof payload.event_type === "string"
-              ? payload.event_type
-              : frame.event ?? "";
-
-          if (eventType === "interaction.created") {
+          yield* order.finish();
+        };
+        for await (const { eventType, payload } of order.read(orderedEvents(response.body))) {
+          if (eventType.startsWith("step.") && closed.has(readStepIndex(payload.index))) {
+            throw new Error("Google step already closed.");
+          }
+          if (eventType === "interaction.created" || eventType === "interaction.completed") {
             const interaction = asRecord(payload.interaction);
             if (typeof interaction?.id === "string" && interaction.id.length > 0) {
+              if (responseId && responseId !== interaction.id) throw new Error("Google interaction identity changed.");
               responseId = interaction.id;
             }
-          } else if (eventType === "step.start") {
+          }
+          if (eventType === "step.start") {
             const index = readStepIndex(payload.index);
+            if (activeSteps.has(index)) throw new Error("Conflicting Google step identity.");
             const step = asRecord(payload.step);
             const stepType = typeof step?.type === "string" ? step.type : "";
+            if (!step || !stepType) throw new Error("Invalid Google step.");
             if (stepType === "thought") {
               const initialSig =
                 typeof step?.signature === "string" ? step.signature : "";
@@ -353,19 +380,18 @@ export function createGoogleInteractionsProvider(
                 kind: "thought",
                 signature: initialSig,
                 summaryItems,
-                started: true,
               };
               activeSteps.set(index, state);
-              yield { type: "thinking_block_start", frameSeq: nextSeq() };
+              yield { type: "thinking_block_start", outputIndex: index, frameSeq: nextSeq() };
               if (initialDisplay) {
-                yield { type: "thinking_delta", thinking: initialDisplay, frameSeq: nextSeq() };
+                yield { type: "thinking_delta", outputIndex: index, thinking: initialDisplay, frameSeq: nextSeq() };
               }
             } else if (stepType === "model_output") {
               activeSteps.set(index, { kind: "model_output" });
               const initialText = extractContentArrayText(step?.content);
               if (initialText) {
                 yield {
-                  type: "text_delta",
+                  type: "text_delta", outputIndex: index,
                   text: initialText,
                   ...(request.includeStreamMetadata === true
                     ? { blockId: `goog-text-${index}` }
@@ -374,91 +400,35 @@ export function createGoogleInteractionsProvider(
                 };
               }
             } else if (stepType === "function_call" || stepType === "tool_call") {
-              const callId =
-                typeof step?.id === "string" && step.id.length > 0
-                  ? step.id
-                  : `gcall_${index}`;
-              const callName =
-                typeof step?.name === "string" ? step.name : "";
-              const sourceIndex = nextToolSourceIndex++;
-              const hasInitialNonEmptyArgs =
-                step?.arguments !== undefined &&
-                step.arguments !== null &&
-                (typeof step.arguments !== "object" ||
-                  Object.keys(step.arguments as Record<string, unknown>).length > 0);
-              const state: ActiveFunctionCallStep = {
-                kind: "function_call",
-                id: callId,
-                name: callName,
-                sourceIndex,
-                started: Boolean(callName),
-                emittedArgs: false,
-                ...(hasInitialNonEmptyArgs
-                  ? { initialArguments: step?.arguments }
-                  : {}),
-              };
-              activeSteps.set(index, state);
-              hasToolCalls = true;
-              if (callName) {
-                yield {
-                  type: "tool_call_start",
-                  id: callId,
-                  name: callName,
-                  sourceIndex,
-                  frameSeq: nextSeq(),
-                };
-              }
-            }
+              yield* acceptCall(index, step, true);
+            } else throw new Error("Unsupported Google step.");
           } else if (eventType === "step.delta") {
             const index = readStepIndex(payload.index);
             const delta = asRecord(payload.delta);
-            if (!delta) continue;
+            if (!delta) throw new Error("Invalid Google step delta.");
             const deltaType = typeof delta.type === "string" ? delta.type : "";
-
-            if (deltaType === "thought_summary") {
-              let step = activeSteps.get(index);
-              if (!step || step.kind !== "thought") {
-                step = {
-                  kind: "thought",
-                  signature: "",
-                  summaryItems: [],
-                  started: true,
-                };
+            const active = activeSteps.get(index);
+            if (deltaType === "thought_summary" || deltaType === "thought_signature") {
+              if (active && active.kind !== "thought") throw new Error("Conflicting Google thought step.");
+              const step: ActiveThoughtStep = active ?? { kind: "thought", signature: "", summaryItems: [] };
+              if (!active) {
                 activeSteps.set(index, step);
-                yield { type: "thinking_block_start", frameSeq: nextSeq() };
+                yield { type: "thinking_block_start", outputIndex: index, frameSeq: nextSeq() };
               }
-              const rawSummaryDelta =
-                delta.content !== undefined
-                  ? delta.content
-                  : delta.summary !== undefined
-                    ? delta.summary
-                    : delta.text;
-              const displayChunk = appendThoughtSummaryItems(
-                step.summaryItems,
-                rawSummaryDelta,
-              );
-              if (displayChunk) {
-                yield { type: "thinking_delta", thinking: displayChunk, frameSeq: nextSeq() };
-              }
-            } else if (deltaType === "thought_signature") {
-              let step = activeSteps.get(index);
-              if (!step || step.kind !== "thought") {
-                step = {
-                  kind: "thought",
-                  signature: "",
-                  summaryItems: [],
-                  started: true,
-                };
-                activeSteps.set(index, step);
-                yield { type: "thinking_block_start", frameSeq: nextSeq() };
-              }
-              if (typeof delta.signature === "string" && delta.signature.length > 0) {
+              if (deltaType === "thought_signature") {
+                if (typeof delta.signature !== "string") throw new Error("Invalid Google signature.");
                 step.signature += delta.signature;
+              } else {
+                const thinking = appendThoughtSummaryItems(step.summaryItems, delta.content ?? delta.summary ?? delta.text);
+                if (thinking) yield { type: "thinking_delta", outputIndex: index, thinking, frameSeq: nextSeq() };
               }
             } else if (deltaType === "text") {
-              if (typeof delta.text === "string" && delta.text.length > 0) {
+              if (active && active.kind !== "model_output") throw new Error("Conflicting Google text step.");
+              if (typeof delta.text !== "string") throw new Error("Invalid Google text.");
+              if (!active) activeSteps.set(index, { kind: "model_output" });
+              if (delta.text.length > 0) {
                 yield {
-                  type: "text_delta",
+                  type: "text_delta", outputIndex: index,
                   text: delta.text,
                   ...(request.includeStreamMetadata === true
                     ? { blockId: `goog-text-${index}` }
@@ -467,97 +437,21 @@ export function createGoogleInteractionsProvider(
                 };
               }
             } else if (deltaType === "arguments_delta") {
-              const step = activeSteps.get(index);
-              const fragment =
-                typeof delta.arguments === "string"
-                  ? delta.arguments
-                  : typeof delta.arguments_string === "string"
-                    ? delta.arguments_string
-                    : typeof delta.text === "string"
-                      ? delta.text
-                      : "";
-              if (step?.kind === "function_call" && fragment.length > 0) {
-                if (!step.started && step.name) {
-                  step.started = true;
-                  yield {
-                    type: "tool_call_start",
-                    id: step.id,
-                    name: step.name,
-                    sourceIndex: step.sourceIndex,
-                    frameSeq: nextSeq(),
-                  };
-                }
-                step.emittedArgs = true;
-                yield {
-                  type: "tool_call_delta",
-                  id: step.id,
-                  argsFragment: fragment,
-                  sourceIndex: step.sourceIndex,
-                  frameSeq: nextSeq(),
-                };
+              const fragment = delta.arguments ?? delta.arguments_string ?? delta.text;
+              if (active?.kind !== "function_call" || typeof fragment !== "string") {
+                throw new Error("Invalid Google argument delta.");
               }
+              yield* acceptCall(index, { ...delta, arguments: fragment }, false);
             } else if (deltaType === "function_call" || deltaType === "tool_call") {
-              let step = activeSteps.get(index);
-              const callId =
-                typeof delta.id === "string" && delta.id.length > 0
-                  ? delta.id
-                  : step?.kind === "function_call"
-                    ? step.id
-                    : `gcall_${index}`;
-              const callName =
-                typeof delta.name === "string" && delta.name.length > 0
-                  ? delta.name
-                  : step?.kind === "function_call"
-                    ? step.name
-                    : "";
-              if (!step || step.kind !== "function_call") {
-                step = {
-                  kind: "function_call",
-                  id: callId,
-                  name: callName,
-                  sourceIndex: nextToolSourceIndex++,
-                  started: false,
-                  emittedArgs: false,
-                };
-                activeSteps.set(index, step);
-              }
-              hasToolCalls = true;
-              if (!step.started && step.name) {
-                step.started = true;
-                yield {
-                  type: "tool_call_start",
-                  id: step.id,
-                  name: step.name,
-                  sourceIndex: step.sourceIndex,
-                  frameSeq: nextSeq(),
-                };
-              }
-              if (delta.arguments !== undefined && delta.arguments !== null) {
-                step.emittedArgs = true;
-                yield {
-                  type: "tool_call_delta",
-                  id: step.id,
-                  argsFragment:
-                    typeof delta.arguments === "string"
-                      ? delta.arguments
-                      : JSON.stringify(delta.arguments),
-                  sourceIndex: step.sourceIndex,
-                  frameSeq: nextSeq(),
-                };
-              }
-            }
+              yield* acceptCall(index, delta, false);
+            } else throw new Error("Unsupported Google step delta.");
           } else if (eventType === "step.stop") {
             const index = readStepIndex(payload.index);
             const step = activeSteps.get(index);
-            if (step) {
-              const ok = yield* flushStep(index, step, delivery);
-              if (!ok) return;
-            }
+            if (!step) throw new Error("Orphan Google step stop.");
+            if (!(yield* flushStep(index, step, delivery))) return;
           } else if (eventType === "interaction.completed") {
             const interaction = asRecord(payload.interaction);
-            if (typeof interaction?.id === "string" && interaction.id.length > 0) {
-              responseId = interaction.id;
-            }
             const status =
               typeof interaction?.status === "string" ? interaction.status : "";
             if (status === "failed" || status === "cancelled") {
@@ -589,24 +483,6 @@ export function createGoogleInteractionsProvider(
               return;
             }
             receivedTerminalEvent = true;
-            if (interaction?.usage) {
-              const u = asRecord(interaction.usage);
-              const hasInput =
-                u !== undefined &&
-                (isFiniteNonNegativeNumber(u.total_input_tokens) ||
-                  isFiniteNonNegativeNumber(u.input_tokens));
-              const hasOutput =
-                u !== undefined &&
-                (isFiniteNonNegativeNumber(u.total_output_tokens) ||
-                  isFiniteNonNegativeNumber(u.output_tokens));
-              const isAuthoritative = hasInput && hasOutput;
-              if (isAuthoritative || !receivedUsage) {
-                usage = extractGoogleInteractionsUsage(interaction.usage);
-              }
-              if (isAuthoritative) {
-                receivedUsage = true;
-              }
-            }
             if (status === "content_filter" || status === "safety") {
               stopReason = "end_turn";
               rawStopReason = "content_filter";
@@ -688,13 +564,13 @@ export function createGoogleInteractionsProvider(
         type: "message_end",
         stopReason,
         rawStopReason,
-        usage,
-        usageAuthoritative: receivedUsage,
+        usage: meter.usage,
+        usageAuthoritative: meter.current?.authoritative ?? false,
         ...(responseId ? { responseId } : {}),
         frameSeq: nextSeq(),
       };
         })(),
-        request.includeStreamMetadata === true,
+        request.includeStreamMetadata === true, meter,
       );
     },
   };
@@ -734,10 +610,12 @@ function convertMessagesToInteractionSteps(
     for (const block of normalized) {
       if (block.type === "tool_result") {
         flushUserContent();
+        const name = block.toolName ?? toolNameById.get(block.toolUseId);
+        if (!name) throw new Error("Google Interactions: missing function name for tool result");
         steps.push({
           type: "function_result",
           call_id: block.toolUseId,
-          name: toolNameById.get(block.toolUseId) ?? "tool",
+          name,
           result: block.content,
           ...(block.isError ? { is_error: true } : {}),
         });
@@ -827,7 +705,7 @@ function convertToolsToInteractions(
     type: "function",
     name: tool.name,
     description: tool.description,
-    parameters: normalizeToolSpecSchema(tool.inputSchema) as unknown as Record<string, unknown>,
+    parameters: tool.inputSchema as unknown as Record<string, unknown>,
   }));
 }
 
@@ -845,6 +723,7 @@ async function* readSseFrames(
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let tail = "";
 
   try {
     while (true) {
@@ -855,39 +734,25 @@ async function* readSseFrames(
         void reader.cancel().catch(() => undefined);
       });
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      let boundary = findSseBoundary(buffer);
-      while (boundary !== null) {
-        const rawBlock = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary.length);
-        const frame = parseSseBlock(rawBlock);
+      // Scan each incoming byte once, retaining the possible prefix of a split CRLF separator.
+      const text = tail + decoder.decode(value, { stream: true });
+      let start = 0;
+      for (const match of text.matchAll(/\r?\n\r?\n/gu)) {
+        const frame = parseSseBlock(buffer + text.slice(start, match.index));
+        start = match.index + match[0].length;
+        buffer = "";
         if (frame) yield frame;
-        boundary = findSseBoundary(buffer);
       }
+      const end = Math.max(start, text.length - 3);
+      buffer += text.slice(start, end);
+      tail = text.slice(end);
     }
-    buffer += decoder.decode();
-    const trailing = parseSseBlock(buffer);
+    const trailing = parseSseBlock(buffer + tail + decoder.decode());
     if (trailing) yield trailing;
   } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // ignore cancel errors on already-closed stream
-    }
+    void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
-}
-
-function findSseBoundary(
-  text: string,
-): { readonly index: number; readonly length: number } | null {
-  const lf = text.indexOf("\n\n");
-  const crlf = text.indexOf("\r\n\r\n");
-  if (lf === -1 && crlf === -1) return null;
-  if (lf === -1) return { index: crlf, length: 4 };
-  if (crlf === -1) return { index: lf, length: 2 };
-  return crlf < lf ? { index: crlf, length: 4 } : { index: lf, length: 2 };
 }
 
 function parseSseBlock(rawBlock: string): SseFrame | null {
@@ -920,12 +785,7 @@ async function buildGoogleHttpError(
 ): Promise<Error> {
   let rawText = "";
   try {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    rawText = new TextDecoder("utf-8").decode(
-      buf.byteLength > MAX_ERROR_BODY_BYTES
-        ? buf.subarray(0, MAX_ERROR_BODY_BYTES)
-        : buf,
-    );
+    rawText = await response.text(); // boundedModelFetch stops the upstream at the error limit.
   } catch {
     rawText = response.statusText || "HTTP error";
   }
@@ -1037,6 +897,18 @@ function buildGoogleStreamError(
   );
 }
 
+function observeGoogleUsage(meter: AttemptMeter, raw: unknown): void {
+  const u = asRecord(raw);
+  if (!u || !Object.keys(u).length) return;
+  const candidate = extractGoogleInteractionsUsage(u);
+  const authoritative = (isTokenCount(u.total_input_tokens) || isTokenCount(u.input_tokens)) &&
+    (isTokenCount(u.total_output_tokens) || isTokenCount(u.output_tokens)) &&
+    (u.total_thought_tokens === undefined || u.total_thought_tokens === 0 || isTokenCount(u.total_tokens)) &&
+    (u.total_tokens === undefined || u.total_tokens === candidate.inputTokens + candidate.outputTokens) &&
+    !(isTokenCount(u.total_thought_tokens) && u.total_thought_tokens > candidate.outputTokens);
+  meter.observe(candidate, authoritative);
+}
+
 export function extractGoogleInteractionsUsage(raw: unknown): TokenUsage {
   const u = asRecord(raw);
   if (!u) return { inputTokens: 0, outputTokens: 0 };
@@ -1044,10 +916,10 @@ export function extractGoogleInteractionsUsage(raw: unknown): TokenUsage {
     readNumber(u.total_input_tokens) ?? readNumber(u.input_tokens) ?? 0;
   const baseOutput =
     readNumber(u.total_output_tokens) ?? readNumber(u.output_tokens) ?? 0;
-  const thoughtTokens = readNumber(u.total_thought_tokens) ?? 0;
+  const thoughtTokens = readNumber(u.total_thought_tokens);
   const totalTokens = readNumber(u.total_tokens);
   const outputTokens =
-    thoughtTokens > 0 &&
+    thoughtTokens !== undefined &&
     totalTokens !== undefined &&
     inputTokens + baseOutput + thoughtTokens === totalTokens
       ? baseOutput + thoughtTokens
@@ -1058,7 +930,7 @@ export function extractGoogleInteractionsUsage(raw: unknown): TokenUsage {
   if (cached > 0) {
     usage.cacheReadTokens = cached;
   }
-  return usage;
+  return withReasoning(usage, thoughtTokens);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -1068,11 +940,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function readStepIndex(value: unknown): number {
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : 0;
+  if (!isTokenCount(value)) throw new Error("Invalid Google step index.");
+  return value;
 }
 
 function readNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  return isTokenCount(value) ? value : undefined;
 }
 
 function isPlainTextSummaryItem(item: Record<string, unknown>): item is { type: "text"; text: string } {

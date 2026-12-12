@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import type { ApprovalWaitOutcome, JournalDispatchState } from "./contracts.js";
+import { intersectTerms } from "./policy-terms.js";
+import { narrowLimits, RUN_LIMITS } from "./run-limits.js";
 import { canonicalJsonStringify } from "./schema-validator.js";
 import type { WriterIdentity, WriterStopState } from "./contracts.js";
 import {
@@ -23,12 +26,10 @@ import {
   type JournalAddress,
   journalAddressId,
   type JournalRunSnapshot,
-  type NormalizedResourceKey,
   type PersistedBudgetIntentRecord,
   type PersistedRunSpecHeader,
   type RunTerminal,
   type ToolEffectClass,
-  type ToolSettlementItem,
 } from "./contracts.js";
 
 export function deepCloneAndFreeze<T>(value: T): T {
@@ -91,40 +92,13 @@ export function writersStopped(state: WriterStopState): boolean {
   return state.writerLiveness === "terminated_verified" && !state.priorWriter;
 }
 
-export interface ReducedIntentState extends WriterStopState {
-  batchPlan?: import("./contracts.js").NestedBatchPlan;
-  incrementalBatchPlan?: true;
-  readonly callKey: string;
-  readonly providerCallId?: string;
-  readonly sourceIndex?: number;
-  readonly toolName: string;
-  readonly toolVersion?: string;
-  readonly effectClass: ToolEffectClass;
-  readonly effectIdempotencyKey: string;
-  readonly argsDigest: string;
-  readonly args?: Readonly<Record<string, unknown>>;
-  readonly expectedResourceVersion?: string;
-  readonly dispatchPermit?: string;
-  readonly targetResources: readonly NormalizedResourceKey[];
-  readonly conflictDomain: string;
-  readonly writerEpoch: number;
-  readonly isMetaWrapper?: boolean;
-  readonly terminateAfterCall?: boolean;
-  jobId?: string;
-  effectOutcome: "pending" | "committed" | "failed" | "uncertain";
-  writerLiveness: "alive" | "terminated_verified";
-  finalCommitEpochFenced?: boolean;
-  settledSnapshot?: ToolSettlementItem;
-  recoveryAttemptCount: number;
-}
-
 export interface ReducedRunJournalState {
   lastOutcomeCommit?: { readonly version: number; readonly epoch: number; readonly digest: string; readonly timestampMs?: number; readonly endVersion?: number };
   readonly coordination?: true;
   readonly runId: string;
   readonly openInputId: string;
   readonly openPayloadDigest: string;
-  readonly persistedSpec?: PersistedRunSpecHeader;
+  persistedSpec?: PersistedRunSpecHeader;
   readonly parentRunId?: string;
   version: number;
   writerEpoch: number;
@@ -143,16 +117,17 @@ export interface ReducedRunJournalState {
   activeWriters: Record<string, DurableActiveWriterEntry>;
   bufferedNotifications: Record<string, ReducedBufferedNotification>;
   consumedNotifications: Record<string, boolean>;
+  approvalDecisions?: Record<string, ApprovalWaitOutcome>;
   notificationSlotByCommandId: Record<string, string>;
-  pendingInputCommandIds: string[];
   detachedTransferIds: string[];
   runDeadlineAtMs?: number;
   commandReceipts: Record<string, ReducedCommandReceiptEntry>;
   revokedTools: string[];
   allToolsRevoked: boolean;
   forbiddenEffectKeys: string[];
+  modelAdmission?: JournalRunSnapshot["modelAdmission"];
   consumedPermits: Record<string, true>;
-  intentStates: Record<string, ReducedIntentState>;
+  intentStates: Record<string, JournalDispatchState>;
   budgetIntents: Record<string, PersistedBudgetIntentRecord>;
   lastAppliedTxSeq?: number;
 }
@@ -180,9 +155,11 @@ export function childMembership(
   return children;
 }
 
-function writerProjection(writer: ReducedIntentState): WriterStopState {
+function writerProjection(writer: JournalDispatchState): WriterStopState {
   return {
     recoveryAttemptCount: writer.recoveryAttemptCount,
+    dispatchEpoch: writer.writerEpoch,
+    ...(writer.acceptedJob?.controllerEpoch !== undefined && { controllerEpoch: writer.acceptedJob.controllerEpoch }),
     writerLiveness: writer.finalCommitEpochFenced ? "terminated_verified" : writer.writerLiveness,
     ...(writer.dispatchPermit !== undefined ? { dispatchPermit: writer.dispatchPermit } : {}),
     ...(writer.dispatchVersion !== undefined ? { dispatchVersion: writer.dispatchVersion } : {}),
@@ -191,8 +168,13 @@ function writerProjection(writer: ReducedIntentState): WriterStopState {
   };
 }
 
-function updateWriterIndex(doc: ReducedRunJournalState, writer: ReducedIntentState): void {
-  if (writer.isMetaWrapper || writer.effectClass === "pure_read") return;
+/** The declared subtree effect orders sibling calls. Only the actual executor can own a writer. */
+export function isEffectWriter(call: {effectClass: ToolEffectClass; isMetaWrapper?: boolean; foreground?: boolean}): boolean {
+  return call.effectClass !== "pure_read" && !call.isMetaWrapper && !call.foreground;
+}
+
+function updateWriterIndex(doc: ReducedRunJournalState, writer: JournalDispatchState): void {
+  if (!isEffectWriter(writer)) return;
   if (!writer.priorWriter && (writersStopped(writer) || writer.finalCommitEpochFenced)) {
     delete doc.activeWriters[writer.callKey];
     return;
@@ -200,14 +182,16 @@ function updateWriterIndex(doc: ReducedRunJournalState, writer: ReducedIntentSta
   const prior = doc.activeWriters[writer.callKey];
   doc.activeWriters[writer.callKey] = {
     runId: doc.runId, callKey: writer.callKey, toolName: writer.toolName, effectIdempotencyKey: writer.effectIdempotencyKey,
-    targetResources: writer.targetResources, conflictDomain: writer.conflictDomain, writerEpoch: writer.writerEpoch,
+    targetResources: writer.acceptedJob?.targetResources ?? writer.targetResources, conflictDomain: writer.conflictDomain,
+    writerEpoch: writer.acceptedJob?.ownerEpoch ?? writer.writerEpoch,
     ...(writer.recoveryAttemptCount || writer.dispatchVersion !== undefined ? { writerScope: writerProjection(writer) } : {}),
-    ...(writer.jobId && !writer.priorWriter ? { jobId: writer.jobId } : {}),
-    ...(prior?.deadlineMs !== undefined && prior.jobId === writer.jobId ? { deadlineMs: prior.deadlineMs } : {}),
+    ...(writer.jobId !== undefined && !writer.priorWriter ? { jobId: writer.jobId } : {}),
+    ...(writer.acceptedJob ? { deadlineMs: writer.acceptedJob.deadlineMs } :
+      prior?.deadlineMs !== undefined && prior.jobId === writer.jobId ? { deadlineMs: prior.deadlineMs } : {}),
   };
 }
 
-function applyEarlyJobStop(doc: ReducedRunJournalState, writer: ReducedIntentState, jobId: string): void {
+function applyEarlyJobStop(doc: ReducedRunJournalState, writer: JournalDispatchState, jobId: string): void {
   for (const { payload } of Object.values(doc.bufferedNotifications)) {
     if (payload.notificationKind === "external_job_result" && payload.writerStopped === true && payload.jobId === jobId &&
         payload.callKey === writer.callKey) applyWriterStop(writer, { jobId });
@@ -218,14 +202,33 @@ function applyEarlyJobStop(doc: ReducedRunJournalState, writer: ReducedIntentSta
   }
 }
 
+/** A local holder can learn the job ID after the matching proof committed. */
+export function confirmLateJob(doc: ReducedRunJournalState | undefined, key: string, permit: string, job: string) {
+  const writer = doc?.intentStates[key];
+  if (!doc || !writer || writer.dispatchPermit !== permit || writer.priorWriter ||
+      !hasVerifiedWriterStop(doc, key, job)) return false;
+  writer.jobId = job;
+  applyEarlyJobStop(doc, writer, job);
+  updateWriterIndex(doc, writer);
+  return !doc.activeWriters[key];
+}
+
 /** Only an identified stopped writer or its effect-side fence releases the old write lease. */
 export function hasVerifiedWriterStop(
   doc: Pick<ReducedRunJournalState, "activeWriters" | "intentStates" | "records" | "facts">,
   callKey: string,
   jobId?: string,
 ): boolean {
-  if (doc.activeWriters[callKey] !== undefined) return false;
   const st = doc.intentStates[callKey];
+  if (st && jobId !== undefined && st.jobId === undefined && !st.priorWriter && st.recoveryAttemptCount === 0) {
+    // A timed-out local writer can learn its job identity after the terminal and
+    // after a peer's proof. Only the actual holder can supply this missing binding.
+    const bound = { ...st, jobId };
+    return doc.facts.some(fact =>
+      (fact.type === "writer_termination_verified" || (fact.type === "late_effect_reconciled" && fact.writerStopped)) &&
+      fact.callKey === callKey && fact.jobId === jobId && identifiesWriter(bound, fact, false));
+  }
+  if (doc.activeWriters[callKey] !== undefined) return false;
   if (st) {
     if (jobId !== undefined && st.jobId !== undefined && st.jobId !== jobId) {
       return false;
@@ -243,7 +246,7 @@ export function hasVerifiedWriterStop(
   const writer: WriterIdentity = {
     jobId,
     dispatchPermit: permit ?? intent?.dispatchPermit,
-    dispatchVersion: intent && !intent.dispatchPermit ? record?.version : undefined,
+    dispatchVersion: intent && intent.dispatchPermit === undefined ? record?.version : undefined,
   };
   const switched = (intent?.recoveryAttemptCount ?? 0) > 0;
   const fact = doc.facts.findLast(e => {
@@ -290,7 +293,7 @@ export function createInitialReducedRunState(input: {
     openInputId: input.inputId,
     openPayloadDigest: input.payloadDigest,
     ...(frozenSpec ? { persistedSpec: frozenSpec } : {}),
-    ...(frozenSpec?.parentRunId ? { parentRunId: frozenSpec.parentRunId } : {}),
+    ...(frozenSpec?.parentRunId !== undefined ? { parentRunId: frozenSpec.parentRunId } : {}),
     version: 0,
     writerEpoch: input.writerEpoch,
     closed: false,
@@ -307,7 +310,6 @@ export function createInitialReducedRunState(input: {
     bufferedNotifications: dictionary(),
     consumedNotifications: dictionary(),
     notificationSlotByCommandId: dictionary(),
-    pendingInputCommandIds: [],
     detachedTransferIds: [],
     ...(deadlineMs !== undefined && Number.isFinite(deadlineMs)
       ? { runDeadlineAtMs: now + Math.max(0, deadlineMs) }
@@ -350,13 +352,27 @@ type BufferedDecision = { readonly commandId?: string; readonly payload: Readonl
 type DecisionLookup = (slotKey: string) => BufferedDecision | undefined;
 type DecisionTarget = { kind: "approval"; requestId: string } | { kind: "extjob_keyed"; jobId: string; callKey: string };
 
+function matchesApproval(requestId: string, payload: Readonly<Record<string, unknown>>): boolean {
+  return typeof payload.approved === "boolean" &&
+    (payload.notificationKind === undefined || payload.notificationKind === "approval_decision") &&
+    (payload.approvalRequestId === undefined || payload.approvalRequestId === requestId);
+}
+
+export function approvalOutcome(payload: Readonly<Record<string, unknown>>): ApprovalWaitOutcome {
+  const { approved, reason, editedArgs } = payload;
+  return {
+    decision: approved === true ? "approved" : "denied",
+    ...(typeof reason === "string" ? { reason } : {}),
+    ...(editedArgs && typeof editedArgs === "object" && !Array.isArray(editedArgs)
+      ? { editedArgs: editedArgs as Readonly<Record<string, unknown>> } : {}),
+  };
+}
+
 export function matchingParkedDecision(target: DecisionTarget, lookup: DecisionLookup, allowBare = false) {
   const direct = lookup(encodeNotificationSlotKey(target));
   const payload = direct?.payload;
   if (target.kind === "approval") {
-    return direct && payload && (payload.notificationKind === "approval_decision" ||
-      (payload.notificationKind === undefined && typeof payload.approved === "boolean")) &&
-      (payload.approvalRequestId === undefined || payload.approvalRequestId === target.requestId)
+    return direct && payload && matchesApproval(target.requestId, payload)
       ? { slot: target, entry: direct } : undefined;
   }
   const isJobResult = (data: Readonly<Record<string, unknown>>) =>
@@ -373,7 +389,7 @@ export function matchingParkedDecision(target: DecisionTarget, lookup: DecisionL
 
 export function checkpointHasDecision(state: DurableParkedRunState, lookup: DecisionLookup, ownerCount: (jobId: string) => number): boolean {
   return state.pendingApprovals.some(a => matchingParkedDecision({ kind: "approval", requestId: a.ticket.requestId }, lookup)) ||
-    state.pendingExternalJobs.some(j => matchingParkedDecision({ kind: "extjob_keyed", jobId: j.jobId, callKey: j.callKey }, lookup, ownerCount(j.jobId) === 1));
+    state.pendingExternalJobs.some(j => j.foregroundChildId === undefined && matchingParkedDecision({ kind: "extjob_keyed", jobId: j.jobId, callKey: j.callKey }, lookup, ownerCount(j.jobId) === 1));
 }
 
 export interface JournalAppendAttempt {
@@ -506,6 +522,20 @@ export function appendCommandBatch(journal: JournalPort, runId: string, version:
 }
 
 /** The original run header retains the parent when an adapter omits the optional snapshot projection. */
+/** Version belongs to the run that owns the attempt. Descendants can inherit IDs, not an ancestor's version. */
+export function attemptsBeforeLocalPromotion(
+  version: number | undefined, recorded: Iterable<string> | undefined,
+  attempts: JournalRunSnapshot["budgetIntents"] | readonly PersistedBudgetIntentRecord[],
+): Set<string> {
+  const ids = new Set(recorded);
+  if (version !== undefined && ids.size === 0) {
+    for (const attempt of Array.isArray(attempts) ? attempts : Object.values(attempts ?? {})) {
+      if (attempt.firstVersion !== undefined && attempt.firstVersion < version) ids.add(attempt.attemptId);
+    }
+  }
+  return ids;
+}
+
 export function recordedParent(state: Pick<JournalRunSnapshot, "parentRunId" | "persistedSpec"> | undefined): string | undefined {
   return state?.parentRunId ?? state?.persistedSpec?.parentRunId;
 }
@@ -541,9 +571,93 @@ export function* snapshotOnlyNotifications(snap: JournalRunSnapshot, records: re
   }
 }
 
-/** Read retained records and projections at one committed version, including logs whose tail was compacted. */
-export async function readRunJournalView(journal: JournalPort, runId: string, initialRecords?: readonly JournalRecord[]) {
-  let anchor = await journal.snapshot(runId);
+/** The caller consumes one recovery projection. A journal implementing only the
+ * base snapshot contract is reduced here, never by the execution driver. */
+export async function readRecoveryView(journal: JournalPort, runId: string) {
+  const first = await journal.snapshot(runId, { checkpoint: true });
+  if (!first) return;
+  if (first.checkpoint) {
+    return {
+      snapshot: withRecordedParent(first),
+      openingIndex: openingInputIndex(first),
+      reduced: {
+        ...first.checkpoint,
+        inFlightTurn: first.inFlightTurn, pendingTerminalAfterTurn: first.pendingTerminalAfterTurn,
+        revokedTools: first.revokedTools ?? [], allToolsRevoked: first.allToolsRevoked === true,
+        forbiddenEffectKeys: first.forbiddenEffectKeys ?? [], bufferedNotifications: first.bufferedNotifications ?? {},
+        runDeadlineAtMs: first.runDeadlineAtMs, budgetIntents: first.budgetIntents ?? {},
+      },
+    };
+  }
+  const view = await readRunJournalView(journal, runId, undefined, first);
+  if (!view) return;
+  const { snapshot: snap, records } = view;
+  const { index: openingIndex, normalizedFacts } = projectOpening(snap, records);
+  const { items } = snap;
+  const facts = normalizedFacts ?? snap.facts;
+  const reduced = createInitialReducedRunState({
+    runId,
+    inputId: snap.openInputId ?? runId,
+    payloadDigest: "",
+    writerEpoch: snap.writerEpoch,
+    ...(snap.persistedSpec ? { persistedSpec: snap.persistedSpec } : {}),
+    freezeSpec: false,
+  });
+  reduced.inFlightTurn = snap.inFlightTurn ?? null;
+  reduced.pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn ?? null;
+  reduced.revokedTools = [...(snap.revokedTools ?? [])];
+  reduced.allToolsRevoked = snap.allToolsRevoked === true;
+  reduced.forbiddenEffectKeys = [...(snap.forbiddenEffectKeys ?? [])];
+  reduced.notificationSlotByCommandId = { ...(snap.notificationSlotByCommandId ?? {}) };
+
+  for (const fact of facts) {
+    if (fact.type === "permission_revoked") {
+      if (fact.toolName !== undefined) {
+        if (!reduced.revokedTools.includes(fact.toolName)) {
+          reduced.revokedTools.push(fact.toolName);
+        }
+      } else {
+        reduced.allToolsRevoked = true;
+      }
+    }
+  }
+
+  for (const { key, slotKey, entry } of snapshotOnlyNotifications(snap, records)) {
+    reduced.bufferedNotifications[slotKey] = {
+      requestId: key,
+      ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
+      payload: entry.payload,
+      version: entry.version ?? 0,
+    };
+    if (entry.commandId !== undefined) {
+      reduced.notificationSlotByCommandId[entry.commandId] = slotKey;
+    }
+  }
+
+  for (const rec of records) {
+    reduced.version = rec.version - 1;
+    applyJournalEntriesToState(reduced, rec.writerEpoch, [rec.entry], {
+      nowMs: rec.timestampMs,
+      cloneAndFreezeEntries: false,
+      storeRecords: false,
+      skipItemsAndFactsPush: true,
+      openingInputSeq: openingIndex !== undefined ? items[openingIndex]!.seq : undefined,
+    });
+  }
+
+  for (const [callKey, writer] of Object.entries(snap.recoveredWriters ?? {})) {
+    const current = reduced.intentStates[callKey];
+    if (current) {
+      current.writerLiveness = writer.writerLiveness;
+      current.priorWriter = writer.priorWriter;
+    }
+  }
+  return { snapshot: { ...snap, facts }, openingIndex, reduced };
+}
+
+/** Read retained records and projections at one committed version, including compacted tails. */
+export async function readRunJournalView(journal: JournalPort, runId: string, initialRecords?: readonly JournalRecord[], initial?: JournalRunSnapshot) {
+  let anchor = initial ?? await journal.snapshot(runId);
   if (!anchor) return undefined;
   if (initialRecords && initialRecords.at(-1)?.version === anchor.version) {
     return { snapshot: withRecordedParent(anchor), records: initialRecords };
@@ -649,7 +763,7 @@ export function assertJournalPreconditions(
     if (proof.dispatchVersion !== undefined && (!Number.isSafeInteger(proof.dispatchVersion) || proof.dispatchVersion < 1)) {
       throw new Error("dispatchVersion must identify a committed dispatch_intent record.");
     }
-    if (!proof.jobId && !proof.dispatchPermit && proof.dispatchVersion === undefined && (state.intentStates?.[proof.callKey]?.recoveryAttemptCount ?? 0) > 0) {
+    if (proof.jobId === undefined && proof.dispatchPermit === undefined && proof.dispatchVersion === undefined && (state.intentStates?.[proof.callKey]?.recoveryAttemptCount ?? 0) > 0) {
       throw new Error("Writer identity is ambiguous after recovery. Supply the writer's dispatchPermit or jobId, or the original dispatchVersion for a pre-permit writer.");
     }
   }
@@ -657,20 +771,18 @@ export function assertJournalPreconditions(
 }
 
 /**
- * Dry-run validates bare `notification_consumed` slot resolution before mutating `state`.
+ * Validate a bound decision against its committed ticket and first proposal before mutation.
+ * Legacy bare consumption additionally requires unambiguous slot resolution.
  */
 export function validateNotificationSlotsBeforeApply(
   state: Pick<
     ReducedRunJournalState,
-    "bufferedNotifications" | "consumedNotifications" | "notificationSlotByCommandId"
+    "bufferedNotifications" | "consumedNotifications" | "notificationSlotByCommandId" | "facts"
   >,
   entries: readonly JournalRecord["entry"][],
 ): void {
-  const hasBareConsumed = entries.some(
-    (e) =>
-      e.kind === "notification_consumed" && e.slot === undefined && e.commandId === undefined,
-  );
-  if (!hasBareConsumed) return;
+  if (!entries.some(e => e.kind === "notification_consumed" &&
+    (e.approval || (e.slot === undefined && e.commandId === undefined)))) return;
   const simBuffered: Record<string, ReducedBufferedNotification> = {
     ...state.bufferedNotifications,
   };
@@ -685,13 +797,16 @@ export function validateNotificationSlotsBeforeApply(
         entry.commandId,
         entry.slot,
       );
-      if (entry.commandId) {
+      const slot = parseNotificationSlotKey(slotKey);
+      if (slot?.kind === "approval" && (entry.requestId !== slot.requestId ||
+          !matchesApproval(slot.requestId, entry.payload))) continue;
+      if (entry.commandId !== undefined) {
         simSlotByCmd[entry.commandId] = slotKey;
       }
       if (!simConsumed[slotKey] && simBuffered[slotKey] === undefined) {
         simBuffered[slotKey] = {
           requestId: entry.requestId,
-          ...(entry.commandId ? { commandId: entry.commandId } : {}),
+          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
           payload: entry.payload,
           version: 0,
         };
@@ -717,6 +832,15 @@ export function validateNotificationSlotsBeforeApply(
         },
       );
       const bufferedEntry = simBuffered[slotKey];
+      if (entry.approval) {
+        const request = state.facts.find(f => f.type === "approval_requested" && f.ticket.requestId === entry.requestId);
+        if (request?.type !== "approval_requested" || (request.record && request.record.callKey !== entry.approval.callKey) ||
+            entry.slot?.kind !== "approval" || entry.slot.requestId !== entry.requestId || simConsumed[slotKey] ||
+            !bufferedEntry || (bufferedEntry.commandId ?? entry.requestId) !== entry.commandId ||
+            !matchesApproval(entry.requestId, bufferedEntry.payload) ||
+            !sameEntry(approvalOutcome(bufferedEntry.payload), approvalOutcome(entry.approval)))
+          throw new Error("Approval decision does not match the outstanding invocation and notification.");
+      }
       const ownedByOtherCommand =
         entry.commandId !== undefined &&
         bufferedEntry?.commandId !== undefined &&
@@ -781,8 +905,21 @@ export function applyJournalEntriesToState(
       }
     }
     // The epoch comparison is a submission precondition. Persist its outcome, which is replayable.
-    if (entry.kind === "writer_claim" && entry.previousWriterEpoch !== undefined)
-      entry = { kind: "writer_claim", claimId: entry.claimId };
+    if (entry.kind === "writer_claim") {
+      const { previousWriterEpoch: _precondition, ...claim } = entry;
+      entry = claim;
+      const spec = doc.persistedSpec;
+      if (spec && claim.policy) {
+        doc.persistedSpec = { ...spec, ...intersectTerms(spec, claim.policy), autoGrantStrategyMetaTools: false };
+      }
+      if (spec && (claim.limits || claim.maxInputQueueSize !== undefined)) {
+        const limits = claim.limits ? narrowLimits(spec.limits, claim.limits) : spec.limits;
+        const cap = Math.min(limits?.maxInputQueueSize ?? RUN_LIMITS.maxInputQueueSize, claim.maxInputQueueSize ?? Infinity);
+        doc.persistedSpec = { ...doc.persistedSpec!, limits: { ...limits, maxInputQueueSize: cap } };
+      }
+      if (claim.runDeadlineAtMs !== undefined && Number.isFinite(claim.runDeadlineAtMs))
+        doc.runDeadlineAtMs = Math.min(doc.runDeadlineAtMs ?? Infinity, claim.runDeadlineAtMs);
+    }
     let resolvedConsumedSlotKey: string | undefined;
 
     if (entry.kind === "buffered_notification") {
@@ -797,7 +934,7 @@ export function applyJournalEntriesToState(
         const targetJobId = parsedSlot.jobId;
         const candidateCallKeys = new Set<string>();
         for (const j of doc.parkedState?.pendingExternalJobs ?? []) {
-          if (j.jobId === targetJobId) candidateCallKeys.add(j.callKey);
+          if (j.foregroundChildId === undefined && j.jobId === targetJobId) candidateCallKeys.add(j.callKey);
         }
         for (const st of Object.values(doc.intentStates)) {
           if (st.jobId === targetJobId) candidateCallKeys.add(st.callKey);
@@ -875,6 +1012,10 @@ export function applyJournalEntriesToState(
 
     if (entry.kind === "coordination_state") {
       doc.coordinationState = entry.doc;
+    } else if (entry.kind === "tool_catalog" && doc.persistedSpec) {
+      // The opening digest, policy ceiling and any in-flight declaration stay fixed across catalog changes.
+      const { catalogRev, toolIdentities, toolVersions } = entry;
+      doc.persistedSpec = { ...doc.persistedSpec, catalogRev, toolIdentities, toolVersions };
     } else if (entry.kind === "canonical") {
       if (!skipItemsAndFactsPush) {
         doc.items.push(entry.item);
@@ -889,9 +1030,6 @@ export function applyJournalEntriesToState(
           doc.pendingTerminalAfterTurn = null;
         }
         const consumedCmdId = entry.item.commandId;
-        doc.pendingInputCommandIds = doc.pendingInputCommandIds.filter(
-          (id) => id !== consumedCmdId,
-        );
         const inputSlotKey = encodeNotificationSlotKey({
           kind: "input",
           commandId: consumedCmdId,
@@ -906,10 +1044,13 @@ export function applyJournalEntriesToState(
       }
     } else if (entry.kind === "dispatch_intent") {
       const prevIntent = doc.intentStates[entry.callKey];
+      if (prevIntent?.sourceIndex !== undefined && entry.sourceIndex !== undefined && prevIntent.sourceIndex !== entry.sourceIndex) {
+        throw new Error("Conflicting dispatch identities for " + entry.callKey);
+      }
       const nextAttempt = entry.recoveryAttemptCount ?? 0;
       const switched = prevIntent && nextAttempt > prevIntent.recoveryAttemptCount;
       // Old materialized states may predate dispatchVersion; unsettled intents retain their original journal record.
-      const previous = switched && !prevIntent.dispatchPermit && prevIntent.dispatchVersion === undefined
+      const previous = switched && prevIntent.dispatchPermit === undefined && prevIntent.dispatchVersion === undefined
         ? { ...prevIntent, dispatchVersion: doc.records.findLast(r => r.version < doc.version &&
             r.entry.kind === "dispatch_intent" && r.entry.callKey === entry.callKey)?.version }
         : prevIntent;
@@ -919,28 +1060,32 @@ export function applyJournalEntriesToState(
         : prevIntent?.priorWriter;
       doc.intentStates[entry.callKey] = {
         ...(priorWriter ? { priorWriter } : {}),
-        ...(!entry.dispatchPermit ? { dispatchVersion: doc.version } : {}),
+        ...(entry.dispatchPermit === undefined ? { dispatchVersion: doc.version } : {}),
         callKey: entry.callKey,
-        ...(entry.providerCallId ? { providerCallId: entry.providerCallId } : {}),
+        ...(entry.providerCallId !== undefined ? { providerCallId: entry.providerCallId } : {}),
+        ...(entry.nested ? { nested: entry.nested } : {}),
         ...(entry.sourceIndex !== undefined ? { sourceIndex: entry.sourceIndex } : {}),
         toolName: entry.toolName,
-        ...(entry.toolVersion ? { toolVersion: entry.toolVersion } : {}),
+        ...(entry.toolVersion !== undefined ? { toolVersion: entry.toolVersion } : {}),
         effectClass: entry.effectClass ?? "external",
         effectIdempotencyKey: entry.effectIdempotencyKey,
         argsDigest: entry.argsDigest,
         ...(entry.args ? { args: entry.args } : {}),
+        ...(entry.approval ? { approval: entry.approval } : {}),
         ...(entry.expectedResourceVersion !== undefined
           ? { expectedResourceVersion: entry.expectedResourceVersion }
           : {}),
-        ...(entry.dispatchPermit ? { dispatchPermit: entry.dispatchPermit } : {}),
+        ...(entry.dispatchPermit !== undefined ? { dispatchPermit: entry.dispatchPermit } : {}),
         targetResources: entry.targetResources,
         conflictDomain: entry.conflictDomain,
         writerEpoch,
         ...(entry.isMetaWrapper || prevIntent?.isMetaWrapper ? { isMetaWrapper: true } : {}),
+        ...(entry.executionMode && { executionMode: entry.executionMode }),
+        ...(entry.foreground || prevIntent?.foreground ? { foreground: true } : {}),
         ...(entry.terminateAfterCall || prevIntent?.terminateAfterCall
           ? { terminateAfterCall: true }
           : {}),
-        ...(entry.jobId ? { jobId: entry.jobId } : {}),
+        ...(entry.jobId !== undefined ? { jobId: entry.jobId } : {}),
         effectOutcome: entry.effectOutcome,
         writerLiveness: entry.writerLiveness,
         ...(entry.finalCommitEpochFenced !== undefined
@@ -960,7 +1105,7 @@ export function applyJournalEntriesToState(
         doc.forbiddenEffectKeys.push(entry.effectIdempotencyKey);
       }
       const writer = doc.intentStates[entry.callKey]!;
-      if (entry.effectClass !== "pure_read" && !entry.isMetaWrapper) updateWriterIndex(doc, writer);
+      updateWriterIndex(doc, writer);
     } else if (entry.kind === "writer_state_update") {
       const st = doc.intentStates[entry.callKey];
       // Older control messages paired a proof-only writer update with the public evidence fact.
@@ -976,6 +1121,7 @@ export function applyJournalEntriesToState(
           st.incrementalBatchPlan = entry.incrementalBatchPlan;
         }
         if (entry.jobId !== undefined) st.jobId = entry.jobId;
+        if (entry.acceptedJob) st.acceptedJob = entry.acceptedJob;
         if (entry.effectOutcome !== undefined) st.effectOutcome = entry.effectOutcome;
         if (entry.writerLiveness === "terminated_verified" || entry.finalCommitEpochFenced) st.writerLiveness = "terminated_verified";
         else if (entry.writerLiveness === "alive" && st.writerLiveness !== "terminated_verified") st.writerLiveness = "alive";
@@ -995,7 +1141,7 @@ export function applyJournalEntriesToState(
           doc.forbiddenEffectKeys.push(st.effectIdempotencyKey);
         }
       }
-      if (st && entry.jobId) applyEarlyJobStop(doc, st, entry.jobId);
+      if (st && entry.jobId !== undefined) applyEarlyJobStop(doc, st, entry.jobId);
       if (st) updateWriterIndex(doc, st);
       else if (entry.writerLiveness === "terminated_verified" || entry.finalCommitEpochFenced) delete doc.activeWriters[entry.callKey];
     } else if (entry.kind === "in_flight_turn") {
@@ -1011,6 +1157,7 @@ export function applyJournalEntriesToState(
       if (entry.state) {
         doc.inFlightTurn = null;
         for (const job of entry.state.pendingExternalJobs) {
+          if (job.foregroundChildId !== undefined) continue;
           const writer = doc.intentStates[job.callKey];
           if (writer) {
             writer.jobId = job.jobId;
@@ -1035,6 +1182,8 @@ export function applyJournalEntriesToState(
       }
     } else if (entry.kind === "buffered_notification") {
       const notification = entry.payload;
+      if (entry.slot?.kind === "approval" && (entry.requestId !== entry.slot.requestId ||
+          !matchesApproval(entry.slot.requestId, notification))) continue;
       if (notification.notificationKind === "external_job_result" && notification.writerStopped === true &&
           typeof notification.callKey === "string" && typeof notification.jobId === "string") {
         const writer = doc.intentStates[notification.callKey];
@@ -1050,7 +1199,7 @@ export function applyJournalEntriesToState(
         entry.slot,
       );
       const slotByCmd = (doc.notificationSlotByCommandId ??= {});
-      if (entry.commandId) {
+      if (entry.commandId !== undefined) {
         slotByCmd[entry.commandId] = slotKey;
       }
       const cmdAlreadyConsumed =
@@ -1063,7 +1212,7 @@ export function applyJournalEntriesToState(
       ) {
         doc.bufferedNotifications[slotKey] = {
           requestId: entry.requestId,
-          ...(entry.commandId ? { commandId: entry.commandId } : {}),
+          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
           payload: entry.payload,
           version: doc.version,
         };
@@ -1091,8 +1240,12 @@ export function applyJournalEntriesToState(
             ? entry.commandId
             : undefined
           : bufferedEntry?.commandId;
-      if (consumedCmdId) consumeReceipt(doc, consumedCmdId, options?.onImplicitConsumption);
+      if (consumedCmdId !== undefined) consumeReceipt(doc, consumedCmdId, options?.onImplicitConsumption);
       if (!ownedByOtherCommand) {
+        if (entry.approval && !doc.consumedNotifications[slotKey]) {
+          const decisions = doc.approvalDecisions ??= dictionary<ApprovalWaitOutcome>();
+          decisions[entry.approval.callKey] ??= approvalOutcome(entry.approval);
+        }
         if (!doc.consumedNotifications[slotKey]) options?.onSlotClosed?.(slotKey, consumedCmdId);
         doc.consumedNotifications[slotKey] = true;
         delete doc.bufferedNotifications[slotKey];
@@ -1109,6 +1262,23 @@ export function applyJournalEntriesToState(
       }
     } else if (entry.kind === "budget_intent") {
       const prevIntent = doc.budgetIntents[entry.attemptId];
+      // A late withdrawal or payment can finish before its waiting driver records the timeout.
+      if (prevIntent?.status === "released") continue;
+      if (prevIntent?.paymentPending) {
+        const confirmed = !entry.paymentPending && (entry.status === "settled" || entry.conservativeSettled);
+        if (!confirmed || entry.writerEpoch !== prevIntent.writerEpoch) continue;
+      }
+      if (prevIntent?.status === "settled" ||
+          (prevIntent?.reconcileDeadlineMs !== undefined && now >= prevIntent.reconcileDeadlineMs)) {
+        if (prevIntent.paymentPending) {
+          const { paymentPending: _paid, paymentBasis: _basis, ...closed } =
+            prevIntent.status === "settled" ? prevIntent : closeAtUpperBound(prevIntent);
+          doc.budgetIntents[entry.attemptId] = closed;
+        }
+        continue;
+      }
+      if (prevIntent?.conservativeSettled && entry.paymentPending) continue;
+      const deadline = prevIntent?.reconcileDeadlineMs ?? entry.reconcileDeadlineMs;
       const reservedTokens =
         entry.reservedTokens ?? entry.estimatedInputTokens + entry.effectiveMaxOutputTokens;
       doc.budgetIntents[entry.attemptId] = {
@@ -1125,7 +1295,15 @@ export function applyJournalEntriesToState(
           : {}),
         writerEpoch: entry.writerEpoch ?? writerEpoch,
         firstVersion: prevIntent?.firstVersion ?? doc.version,
+        ...(entry.undelivered !== undefined && { undelivered: entry.undelivered }),
+        ...((entry.contact || (entry.paymentPending && prevIntent?.contact)) && {
+          contact: entry.contact ?? prevIntent?.contact,
+        }),
+        ...(entry.paymentPending && { paymentPending: true }),
+        ...(entry.paymentBasis && { paymentBasis: entry.paymentBasis }),
         ...(entry.conservativeSettled ? { conservativeSettled: true } : {}),
+        ...(deadline !== undefined && { reconcileDeadlineMs: deadline }),
+        ...(entry.usageUnknown && { usageUnknown: true }),
         status: entry.status,
       };
     } else if (entry.kind === "fact") {
@@ -1140,14 +1318,10 @@ export function applyJournalEntriesToState(
       if (!skipItemsAndFactsPush) {
         doc.facts.push(entry.event);
       }
-      if (entry.event.type === "input_accepted") {
-        if (!doc.pendingInputCommandIds.includes(entry.event.commandId)) {
-          doc.pendingInputCommandIds.push(entry.event.commandId);
-        }
-      } else if (entry.event.type === "cancel_accepted") {
+      if (entry.event.type === "cancel_accepted") {
         doc.cancelAccepted = true;
       } else if (entry.event.type === "permission_revoked") {
-        if (entry.event.toolName) {
+        if (entry.event.toolName !== undefined) {
           if (!doc.revokedTools.includes(entry.event.toolName)) {
             doc.revokedTools.push(entry.event.toolName);
           }
@@ -1160,6 +1334,14 @@ export function applyJournalEntriesToState(
       ) {
         if (!doc.detachedTransferIds.includes(entry.event.transferId)) {
           doc.detachedTransferIds.push(entry.event.transferId);
+        }
+        if (entry.event.type === "subrun_promoted_to_background" && doc.persistedSpec) {
+          const { retainedAuthorityId } = entry.event;
+          doc.persistedSpec = { ...doc.persistedSpec, ...intersectTerms(doc.persistedSpec, entry.event),
+            ...(retainedAuthorityId !== undefined && {
+              policyAuthorityRequired: true, policyAuthorityId: retainedAuthorityId ?? undefined,
+            }),
+          };
         }
         if (
           entry.event.type === "subrun_promoted_to_background" &&
@@ -1174,7 +1356,6 @@ export function applyJournalEntriesToState(
         doc.parkedState = null;
         doc.inFlightTurn = null;
         doc.pendingTerminalAfterTurn = null;
-        doc.pendingInputCommandIds = [];
         if (!doc.terminal) {
           doc.terminal = entry.event.terminal;
           for (const u of entry.event.terminal.unconsumedInputs) {
@@ -1187,7 +1368,7 @@ export function applyJournalEntriesToState(
               delete doc.bufferedNotifications[inputSlotKey];
             }
             const prevRec = doc.commandReceipts[u.commandId];
-            if (prevRec) {
+            if (prevRec?.receipt.status === "accepted_in_run") {
               doc.commandReceipts[u.commandId] = {
                 digest: prevRec.digest,
                 receipt: {
@@ -1200,7 +1381,9 @@ export function applyJournalEntriesToState(
           }
           doc.bufferedNotifications = dictionary();
           for (const [cmdId, recEntry] of Object.entries(doc.commandReceipts)) {
-            if (recEntry.receipt.status === "accepted_in_run") {
+            // An input is sealed only by its actual terminal manifest. Other pending
+            // notifications have no user-input payload in that manifest.
+            if (recEntry.receipt.status === "accepted_in_run" && recEntry.receipt.acceptedSeq === undefined) {
               doc.commandReceipts[cmdId] = {
                 digest: recEntry.digest,
                 receipt: {
@@ -1342,7 +1525,8 @@ export function compactRecords(
         const slot = parseNotificationSlotKey(slotKey);
         if (!slot) throw new Error("Cannot preserve a consumed notification without its resolved slot.");
         projected.set(record.version, { ...record, entry: {
-          kind: "notification_consumed", requestId: getNotificationSlotRawId(slot), slot, ...(commandId ? { commandId } : {}),
+          kind: "notification_consumed", requestId: getNotificationSlotRawId(slot), slot, ...(commandId !== undefined ? { commandId } : {}),
+          ...(entry.kind === "notification_consumed" && entry.approval ? { approval: entry.approval } : {}),
         } });
       },
     });
@@ -1389,10 +1573,7 @@ export function isRunReady(doc: ReducedRunJournalState): boolean {
   return hasOpeningData(doc) || (doc.version > 0 && Object.keys(doc.intentStates).length > 0);
 }
 
-export function buildSnapshotFromReducedState(
-  doc: ReducedRunJournalState,
-  options?: { readonly cloneAndFreeze?: boolean },
-): JournalRunSnapshot {
+function historicalJobOwners(doc: ReducedRunJournalState) {
   const jobOwners = new Map<string, Set<string>>();
   const addOwner = (jobId: string, callKey: string): void => {
     let set = jobOwners.get(jobId);
@@ -1402,14 +1583,101 @@ export function buildSnapshotFromReducedState(
     }
     set.add(callKey);
   };
-  let recoveredWriters: Record<string, WriterStopState> | undefined;
   for (const st of Object.values(doc.intentStates)) {
-    if (st.recoveryAttemptCount) (recoveredWriters ??= dictionary())[st.callKey] = writerProjection(st);
-    if (st.priorWriter?.jobId) addOwner(st.priorWriter.jobId, st.callKey);
-    if (st.jobId) addOwner(st.jobId, st.callKey);
+    if (st.priorWriter?.jobId !== undefined) addOwner(st.priorWriter.jobId, st.callKey);
+    if (st.jobId !== undefined) addOwner(st.jobId, st.callKey);
   }
   for (const j of doc.parkedState?.pendingExternalJobs ?? []) {
-    addOwner(j.jobId, j.callKey);
+    if (j.foregroundChildId === undefined) addOwner(j.jobId, j.callKey);
+  }
+  return jobOwners;
+}
+
+/** A child reference is meaningful only under its original joint creation fact. */
+export function waitingChildren(state?: DurableParkedRunState | null): string[] {
+  return state?.pendingExternalJobs.flatMap(job => job.foregroundChildId !== undefined ? [job.foregroundChildId] : []) ?? [];
+}
+
+/** A queued input can outlive a wake. Only events after this parking cut can wake it again.
+ * Zero means runnable now; null waits for an external decision without a timer. */
+export function checkpointWakeAt(
+  state: DurableParkedRunState,
+  boundary: number,
+  run: Pick<JournalRunSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs">,
+  lookup: DecisionLookup,
+  ownerCount: (jobId: string) => number,
+): number | null {
+  if (run.cancelAccepted || checkpointHasDecision(state, lookup, ownerCount)) return 0;
+  const children = waitingChildren(state);
+  if (children.length) {
+    const roles = childMembership(run.facts);
+    if (children.some(id => roles.get(id) === "detached")) return 0;
+  }
+  for (let i = run.facts.length - 1; i >= 0; i--) {
+    const f = run.facts[i]!;
+    if (f.version <= boundary) break;
+    if (f.type === "input_accepted" || f.type === "permission_revoked") return 0;
+  }
+  let at = run.runDeadlineAtMs ?? Infinity;
+  for (const { ticket } of state.pendingApprovals) {
+    if (ticket.deadlineMs > 0) at = Math.min(at, ticket.deadlineMs);
+  }
+  for (const job of state.pendingExternalJobs) {
+    if (job.deadlineMs > 0) at = Math.min(at, job.deadlineMs);
+  }
+  return Number.isFinite(at) ? at : null;
+}
+
+export function runnableAt(doc: ReducedRunJournalState): number | null {
+  if (!doc.parked || !doc.parkedState) return 0;
+  const boundary = doc.records.findLast(row => row.entry.kind === "parked_state")?.version;
+  if (boundary === undefined) throw new Error("Missing parking boundary for " + doc.runId);
+  const owners = historicalJobOwners(doc);
+  return checkpointWakeAt(doc.parkedState, boundary, doc,
+    key => doc.consumedNotifications[key] ? undefined : doc.bufferedNotifications[key],
+    id => owners.get(id)?.size ?? 0);
+}
+
+/** The deadline itself commits the upper-bound charge. Reads after it need no
+ * new run writer and cannot reopen a sealed terminal. Old holds have no deadline. */
+type TimedHold = Pick<PersistedBudgetIntentRecord, "status" | "reservedTokens" | "reservedCostMicros" |
+  "reconcileDeadlineMs" | "actualTokens" | "actualCostMicros" | "usageUnknown" | "paymentBasis">;
+
+function closeAtUpperBound<T extends TimedHold>(hold: T): T {
+  if (hold.paymentBasis?.usage?.authoritative && !hold.paymentBasis.terminalUsageMissing) {
+    return { ...hold, status: "settled" };
+  }
+  return { ...hold, status: "settled", usageUnknown: true,
+    actualTokens: Math.max(hold.reservedTokens, hold.actualTokens ?? 0),
+    ...((hold.reservedCostMicros !== undefined || hold.actualCostMicros !== undefined) &&
+      { actualCostMicros: Math.max(hold.reservedCostMicros ?? 0, hold.actualCostMicros ?? 0) }) };
+}
+
+export function chargesAt<T extends TimedHold>(holds: Readonly<Record<string, T>>, now: number) {
+  let result: Record<string, T> | undefined;
+  for (const [id, hold] of Object.entries(holds)) {
+    if (hold.status !== "reserved" || hold.reconcileDeadlineMs === undefined || !(now >= hold.reconcileDeadlineMs)) continue;
+    result ??= dictionary(holds);
+    result[id] = closeAtUpperBound(hold);
+  }
+  return result ?? holds;
+}
+
+function projectedBalance(state: Readonly<Record<string, unknown>>, now: number) {
+  const attempts = state.attempts as Readonly<Record<string, TimedHold>> | undefined;
+  if (!attempts || typeof state.rootLeaseId !== "string") return state;
+  const charges = chargesAt(attempts, now);
+  return charges === attempts ? state : { ...state, attempts: charges };
+}
+
+export function buildSnapshotFromReducedState(
+  doc: ReducedRunJournalState,
+  options?: { readonly cloneAndFreeze?: boolean; readonly authorityId?: string; readonly checkpoint?: boolean },
+): JournalRunSnapshot {
+  const jobOwners = historicalJobOwners(doc);
+  let recoveredWriters: Record<string, WriterStopState> | undefined;
+  for (const st of Object.values(doc.intentStates)) {
+    if (st.recoveryAttemptCount || st.acceptedJob) (recoveredWriters ??= dictionary())[st.callKey] = writerProjection(st);
   }
   const historicalJobCallKeys: Record<string, readonly string[]> = dictionary();
   for (const [jobId, set] of jobOwners.entries()) {
@@ -1426,7 +1694,7 @@ export function buildSnapshotFromReducedState(
   for (const [reqId, entry] of Object.entries(doc.bufferedNotifications)) {
     if (!doc.consumedNotifications[reqId]) {
       bufferedNotifications[reqId] = {
-        ...(entry.commandId ? { commandId: entry.commandId } : {}),
+        ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
         payload: entry.payload,
         ...(entry.version !== undefined ? { version: entry.version } : {}),
       };
@@ -1440,6 +1708,13 @@ export function buildSnapshotFromReducedState(
 
   const { normalizedFacts } = projectOpening(doc, doc.records, false);
   const snap: JournalRunSnapshot = {
+    ...(options?.checkpoint && {
+      checkpoint: {
+        intentStates: doc.intentStates, parkedState: doc.parkedState,
+        consumedNotifications: doc.consumedNotifications, approvalDecisions: doc.approvalDecisions,
+      },
+    }),
+    ...(options?.authorityId !== undefined ? { authorityId: options.authorityId } : {}),
     ...(!isRunReady(doc) && !doc.coordination ? { openingPending: true } : {}),
     ...(recoveredWriters ? { recoveredWriters } : {}),
     runId: doc.runId,
@@ -1449,12 +1724,13 @@ export function buildSnapshotFromReducedState(
     writerEpoch: doc.writerEpoch,
     closed: doc.closed,
     parked: doc.parked,
+    ...(doc.parked && doc.parkedState?.pendingApprovals.length ? { pendingApprovals: doc.parkedState.pendingApprovals } : {}),
     cancelAccepted: doc.cancelAccepted,
     items: doc.items,
     facts: normalizedFacts ?? doc.facts,
     ...(doc.terminal ? { terminal: doc.terminal } : {}),
     ...(doc.persistedSpec ? { persistedSpec: doc.persistedSpec } : {}),
-    ...(doc.parentRunId ? { parentRunId: doc.parentRunId } : {}),
+    ...(doc.parentRunId !== undefined ? { parentRunId: doc.parentRunId } : {}),
     ...(doc.detachedTransferIds.length > 0 ? { detachedTransferIds: doc.detachedTransferIds } : {}),
     ...(doc.runDeadlineAtMs !== undefined ? { runDeadlineAtMs: doc.runDeadlineAtMs } : {}),
     ...(doc.revokedTools.length > 0 ? { revokedTools: doc.revokedTools } : {}),
@@ -1462,7 +1738,8 @@ export function buildSnapshotFromReducedState(
     ...(doc.forbiddenEffectKeys.length > 0
       ? { forbiddenEffectKeys: doc.forbiddenEffectKeys }
       : {}),
-    ...(hasBudgetIntents ? { budgetIntents: doc.budgetIntents } : {}),
+    ...(doc.modelAdmission && { modelAdmission: doc.modelAdmission }),
+    ...(hasBudgetIntents ? { budgetIntents: chargesAt(doc.budgetIntents, Date.now()) } : {}),
     ...(hasHistoricalJobs ? { historicalJobCallKeys } : {}),
     ...(hasBufferedNotifications || doc.parked ? { bufferedNotifications } : {}),
     ...(hasNotificationSlotByCommandId
@@ -1472,7 +1749,7 @@ export function buildSnapshotFromReducedState(
     ...(doc.pendingTerminalAfterTurn
       ? { pendingTerminalAfterTurn: doc.pendingTerminalAfterTurn }
       : {}),
-    ...(doc.coordinationState ? { coordinationState: doc.coordinationState } : {}),
+    ...(doc.coordinationState ? { coordinationState: projectedBalance(doc.coordinationState, Date.now()) } : {}),
   };
 
   const projected = withRecordedParent(snap);
@@ -1527,7 +1804,7 @@ export function formatExposedBufferedNotifications(
   for (const item of items) {
     const exposedKey = item.useSlot ? item.slotKey : item.rawId;
     out[exposedKey] = {
-      ...(item.entry.commandId ? { commandId: item.entry.commandId } : {}),
+      ...(item.entry.commandId !== undefined ? { commandId: item.entry.commandId } : {}),
       payload: item.entry.payload,
     };
   }

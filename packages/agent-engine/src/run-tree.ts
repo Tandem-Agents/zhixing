@@ -1,530 +1,63 @@
-import { recordedParent, isCurrentWriter, childMembership } from "./journal-state-reducer.js";
+import { recordedParent, isCurrentWriter, childMembership, JournalOperationFailure } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
-import { isHardBudgetExceeded } from "./attempt-budget.js";
-import { attemptsBeforeLocalPromotion, SharedBudgetLineageCoordinator } from "./budget-lineage.js";
+import { effectKey, subrunCallKey } from "./call-identity.js";
+import { releaseForeground, type ForegroundOwner } from "./foreground.js";
+import { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import {
   CrossAuthorityMigrationError,
   DurabilityRequiredError,
   IdempotencyConflictError,
+  isSameReasoningOrigin,
   SubRunLimitExceededError,
   StaleWriterEpochError,
   VersionConflictError,
   type BudgetLease,
-  type BudgetReservationReceipt,
-  type BudgetReservationRequest,
-  type BudgetSettlementInput,
-  type BudgetSnapshot,
   type CanonicalItem,
   type DetachSubRunReceipt,
   type DetachSubRunRequest,
   type EngineLimits,
   type EngineRunSpec,
   type FactEvent,
+  type ForegroundScope,
   type JournalPort,
   type JournalRunSnapshot,
-  type PolicyAuthorizationContext,
-  type PolicyDecision,
   type PolicyGate,
-  type RunHandle,
   type RunTerminal,
   type SubRunSpec,
-  type UnattendedApprovalPolicy,
-  type UnconfirmedEffectRecord,
 } from "./contracts.js";
 import { deepCloneAndFreeze } from "./memory-journal.js";
+import { journalResources, verifiedAuthority, resourceKeysWithin } from "./resource-lock.js";
 import {
-  InMemoryBudgetLease,
-  calculateUpperBoundCostMicros,
-  calculateUsageCostMicros,
+  type InMemoryBudgetLease,
+  DefaultPolicyGate,
+  submitting,
+  recordedBudgetScopes,
+  deriveChildBudget,
+  isHardBudgetExceeded,
   unwrapInMemoryBudgetLease,
 } from "./retry-and-budget.js";
 import { canonicalJsonStringify } from "./schema-validator.js";
+import { IntersectedSubRunPolicyGate } from "./policy.js";
+import { intersectTerms } from "./policy-terms.js";
+import { ForegroundPolicy, policyDeclaration } from "./run-spec.js";
 
-export const DEFAULT_MAX_SUBRUN_DEPTH = 2;
-export const DEFAULT_MAX_ACTIVE_SUBRUNS = 4;
+import { narrowLimits, DEFAULT_MAX_ACTIVE_SUBRUNS, DEFAULT_MAX_SUBRUN_DEPTH } from "./run-limits.js";
 
-/**
- * Alias highlighting hierarchical shared-root budget accounting across parent + sub-runs.
- */
-export const HierarchicalBudgetLease = InMemoryBudgetLease;
-
-/**
- * Child budget-slice wrapper used when a custom `BudgetLease` port does not implement
- * `deriveChildLease`: enforces the child's own `maxTotalTokens` / `maxCostMicros` ceiling locally
- * while delegating every reservation/settlement/release atomically to the parent lease!
- */
-class SlicedChildBudgetLease implements BudgetLease {
-  private readonly maxTotalTokens?: number;
-  private readonly maxCostMicros?: number;
-  private consumedTokens = 0;
-  private consumedCostMicros = 0;
-  private readonly pending = new Map<
-    string,
-    { reservedTokens: number; reservedCostMicros: number; settled: boolean }
-  >();
-  private readonly settledAttempts = new Set<string>();
-
-  constructor(
-    private readonly parentLease: BudgetLease,
-    slice: { readonly maxTotalTokens?: number; readonly maxCostMicros?: number },
-  ) {
-    this.maxTotalTokens = slice.maxTotalTokens;
-    this.maxCostMicros = slice.maxCostMicros;
-  }
-
-  async reserve(req: BudgetReservationRequest): Promise<BudgetReservationReceipt> {
-    if (this.settledAttempts.has(req.attemptId)) {
-      return { granted: true, reservedTokens: 0 };
-    }
-    const existing = this.pending.get(req.attemptId);
-    if (existing) {
-      return {
-        granted: true,
-        reservedTokens: existing.reservedTokens,
-        reservedCostMicros: existing.reservedCostMicros,
-      };
-    }
-
-    const parentSnap = this.parentLease.snapshot();
-    const hardBudget = parentSnap.hardBudget;
-    const neededTokens =
-      Math.max(0, Math.ceil(req.estimatedInputTokens)) +
-      Math.max(0, Math.ceil(req.effectiveMaxOutputTokens));
-    const hasExplicitCost =
-      req.explicitCostMicros !== undefined && Number.isFinite(req.explicitCostMicros);
-    const neededCost = hasExplicitCost
-      ? Math.max(0, Math.ceil(req.explicitCostMicros!))
-      : req.pricing !== undefined
-        ? calculateUpperBoundCostMicros(
-            req.estimatedInputTokens,
-            req.effectiveMaxOutputTokens,
-            req.pricing,
-          )
-        : 0;
-
-    if (
-      this.maxCostMicros !== undefined &&
-      hardBudget &&
-      (!req.pricingKnown || (!req.pricing && !hasExplicitCost))
-    ) {
-      return { granted: false, reason: "cost_upper_bound_unverifiable", reservedTokens: 0 };
-    }
-    if (this.maxTotalTokens !== undefined) {
-      const pendingTokens = [...this.pending.values()].reduce(
-        (sum, p) => sum + (p.settled ? 0 : p.reservedTokens),
-        0,
-      );
-      if (this.consumedTokens + pendingTokens + neededTokens > this.maxTotalTokens) {
-        return { granted: false, reason: "budget_exceeded", reservedTokens: 0 };
-      }
-    }
-    if (this.maxCostMicros !== undefined) {
-      const pendingCost = [...this.pending.values()].reduce(
-        (sum, p) => sum + (p.settled ? 0 : p.reservedCostMicros),
-        0,
-      );
-      if (this.consumedCostMicros + pendingCost + neededCost > this.maxCostMicros) {
-        return { granted: false, reason: "budget_exceeded", reservedTokens: 0 };
-      }
-    }
-
-    // Synchronously reserve provisional slice occupancy BEFORE awaiting `parentLease.reserve(req)`
-    // so concurrent child/grandchild reservations can NEVER overshoot the slice cap across async boundaries!
-    const provisionalEntry = {
-      reservedTokens: neededTokens,
-      reservedCostMicros: neededCost,
-      settled: false,
-    };
-    this.pending.set(req.attemptId, provisionalEntry);
-
-    let parentReceipt: BudgetReservationReceipt;
-    try {
-      parentReceipt = await this.parentLease.reserve(req);
-    } catch (err) {
-      this.pending.delete(req.attemptId);
-      throw err;
-    }
-    if (!parentReceipt.granted) {
-      this.pending.delete(req.attemptId);
-      return parentReceipt;
-    }
-
-    const finalTokens = Math.max(neededTokens, parentReceipt.reservedTokens);
-    const finalCost = Math.max(neededCost, parentReceipt.reservedCostMicros ?? 0);
-    provisionalEntry.reservedTokens = finalTokens;
-    provisionalEntry.reservedCostMicros = finalCost;
-
-    // Re-check slice ceilings in case parent granted a larger conservative reservation than estimated locally.
-    const totalPendingTokens = [...this.pending.values()].reduce(
-      (sum, p) => sum + (p.settled ? 0 : p.reservedTokens),
-      0,
-    );
-    const totalPendingCost = [...this.pending.values()].reduce(
-      (sum, p) => sum + (p.settled ? 0 : p.reservedCostMicros),
-      0,
-    );
-    const exceedsTokenSlice =
-      this.maxTotalTokens !== undefined && this.consumedTokens + totalPendingTokens > this.maxTotalTokens;
-    const exceedsCostSlice =
-      this.maxCostMicros !== undefined && this.consumedCostMicros + totalPendingCost > this.maxCostMicros;
-    if (exceedsTokenSlice || exceedsCostSlice) {
-      this.pending.delete(req.attemptId);
-      if (parentReceipt.revoke) {
-        await parentReceipt.revoke();
-      } else {
-        await this.parentLease.releaseUndelivered(req.attemptId);
-      }
-      return { granted: false, reason: "budget_exceeded", reservedTokens: 0 };
-    }
-
-    return {
-      ...parentReceipt,
-      revoke: async () => {
-        this.pending.delete(req.attemptId);
-        if (parentReceipt.revoke) {
-          await parentReceipt.revoke();
-        } else {
-          await this.parentLease.releaseUndelivered(req.attemptId);
-        }
-      },
-    };
-  }
-
-  async settle(input: BudgetSettlementInput): Promise<void> {
-    if (this.settledAttempts.has(input.attemptId)) return;
-    const res = this.pending.get(input.attemptId);
-    if (!input.terminalUsageMissing && input.usage && input.usage.authoritative) {
-      const actualTokens = input.usage.totalInputTokens + input.usage.outputTokens;
-      const actualCost =
-        input.usage.costMicros !== undefined
-          ? input.usage.costMicros
-          : input.pricing
-            ? calculateUsageCostMicros(input.usage, input.pricing)
-            : 0;
-      this.consumedTokens += actualTokens;
-      this.consumedCostMicros += actualCost;
-      this.settledAttempts.add(input.attemptId);
-      if (res) {
-        res.settled = true;
-        this.pending.delete(input.attemptId);
-      }
-    }
-    await this.parentLease.settle(input);
-  }
-
-  async releaseUndelivered(attemptId: string): Promise<void> {
-    if (this.settledAttempts.has(attemptId)) return;
-    this.pending.delete(attemptId);
-    await this.parentLease.releaseUndelivered(attemptId);
-  }
-
-  deriveChildLease(slice: {
-    readonly childRunId: string;
-    readonly maxTotalTokens?: number;
-    readonly maxCostMicros?: number;
-  }): BudgetLease {
-    return new SlicedChildBudgetLease(this, slice);
-  }
-
-  snapshot(): BudgetSnapshot {
-    const parentSnap = this.parentLease.snapshot();
-    const pendingTokens = [...this.pending.values()].reduce(
-      (sum, p) => sum + (p.settled ? 0 : p.reservedTokens),
-      0,
-    );
-    const pendingCost = [...this.pending.values()].reduce(
-      (sum, p) => sum + (p.settled ? 0 : p.reservedCostMicros),
-      0,
-    );
-    const ancestorExceeded = parentSnap.hardBudget && isHardBudgetExceeded(parentSnap);
-    return {
-      ...(this.maxTotalTokens !== undefined ? { maxTotalTokens: this.maxTotalTokens } : {}),
-      ...(this.maxCostMicros !== undefined ? { maxCostMicros: this.maxCostMicros } : {}),
-      hardBudget: parentSnap.hardBudget,
-      ...(ancestorExceeded ? { ancestorHardBudgetExceeded: true } : {}),
-      consumedTokens: this.consumedTokens,
-      reservedPendingTokens: pendingTokens,
-      consumedCostMicros: this.consumedCostMicros,
-      reservedPendingCostMicros: pendingCost,
-    };
-  }
-
-  getTrackedAttemptIds(): readonly string[] {
-    return [...new Set([...this.settledAttempts.values(), ...this.pending.keys()])];
-  }
-}
-
-/**
- * Live monotonic permission intersection for sub-runs (§4.2 4.1, Scenario 5):
- *   - Child effective permission is ALWAYS `ParentLivePolicy ∩ ChildProfile` (monotonic narrowing only);
- *   - While attached in foreground, per-parent `revoke_permission` immediately blocks unstarted child calls;
- *   - After same-authority `detachSubRun`, parent ordinary cancel no longer kills the child, while the
- *     shared global `PolicyGate` STILL enforces real-time revocations on every unstarted child call.
- */
-export class IntersectedSubRunPolicyGate implements PolicyGate {
-  private detached = false;
-  markDetached(): void { this.detached = true; }
-  private readonly childAllowedTools?: ReadonlySet<string>;
-  private backgroundAllowedTools?: ReadonlySet<string>;
-  private readonly localRevoked = new Set<string>();
-  private localAllRevoked = false;
-  private revBump = 0;
-
-  constructor(
-    private readonly opts: {
-      readonly parentPolicyGate: PolicyGate;
-      readonly isParentRunToolRevoked?: (toolName: string) => boolean;
-      readonly isDetachedFromParentRun?: () => boolean;
-      readonly childPolicyGate?: PolicyGate;
-      readonly childAllowedTools?: readonly string[];
-    },
-  ) {
-    if (opts.childAllowedTools !== undefined) {
-      this.childAllowedTools = new Set(opts.childAllowedTools);
-    }
-  }
-
-  /** Apply an optional narrower capability ceiling upon `detachSubRun` (never widens permissions). */
-  applyBackgroundCeiling(allowedTools?: readonly string[]): void {
-    if (!allowedTools) return;
-    this.backgroundAllowedTools = new Set(allowedTools);
-    this.revBump += 1;
-  }
-
-  getStaticAllowedTools(): readonly string[] | undefined {
-    const sets: ReadonlySet<string>[] = [];
-    if (this.childAllowedTools) sets.push(this.childAllowedTools);
-    if (this.backgroundAllowedTools) sets.push(this.backgroundAllowedTools);
-    const parentGate = this.opts.parentPolicyGate;
-    if (parentGate instanceof IntersectedSubRunPolicyGate) {
-      const pAllowed = parentGate.getStaticAllowedTools();
-      if (pAllowed) sets.push(new Set(pAllowed));
-    } else if ("getAllowedTools" in parentGate && typeof (parentGate as { getAllowedTools?: unknown }).getAllowedTools === "function") {
-      sets.push(new Set((parentGate as { getAllowedTools: () => readonly string[] }).getAllowedTools()));
-    }
-    const childGate = this.opts.childPolicyGate;
-    if (childGate instanceof IntersectedSubRunPolicyGate) {
-      const cAllowed = childGate.getStaticAllowedTools();
-      if (cAllowed) sets.push(new Set(cAllowed));
-    } else if (childGate && "getAllowedTools" in childGate && typeof (childGate as { getAllowedTools?: unknown }).getAllowedTools === "function") {
-      sets.push(new Set((childGate as { getAllowedTools: () => readonly string[] }).getAllowedTools()));
-    }
-    if (sets.length === 0) return undefined;
-    let intersection = [...sets[0]!];
-    for (let i = 1; i < sets.length; i++) {
-      const s = sets[i]!;
-      intersection = intersection.filter((name) => s.has(name));
-    }
-    return intersection.sort((a, b) => a.localeCompare(b, "en-US"));
-  }
-
-  requiresExternalAuthority(): boolean {
-    const checkGate = (g?: PolicyGate): boolean => {
-      if (!g) return false;
-      if (g instanceof IntersectedSubRunPolicyGate) return g.requiresExternalAuthority();
-      if ("hasApprovalOrTerminateRules" in g && typeof (g as { hasApprovalOrTerminateRules?: unknown }).hasApprovalOrTerminateRules === "function") {
-        return (g as { hasApprovalOrTerminateRules: () => boolean }).hasApprovalOrTerminateRules();
-      }
-      return true;
-    };
-    return checkGate(this.opts.parentPolicyGate) || checkGate(this.opts.childPolicyGate);
-  }
-
-  policyRev(): string {
-    const pRev = this.opts.parentPolicyGate.policyRev?.() ?? "p0";
-    const cRev = this.opts.childPolicyGate?.policyRev?.() ?? "c0";
-    return `${pRev}&${cRev}&r${this.revBump}`;
-  }
-
-  revokeTool(toolName?: string): void {
-    if (toolName) {
-      this.localRevoked.add(toolName);
-    } else {
-      this.localAllRevoked = true;
-    }
-    this.opts.childPolicyGate?.revokeTool?.(toolName);
-    this.revBump += 1;
-  }
-
-  async authorize(ctx: PolicyAuthorizationContext): Promise<PolicyDecision> {
-    const localBlock = this.checkLocalAndCeiling(ctx.toolName);
-    if (localBlock) return localBlock;
-
-    const parentDec = await this.opts.parentPolicyGate.authorize(ctx);
-    if (parentDec.decision === "deny") {
-      return parentDec;
-    }
-
-    if (!this.opts.childPolicyGate) {
-      return parentDec;
-    }
-
-    const childDec = await this.opts.childPolicyGate.authorize(ctx);
-    return intersectPolicyDecisions(parentDec, childDec, this.policyRev());
-  }
-
-  async reauthorizeOnAcquire(
-    ctx: PolicyAuthorizationContext & { readonly approvedRequestId?: string },
-  ): Promise<PolicyDecision> {
-    const localBlock = this.checkLocalAndCeiling(ctx.toolName);
-    if (localBlock) return localBlock;
-
-    const parentDec = this.opts.parentPolicyGate.reauthorizeOnAcquire
-      ? await this.opts.parentPolicyGate.reauthorizeOnAcquire(ctx)
-      : await this.opts.parentPolicyGate.authorize(ctx);
-    if (parentDec.decision === "deny") {
-      return parentDec;
-    }
-
-    if (!this.opts.childPolicyGate) {
-      return parentDec;
-    }
-
-    const childDec = this.opts.childPolicyGate.reauthorizeOnAcquire
-      ? await this.opts.childPolicyGate.reauthorizeOnAcquire(ctx)
-      : await this.opts.childPolicyGate.authorize(ctx);
-    return intersectPolicyDecisions(parentDec, childDec, this.policyRev());
-  }
-
-  private checkLocalAndCeiling(toolName: string): PolicyDecision | undefined {
-    const rev = this.policyRev();
-    if (this.localAllRevoked || this.localRevoked.has(toolName)) {
-      return {
-        decision: "deny",
-        reason: `Sub-run permission revoked for tool "${toolName}".`,
-        policyRev: rev,
-      };
-    }
-    if (this.childAllowedTools && !this.childAllowedTools.has(toolName)) {
-      return {
-        decision: "deny",
-        reason: `Tool "${toolName}" is outside sub-run allowed profile.`,
-        policyRev: rev,
-      };
-    }
-    if (this.backgroundAllowedTools && !this.backgroundAllowedTools.has(toolName)) {
-      return {
-        decision: "deny",
-        reason: `Tool "${toolName}" is outside detached background capability ceiling.`,
-        policyRev: rev,
-      };
-    }
-    if (!this.detached && !this.opts.isDetachedFromParentRun?.() && this.opts.isParentRunToolRevoked?.(toolName)) {
-      return {
-        decision: "deny",
-        reason: `Parent run revoked permission for tool "${toolName}".`,
-        policyRev: rev,
-      };
-    }
-    return undefined;
-  }
-}
-
-function intersectPolicyDecisions(
-  parentDec: PolicyDecision,
-  childDec: PolicyDecision,
-  policyRev: string,
-): PolicyDecision {
-  if (parentDec.decision === "deny") return parentDec;
-  if (childDec.decision === "deny") return childDec;
-  if (parentDec.decision === "require_approval") return parentDec;
-  if (childDec.decision === "require_approval") return childDec;
-  return {
-    decision: "allow",
-    policyRev,
-    ...(parentDec.terminateAfterCall || childDec.terminateAfterCall
-      ? { terminateAfterCall: true }
-      : {}),
-  };
-}
-
-/**
- * Wraps any `PolicyGate` with declarative unattended approval handling (§4.2 4.1):
- *   - NEVER overrides an explicit `deny` from `baseGate` (zero privilege escalation);
- *   - Handles `require_approval` according to `auto_deny`, `park_for_assignee` (with explicit
- *     assignee + bounded deadline), or `narrow_allow_within_profile`.
- */
-export function wrapPolicyGateWithUnattendedPolicy(
-  baseGate: PolicyGate,
-  policy: UnattendedApprovalPolicy,
-): PolicyGate {
-  const narrowAllowed =
-    policy.mode === "narrow_allow_within_profile" ? new Set(policy.allowedTools) : undefined;
-
-  const transform = (decision: PolicyDecision, toolName: string): PolicyDecision => {
-    if (decision.decision !== "require_approval") {
-      return decision;
-    }
-    if (policy.mode === "auto_deny") {
-      return {
-        decision: "deny",
-        reason:
-          policy.reason ??
-          `Unattended run policy auto-denied approval-required tool "${toolName}".`,
-        policyRev: decision.policyRev,
-      };
-    }
-    if (policy.mode === "narrow_allow_within_profile") {
-      if (narrowAllowed?.has(toolName)) {
-        return {
-          decision: "allow",
-          policyRev: decision.policyRev,
-        };
-      }
-      return {
-        decision: "deny",
-        reason: `Unattended narrow profile denied approval-required tool "${toolName}".`,
-        policyRev: decision.policyRev,
-      };
-    }
-    const maxDeadline = Date.now() + Math.max(1, Math.floor(policy.maxApprovalWaitMs));
-    const boundedDeadline =
-      Number.isFinite(decision.ticket.deadlineMs) && decision.ticket.deadlineMs > 0
-        ? Math.min(decision.ticket.deadlineMs, maxDeadline)
-        : maxDeadline;
-    return {
-      decision: "require_approval",
-      policyRev: decision.policyRev,
-      ticket: {
-        ...decision.ticket,
-        subject: policy.assignee,
-        deadlineMs: boundedDeadline,
-        requiresCrossRestartDurability: true,
-      },
-    };
-  };
-
-  return {
-    policyRev: () => baseGate.policyRev?.() ?? "unattended-rev-1",
-    revokeTool: (toolName) => baseGate.revokeTool?.(toolName),
-    async authorize(ctx) {
-      const dec = await baseGate.authorize(ctx);
-      return transform(dec, ctx.toolName);
-    },
-    async reauthorizeOnAcquire(ctx) {
-      const dec = baseGate.reauthorizeOnAcquire
-        ? await baseGate.reauthorizeOnAcquire(ctx)
-        : await baseGate.authorize(ctx);
-      if (dec.decision === "deny") return dec;
-      if (dec.decision === "require_approval" && policy.mode === "narrow_allow_within_profile") {
-        return transform(dec, ctx.toolName);
-      }
-      return dec;
-    },
-  };
+export interface ChildObservation {
+  readonly result: Promise<RunTerminal | undefined>;
+  readonly release: () => void;
 }
 
 export interface ManagedSubRunLink {
   readonly parentRunId: string;
   readonly childRunId: string;
   readonly depth: number;
-  readonly intersectedGate: IntersectedSubRunPolicyGate;
   childLease: BudgetLease;
   readonly ownBudgetSlice?: {
     readonly maxTotalTokens?: number;
     readonly maxCostMicros?: number;
   };
-  readonly handle: RunHandle;
+  readonly observation: ChildObservation;
   detached: boolean;
   transferId?: string;
   controllerId?: string;
@@ -558,11 +91,10 @@ export interface RunTreeChildAccessor {
     readonly closed: boolean;
   };
   readonly nextSeq: () => number;
-  readonly syncCommittedVersion: (newVersion: number, fact: FactEvent) => void;
+  readonly syncCommittedVersion: (newVersion: number, fact: FactEvent, committed?: JournalRunSnapshot) => void;
   readonly reconcileExternalSnapshot?: (snap: JournalRunSnapshot) => Promise<void>;
   readonly applyDetachedBudgetLease: (
     lease: BudgetLease,
-    backgroundDeadlineMs?: number,
     transferId?: string,
   ) => void;
 }
@@ -578,6 +110,8 @@ interface PendingSpawnEntry {
   readonly settledPromise: Promise<void>;
   readonly markSettled: () => void;
 }
+
+type CancelChild = (childRunId: string) => Promise<RunTerminal | "detached" | "cancelled">;
 
 export class RunTreeCoordinator {
   private readonly foregroundChildrenByParent = new Map<string, Map<string, ManagedSubRunLink>>();
@@ -609,62 +143,30 @@ export class RunTreeCoordinator {
     readonly parentRunId: string;
     readonly parentDetachedLease: BudgetLease;
     readonly transferId?: string;
-    readonly wrapLease: (lease: BudgetLease) => BudgetLease;
-    readonly onDescendantRehomed: (
+    readonly wrapLease: (lease: BudgetLease, descendantRunId: string, transferId?: string) => BudgetLease;
+    readonly onDescendantRehomed?: (
       descendantRunId: string,
       rehomedLease: BudgetLease,
       transferId?: string,
     ) => void;
   }): void {
-    const children = this.getForegroundChildren(input.parentRunId);
-    if (children.length === 0) return;
-    const parentInner = unwrapInMemoryBudgetLease(input.parentDetachedLease);
-    for (const descLink of children) {
-      let nextDescBase: BudgetLease;
-      if (parentInner) {
-        nextDescBase = parentInner.deriveChildLease({
-          childRunId: descLink.childRunId,
-          leaseId: `run:${descLink.childRunId}`,
-          ...(descLink.ownBudgetSlice?.maxTotalTokens !== undefined
-            ? { maxTotalTokens: descLink.ownBudgetSlice.maxTotalTokens }
-            : {}),
-          ...(descLink.ownBudgetSlice?.maxCostMicros !== undefined
-            ? { maxCostMicros: descLink.ownBudgetSlice.maxCostMicros }
-            : {}),
-        });
-      } else if (input.parentDetachedLease.deriveChildLease) {
-        nextDescBase = input.parentDetachedLease.deriveChildLease({
-          childRunId: descLink.childRunId,
-          ...(descLink.ownBudgetSlice?.maxTotalTokens !== undefined
-            ? { maxTotalTokens: descLink.ownBudgetSlice.maxTotalTokens }
-            : {}),
-          ...(descLink.ownBudgetSlice?.maxCostMicros !== undefined
-            ? { maxCostMicros: descLink.ownBudgetSlice.maxCostMicros }
-            : {}),
-        });
-      } else if (
-        descLink.ownBudgetSlice &&
-        (descLink.ownBudgetSlice.maxTotalTokens !== undefined ||
-          descLink.ownBudgetSlice.maxCostMicros !== undefined)
-      ) {
-        nextDescBase = new SlicedChildBudgetLease(
-          input.parentDetachedLease,
-          descLink.ownBudgetSlice,
-        );
-      } else {
-        nextDescBase = input.parentDetachedLease;
+    const notify = input.onDescendantRehomed;
+    const changed: [string, BudgetLease][] | undefined = notify ? [] : undefined;
+    const bind = (parentId: string, parentLease: BudgetLease) => {
+      const parent = unwrapInMemoryBudgetLease(parentLease);
+      for (const child of this.getForegroundChildren(parentId)) {
+        const accepted = unwrapInMemoryBudgetLease(child.childLease)?.getLineageScopes().at(-1);
+        const base = parent && accepted ? parent.restoreChildLease(accepted)
+          : deriveChildBudget(parentLease, child.childRunId, child.ownBudgetSlice);
+        const effective = input.wrapLease(base, child.childRunId, input.transferId);
+        child.childLease = effective;
+        changed?.push([child.childRunId, effective]);
+        bind(child.childRunId, effective);
       }
-      const wrappedDescLease = input.wrapLease(nextDescBase);
-      descLink.childLease = wrappedDescLease;
-      input.onDescendantRehomed(descLink.childRunId, wrappedDescLease, input.transferId);
-      this.rehomeForegroundDescendantsBudget({
-        parentRunId: descLink.childRunId,
-        parentDetachedLease: nextDescBase,
-        ...(input.transferId !== undefined ? { transferId: input.transferId } : {}),
-        wrapLease: input.wrapLease,
-        onDescendantRehomed: input.onDescendantRehomed,
-      });
-    }
+    };
+    bind(input.parentRunId, input.parentDetachedLease);
+    // Notifications cannot choose a lease or interrupt a partial subtree move.
+    if (notify && changed) for (const [id, lease] of changed) notify(id, lease, input.transferId);
   }
 
   hasPendingSpawns(parentRunId: string): boolean {
@@ -722,13 +224,9 @@ export class RunTreeCoordinator {
     return stillPending;
   }
 
-  /**
-   * Synchronously validates depth & active-subrun limits AND atomically reserves a spawn slot
-   * so concurrent `spawnSubRun` calls can NEVER race past `maxActiveSubRuns` or escape parent seal!
-   */
   /** Bind a child's persisted open identity to its parent before any child driver starts. */
   async commitForegroundCreation(
-    parent: RunTreeParentAccessor,
+    parent: RunTreeParentAccessor & ForegroundOwner,
     child: {
       runId: string;
       inputId: string;
@@ -737,12 +235,36 @@ export class RunTreeCoordinator {
       initialEntries?: readonly import("./contracts.js").RunOpeningEntry[];
       persistedSpec?: import("./contracts.js").PersistedRunSpecHeader;
     },
-    relation: { depth: number; contextMode: "isolated" | "fork_prefix" },
+    relation: { depth: number; contextMode: "isolated" | "fork_prefix"; parentCallKey?: string },
     stopped: () => boolean,
     verifyExisting: () => Promise<unknown>,
-  ): Promise<{ created: boolean; detached: boolean }> {
+  ): Promise<{ created: boolean; observe: boolean }> {
     if (!this.journal.commitMultiRun)
       throw new Error("Sub-run creation requires an atomic multi-run journal.");
+    const { parentCallKey } = relation;
+    const committed = (created: boolean, snapshot?: JournalRunSnapshot, detached = false) => {
+      const result = detached ? "detached" : snapshot && this.foregroundResult(parent.runId, child.runId, snapshot);
+      // A late acknowledgement can settle a spawn that already exceeded the parent's grace.
+      parent.knownForegroundChildIds.add(child.runId);
+      if (result) this.settleForeground(parent, child.runId, result);
+      return { created, observe: !result && !snapshot?.closed };
+    };
+    const checkBinding = (snapshot: JournalRunSnapshot) => {
+      let bound = false;
+      for (const f of snapshot.facts) {
+        if (f.type !== "subrun_spawned") continue;
+        if (f.childRunId !== child.runId && (parentCallKey === undefined || f.parentCallKey !== parentCallKey)) continue;
+        if (f.parentCallKey !== parentCallKey || (parentCallKey !== undefined &&
+            (bound || f.childRunId !== child.runId || f.childInputId !== child.inputId))) {
+          throw new IdempotencyConflictError(parentCallKey ?? child.inputId, "The child and its originating call must match the original binding.");
+        }
+        if (f.childInputId !== child.inputId) continue;
+        if (f.contextMode !== relation.contextMode)
+          throw new IdempotencyConflictError(child.inputId, "The original child has a different context mode.");
+        bound = true;
+      }
+      return bound;
+    };
     for (let pass = 0; ; pass++) {
       const snapshot = await this.journal.snapshot(parent.runId);
       if (
@@ -755,8 +277,12 @@ export class RunTreeCoordinator {
         throw new Error("The parent can no longer create a foreground child.");
       }
       await parent.reconcileExternalSnapshot?.(snapshot);
+      const bound = checkBinding(snapshot);
       const existing = await this.journal.snapshot(child.runId);
       const membership = childMembership(snapshot.facts).get(child.runId);
+      if (parentCallKey !== undefined && (bound !== !!existing || (bound && membership !== "foreground" && membership !== "detached"))) {
+        throw new IdempotencyConflictError(parentCallKey, "Cannot adopt an unbound or unrelated child for a delegated call.");
+      }
       if (existing) {
         if (
           (existing.parentRunId ?? existing.persistedSpec?.parentRunId) !== parent.runId ||
@@ -767,12 +293,9 @@ export class RunTreeCoordinator {
             "The existing child belongs to a different spawn request.",
           );
         }
-        const original = snapshot.facts.find(f => f.type === "subrun_spawned" && f.childRunId === child.runId && f.childInputId === child.inputId);
-        if (original?.type === "subrun_spawned" && original.contextMode !== relation.contextMode)
-          throw new IdempotencyConflictError(child.inputId, "The original child has a different context mode.");
         await verifyExisting();
         if (membership === "foreground" || membership === "detached")
-          return { created: false, detached: membership === "detached" || existing.closed };
+          return committed(false, existing, membership === "detached");
       } else if (
         membership === "foreground" &&
         snapshot.facts.some(
@@ -783,6 +306,18 @@ export class RunTreeCoordinator {
         )
       ) {
         throw new Error("The journal is missing a previously committed named child.");
+      }
+      if (parentCallKey !== undefined) {
+        const dispatch = snapshot.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === parentCallKey);
+        const scope = child.persistedSpec?.foregroundScope;
+        if (dispatch?.type !== "tool_dispatched" || !dispatch.foreground || dispatch.writerEpoch !== snapshot.writerEpoch ||
+            !scope || (dispatch.effectClass === "pure_read" && !scope.readOnly) ||
+            !resourceKeysWithin(dispatch.targetResources, scope.resources) ||
+            snapshot.facts.some(f => f.type === "tool_settled" && f.settlement.callKey === parentCallKey) ||
+            parent.isToolRevoked(dispatch.toolName) || isHardBudgetExceeded(parent.budgetLease.snapshot()) ||
+            (snapshot.runDeadlineAtMs !== undefined && snapshot.runDeadlineAtMs <= Date.now()) || stopped()) {
+          throw new Error("The originating tool call can no longer delegate.");
+        }
       }
       const fact: FactEvent = {
         channel: "fact",
@@ -822,24 +357,19 @@ export class RunTreeCoordinator {
               },
         ]);
         parent.syncCommittedVersion(fact.version, fact);
-        return { created: !existing, detached: existing?.closed === true };
+        return committed(!existing, existing);
       } catch (error) {
         if (error instanceof VersionConflictError && pass < 7 && error.expectedVersion !== -1)
           continue;
         // Resolve lost acknowledgements against both committed identities.
-        const p = await this.journal.snapshot(parent.runId),
-          c = await this.journal.snapshot(child.runId);
+        const [p, c] = await Promise.all([this.journal.snapshot(parent.runId), this.journal.snapshot(child.runId)])
+          .catch(cause => { throw new JournalOperationFailure(cause); });
         if (
           !p ||
           !c ||
           (c.parentRunId ?? c.persistedSpec?.parentRunId) !== parent.runId ||
           c.openInputId !== child.inputId ||
-          !p.facts.some(
-            (f) =>
-              f.type === "subrun_spawned" &&
-              f.childRunId === child.runId &&
-              f.childInputId === child.inputId,
-          )
+          !checkBinding(p)
         ) {
           if (
             !c &&
@@ -856,10 +386,11 @@ export class RunTreeCoordinator {
         }
         await verifyExisting();
         await parent.reconcileExternalSnapshot?.(p);
-        return {
-          created: !(error instanceof VersionConflictError) && c.version === (child.initialEntries?.length ?? 0) && !c.closed && c.writerEpoch === child.writerEpoch,
-          detached: childMembership(p.facts).get(child.runId) === "detached" || c.closed,
-        };
+        const relation = childMembership(p.facts).get(child.runId);
+        if (relation !== "foreground" && relation !== "detached") throw error;
+        const created = !(error instanceof VersionConflictError) && c.version === (child.initialEntries?.length ?? 0) &&
+          !c.closed && c.writerEpoch === child.writerEpoch;
+        return committed(created, c, relation === "detached");
       }
     }
   }
@@ -868,37 +399,37 @@ export class RunTreeCoordinator {
     return this.pendingSpawnsByParent.get(parentRunId)?.get(childRunId)?.settledPromise;
   }
 
-  reserveSpawnSlot(
-    parent: RunTreeParentAccessor,
+  async reserveSpawnSlot(
+    parent: RunTreeParentAccessor & ForegroundOwner,
     childRunId: string,
-    defaultLimits?: EngineLimits,
-    knownForegroundIds?: ReadonlySet<string>,
-  ): {
+  ): Promise<{
     readonly nextDepth: number;
     readonly isParentStopping: () => string | undefined;
     readonly releaseReservation: () => void;
     readonly markCommitted: () => void;
-  } {
-    const maxDepth =
-      parent.limits?.maxSubRunDepth ??
-      defaultLimits?.maxSubRunDepth ??
-      DEFAULT_MAX_SUBRUN_DEPTH;
+  }> {
+    const maxDepth = parent.limits?.maxSubRunDepth ?? DEFAULT_MAX_SUBRUN_DEPTH;
     const nextDepth = parent.depth + 1;
     if (nextDepth > maxDepth) {
       throw new SubRunLimitExceededError("max_depth", maxDepth, nextDepth);
     }
 
-    const maxActive =
-      parent.limits?.maxActiveSubRuns ??
-      defaultLimits?.maxActiveSubRuns ??
-      DEFAULT_MAX_ACTIVE_SUBRUNS;
+    const maxActive = parent.limits?.maxActiveSubRuns ?? DEFAULT_MAX_ACTIVE_SUBRUNS;
     const pending = this.pendingSpawnsByParent.get(parent.runId) ?? new Map<string, PendingSpawnEntry>();
-    const members = new Set(knownForegroundIds);
-    for (const child of this.getForegroundChildren(parent.runId)) members.add(child.childRunId);
-    for (const id of pending.keys()) members.add(id);
-    const activeCount = members.size;
-    if (activeCount >= maxActive && !members.has(childRunId)) {
-      throw new SubRunLimitExceededError("max_active_subruns", maxActive, activeCount + 1);
+    const known = parent.knownForegroundChildIds;
+    const count = () => {
+      let n = known.size;
+      for (const [id, entry] of pending) if (!entry.committed && !known.has(id)) n++;
+      return n;
+    };
+    if (!known.has(childRunId) && count() >= maxActive) {
+      const missing = known.size ? await this.recheckForegroundChildren(parent) : undefined;
+      const active = count();
+      if (active >= maxActive) {
+        const limit = new SubRunLimitExceededError("max_active_subruns", maxActive, active + 1);
+        if (missing) throw new Error(`Cannot verify the earlier spawn of "${missing}" while reserving the last child slot.`, { cause: limit });
+        throw limit;
+      }
     }
     let markSettled!: () => void;
     const settledPromise = new Promise<void>((resolve) => {
@@ -915,7 +446,7 @@ export class RunTreeCoordinator {
     return {
       nextDepth,
       isParentStopping: () => entry.stoppedReason,
-      markCommitted: () => { entry.committed=true; },
+      markCommitted: () => { entry.committed = true; },
       releaseReservation: () => {
         if (released) return;
         released = true;
@@ -931,40 +462,24 @@ export class RunTreeCoordinator {
     };
   }
 
-  validateSpawnLimits(parent: RunTreeParentAccessor, defaultLimits?: EngineLimits): number {
-    const maxDepth =
-      parent.limits?.maxSubRunDepth ??
-      defaultLimits?.maxSubRunDepth ??
-      DEFAULT_MAX_SUBRUN_DEPTH;
-    const nextDepth = parent.depth + 1;
-    if (nextDepth > maxDepth) {
-      throw new SubRunLimitExceededError("max_depth", maxDepth, nextDepth);
-    }
-
-    const maxActive =
-      parent.limits?.maxActiveSubRuns ??
-      defaultLimits?.maxActiveSubRuns ??
-      DEFAULT_MAX_ACTIVE_SUBRUNS;
-    const pendingCount = this.pendingSpawnsByParent.get(parent.runId)?.size ?? 0;
-    const activeCount = this.getForegroundChildren(parent.runId).length + pendingCount;
-    if (activeCount >= maxActive) {
-      throw new SubRunLimitExceededError("max_active_subruns", maxActive, activeCount + 1);
-    }
-    return nextDepth;
-  }
-
   buildChildRunSpec(input: {
     readonly parent: RunTreeParentAccessor;
     readonly subSpec: SubRunSpec;
     readonly nextDepth: number;
     readonly originalPrefix?: readonly CanonicalItem[];
+    readonly delegateScope?: ForegroundScope;
   }): {
     readonly childRunSpec: EngineRunSpec;
-    readonly intersectedGate: IntersectedSubRunPolicyGate;
     readonly childLease: BudgetLease;
     readonly contextMode: "isolated" | "fork_prefix";
   } {
     const { parent, subSpec, nextDepth } = input;
+    const inherited = parent.spec.foregroundScope;
+    const scope = input.delegateScope ?? inherited;
+    if (inherited && scope && ((inherited.readOnly && !scope.readOnly) ||
+        !resourceKeysWithin(inherited.resources, scope.resources))) {
+      throw new Error("A delegated child cannot widen its parent's resource or effect scope.");
+    }
     const contextMode: "isolated" | "fork_prefix" =
       subSpec.contextMode === "fork_prefix" && subSpec.allowForkPrefix === true
         ? "fork_prefix"
@@ -978,43 +493,39 @@ export class RunTreeCoordinator {
 
     // Intersect tool list (child can only select a subset of tools it provides/inherits).
     const parentTools = parent.spec.tools ?? [];
-    const candidateTools = subSpec.tools ?? parentTools;
+    const candidateTools = inherited && subSpec.tools ? subSpec.tools.map(tool => {
+      const accepted = parentTools.find(t => t.name === tool.name);
+      if (!accepted || accepted.version !== tool.version || accepted.execute !== tool.execute)
+        throw new Error("A foreground descendant cannot replace its inherited tool implementation.");
+      return accepted;
+    }) : subSpec.tools ?? parentTools;
     const allowedSet = subSpec.allowedTools ? new Set(subSpec.allowedTools) : undefined;
     const filteredTools = allowedSet
       ? candidateTools.filter((t) => allowedSet.has(t.name))
       : candidateTools;
 
-    const intersectedGate = new IntersectedSubRunPolicyGate({
-      parentPolicyGate: parent.policyGate,
-      isParentRunToolRevoked: parent.isToolRevoked,
-      childPolicyGate: subSpec.policyGate,
-      ...(subSpec.allowedTools ? { childAllowedTools: subSpec.allowedTools } : {}),
-    });
+    // Only the static ceiling and this layer's authority belong to the child.
+    const parentGate = parent.policyGate;
+    const inheritedNames = policyDeclaration(parentGate instanceof ForegroundPolicy
+      ? parentGate.capture().gate : parentGate).allowedTools;
+    const names = filteredTools.map(t => t.name).filter(name => !inheritedNames || inheritedNames.includes(name));
+    const local = subSpec.policyGate
+      ? new IntersectedSubRunPolicyGate({ parentPolicyGate: subSpec.policyGate, childAllowedTools: names })
+      : new DefaultPolicyGate({ allowedTools: names });
 
-    // Expose setter via link registration below; link.detached stays source of truth.
-    const childLease: BudgetLease = parent.budgetLease.deriveChildLease
-      ? parent.budgetLease.deriveChildLease({
-          childRunId: subSpec.runId,
-          ...(subSpec.budgetSlice?.maxTotalTokens !== undefined
-            ? { maxTotalTokens: subSpec.budgetSlice.maxTotalTokens }
-            : {}),
-          ...(subSpec.budgetSlice?.maxCostMicros !== undefined
-            ? { maxCostMicros: subSpec.budgetSlice.maxCostMicros }
-            : {}),
-        })
-      : subSpec.budgetSlice &&
-          (subSpec.budgetSlice.maxTotalTokens !== undefined ||
-            subSpec.budgetSlice.maxCostMicros !== undefined)
-        ? new SlicedChildBudgetLease(parent.budgetLease, subSpec.budgetSlice)
-        : parent.budgetLease;
+    const childLease = deriveChildBudget(parent.budgetLease, subSpec.runId, subSpec.budgetSlice);
 
     const initialHistoryItems =
       contextMode === "fork_prefix"
         ? input.originalPrefix ?? deepCloneAndFreeze(parent.getCommittedItemsSnapshot())
         : undefined;
 
+    const target = subSpec.target ?? parent.spec.target;
+    const inheritedRates = isSameReasoningOrigin(target, parent.spec.target);
+    const pricing = subSpec.pricing ?? (inheritedRates ? parent.spec.pricing : undefined);
     const childRunSpec: EngineRunSpec = {
-      target: subSpec.target ?? parent.spec.target,
+      target,
+      ...(scope ? { foregroundScope: scope } : {}),
       ...(subSpec.systemPrompt !== undefined
         ? { systemPrompt: subSpec.systemPrompt }
         : parent.spec.systemPrompt !== undefined
@@ -1025,32 +536,74 @@ export class RunTreeCoordinator {
       ...(parent.spec.maxOutputTokens !== undefined
         ? { maxOutputTokens: parent.spec.maxOutputTokens }
         : {}),
-      ...(parent.spec.pricing ? { pricing: parent.spec.pricing } : {}),
-      ...(parent.spec.pricingKnown !== undefined ? { pricingKnown: parent.spec.pricingKnown } : {}),
+      ...(pricing ? { pricing } : {}),
+      pricingKnown: subSpec.pricing !== undefined || (inheritedRates && (parent.spec.pricingKnown ?? pricing !== undefined)),
       ...(parent.spec.lossyModalityPolicy
         ? { lossyModalityPolicy: parent.spec.lossyModalityPolicy }
         : {}),
-      limits: {
-        ...parent.spec.limits,
-        ...subSpec.limits,
-        maxSubRunDepth: Math.min(parent.limits?.maxSubRunDepth ?? DEFAULT_MAX_SUBRUN_DEPTH, subSpec.limits?.maxSubRunDepth ?? Infinity),
-        maxActiveSubRuns: Math.min(parent.limits?.maxActiveSubRuns ?? DEFAULT_MAX_ACTIVE_SUBRUNS, subSpec.limits?.maxActiveSubRuns ?? Infinity),
-      },
+      limits: narrowLimits(parent.limits ?? parent.spec.limits, subSpec.limits),
       governance: {
-        policyGate: intersectedGate,
+        policyGate: local,
         budgetLease: childLease,
       },
-      ...(subSpec.unattendedPolicy ? { unattendedPolicy: subSpec.unattendedPolicy } : {}),
+      unattendedPolicy: subSpec.unattendedPolicy ?? parent.spec.unattendedPolicy,
       ...(subSpec.metadata ? { metadata: subSpec.metadata } : {}),
       parentRunId: parent.runId,
       subRunDepth: nextDepth,
       ...(initialHistoryItems ? { initialHistoryItems } : {}),
     };
 
-    return { childRunSpec, intersectedGate, childLease, contextMode };
+    return { childRunSpec, childLease, contextMode };
   }
 
-  registerForegroundChild(link: ManagedSubRunLink, onSealed?: () => void): void {
+  /** A bare terminal cannot attribute effects: a different writer may already have promoted the child. */
+  private foregroundResult(parentId: string, childId: string, child: JournalRunSnapshot): RunTerminal | "detached" | undefined {
+    if (child.runId !== childId || recordedParent(child) !== parentId)
+      throw new Error("Cannot establish foreground ownership.");
+    const promotion = child.facts.find(f => f.type === "subrun_promoted_to_background");
+    if (promotion) {
+      if (promotion.parentRunId !== parentId) throw new Error("Mismatched foreground transfer.");
+      this.syncExternalDetachFact(promotion);
+      return "detached";
+    }
+    return child.closed && child.terminal?.runId === childId ? child.terminal : undefined;
+  }
+
+  private settleForeground(parent: ForegroundOwner, id: string, result: RunTerminal | "detached"): void {
+    releaseForeground(parent, id);
+    if (result !== "detached" && result.unconfirmedEffects.length) {
+      const seen = new Set(parent.unconfirmedEffects.map(effect => effect.callKey));
+      for (const effect of result.unconfirmedEffects) {
+        if (!seen.has(effect.callKey)) parent.unconfirmedEffects.push(effect);
+        seen.add(effect.callKey);
+      }
+    }
+    const link = this.foregroundChildrenByParent.get(parent.runId)?.get(id);
+    if (link && result !== "detached") {
+      this.dropLink(link);
+      link.observation.release();
+    }
+  }
+
+  /** Recheck occupied slots without waiting for the next observer tick. */
+  private async recheckForegroundChildren(parent: ForegroundOwner): Promise<string | undefined> {
+    let unverified: string | undefined;
+    await Promise.all(Array.from(parent.knownForegroundChildIds, async id => {
+      const child = await this.journal.snapshot(id).catch(() => undefined);
+      if (!parent.knownForegroundChildIds.has(id)) return;
+      const result = child && this.foregroundResult(parent.runId, id, child);
+      if (result) this.settleForeground(parent, id, result);
+      else if (!child || child.closed) unverified ??= id;
+    }));
+    return unverified;
+  }
+
+  private dropLink(link: ManagedSubRunLink): void {
+    this.linksByChildId.delete(link.childRunId);
+    this.removeForeground(link.parentRunId, link.childRunId);
+  }
+
+  registerForegroundChild(link: ManagedSubRunLink, parent: ForegroundOwner): void {
     let set = this.foregroundChildrenByParent.get(link.parentRunId);
     if (!set) {
       set = new Map();
@@ -1059,22 +612,22 @@ export class RunTreeCoordinator {
     set.set(link.childRunId, link);
     this.linksByChildId.set(link.childRunId, link);
 
-    const release = (sealed: boolean) => {
+    void link.observation.result.then(terminal => {
       if (this.linksByChildId.get(link.childRunId) !== link) return;
-      this.linksByChildId.delete(link.childRunId);
-      this.removeForeground(link.parentRunId, link.childRunId);
-      if (sealed) onSealed?.();
-    };
-    void link.handle.waitForTerminal().then(() => release(true), () => release(false));
+      this.dropLink(link);
+      if (link.detached || (terminal?.runId === link.childRunId && !terminal.unconfirmedEffects.length)) {
+        releaseForeground(parent, link.childRunId);
+      }
+    });
   }
 
-  private detachLink(link: ManagedSubRunLink, transferId: string, controllerId?: string, allowedTools?: readonly string[]): void {
+  private detachLink(link: ManagedSubRunLink, transferId: string, controllerId?: string): void {
     link.detached = true;
     link.transferId = transferId;
     if (controllerId !== undefined) link.controllerId = controllerId;
     this.removeForeground(link.parentRunId, link.childRunId);
-    link.intersectedGate.markDetached();
-    if (allowedTools) link.intersectedGate.applyBackgroundCeiling(allowedTools);
+    // The parent receipt alone does not carry the child's new permission ceiling.
+    if (controllerId !== undefined) link.observation.release();
   }
 
   private removeForeground(parent: string, child: string): void {
@@ -1099,27 +652,57 @@ export class RunTreeCoordinator {
     if (fact.type === "subrun_promoted_to_background") {
       const link = this.linksByChildId.get(fact.runId);
       if (link) {
-        this.detachLink(link, fact.transferId, fact.controllerId, fact.allowedTools);
+        this.detachLink(link, fact.transferId, fact.controllerId);
       }
       return link;
     }
     return undefined;
   }
 
-  /**
-   * Cascades parent stop/cancellation to ALL non-detached foreground children (both in-memory and
-   * cold-recovered from `subrun_spawned` facts) and waits bounded grace for their `RunTerminal`.
-   */
+  /** The same two versions arbitrate cancellation and promotion, even for a stale hot link. */
+  async cancelForegroundChild(
+    parentRunId: string, childRunId: string, reason: string, parentEpoch: number,
+  ): Promise<RunTerminal | "detached" | "cancelled"> {
+    if (!this.journal.commitMultiRun) throw new Error("Cannot verify foreground ownership atomically.");
+    // The committed fact identifies the parent. A public id can never stand in for it.
+    const commandId = crypto.randomUUID();
+    const digest = crypto.createHash("sha256").update(canonicalJsonStringify({ type: "cancel", reason })).digest("hex");
+    for (let retry = 0; ; retry++) {
+      const [parent, child] = await Promise.all([this.journal.snapshot(parentRunId), this.journal.snapshot(childRunId)]);
+      if (!parent || !child) throw new Error("Missing foreground ownership records.");
+      const membership = childMembership(parent.facts).get(childRunId);
+      const result = this.foregroundResult(parentRunId, childRunId, child);
+      if (membership === "detached") return "detached";
+      if (membership !== "foreground") throw new Error("Cannot establish foreground ownership.");
+      if (result) return result;
+      if (child.closed) throw new Error("The closed child is missing its terminal.");
+      if (child.cancelAccepted) return "cancelled";
+      if (parent.writerEpoch !== parentEpoch && !parent.cancelAccepted)
+        throw new StaleWriterEpochError(parentRunId, parentEpoch, parent.writerEpoch);
+      const seq = computeSnapshotMaxSeq(child) + 1;
+      try {
+        await this.journal.commitMultiRun([
+          { runId: parentRunId, expectedVersion: parent.version, writerEpoch: parent.writerEpoch, entries: [] },
+          { runId: childRunId, expectedVersion: child.version, writerEpoch: child.writerEpoch, entries: [
+            { kind: "fact", event: { channel: "fact", type: "cancel_accepted", runId: childRunId,
+              commandId, cascadeParentRunId: parentRunId, reason, seq, version: child.version + 1 } },
+            { kind: "command_receipt", commandId, digest,
+              receipt: { runId: childRunId, commandId, status: "consumed", acceptedSeq: seq } },
+          ] },
+        ]);
+        return "cancelled";
+      } catch (error) {
+        // A lost acknowledgement also advances the child version. Re-read both sides.
+        if (retry >= 7 || error instanceof IdempotencyConflictError) throw error;
+      }
+    }
+  }
+
   async cascadeCancelForegroundChildren(input: {
     readonly parentRunId: string;
-    readonly reason: string;
-    readonly cancelChild: (
-      childRunId: string,
-      commandId: string,
-      reason: string,
-    ) => Promise<unknown>;
+    readonly cancelChild: CancelChild;
     readonly extraForegroundChildIds?: readonly string[];
-    readonly waitForChildTerminal?: (childRunId: string) => Promise<RunTerminal | undefined>;
+    readonly observeChild?: (childRunId: string) => ChildObservation;
     readonly graceMs?: number;
   }): Promise<
     readonly {
@@ -1135,7 +718,6 @@ export class RunTreeCoordinator {
     }
     for (const extraId of input.extraForegroundChildIds ?? []) {
       const existingLink = this.linksByChildId.get(extraId);
-      if (existingLink?.detached) continue;
       if (!byId.has(extraId)) {
         byId.set(extraId, existingLink);
       }
@@ -1145,6 +727,7 @@ export class RunTreeCoordinator {
 
     const results = await Promise.all(
       [...byId.entries()].map(async ([childRunId, link]) => {
+        let observation = link?.observation;
         let expired = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const stop = async (): Promise<{
@@ -1153,40 +736,16 @@ export class RunTreeCoordinator {
           notForeground?: true;
         }> => {
           if (link?.detached) return { childRunId, notForeground: true };
-          if (this.journal.isDurable || !link) {
-            const child = await this.journal.snapshot(childRunId);
-            if (!child) return { childRunId };
-            const owner = recordedParent(child);
-            if (owner !== undefined && owner !== input.parentRunId)
-              return { childRunId, notForeground: true };
-            if (!link && owner === undefined) return { childRunId };
-            const promoted = child.facts.find((f) => f.type === "subrun_promoted_to_background");
-            if (promoted) {
-              this.syncExternalDetachFact(promoted);
-              return { childRunId, notForeground: true };
-            }
-            if (child.terminal) return { childRunId, terminal: child.terminal };
-          }
+          const result = await input.cancelChild(childRunId);
+          if (result === "detached") return { childRunId, notForeground: true };
+          if (result !== "cancelled") return { childRunId, terminal: result };
           if (expired) return { childRunId };
-          try {
-            await input.cancelChild(
-              childRunId,
-              `cascade-cancel:${input.parentRunId}:${childRunId}`,
-              input.reason,
-            );
-          } catch {
-            /* A concurrently sealed child can still provide its terminal. */
-          }
-          if (expired) return { childRunId };
-          const term = link
-            ? await link.handle.waitForTerminal()
-            : input.waitForChildTerminal
-              ? await input.waitForChildTerminal(childRunId)
-              : (await this.journal.snapshot(childRunId))?.terminal;
+          observation ??= input.observeChild?.(childRunId);
+          const term = observation ? await observation.result : (await this.journal.snapshot(childRunId))?.terminal;
           return { childRunId, ...(term ? { terminal: term } : {}) };
         };
         try {
-          return await Promise.race([
+          const settled = await Promise.race([
             stop().catch(() => ({ childRunId, terminal: undefined, notForeground: undefined })),
             new Promise<{ childRunId: string; terminal?: RunTerminal; notForeground?: true }>(
               (resolve) => {
@@ -1197,100 +756,65 @@ export class RunTreeCoordinator {
               },
             ),
           ]);
+          return link?.detached ? { childRunId, notForeground: true as const } : settled;
         } finally {
           if (timer !== undefined) clearTimeout(timer);
+          if (!link?.detached) observation?.release();
         }
       }),
     );
     return results;
   }
 
-  /**
-   * Stops in-flight spawns, cascades parent stop/terminal to all non-detached foreground children,
-   * and records any unsettled or unconfirmed foreground child effects onto `unconfirmedEffects`.
-   */
+  needsForegroundTeardown(parent: ForegroundOwner): boolean {
+    if (this.hasUnstoppedPendingSpawns(parent.runId)) return true;
+    for (const id of parent.knownForegroundChildIds) {
+      const key = subrunCallKey(id);
+      if (!parent.unconfirmedEffects.some(effect => effect.callKey === key)) return true;
+    }
+    return false;
+  }
+
   async teardownBeforeParentTerminal(input: {
-    readonly parentRunId: string;
+    readonly parent: ForegroundOwner;
     readonly reason: string;
-    readonly knownForegroundChildIds: ReadonlySet<string>;
-    readonly unconfirmedEffects: UnconfirmedEffectRecord[];
-    readonly cancelChild: (
-      childRunId: string,
-      commandId: string,
-      reason: string,
-    ) => Promise<unknown>;
-    readonly waitForChildTerminal: (childRunId: string) => Promise<RunTerminal | undefined>;
+    readonly cancelChild: CancelChild;
+    readonly observeChild: (childRunId: string) => ChildObservation;
   }): Promise<void> {
-    const hungPendingSpawns = await this.stopAndDrainPendingSpawns(
-      input.parentRunId,
-      input.reason,
-      250,
-    );
-    const hungPendingSet = new Set(hungPendingSpawns);
-    const existingKeysPre = new Set(input.unconfirmedEffects.map((u) => u.callKey));
-    for (const childRunId of hungPendingSpawns) {
-      const key = `subrun:${childRunId}`;
-      if (!existingKeysPre.has(key)) {
-        existingKeysPre.add(key);
-        input.unconfirmedEffects.push({
-          callKey: key,
-          toolName: "spawnSubRun",
-          effectIdempotencyKey: `${input.parentRunId}:${key}`,
-          targetResources: [`domain:subrun:${childRunId}`],
-          reason: `In-flight foreground sub-run spawn "${childRunId}" did not settle within bounded teardown grace.`,
-        });
-      }
+    const { parent } = input;
+    const hung = await this.stopAndDrainPendingSpawns(parent.runId, input.reason);
+    const unresolved = (id: string, reason: string) => {
+      const key = subrunCallKey(id);
+      if (parent.unconfirmedEffects.some(effect => effect.callKey === key)) return;
+      parent.unconfirmedEffects.push({
+        callKey: key,
+        toolName: "spawnSubRun",
+        effectIdempotencyKey: effectKey(parent.runId, { callKey: key }),
+        targetResources: [`domain:subrun:${id}`],
+        reason,
+      });
+    };
+    for (const id of hung) {
+      if (!parent.knownForegroundChildIds.has(id))
+        unresolved(id, `In-flight foreground sub-run spawn "${id}" did not settle within bounded teardown grace.`);
     }
-
-    const extraForegroundChildIds = new Set<string>(input.knownForegroundChildIds);
-    for (const hungId of hungPendingSet) {
-      extraForegroundChildIds.delete(hungId);
-    }
-    if (this.journal.isDurable) {
-      try {
-        const snap = await this.journal.snapshot(input.parentRunId);
-        if (snap) {
-          for (const [id, relation] of childMembership(snap.facts)) {
-            if (relation === "foreground" && !hungPendingSet.has(id)) extraForegroundChildIds.add(id);
-            else extraForegroundChildIds.delete(id);
-          }
-        }
-      } catch {
-        // Fallback to hot + knownForegroundChildIds
-      }
-    }
-
-    const childResults = await this.cascadeCancelForegroundChildren({
-      parentRunId: input.parentRunId,
-      reason: input.reason,
-      extraForegroundChildIds: [...extraForegroundChildIds],
-      cancelChild: input.cancelChild,
-      waitForChildTerminal: input.waitForChildTerminal,
+    const results = await this.cascadeCancelForegroundChildren({
+      parentRunId: parent.runId,
+      extraForegroundChildIds: [...parent.knownForegroundChildIds],
+      cancelChild: async id => {
+        // Use the committed membership for a sealed child. An active child still needs
+        // the two-sided conditional cancellation, including the race with detach.
+        const child = await this.journal.snapshot(id);
+        if (!child) throw new Error("Missing foreground child.");
+        return this.foregroundResult(parent.runId, id, child) ?? input.cancelChild(id);
+      },
+      observeChild: input.observeChild,
     });
-    const existingKeys = new Set(input.unconfirmedEffects.map((u) => u.callKey));
-    for (const cr of childResults) {
-      if (cr.notForeground) continue;
-      if (cr.terminal && cr.terminal.unconfirmedEffects.length > 0) {
-        for (const u of cr.terminal.unconfirmedEffects) {
-          if (!existingKeys.has(u.callKey)) {
-            existingKeys.add(u.callKey);
-            input.unconfirmedEffects.push(u);
-          }
-        }
-      } else if (!cr.terminal) {
-        if (this.linksByChildId.get(cr.childRunId)?.detached) continue;
-        const key = `subrun:${cr.childRunId}`;
-        if (!existingKeys.has(key)) {
-          existingKeys.add(key);
-          input.unconfirmedEffects.push({
-            callKey: key,
-            toolName: "spawnSubRun",
-            effectIdempotencyKey: `${input.parentRunId}:${key}`,
-            targetResources: [`domain:subrun:${cr.childRunId}`],
-            reason: `Foreground sub-run "${cr.childRunId}" did not finish within bounded cancel grace.`,
-          });
-        }
-      }
+    for (const { childRunId: id, terminal, notForeground } of results) {
+      if (!parent.knownForegroundChildIds.has(id)) continue;
+      if (notForeground) this.settleForeground(parent, id, "detached");
+      else if (terminal?.runId === id) this.settleForeground(parent, id, terminal);
+      else unresolved(id, `Foreground sub-run "${id}" did not finish within bounded cancel grace.`);
     }
   }
 
@@ -1322,17 +846,6 @@ export class RunTreeCoordinator {
       throw new DurabilityRequiredError("background_handoff", req.childRunId);
     }
 
-    const sameTargetJournal =
-      req.targetJournal === undefined ||
-      req.targetJournal === this.journal ||
-      (this.journal.authorityId !== undefined &&
-        req.targetJournal.authorityId !== undefined &&
-        req.targetJournal.authorityId === this.journal.authorityId);
-    const sameTargetAuthorityId =
-      req.targetAuthorityId === undefined ||
-      (this.journal.authorityId !== undefined &&
-        req.targetAuthorityId === this.journal.authorityId);
-
     return input.withOrderedRunLocks([req.parentRunId, req.childRunId], async () => {
       const requestDigest = computeDetachRequestDigest(req);
 
@@ -1349,8 +862,24 @@ export class RunTreeCoordinator {
             childSnap,
             committed: alreadyCommittedOnJournal,
           } = await this.readConsistentTransferPairSnapshots(req, requestDigest);
+          const sourceId = verifiedAuthority(parentSnap?.authorityId, childSnap?.authorityId);
+          const authority = journalResources(this.journal, sourceId).authorityId;
+          let sameTarget = req.targetAuthorityId === undefined || req.targetAuthorityId === authority;
+          const target = req.targetJournal;
+          if (sameTarget && target !== undefined && target !== this.journal) {
+            // A fresh forwarding port has no local history. Read the actual child
+            // without opening, claiming or changing anything on the target.
+            sameTarget = false;
+            if (authority !== undefined && target.isDurable &&
+                (target.authorityId === undefined || target.authorityId === authority)) {
+              const proof = await target.snapshot(req.childRunId);
+              if (proof && proof.runId === req.childRunId && proof.openInputId === childSnap?.openInputId &&
+                  (proof.authorityId ?? target.authorityId) === authority)
+                sameTarget = journalResources(target, proof.authorityId).authorityId === authority;
+            }
+          }
           if (alreadyCommittedOnJournal) {
-            if (!sameTargetJournal || !sameTargetAuthorityId) {
+            if (!sameTarget) {
               throw new IdempotencyConflictError(
                 req.transferId,
                 `Transfer "${req.transferId}" was already committed with different authority parameters.`,
@@ -1381,45 +910,9 @@ export class RunTreeCoordinator {
                 child.syncCommittedVersion(childSnap.version, childEv);
               }
             }
-            const committedTokens =
-              childEv?.transferredTokens ??
-              parentEv?.transferredTokens ??
-              req.backgroundLimits?.maxTotalTokens;
-            const committedCost =
-              childEv?.transferredCostMicros ??
-              parentEv?.transferredCostMicros ??
-              req.backgroundLimits?.maxCostMicros;
-            const committedDeadlineMs = childEv?.deadlineMs ?? req.backgroundLimits?.deadlineMs;
-            const committedAllowedTools =
-              childEv?.allowedTools ?? req.backgroundLimits?.allowedTools;
+            const committedTokens = alreadyCommittedOnJournal.transferredTokens;
+            const committedCost = alreadyCommittedOnJournal.transferredCostMicros;
             const committedControllerId = childEv?.controllerId ?? req.controllerId;
-
-            const hydrateDetachedLeaseFromChildSnap = (lease: InMemoryBudgetLease): void => {
-              if (!childSnap || !childEv) return;
-              const preSet = attemptsBeforeLocalPromotion(childEv.version, childEv.preDetachAttemptIds, childSnap.budgetIntents);
-              const activeChildEpoch = child?.getVersionAndEpoch().writerEpoch;
-              const postIntents = Object.values(childSnap.budgetIntents ?? {}).filter(
-                (rec) =>
-                  !preSet.has(rec.attemptId) &&
-                  !(
-                    rec.status === "pending" &&
-                    activeChildEpoch !== undefined &&
-                    rec.writerEpoch === activeChildEpoch
-                  ),
-              );
-              if (postIntents.length > 0) {
-                lease.restorePersistedAttempts(postIntents);
-              }
-              for (const f of childSnap.facts) {
-                if (f.type === "subrun_detached_from_parent" && f.version >= childEv.version) {
-                  lease.applyPersistedTransferOut(
-                    f.transferredTokens,
-                    f.transferredCostMicros,
-                    f.transferId,
-                  );
-                }
-              }
-            };
 
             const retryOwnership = resolveDetachParentBudgetOwnership(
               parent,
@@ -1427,56 +920,23 @@ export class RunTreeCoordinator {
               input.unverifiedDefaultBudgetLease,
               parentSnap,
             );
-            const effectiveRetryParentLease = retryOwnership.directParentLease;
-            const innerParentLease = unwrapInMemoryBudgetLease(effectiveRetryParentLease);
-            const retryRequiresExternalBudget =
-              parentSnap?.persistedSpec?.budgetSpec?.externalAuthorityRequired === true;
-            if (effectiveRetryParentLease && innerParentLease && !retryRequiresExternalBudget) {
-              const detachedLease = innerParentLease.ensureCommittedExternalTransfer({
-                transferId: req.transferId,
-                childRunId: req.childRunId,
-                ...(committedTokens !== undefined ? { committedTokens } : {}),
-                ...(committedCost !== undefined ? { committedCostMicros: committedCost } : {}),
-              });
-              hydrateDetachedLeaseFromChildSnap(detachedLease);
-              if (child) {
-                child.applyDetachedBudgetLease(detachedLease, committedDeadlineMs, req.transferId);
-              } else if (childEv) {
-                input.onParkedChildDetached?.(detachedLease, childEv, childSnap);
-              }
-            } else {
-              if (retryOwnership.sharedRootDefaultLease && !retryRequiresExternalBudget) {
-                retryOwnership.sharedRootDefaultLease.ensureCommittedExternalTransfer({
-                  transferId: req.transferId,
-                  childRunId: req.childRunId,
-                  ...(committedTokens !== undefined ? { committedTokens } : {}),
-                  ...(committedCost !== undefined ? { committedCostMicros: committedCost } : {}),
-                });
-              }
-              if (committedTokens !== undefined || committedCost !== undefined) {
-                const detachedCustomLease = new InMemoryBudgetLease({
-                  leaseId: `detached:${req.childRunId}`,
-                  hardBudget:
-                    effectiveRetryParentLease?.snapshot().hardBudget ??
-                    parentSnap?.persistedSpec?.budgetSpec?.hardBudget ??
-                    true,
-                  ...(committedTokens !== undefined ? { maxTotalTokens: committedTokens } : {}),
-                  ...(committedCost !== undefined ? { maxCostMicros: committedCost } : {}),
-                });
-                hydrateDetachedLeaseFromChildSnap(detachedCustomLease);
-                if (child) {
-                  child.applyDetachedBudgetLease(
-                    detachedCustomLease,
-                    committedDeadlineMs,
-                    req.transferId,
-                  );
-                } else if (childEv) {
-                  input.onParkedChildDetached?.(detachedCustomLease, childEv, childSnap);
-                }
-              }
-            }
+            const candidate = unwrapInMemoryBudgetLease(retryOwnership.directParentLease) ?? retryOwnership.sharedRootDefaultLease;
+            const promotion = parentSnap?.facts.findLast(f => f.type === "subrun_promoted_to_background");
+            // Replaying the child's receipt cannot move an earlier debit to its parent's new slice.
+            const origin = parentEv?.debitScopeIds
+              ? candidate?.findMatchingAncestorForScopes(parentEv.debitScopeIds, false)?.node
+              : promotion && parentEv && promotion.version > parentEv.version ? undefined : candidate;
+            const applied = !parentSnap?.persistedSpec?.budgetSpec?.externalAuthorityRequired
+              ? origin?.ensureCommittedExternalTransfer({
+                transferId: req.transferId, childRunId: req.childRunId,
+                committedTokens, committedCostMicros: committedCost,
+              }) : undefined;
+            const lease = childSnap && childEv
+              ? this.budgetCoordinator.restorePromotedLease(childSnap, childEv, child?.getVersionAndEpoch().writerEpoch, applied) : applied;
+            if (lease && child) child.applyDetachedBudgetLease(lease, req.transferId);
+            else if (lease && childEv) input.onParkedChildDetached?.(lease, childEv, childSnap);
             if (link && !link.detached) {
-              this.detachLink(link, req.transferId, committedControllerId, committedAllowedTools);
+              this.detachLink(link, req.transferId, committedControllerId);
             }
             return alreadyCommittedOnJournal;
           }
@@ -1491,7 +951,7 @@ export class RunTreeCoordinator {
 
           // 3. Reject cross-authority mid-run hot migration OR independent external-ledger balance transfer
           //    without a shared single-transaction commit point BEFORE any external call or state mutation (§4.2 4.1).
-          if (!sameTargetJournal || !sameTargetAuthorityId) {
+          if (!sameTarget) {
             throw new CrossAuthorityMigrationError(req.parentRunId, req.childRunId);
           }
 
@@ -1568,11 +1028,14 @@ export class RunTreeCoordinator {
               reason: "child_terminal",
             };
           }
+          if (childSnap.facts.some(f => f.type === "cancel_accepted" &&
+              f.cascadeParentRunId === req.parentRunId)) {
+            return { transferId: req.transferId, parentRunId: req.parentRunId, childRunId: req.childRunId,
+              detached: false, reason: "parent_cancelled" };
+          }
 
-          const isValidParentChild =
-            (link && link.parentRunId === req.parentRunId) ||
-            recordedParent(childSnap) === req.parentRunId;
-          if (!isValidParentChild) {
+          const membership = childMembership(parentSnap.facts).get(req.childRunId);
+          if (recordedParent(childSnap) !== req.parentRunId || !membership || membership === "failed") {
             return {
               transferId: req.transferId,
               parentRunId: req.parentRunId,
@@ -1582,11 +1045,8 @@ export class RunTreeCoordinator {
             };
           }
 
-          const childAlreadyDetachedOnJournal =
-            (childSnap?.facts ?? []).some((f) => f.type === "subrun_promoted_to_background") ||
-            (parentSnap?.facts ?? []).some(
-              (f) => f.type === "subrun_detached_from_parent" && f.childRunId === req.childRunId,
-            );
+          const childAlreadyDetachedOnJournal = membership === "detached" ||
+            childSnap.facts.some(f => f.type === "subrun_promoted_to_background");
           if (link?.detached || childAlreadyDetachedOnJournal) {
             const sameTransferCommitted =
               (link?.detached && link.transferId === req.transferId) ||
@@ -1609,14 +1069,15 @@ export class RunTreeCoordinator {
           }
 
           // The transfer amount, membership and commit preconditions all belong to the sampled pair.
-          let previewTransferredTokens = req.backgroundLimits?.maxTotalTokens;
-          let previewTransferredCost = req.backgroundLimits?.maxCostMicros;
+          const originLease = innerParentLease ?? parentOwnership.sharedRootDefaultLease;
           const childLease = budgetAt(req.childRunId, childSnap.writerEpoch, link?.childLease);
           const parentBs = parentSnap?.persistedSpec?.budgetSpec;
-          const childPersistedBudget = childSnap?.persistedSpec?.budgetSpec;
 
           const coordPrep = await this.budgetCoordinator.prepareDetachCoordination({
-            ...(parentBs?.rootLeaseId ? { rootLeaseId: parentBs.rootLeaseId } : {}),
+            backgroundLimits: req.backgroundLimits,
+            parentLease: originLease,
+            childLease: unwrapInMemoryBudgetLease(childLease),
+            ...(parentBs?.rootLeaseId !== undefined ? { rootLeaseId: parentBs.rootLeaseId } : {}),
             parentRunId: req.parentRunId,
             childRunId: req.childRunId,
             transferId: req.transferId,
@@ -1628,118 +1089,7 @@ export class RunTreeCoordinator {
             ]),
           });
 
-          const persistedChildAccounted = coordPrep.childSubtreeAccounted;
-          const persistedChildDetachedOut = computePersistedDetachedOut(childSnap);
-          const fallbackChildAccounted =
-            childPersistedBudget !== undefined
-              ? {
-                  ...(childPersistedBudget.maxTotalTokens !== undefined
-                    ? { maxTotalTokens: childPersistedBudget.maxTotalTokens }
-                    : {}),
-                  ...(childPersistedBudget.maxCostMicros !== undefined
-                    ? { maxCostMicros: childPersistedBudget.maxCostMicros }
-                    : {}),
-                  accountedTokens: persistedChildAccounted.tokens,
-                  accountedCostMicros: persistedChildAccounted.costMicros,
-                }
-              : undefined;
-
-          const minDefined = (...vals: (number | undefined)[]): number | undefined => {
-            const present = vals.filter((v): v is number => v !== undefined && Number.isFinite(v));
-            if (present.length === 0) return undefined;
-            return Math.max(0, Math.floor(Math.min(...present)));
-          };
-
-          if (effectiveParentBudgetLease && innerParentLease) {
-            const preview = innerParentLease.previewTransferUnusedSlice({
-              childLease,
-              ...(fallbackChildAccounted ? { fallbackChildAccounted } : {}),
-              fallbackChildTransferredOutTokens: persistedChildDetachedOut.tokens,
-              fallbackChildTransferredOutCostMicros: persistedChildDetachedOut.costMicros,
-              requestedMaxTotalTokens: req.backgroundLimits?.maxTotalTokens,
-              requestedMaxCostMicros: req.backgroundLimits?.maxCostMicros,
-            });
-            previewTransferredTokens = minDefined(
-              preview.transferredTokens,
-              coordPrep.headroom.remainingTokens,
-              coordPrep.headroom.childRemainingTokens,
-            );
-            previewTransferredCost = minDefined(
-              preview.transferredCostMicros,
-              coordPrep.headroom.remainingCostMicros,
-              coordPrep.headroom.childRemainingCostMicros,
-            );
-          } else if (parentBs !== undefined || childPersistedBudget !== undefined) {
-            const parentHeadroom = coordPrep.headroom;
-            const childUnusedTokens = minDefined(
-              childPersistedBudget?.maxTotalTokens !== undefined
-                ? Math.max(0, childPersistedBudget.maxTotalTokens - persistedChildAccounted.tokens)
-                : undefined,
-              parentHeadroom.childRemainingTokens,
-            );
-            const childUnusedCost = minDefined(
-              childPersistedBudget?.maxCostMicros !== undefined
-                ? Math.max(0, childPersistedBudget.maxCostMicros - persistedChildAccounted.costMicros)
-                : undefined,
-              parentHeadroom.childRemainingCostMicros,
-            );
-            previewTransferredTokens = minDefined(
-              childUnusedTokens,
-              req.backgroundLimits?.maxTotalTokens,
-              parentHeadroom.remainingTokens,
-            );
-            previewTransferredCost = minDefined(
-              childUnusedCost,
-              req.backgroundLimits?.maxCostMicros,
-              parentHeadroom.remainingCostMicros,
-            );
-            if (parentOwnership.sharedRootDefaultLease) {
-              const rootSnap = parentOwnership.sharedRootDefaultLease.snapshot();
-              const rootOut = parentOwnership.sharedRootDefaultLease.getTransferredOutTotals();
-              const rootRemTokens =
-                rootSnap.maxTotalTokens !== undefined
-                  ? Math.max(
-                      0,
-                      rootSnap.maxTotalTokens -
-                        rootSnap.consumedTokens -
-                        rootSnap.reservedPendingTokens -
-                        rootOut.tokens,
-                    )
-                  : undefined;
-              const rootRemCost =
-                rootSnap.maxCostMicros !== undefined
-                  ? Math.max(
-                      0,
-                      rootSnap.maxCostMicros -
-                        rootSnap.consumedCostMicros -
-                        rootSnap.reservedPendingCostMicros -
-                        rootOut.costMicros,
-                    )
-                  : undefined;
-              previewTransferredTokens = minDefined(previewTransferredTokens, rootRemTokens);
-              previewTransferredCost = minDefined(previewTransferredCost, rootRemCost);
-            }
-          }
-
-          const preDetachSet = new Set<string>(coordPrep.extraPreDetachAttemptIds);
-          const addTrackedFromLease = (lease: BudgetLease | undefined): void => {
-            const trackedFn = (
-              lease as unknown as { getTrackedAttemptIds?: () => readonly string[] }
-            )?.getTrackedAttemptIds;
-            if (typeof trackedFn === "function") {
-              for (const attemptId of trackedFn.call(lease)) {
-                preDetachSet.add(attemptId);
-              }
-            }
-          };
-          addTrackedFromLease(childLease);
-          const foreground = new Set(coordPrep.foregroundDescendantRunIds);
-          for (const guard of coordPrep.budgetReadGuards) {
-            if (foreground.has(guard.runId)) {
-              addTrackedFromLease(budgetAt(guard.runId, guard.writerEpoch, this.linksByChildId.get(guard.runId)?.childLease));
-            }
-          }
-          const preDetachAttemptIds = [...preDetachSet];
+          const { preDetachAttemptIds, allocation } = coordPrep;
           const nextParentVersion = parentSnap.version + 1;
           const nextChildVersion = childSnap.version + 1;
           const parentFact: FactEvent = {
@@ -1748,16 +1098,20 @@ export class RunTreeCoordinator {
             seq: parent ? parent.nextSeq() : computeSnapshotMaxSeq(parentSnap) + 1,
             version: nextParentVersion,
             type: "subrun_detached_from_parent",
+            ...(coordPrep.debitScopeIds && { debitScopeIds: coordPrep.debitScopeIds }),
             transferId: req.transferId,
             childRunId: req.childRunId,
             requestDigest,
-            ...(previewTransferredTokens !== undefined
-              ? { transferredTokens: previewTransferredTokens }
-              : {}),
-            ...(previewTransferredCost !== undefined
-              ? { transferredCostMicros: previewTransferredCost }
-              : {}),
+            ...allocation,
           };
+          let terms: import("./contracts.js").PolicyTerms = { allowedTools: req.backgroundLimits?.allowedTools };
+          const epochs: Record<string, number> = Object.create(null);
+          for (const { persistedSpec, runId, writerEpoch } of [...coordPrep.foregroundAncestors].reverse().concat(childSnap)) {
+            if (!persistedSpec) continue;
+            terms = intersectTerms(terms, persistedSpec, true);
+            if (runId !== req.childRunId && persistedSpec.policyAuthorityRequired) epochs[runId] = writerEpoch;
+          }
+          const { policyAuthorityRequired, policyAuthorityId, ...rules } = terms;
           const childFact: FactEvent = {
             channel: "fact",
             runId: req.childRunId,
@@ -1768,18 +1122,12 @@ export class RunTreeCoordinator {
             parentRunId: req.parentRunId,
             controllerId: req.controllerId,
             requestDigest,
-            ...(previewTransferredTokens !== undefined
-              ? { transferredTokens: previewTransferredTokens }
-              : {}),
-            ...(previewTransferredCost !== undefined
-              ? { transferredCostMicros: previewTransferredCost }
-              : {}),
+            ...allocation,
             ...(req.backgroundLimits?.deadlineMs !== undefined
               ? { deadlineMs: req.backgroundLimits.deadlineMs }
               : {}),
-            ...(req.backgroundLimits?.allowedTools
-              ? { allowedTools: [...req.backgroundLimits.allowedTools] }
-              : {}),
+            ...rules,
+            ...(policyAuthorityRequired && { retainedAuthorityId: policyAuthorityId ?? null, retainedPolicyEpochs: epochs }),
             ...(preDetachAttemptIds.length > 0 ? { preDetachAttemptIds } : {}),
             preDetachTransferIds: coordPrep.preDetachTransferIds,
           };
@@ -1789,15 +1137,8 @@ export class RunTreeCoordinator {
           const readGuards = coordPrep.budgetReadGuards.filter(
             (g) => g.runId !== req.parentRunId && g.runId !== req.childRunId,
           );
-          const coordOps = coordPrep.buildCoordCommitOps({
-            ...(previewTransferredTokens !== undefined
-              ? { transferredTokens: previewTransferredTokens }
-              : {}),
-            ...(previewTransferredCost !== undefined
-              ? { transferredCostMicros: previewTransferredCost }
-              : {}),
-            preDetachAttemptIds,
-          });
+          const release = originLease?.[submitting](journalResources(this.journal), crypto.randomUUID(),
+            allocation.transferredTokens ?? 0, allocation.transferredCostMicros);
           try {
             await this.journal.commitMultiRun!([
               {
@@ -1813,34 +1154,37 @@ export class RunTreeCoordinator {
                 entries: [{ kind: "fact", event: childFact }],
               },
               ...readGuards,
-              ...coordOps,
+              ...coordPrep.operations,
             ]);
-          } catch (commitErr) {
-            if (commitErr instanceof VersionConflictError && casAttempt + 1 < maxCasAttempts) {
-              await new Promise((r) => setTimeout(r, 10));
-              continue;
-            }
-            throw commitErr;
-          }
-
-          // 6. Commit succeeded! Synchronize in-memory state & execute once-only budget slice deduction.
-          parent?.syncCommittedVersion(nextParentVersion, parentFact);
-          child?.syncCommittedVersion(nextChildVersion, childFact);
-
-          const originLease = innerParentLease ?? parentOwnership.sharedRootDefaultLease;
-          if (originLease) {
-            const detachedLease = originLease.ensureCommittedExternalTransfer({
-              transferId: req.transferId,
-              childRunId: req.childRunId,
-              committedTokens: parentFact.transferredTokens,
-              committedCostMicros: parentFact.transferredCostMicros,
+          } catch (error) {
+            if (error instanceof VersionConflictError || error instanceof StaleWriterEpochError) throw error;
+            // A lost acknowledgement is not a failed transfer. Read the
+            // original bilateral receipt before returning the funds.
+            const observed = await this.readConsistentTransferPairSnapshots(req, requestDigest);
+            if (observed.committed) originLease?.ensureCommittedExternalTransfer({
+              transferId: req.transferId, childRunId: req.childRunId,
+              committedTokens: observed.committed.transferredTokens,
+              committedCostMicros: observed.committed.transferredCostMicros,
             });
-            if (child) child.applyDetachedBudgetLease(detachedLease, req.backgroundLimits?.deadlineMs, req.transferId);
-            else input.onParkedChildDetached?.(detachedLease, childFact, childSnap);
+            throw error;
+          } finally {
+            release?.(false);
           }
+
+          const detachedLease = originLease?.ensureCommittedExternalTransfer({
+            transferId: req.transferId,
+            childRunId: req.childRunId,
+            committedTokens: parentFact.transferredTokens,
+            committedCostMicros: parentFact.transferredCostMicros,
+          });
+          parent?.syncCommittedVersion(nextParentVersion, parentFact);
+          child?.syncCommittedVersion(nextChildVersion, childFact,
+            childFact.deadlineMs === undefined ? undefined : await this.journal.snapshot(req.childRunId));
+          if (detachedLease && child) child.applyDetachedBudgetLease(detachedLease, req.transferId);
+          else if (detachedLease) input.onParkedChildDetached?.(detachedLease, childFact, childSnap);
 
           if (link) {
-            this.detachLink(link, req.transferId, req.controllerId, req.backgroundLimits?.allowedTools);
+            this.detachLink(link, req.transferId, req.controllerId);
           }
 
           const receipt: DetachSubRunReceipt = {
@@ -2021,7 +1365,7 @@ function resolveDetachParentBudgetOwnership(
     !unverifiedDefaultBudgetLease ||
     !parentBs ||
     parentBs.externalAuthorityRequired === true ||
-    !parentBs.rootLeaseId ||
+    parentBs.rootLeaseId === undefined ||
     parentPromoted
   ) {
     return { directParentLease: undefined, sharedRootDefaultLease: undefined };
@@ -2030,12 +1374,8 @@ function resolveDetachParentBudgetOwnership(
   if (!candidateInner || candidateInner.getRootBudgetInfo().rootLeaseId !== parentBs.rootLeaseId) {
     return { directParentLease: undefined, sharedRootDefaultLease: undefined };
   }
-  const targetParentScopeIds: readonly string[] =
-    parentBs.lineageScopes && parentBs.lineageScopes.length > 0
-      ? parentBs.lineageScopes.map((s) => s.scopeId)
-      : recordedParent(parentSnap) === undefined
-        ? [parentBs.rootLeaseId]
-        : [parentBs.rootLeaseId, `run:${parentSnap.runId}`];
+  const targetParentScopeIds = recordedBudgetScopes(parentBs,
+    recordedParent(parentSnap) === undefined ? undefined : parentSnap.runId).map(s => s.scopeId);
   const match = candidateInner.findMatchingAncestorForScopes(targetParentScopeIds);
   if (!match) {
     return { directParentLease: undefined, sharedRootDefaultLease: undefined };
@@ -2056,22 +1396,6 @@ function computeSnapshotMaxSeq(snap: JournalRunSnapshot | undefined): number {
     if (fact.seq > maxSeq) maxSeq = fact.seq;
   }
   return maxSeq;
-}
-
-function computePersistedDetachedOut(snap: JournalRunSnapshot | undefined): {
-  readonly tokens: number;
-  readonly costMicros: number;
-} {
-  if (!snap) return { tokens: 0, costMicros: 0 };
-  let tokens = 0;
-  let costMicros = 0;
-  for (const f of snap.facts) {
-    if (f.type === "subrun_detached_from_parent") {
-      tokens += Math.max(0, Math.floor(f.transferredTokens ?? 0));
-      costMicros += Math.max(0, Math.floor(f.transferredCostMicros ?? 0));
-    }
-  }
-  return { tokens, costMicros };
 }
 
 function computeDetachRequestDigest(req: DetachSubRunRequest): string {

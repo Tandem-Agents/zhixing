@@ -1,6 +1,12 @@
-import { checkpointHasDecision, inspectOutcome, JournalOperationFailure, UnconfirmedJournalAppend, definitiveAppendError, appendCommandBatch, isCurrentWriter, deliveredUserInputs, readJournalCommandReceipt, snapshotOnlyNotifications } from "./journal-state-reducer.js";
-import { attemptsBeforeLocalPromotion, type SharedBudgetLineageCoordinator } from "./budget-lineage.js";
+import {
+  childMembership, recordedParent, checkpointWakeAt, inspectOutcome, JournalOperationFailure, UnconfirmedJournalAppend,
+  definitiveAppendError, appendCommandBatch, isCurrentWriter, deliveredUserInputs, readJournalCommandReceipt,
+  snapshotOnlyNotifications, createInitialReducedRunState, applyJournalEntriesToState, matchingParkedDecision, approvalOutcome,
+} from "./journal-state-reducer.js";
+import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import type { RunCommitChannel } from "./commit-channel.js";
+import { releaseForeground } from "./foreground.js";
+import { ForegroundPolicy } from "./run-spec.js";
 import {
   CommandAlreadyAdmittedExternallyError,
   IdempotencyConflictError,
@@ -8,8 +14,6 @@ import {
   VersionConflictError,
   encodeNotificationSlotKey,
   parseNotificationSlotKey,
-  resolveBufferedNotificationSlotKey,
-  resolveConsumedNotificationSlotKey,
   type BudgetLease,
   type CanonicalItem,
   type CommandReceipt,
@@ -18,10 +22,10 @@ import {
   type EngineRunSpec,
   type EngineToolSpec,
   type FactEvent,
-  type InputPart,
   type JournalPort,
   type JournalRecord,
   type JournalRunSnapshot,
+  type JournalTransactionOperation,
   type ModelPort,
   type NormalizedTokenUsage,
   type NotificationSlotTarget,
@@ -34,20 +38,20 @@ import {
 import type { DualSpeedEventHub } from "./memory-journal.js";
 import type { SendViewProjector } from "./projector.js";
 import type { DurableRecoveryOrchestrator } from "./recovery-orchestrator.js";
-import type { ExecutionSlotLimiter, ResourceLockCoordinator } from "./resource-lock.js";
+import { RunExecutionSlots, type ResourceLockCoordinator } from "./resource-lock.js";
 import {
-  type DefaultPolicyGate,
-  InMemoryBudgetLease,
   unwrapInMemoryBudgetLease,
-  wrapWithSharedJournalRootBudget,
 } from "./retry-and-budget.js";
+import { assertInputCapacity, inputAdmission, readQueuedInput } from "./run-inbox.js";
+import { RUN_LIMITS } from "./run-limits.js";
 import type {
   CommandReceiptStore,
   NativeSteerPlan,
   RunInboxCoordinator,
 } from "./run-inbox.js";
-import type { RunTreeCoordinator } from "./run-tree.js";
-import type { ApprovalWaitOutcome, CausalToolScheduler } from "./scheduler.js";
+import type { ChildObservation, RunTreeCoordinator } from "./run-tree.js";
+import type { ApprovalWaitOutcome } from "./contracts.js";
+import type { CausalToolScheduler } from "./scheduler.js";
 import type { RunWriterLivenessGuard } from "./writer-liveness.js";
 
 export interface BufferedApprovalEntry {
@@ -59,10 +63,13 @@ export interface BufferedApprovalEntry {
 
 export interface ParkedRunWaiter {
   readonly parkedStateVersion: number;
+  readonly waitingFor?: readonly string[];
   readonly writerEpoch: number;
   readonly runId: string;
   readonly inputId: string;
-  readonly spec: EngineRunSpec;
+  spec: EngineRunSpec;
+  readonly jobTools?: ReadonlyMap<string, EngineToolSpec>;
+  readonly autoGrantStrategyMetaTools: boolean;
   readonly eventHub: DualSpeedEventHub;
   readonly policyGate: PolicyGate;
   budgetLease: BudgetLease;
@@ -99,18 +106,18 @@ interface ApprovalWaiter {
   };
 }
 
-export interface ActiveRunContext {
+export interface ActiveRunContext extends Pick<JournalPort, "admitStart" | "tryAcquireExecutionSlot"> {
   readonly runId: string;
   readonly inputId: string;
-  readonly spec: EngineRunSpec;
+  spec: EngineRunSpec;
+  checkpointBindings?: ReadonlyMap<string, EngineToolSpec>;
   readonly branchId: string;
   readonly eventHub: DualSpeedEventHub;
   readonly abortController: AbortController;
   readonly lockCoordinator: ResourceLockCoordinator;
-  readonly slotLimiter: ExecutionSlotLimiter;
+  slotLimiter: RunExecutionSlots;
   readonly policyGate: PolicyGate;
   readonly autoGrantStrategyMetaTools: boolean;
-  readonly autoGrantDefaultGate?: DefaultPolicyGate;
   budgetLease: BudgetLease;
   readonly preDetachBudgetLeaseByTransferId: Map<string, BudgetLease>;
   budgetAuthorityMissing?: boolean;
@@ -120,19 +127,22 @@ export interface ActiveRunContext {
   readonly parentRunId?: string;
   overrideDeadlineAtMs?: number;
   rearmDeadlineTimer?: (deadlineAtMs: number) => void;
+  retainDeadline?: () => () => void;
+  strategyScopeId?: string;
   readonly projector: SendViewProjector;
   readonly commitChannel: RunCommitChannel;
   readonly inbox: RunInboxCoordinator;
   readonly writerLiveness: RunWriterLivenessGuard;
   readonly discoveredTools: Set<string>;
   readonly trackedContextValues: Map<string, string>;
+  readonly approvalCalls: Map<string, string>;
   readonly bufferedApprovals: Map<string, BufferedApprovalEntry>;
   readonly consumedApprovalIds: Set<string>;
   readonly approvalWaiters: Map<string, ApprovalWaiter>;
+  readonly onRevocation: (check: () => void) => () => void;
+  readonly notifyRevocation: () => void;
   readonly revokedTools: Set<string>;
   allToolsRevoked: boolean;
-  catalog: readonly EngineToolSpec[];
-  catalogRev: string;
   currentStep: number;
   cancelAccepted: boolean;
   cancelPendingCount: number;
@@ -141,11 +151,15 @@ export interface ActiveRunContext {
   deadlineExceeded: boolean;
   activeScheduler?: CausalToolScheduler;
   items: CanonicalItem[];
+  /** Completion events already committed or queued for this driver. Rebuilt from facts on claim. */
+  reportedCalls?: Set<string>;
   settlements: ToolSettlementItem[];
   unconfirmedEffects: UnconfirmedEffectRecord[];
   totalUsage: NormalizedTokenUsage;
   closingTerminalParams?: SealTerminalParams;
   driverExited: boolean;
+  superseded?: StaleWriterEpochError;
+  foregroundEnd?: AbortController;
   terminal?: RunTerminal;
   terminalPromise: Promise<RunTerminal>;
   resolveTerminal: (terminal: RunTerminal) => void;
@@ -187,6 +201,7 @@ export function countUnconsumedAcceptedInputsInSnapshot(snap: JournalRunSnapshot
 export interface DurableControlPlaneDeps {
   readonly externalWritesPossible: boolean;
   readonly hasPendingWriter: (runId: string) => boolean;
+  readonly controlBusy: (runId: string) => boolean;
   readonly journal: JournalPort;
   readonly modelPort: ModelPort;
   readonly activeRuns: Map<string, ActiveRunContext>;
@@ -197,17 +212,12 @@ export interface DurableControlPlaneDeps {
   readonly recoveryOrchestrator: DurableRecoveryOrchestrator;
   readonly budgetCoordinator: SharedBudgetLineageCoordinator;
   readonly autoResumeParked: boolean;
-  readonly defaultMaxInputQueueSize: number;
-  readonly withRunControlLock: <T>(runId: string, fn: () => Promise<T>) => Promise<T>;
+  readonly withRunControlLock: <T>(runId: string, fn: () => Promise<T>, control?: boolean) => Promise<T>;
   readonly commitJournal: (
     ctx: ActiveRunContext,
     entries: readonly JournalRecord["entry"][],
   ) => Promise<number>;
-  readonly sealAndCloseTerminalLocked: (
-    ctx: ActiveRunContext,
-    params: SealTerminalParams,
-    opts?: { readonly irrevocable?: boolean },
-  ) => Promise<RunTerminal>;
+  readonly retryExitedSealLocked: (ctx: ActiveRunContext) => Promise<void>;
   readonly notifyCancelPendingWaiters: (ctx: ActiveRunContext) => void;
   readonly rehomeForegroundDescendants: (
     parentRunId: string,
@@ -215,20 +225,41 @@ export interface DurableControlPlaneDeps {
     transferId?: string,
   ) => void;
   readonly resumeRun: (runId: string, parkedEpoch: number) => Promise<unknown>;
-  readonly submitCancelToChild: (
-    childRunId: string,
-    commandId: string,
-    reason: string,
-  ) => Promise<unknown>;
 }
 
-/**
- * Single owner of durable & in-memory external control-plane reconciliation:
- *   - Inactive / parked / post-terminal `submit()` admission (enforcing `maxInputQueueSize` across all states);
- *   - Lock-safe cross-engine external snapshot reconciliation ALWAYS paired with `commitChannel.syncExternalSnapshot`;
- *   - Adaptive low-overhead external control-plane polling (`peekRunVersionHint` + backoff `20ms -> 100ms`);
- *   - Parked waiter synchronization and terminal resolution.
- */
+type ApprovalCommand = Extract<EngineCommand, { type: "approval_decision" }>;
+
+function notification(
+  command: ApprovalCommand | Extract<EngineCommand, { type: "external_job_result" }>, commandId: string,
+): JournalRecord["entry"] {
+  if (command.type === "approval_decision") {
+    const { requestId, approved, reason, editedArgs } = command;
+    if (typeof approved !== "boolean") throw new TypeError("Approval decisions require a boolean.");
+    return {
+      kind: "buffered_notification", requestId, slot: { kind: "approval", requestId }, commandId,
+      payload: { notificationKind: command.type, approvalRequestId: requestId, approved,
+        ...(reason !== undefined ? { reason } : {}), ...(editedArgs ? { editedArgs } : {}) },
+    };
+  }
+  const { jobId, callKey, outcome, writerStopped } = command;
+  const slot: NotificationSlotTarget = callKey ? { kind: "extjob_keyed", jobId, callKey } : { kind: "extjob_bare", jobId };
+  return {
+    kind: "buffered_notification", requestId: jobId, slot, commandId,
+    payload: { notificationKind: command.type, jobId, outcome,
+      ...(callKey ? { callKey } : {}), ...(writerStopped !== undefined ? { writerStopped } : {}) },
+  };
+}
+
+function approvalConsumption(ctx: ActiveRunContext, command: ApprovalCommand, commandId: string): JournalRecord["entry"] {
+  const { requestId, approved, reason, editedArgs } = command;
+  const callKey = ctx.approvalCalls.get(requestId);
+  if (callKey === undefined) throw new Error("Cannot consume an approval without its invocation.");
+  return {
+    kind: "notification_consumed", requestId, slot: { kind: "approval", requestId }, commandId,
+    approval: { callKey, approved, ...(reason !== undefined ? { reason } : {}), ...(editedArgs ? { editedArgs } : {}) },
+  };
+}
+
 function rememberUnconfirmedApproval(
   waiter: ApprovalWaiter, commandId: string, digest: string,
   command: Extract<EngineCommand, { type: "approval_decision" }>, error: UnconfirmedJournalAppend, consumingBuffered: boolean,
@@ -242,8 +273,16 @@ function deliverApproval(ctx: ActiveRunContext, waiter: ApprovalWaiter, cmd: Ext
   ctx.approvalWaiters.delete(cmd.requestId);
   ctx.bufferedApprovals.delete(cmd.requestId);
   ctx.consumedApprovalIds.add(cmd.requestId);
-  waiter.resolve({ decision: cmd.approved ? "approved" : "denied", ...(cmd.reason ? { reason: cmd.reason } : {}),
-    ...(cmd.editedArgs ? { editedArgs: cmd.editedArgs } : {}) });
+  waiter.resolve(approvalOutcome(cmd));
+}
+
+// The transaction sets an absolute cutoff. Its acknowledgement may still hold the control lock.
+export function syncCommittedDeadline(ctx: ActiveRunContext, snap: JournalRunSnapshot): void {
+  const at = snap.runDeadlineAtMs;
+  if (snap.writerEpoch !== ctx.commitChannel.writerEpoch || snap.version < ctx.commitChannel.version ||
+    at === undefined || !Number.isFinite(at) || at === ctx.overrideDeadlineAtMs) return;
+  ctx.overrideDeadlineAtMs = at;
+  ctx.rearmDeadlineTimer?.(at);
 }
 
 function controlCursor(ctx: ActiveRunContext): number {
@@ -254,8 +293,13 @@ function controlCursor(ctx: ActiveRunContext): number {
   return version;
 }
 
+function nextControlSeq(snap: JournalRunSnapshot): number {
+  return Math.max(snap.facts.reduce((n, f) => Math.max(n, f.seq), 0),
+    snap.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
+}
 
-function applyCommittedRevocation(target: Pick<ActiveRunContext, "allToolsRevoked" | "revokedTools" | "policyGate">, name?: string): void {
+
+function applyCommittedRevocation(target: ActiveRunContext | ParkedRunWaiter, name?: string): void {
   if (name) {
     if (target.revokedTools.has(name)) return;
     target.revokedTools.add(name);
@@ -263,14 +307,16 @@ function applyCommittedRevocation(target: Pick<ActiveRunContext, "allToolsRevoke
     if (target.allToolsRevoked) return;
     target.allToolsRevoked = true;
   }
-  target.policyGate.revokeTool?.(name);
+  if ("notifyRevocation" in target) target.notifyRevocation();
 }
 
 type RunResultReader = Pick<ActiveRunContext, "eventHub" | "resolveTerminal">;
+type RunListener = (snapshot?: JournalRunSnapshot, promoted?: boolean) => void;
 interface RunWatcher {
   wake(waiter: ParkedRunWaiter): void;
   drive(ctx: ActiveRunContext): () => void;
   follow(reader: RunResultReader): () => void;
+  track(listener: RunListener): () => void;
   rescan(): void;
 }
 
@@ -278,18 +324,43 @@ export class DurableControlPlane {
   private readonly runWatchers = new Map<string, RunWatcher>();
   constructor(private readonly deps: DurableControlPlaneDeps) {}
 
+  /** A claim ends this driver's waits, never the logical run or the older writer's target protection. */
+  retireSuperseded(ctx: ActiveRunContext, epoch: number): void {
+    if (epoch <= ctx.commitChannel.writerEpoch || ctx.superseded) return;
+    ctx.superseded = new StaleWriterEpochError(ctx.runId, ctx.commitChannel.writerEpoch, epoch);
+    ctx.foregroundEnd?.abort();
+    ctx.abortController.abort(ctx.superseded);
+    if (this.deps.activeRuns.get(ctx.runId) === ctx) {
+      this.deps.activeRuns.delete(ctx.runId);
+      this.deps.recoveryOrchestrator.releaseRun(ctx.runId);
+    }
+  }
+
   attachExternalRecordSync(targetCtx: ActiveRunContext): void {
-    targetCtx.commitChannel.setOnExternalRecords((records, snap) => {
-      this.reconcileExternalStateLocked(targetCtx, records, snap);
+    targetCtx.commitChannel.setOnExternalRecords((records, snap, previousVersion) => {
+      this.reconcileExternalStateLocked(targetCtx, records, snap, previousVersion);
     });
     targetCtx.commitChannel.setShouldInvalidateTerminal((snap, draft) => {
       if (snap.cancelAccepted && !draft.cancelAccepted) {
         return true;
       }
-      if (targetCtx.inbox.hasUnsealedPendingInputsLocked(draft.unconsumedInputs)) {
-        return true;
-      }
-      return false;
+      // A transfer can retire a provisional child effect even after raw records were compacted.
+      return draft.unconfirmedEffects.length !== targetCtx.unconfirmedEffects.length ||
+        draft.unconfirmedEffects.some((effect, index) => effect !== targetCtx.unconfirmedEffects[index]) ||
+        targetCtx.inbox.hasUnsealedPendingInputsLocked(draft.unconsumedInputs);
+    });
+  }
+
+  resolveAttemptLease(ctx: ActiveRunContext, attemptId: string): Promise<BudgetLease> {
+    const { activeRuns, budgetCoordinator, withRunControlLock } = this.deps;
+    return budgetCoordinator.resolveLiveAttemptBudgetLease({
+      runId: ctx.runId, state: ctx, attemptId, writerEpoch: ctx.commitChannel.writerEpoch,
+      sync: async snap => {
+        const live = activeRuns.get(snap.runId);
+        if (live) await this.syncActiveRunWithExternalJournal(live, snap);
+      },
+      locked: read => withRunControlLock(ctx.runId, read),
+      child: this.deps.runTree.getSubRunLink(ctx.runId),
     });
   }
 
@@ -307,9 +378,12 @@ export class DurableControlPlane {
     const freshSnap =
       knownSnap && knownSnap.version > prevVer
         ? knownSnap
-        : await this.deps.budgetCoordinator.readLineageSnapshot(targetCtx.runId, false);
+        : this.deps.externalWritesPossible
+          ? await this.deps.budgetCoordinator.readLineageSnapshot(targetCtx.runId, false)
+          : await this.deps.journal.snapshot(targetCtx.runId);
     if (!freshSnap) return;
     if (!isCurrentWriter(freshSnap, targetCtx.commitChannel.writerEpoch)) {
+      this.retireSuperseded(targetCtx, freshSnap.writerEpoch);
       if (freshSnap.writerEpoch >= targetCtx.commitChannel.writerEpoch) {
         targetCtx.eventHub.catchUpAuthoritativeFacts(freshSnap.facts, freshSnap.version);
         if (freshSnap.terminal) targetCtx.resolveTerminal(freshSnap.terminal);
@@ -322,6 +396,34 @@ export class DurableControlPlane {
     }
     const rawDelta = freshSnap.version > from ? await this.deps.journal.read(targetCtx.runId, from) : [];
     await this.applyExternalViewLocked(targetCtx, freshSnap, rawDelta);
+  }
+
+  /** Both a cold cut and a live delta use the reducer's first matching owner. */
+  restoreApprovals(ctx: ActiveRunContext, buffers: ReadonlyMap<string, {
+    readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>>;
+  }>, consumed: Iterable<string>): void {
+    for (const key of consumed) {
+      const slot = parseNotificationSlotKey(key);
+      if (slot?.kind !== "approval") continue;
+      ctx.consumedApprovalIds.add(slot.requestId);
+      ctx.bufferedApprovals.delete(slot.requestId);
+    }
+    for (const [key, entry] of buffers) {
+      const slot = parseNotificationSlotKey(key);
+      if (slot?.kind !== "approval" || !matchingParkedDecision(slot, k => buffers.get(k))) continue;
+      const { requestId } = slot;
+      if (ctx.consumedApprovalIds.has(requestId) || ctx.bufferedApprovals.has(requestId)) continue;
+      const { decision, reason, editedArgs } = approvalOutcome(entry.payload);
+      ctx.bufferedApprovals.set(requestId, { commandId: entry.commandId ?? requestId, approved: decision === "approved", reason, editedArgs });
+      const waiter = ctx.approvalWaiters.get(requestId);
+      if (waiter && !waiter.pending) {
+        // A conflict can be reconciled on the commit queue. Consume after that append leaves it.
+        void this.deps.withRunControlLock(ctx.runId, async () => {
+          if (ctx.approvalWaiters.get(requestId) === waiter)
+            await this.consumeBufferedApprovalLocked(ctx, requestId);
+        }).catch(error => waiter.reject(error));
+      }
+    }
   }
 
   /** Local and observed buffered approvals are claimed by the invocation that owns the ticket. */
@@ -337,7 +439,7 @@ export class DurableControlPlane {
       const admitted = this.deps.receipts.get(ctx.runId, commandId) ??
         await readJournalCommandReceipt(this.deps.journal, ctx.runId, commandId);
       if (ctx.approvalWaiters.get(requestId) !== waiter) return;
-      const entries: JournalRecord["entry"][] = [{ kind: "notification_consumed", requestId, slot: { kind: "approval", requestId }, commandId }];
+      const entries = [approvalConsumption(ctx, command, commandId)];
       if (admitted) {
         digest = admitted.digest;
         entries.push({ kind: "command_receipt", commandId, digest: admitted.digest, receipt: { ...admitted.receipt, status: "consumed" } });
@@ -364,7 +466,10 @@ export class DurableControlPlane {
       pending.checkedThrough = snap.version;
       const proof = records.find(r => r.writerEpoch === original.attempt.epoch && r.version > original.attempt.version && r.version <= snap.version &&
         r.entry.kind === "command_receipt" && r.entry.commandId === pending.commandId && r.entry.digest === pending.digest && r.entry.receipt.status === "consumed");
-      if (!proof) {
+      const binding = records.find(r => r.writerEpoch === original.attempt.epoch && r.version > original.attempt.version && r.version <= snap.version &&
+        r.entry.kind === "notification_consumed" && r.entry.commandId === pending.commandId &&
+        r.entry.requestId === pending.command.requestId && r.entry.approval?.callKey === ctx.approvalCalls.get(pending.command.requestId));
+      if (!proof || !binding) {
         const result = await inspectOutcome(this.deps.journal, ctx.runId, original.attempt, { records, snapshot: snap });
         if (result === "absent") {
           waiter.pending = undefined;
@@ -419,23 +524,60 @@ export class DurableControlPlane {
     return this.deps.externalWritesPossible ? this.runWatcher(runId).follow(reader) : () => {};
   }
 
-  /** One journal observer serves the active driver, public readers and outstanding writer proofs. */
+  observeRun(runId: string, listener: RunListener): () => void {
+    return this.runWatcher(runId).track(listener);
+  }
+
+  /** Membership can outlive the local writer, but never keeps the process alive. */
+  observeChild(runId: string): ChildObservation {
+    const { activeRuns, parkedWaiters, externalWritesPossible, journal } = this.deps;
+    const local = activeRuns.get(runId) ?? parkedWaiters.get(runId);
+    let release!: () => void;
+    const result = new Promise<RunTerminal | undefined>(resolve => {
+      let stop: (() => void) | undefined;
+      const finish = (terminal?: RunTerminal) => {
+        stop?.();
+        stop = undefined;
+        resolve(terminal);
+      };
+      release = () => finish();
+      if (externalWritesPossible) stop = this.observeRun(runId, (snap, promoted) => {
+        if (!snap || snap.closed || promoted) finish(snap?.terminal);
+      });
+      if (local) {
+        void local.terminalPromise.then(finish, error => {
+          if (!externalWritesPossible || !(error instanceof StaleWriterEpochError)) release();
+        });
+      } else if (!externalWritesPossible) {
+        void journal.snapshot(runId).then(snap => finish(snap?.terminal), release);
+      }
+    });
+    return { result, release };
+  }
+
+  /** One journal observer serves the driver, public readers, child links and writer proofs. */
   private runWatcher(runId: string): RunWatcher {
     const previous = this.runWatchers.get(runId);
     if (previous) return previous;
     const { journal, hasPendingWriter } = this.deps;
     const delaysMs = [20, 35, 60, 100] as const;
     const readers = new Map<DualSpeedEventHub, { reader: RunResultReader; references: number; version: number }>();
+    const links = new Set<RunListener>();
+    let linkVersion = Infinity;
     let active: ActiveRunContext | undefined;
-    let parkCheck: { waiter: ParkedRunWaiter; through: number; requested: boolean } | undefined;
+    let parkCheck: { waiter: ParkedRunWaiter; through: number; checkAt: number | null } | undefined;
     let proofVersion = 0;
     let rescanRequested = false;
     let delayIdx = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let checking = false;
     let disposed = false;
-    const needed = () => (active !== undefined && !active.commitChannel.closed) || readers.size > 0 || hasPendingWriter(runId) ||
-      (parkCheck?.requested && this.deps.parkedWaiters.get(runId) === parkCheck.waiter);
+    // The child may close in another process without changing the parent version.
+    const childVersions = new Map<string, number>();
+    const polling = () => (!!parkCheck?.waiter.waitingFor?.length && this.deps.parkedWaiters.get(runId) === parkCheck.waiter) ||
+      (active !== undefined && !active.commitChannel.closed) || readers.size > 0 || links.size > 0 || hasPendingWriter(runId);
+    const needed = () => polling() ||
+      (parkCheck?.checkAt != null && this.deps.parkedWaiters.get(runId) === parkCheck.waiter);
     const schedule = (): void => {
       if (disposed) return;
       if (!needed()) {
@@ -445,20 +587,35 @@ export class DurableControlPlane {
         return;
       }
       if (checking) return;
-      timer ??= setTimeout(tick, delaysMs[delayIdx]!);
+      // Without live observers a parked run only needs its deadline, not a polling loop.
+      const due = parkCheck?.checkAt ? Math.max(1, parkCheck.checkAt - Date.now()) : undefined;
+      const delay = polling() || !due ? Math.min(delaysMs[delayIdx]!, due ?? Infinity) : Math.min(due, 2_147_483_647);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(tick, delay);
       if (readers.size) timer.ref?.(); else timer.unref?.();
     };
     const check = async (): Promise<void> => {
       const live = active && !active.commitChannel.closed ? active : undefined;
       const liveVersion = live ? controlCursor(live) : Infinity;
       const waiter = this.deps.autoResumeParked ? this.deps.parkedWaiters.get(runId) : undefined;
-      if (waiter !== parkCheck?.waiter) parkCheck = waiter ? { waiter, through: -1, requested: false } : undefined;
+      if (waiter !== parkCheck?.waiter) parkCheck = waiter ? { waiter, through: -1, checkAt: null } : undefined;
       const wake = parkCheck;
-      let known = Math.min(liveVersion, hasPendingWriter(runId) ? proofVersion : Infinity, wake?.through ?? Infinity);
+      let known = Math.min(linkVersion, liveVersion, hasPendingWriter(runId) ? proofVersion : Infinity, wake?.through ?? Infinity);
       for (const item of readers.values()) known = Math.min(known, item.version);
-      const hint = await journal.peekRunVersionHint?.(runId);
+      let childReady = false;
+      for (const id of waiter?.waitingFor ?? []) {
+        const hint = await journal.peekRunVersionHint?.(id);
+        if (hint !== undefined && hint === childVersions.get(id)) continue;
+        const child = await journal.snapshot(id);
+        if (child?.terminal) { childReady = true; break; }
+        if (child) childVersions.set(id, child.version);
+      }
+      const expired = childReady || (wake?.checkAt != null && wake.checkAt > 0 && wake.checkAt <= Date.now());
+      if (expired) known = -1;
+      const hint = expired ? undefined : await journal.peekRunVersionHint?.(runId);
       if (hint !== undefined && hint <= known) return;
       const snap = await journal.snapshot(runId);
+      if (!snap) for (const end of links) end();
       if (!snap || snap.version <= known || disposed || !needed()) return;
       for (const [hub, item] of readers) {
         if (item.version >= snap.version) continue;
@@ -470,21 +627,45 @@ export class DurableControlPlane {
           readers.delete(hub);
         }
       }
-      if (snap.terminal) this.finalizeParkedWaiterOnClosedRun(runId, snap.facts, snap.version, snap.terminal);
+      if (snap.terminal) {
+        this.finalizeParkedWaiterOnClosedRun(runId, snap.facts, snap.version, snap.terminal);
+        // A fenced driver can still be blocked after the new writer sealed its child.
+        const previous = links.size && this.deps.activeRuns.get(runId);
+        if (previous) {
+          previous.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
+          previous.resolveTerminal(snap.terminal);
+        }
+      }
       if (live && live === active && !live.commitChannel.closed && liveVersion < snap.version) {
-        await this.syncActiveRunWithExternalJournal(live, snap);
-        if (active === live && (snap.closed || snap.writerEpoch > live.commitChannel.writerEpoch)) active = undefined;
+        syncCommittedDeadline(live, snap);
+        // A read may have started before the channel advanced. Never queue
+        // the watcher behind a transaction whose acknowledgement is pending.
+        if (controlCursor(live) < snap.version) {
+          if (!snap.closed && snap.writerEpoch === live.commitChannel.writerEpoch && this.deps.controlBusy(runId)) return;
+          await this.syncActiveRunWithExternalJournal(live, snap);
+        }
+        if (active === live && (snap.closed || snap.writerEpoch > live.commitChannel.writerEpoch)) {
+          live.foregroundEnd?.abort();
+          active = undefined;
+        }
+      }
+      if (snap.version > linkVersion) {
+        linkVersion = snap.version;
+        const promotion = snap.facts.find(f => f.type === "subrun_promoted_to_background");
+        if (promotion) this.deps.runTree.syncExternalDetachFact(promotion);
+        for (const observe of links) observe(snap, !!promotion);
       }
       if (hasPendingWriter(runId) && proofVersion < snap.version) {
         rescanRequested = false;
         await this.deps.recoveryOrchestrator.refreshWriterProofs(snap);
         if (!rescanRequested) proofVersion = snap.version;
       }
-      if (wake && snap.version > wake.through) {
-        if (snap.parked && this.deps.parkedWaiters.get(runId) === wake.waiter) await this.wakeParkedIfReady(snap);
+      if (wake && (expired || snap.version > wake.through)) {
+        wake.checkAt = snap.parked && this.deps.parkedWaiters.get(runId) === wake.waiter
+          ? await this.wakeParkedIfReady(snap, childReady)
+          : null;
         // Only a completed check retires this version. An in-flight call cannot retire a newer request.
         wake.through = snap.version;
-        wake.requested = false;
       }
       delayIdx = 0;
     };
@@ -497,7 +678,7 @@ export class DurableControlPlane {
     };
     const watcher: RunWatcher = {
       wake(waiter) {
-        parkCheck = { waiter, through: -1, requested: true };
+        parkCheck = { waiter, through: -1, checkAt: 0 };
         if (!checking) {
           if (timer) clearTimeout(timer);
           tick();
@@ -521,6 +702,16 @@ export class DurableControlPlane {
           schedule();
         };
       },
+      track(listener) {
+        links.add(listener);
+        linkVersion = -1;
+        schedule();
+        return () => {
+          links.delete(listener);
+          if (!links.size) linkVersion = Infinity;
+          schedule();
+        };
+      },
       rescan() {
         proofVersion = 0;
         rescanRequested = true;
@@ -536,101 +727,20 @@ export class DurableControlPlane {
     targetCtx: ActiveRunContext,
     records: readonly JournalRecord[],
     snap: JournalRunSnapshot,
+    previousVersion = targetCtx.commitChannel.version,
   ): void {
-    const bufferedBySlotKey = new Map<
-      string,
-      {
-        readonly slot: NotificationSlotTarget;
-        readonly commandId?: string;
-        readonly payload: Readonly<Record<string, unknown>>;
-      }
-    >();
-    const slotKeyByCommandId = new Map<string, string>(
-      Object.entries(snap.notificationSlotByCommandId ?? {}),
-    );
-    const consumedCommandIds = new Set<string>();
-    for (const { slotKey, entry } of snapshotOnlyNotifications(snap, records)) {
-      const parsedSlot = parseNotificationSlotKey(slotKey)!;
-      bufferedBySlotKey.set(slotKey, {
-        slot: parsedSlot,
-        ...(entry.commandId ? { commandId: entry.commandId } : {}),
-        payload: entry.payload,
-      });
-      if (entry.commandId) {
-        slotKeyByCommandId.set(entry.commandId, slotKey);
-      }
+    const reduced = createInitialReducedRunState({
+      runId: snap.runId, inputId: snap.openInputId ?? "", payloadDigest: "", writerEpoch: snap.writerEpoch,
+    });
+    Object.assign(reduced.notificationSlotByCommandId, snap.notificationSlotByCommandId);
+    for (const { key, slotKey, entry } of snapshotOnlyNotifications(snap, records))
+      reduced.bufferedNotifications[slotKey] = { ...entry, requestId: key, version: entry.version ?? 0 };
+    for (const { entry, version, writerEpoch } of records) {
+      if (entry.kind !== "buffered_notification" && entry.kind !== "notification_consumed") continue;
+      reduced.version = version - 1;
+      applyJournalEntriesToState(reduced, writerEpoch, [entry], { storeRecords: false, cloneAndFreezeEntries: false });
     }
-    const consumedSlotKeys = new Set<string>();
-    for (const rec of records) {
-      if (rec.entry.kind === "buffered_notification") {
-        const slotKey = resolveBufferedNotificationSlotKey(
-          rec.entry.requestId,
-          rec.entry.payload,
-          rec.entry.commandId,
-          rec.entry.slot,
-        );
-        if (rec.entry.commandId) {
-          slotKeyByCommandId.set(rec.entry.commandId, slotKey);
-        }
-        if (
-          !consumedSlotKeys.has(slotKey) &&
-          !bufferedBySlotKey.has(slotKey) &&
-          !(rec.entry.commandId !== undefined && consumedCommandIds.has(rec.entry.commandId))
-        ) {
-          const parsedSlot = parseNotificationSlotKey(slotKey)!;
-          bufferedBySlotKey.set(slotKey, {
-            slot: parsedSlot,
-            ...(rec.entry.commandId ? { commandId: rec.entry.commandId } : {}),
-            payload: rec.entry.payload,
-          });
-        }
-      } else if (rec.entry.kind === "notification_consumed") {
-        const entryCmdId = rec.entry.commandId;
-        const slotKey = resolveConsumedNotificationSlotKey(
-          rec.entry.requestId,
-          rec.entry.slot,
-          (sk, reqCmdId) => {
-            if (!bufferedBySlotKey.has(sk) || consumedSlotKeys.has(sk)) {
-              return false;
-            }
-            const bCmd = bufferedBySlotKey.get(sk)?.commandId;
-            if (reqCmdId !== undefined) return bCmd === reqCmdId;
-            if (entryCmdId !== undefined && bCmd !== undefined && bCmd !== entryCmdId) {
-              return false;
-            }
-            return true;
-          },
-          {
-            ...(entryCmdId !== undefined ? { commandId: entryCmdId } : {}),
-            slotKeyByCommandId: (cmdId) => slotKeyByCommandId.get(cmdId),
-            hasKnownSlotForRequestId: (sk) =>
-              bufferedBySlotKey.has(sk) || consumedSlotKeys.has(sk),
-          },
-        );
-        const bufferedEntry = bufferedBySlotKey.get(slotKey);
-        const ownedByOtherCommand =
-          entryCmdId !== undefined &&
-          bufferedEntry?.commandId !== undefined &&
-          bufferedEntry.commandId !== entryCmdId;
-        if (entryCmdId !== undefined) {
-          consumedCommandIds.add(entryCmdId);
-        }
-        if (!ownedByOtherCommand) {
-          if (entryCmdId !== undefined && !slotKeyByCommandId.has(entryCmdId)) {
-            slotKeyByCommandId.set(entryCmdId, slotKey);
-          }
-          consumedSlotKeys.add(slotKey);
-          bufferedBySlotKey.delete(slotKey);
-          const parsedConsumed = parseNotificationSlotKey(slotKey);
-          if (parsedConsumed?.kind === "approval") {
-            targetCtx.consumedApprovalIds.add(parsedConsumed.requestId);
-            const local = targetCtx.bufferedApprovals.get(parsedConsumed.requestId);
-            if (local && (entryCmdId === undefined || local.commandId === entryCmdId))
-              targetCtx.bufferedApprovals.delete(parsedConsumed.requestId);
-          }
-        }
-      }
-    }
+    const bufferedBySlotKey = new Map(Object.entries(reduced.bufferedNotifications));
 
     if (snap.cancelAccepted && !targetCtx.cancelAccepted) {
       const cancelFact = [...snap.facts]
@@ -646,42 +756,9 @@ export class DurableControlPlane {
     }
     if (snap.allToolsRevoked) applyCommittedRevocation(targetCtx);
     for (const name of snap.revokedTools ?? []) applyCommittedRevocation(targetCtx, name);
-    if (
-      snap.runDeadlineAtMs !== undefined &&
-      Number.isFinite(snap.runDeadlineAtMs) &&
-      (targetCtx.overrideDeadlineAtMs === undefined ||
-        snap.runDeadlineAtMs < targetCtx.overrideDeadlineAtMs)
-    ) {
-      targetCtx.overrideDeadlineAtMs = snap.runDeadlineAtMs;
-      targetCtx.rearmDeadlineTimer?.(snap.runDeadlineAtMs);
-    }
+    syncCommittedDeadline(targetCtx, snap);
 
-    for (const entry of bufferedBySlotKey.values()) {
-      if (entry.slot.kind !== "approval") continue;
-      const payload = entry.payload;
-      const rawApprovalId = entry.slot.requestId;
-      const approved = payload["approved"] === true;
-      const reason = typeof payload["reason"] === "string" ? payload["reason"] : undefined;
-      const editedArgs =
-        payload["editedArgs"] &&
-        typeof payload["editedArgs"] === "object" &&
-        !Array.isArray(payload["editedArgs"])
-          ? (payload["editedArgs"] as Readonly<Record<string, unknown>>)
-          : undefined;
-      if (targetCtx.bufferedApprovals.has(rawApprovalId) || targetCtx.consumedApprovalIds.has(rawApprovalId)) continue;
-      targetCtx.bufferedApprovals.set(rawApprovalId, {
-        commandId: entry.commandId ?? rawApprovalId, approved,
-        ...(reason !== undefined ? { reason } : {}), ...(editedArgs ? { editedArgs } : {}),
-      });
-      const waiter = targetCtx.approvalWaiters.get(rawApprovalId);
-      if (waiter && !waiter.pending) {
-        // Reconciliation can run on the journal commit queue itself. Submit the consumption after it exits.
-        void this.deps.withRunControlLock(targetCtx.runId, async () => {
-          if (targetCtx.approvalWaiters.get(rawApprovalId) === waiter)
-            await this.consumeBufferedApprovalLocked(targetCtx, rawApprovalId);
-        }).catch(error => waiter.reject(error));
-      }
-    }
+    this.restoreApprovals(targetCtx, bufferedBySlotKey, Object.keys(reduced.consumedNotifications));
 
     const consumedUserCmdIds = new Set<string>();
     for (const item of deliveredUserInputs(snap)) consumedUserCmdIds.add(item.commandId);
@@ -698,82 +775,42 @@ export class DurableControlPlane {
       }
     }
 
+    const promotion = allFacts.findLast(f => f.type === "subrun_promoted_to_background");
+    let relations: ReturnType<typeof childMembership> | undefined;
     for (const fact of allFacts) {
-      if (fact.type === "subrun_detached_from_parent") {
+      if (fact.type === "subrun_spawned" || fact.type === "subrun_spawn_failed") {
+        if (fact.version <= previousVersion) continue;
+        relations ??= childMembership(allFacts);
+        if (relations.get(fact.childRunId) === "foreground") targetCtx.knownForegroundChildIds.add(fact.childRunId);
+        else releaseForeground(targetCtx, fact.childRunId);
+      } else if (fact.type === "subrun_detached_from_parent") {
+        this.deps.activeRuns.get(fact.childRunId)?.foregroundEnd?.abort();
+        RunExecutionSlots.promote(this.deps.journal, fact.childRunId);
         this.deps.runTree.syncExternalDetachFact(fact);
-        targetCtx.knownForegroundChildIds.delete(fact.childRunId);
-        const innerParent = unwrapInMemoryBudgetLease(targetCtx.budgetLease);
+        releaseForeground(targetCtx, fact.childRunId);
+        // Re-reading history after promotion must not move a prior debit onto the new slice.
+        const payer = promotion && fact.version < promotion.version &&
+          targetCtx.appliedDetachedTransferId === promotion.transferId
+          ? targetCtx.preDetachBudgetLeaseByTransferId.get(promotion.transferId)
+          : targetCtx.budgetLease;
+        const innerParent = unwrapInMemoryBudgetLease(payer);
         innerParent?.applyPersistedTransferOut(
           fact.transferredTokens,
           fact.transferredCostMicros,
           fact.transferId,
         );
       } else if (fact.type === "subrun_promoted_to_background") {
-        this.deps.runTree.syncExternalDetachFact(fact);
+        targetCtx.foregroundEnd?.abort();
+        ForegroundPolicy.promote(targetCtx.policyGate, fact);
+        RunExecutionSlots.promote(this.deps.journal, fact.runId);
+        const link = this.deps.runTree.syncExternalDetachFact(fact);
         if (targetCtx.appliedDetachedTransferId !== fact.transferId) {
-          if (!targetCtx.preDetachBudgetLeaseByTransferId.has(fact.transferId)) {
-            targetCtx.preDetachBudgetLeaseByTransferId.set(fact.transferId, targetCtx.budgetLease);
-          }
-          targetCtx.appliedDetachedTransferId = fact.transferId;
-          const persistedBs = snap.persistedSpec?.budgetSpec;
-          const hardBudget =
-            persistedBs?.hardBudget ?? targetCtx.budgetLease.snapshot().hardBudget;
-          const nextDetachedLease = new InMemoryBudgetLease({
-            leaseId: `detached:${targetCtx.runId}`,
-            hardBudget,
-            ...(fact.transferredTokens !== undefined
-              ? { maxTotalTokens: fact.transferredTokens }
-              : {}),
-            ...(fact.transferredCostMicros !== undefined
-              ? { maxCostMicros: fact.transferredCostMicros }
-              : {}),
-            ...(persistedBs?.rootLeaseId && persistedBs.externalAuthorityRequired !== true
-              ? {
-                  originRootBudgetInfo: {
-                    rootLeaseId: persistedBs.rootLeaseId,
-                    ...(persistedBs.rootMaxTotalTokens !== undefined
-                      ? { rootMaxTotalTokens: persistedBs.rootMaxTotalTokens }
-                      : {}),
-                    ...(persistedBs.rootMaxCostMicros !== undefined
-                      ? { rootMaxCostMicros: persistedBs.rootMaxCostMicros }
-                      : {}),
-                  },
-                }
-              : {}),
-          });
-          const preSet = attemptsBeforeLocalPromotion(fact.version, fact.preDetachAttemptIds, snap.budgetIntents);
-          const postIntents = Object.values(snap.budgetIntents ?? {}).filter(
-            (rec) =>
-              !preSet.has(rec.attemptId) &&
-              !(rec.status === "pending" && rec.writerEpoch === targetCtx.commitChannel.writerEpoch),
-          );
-          if (postIntents.length > 0) {
-            nextDetachedLease.restorePersistedAttempts(postIntents);
-          }
-          for (const f of snap.facts) {
-            if (f.type === "subrun_detached_from_parent" && f.version >= fact.version) {
-              nextDetachedLease.applyPersistedTransferOut(
-                f.transferredTokens,
-                f.transferredCostMicros,
-                f.transferId,
-              );
-            }
-          }
-          targetCtx.budgetLease = wrapWithSharedJournalRootBudget(
-            nextDetachedLease,
-            this.deps.journal,
-            this.deps.budgetCoordinator,
-          );
-          this.deps.rehomeForegroundDescendants(targetCtx.runId, nextDetachedLease, fact.transferId);
-          const promotedDeadlineAtMs =
-            snap.runDeadlineAtMs ??
-            (fact.deadlineMs !== undefined && Number.isFinite(fact.deadlineMs)
-              ? Date.now() + Math.max(0, fact.deadlineMs)
-              : undefined);
-          if (promotedDeadlineAtMs !== undefined && Number.isFinite(promotedDeadlineAtMs)) {
-            targetCtx.overrideDeadlineAtMs = promotedDeadlineAtMs;
-            targetCtx.rearmDeadlineTimer?.(promotedDeadlineAtMs);
-          }
+          const coordinator = this.deps.budgetCoordinator;
+          const bound = coordinator.applyTransfer(targetCtx, {
+            budgetLease: coordinator.restorePromotedLease(snap, fact, targetCtx.commitChannel.writerEpoch),
+            enclosingTransferId: fact.transferId,
+          }, link);
+          this.deps.rehomeForegroundDescendants(targetCtx.runId, bound, fact.transferId);
         }
       } else if (fact.type === "cancel_accepted") {
         if (!targetCtx.cancelAccepted) {
@@ -785,36 +822,16 @@ export class DurableControlPlane {
         }
       } else if (fact.type === "permission_revoked") {
         applyCommittedRevocation(targetCtx, fact.toolName);
-      } else if (fact.type === "input_accepted") {
+      } else if (fact.type === "input_accepted" && fact.version > previousVersion) {
         if (consumedUserCmdIds.has(fact.commandId)) continue;
-        const inputSlot = encodeNotificationSlotKey({ kind: "input", commandId: fact.commandId });
-        const payloadRec = bufferedBySlotKey.get(inputSlot);
-        if (payloadRec && Array.isArray(payloadRec.payload["parts"])) {
-          const digest =
-            typeof payloadRec.payload["digest"] === "string"
-              ? payloadRec.payload["digest"]
-              : undefined;
-          const metadata =
-            payloadRec.payload["metadata"] && typeof payloadRec.payload["metadata"] === "object"
-              ? (payloadRec.payload["metadata"] as Readonly<Record<string, unknown>>)
-              : undefined;
-          const extAdmit = targetCtx.inbox.admitExternalInputLocked({
-            commandId: fact.commandId,
-            seq: fact.seq,
-            kind: fact.kind,
-            parts: payloadRec.payload["parts"] as readonly InputPart[],
-            ...(digest ? { digest } : {}),
-            ...(metadata ? { metadata } : {}),
-            supportsNativeSteer: this.deps.modelPort.steerInFlight !== undefined,
-          });
-          if (extAdmit.steerPlan) {
-            targetCtx.inbox.launchNativeSteerHandoff(extAdmit.steerPlan, {
-              modelPort: this.deps.modelPort,
-              runAbortSignal: targetCtx.abortController.signal,
-              isRunStopping: () => targetCtx.cancelAccepted || targetCtx.deadlineExceeded,
-            });
-          }
-        }
+        const key = encodeNotificationSlotKey({ kind: "input", commandId: fact.commandId });
+        const input = readQueuedInput(fact, bufferedBySlotKey.get(key));
+        const plan = targetCtx.inbox.enqueueCommitted(input, this.deps.modelPort.steerInFlight !== undefined);
+        if (plan) targetCtx.inbox.launchNativeSteerHandoff(plan, {
+          modelPort: this.deps.modelPort,
+          runAbortSignal: targetCtx.abortController.signal,
+          isRunStopping: () => targetCtx.abortController.signal.aborted || !!targetCtx.closingTerminalParams,
+        });
       }
     }
   }
@@ -889,36 +906,92 @@ export class DurableControlPlane {
     if (this.deps.autoResumeParked && waiter?.writerEpoch === expectedEpoch) this.runWatcher(runId).wake(waiter);
   }
 
-  private async wakeParkedIfReady(snap: JournalRunSnapshot): Promise<void> {
-    const waiter = this.deps.parkedWaiters.get(snap.runId);
-    if (!this.deps.autoResumeParked || !snap.parked || !waiter || waiter.writerEpoch !== snap.writerEpoch) return;
-    // A new input wakes this checkpoint once. Re-parking at a later version cannot replay the same wake.
-    const hasNewInput = snap.facts.some(fact => fact.type === "input_accepted" && fact.version > waiter.parkedStateVersion);
-    if (!snap.cancelAccepted && !hasNewInput) {
-      const buffers = snap.bufferedNotifications;
-      if (buffers && !Object.keys(buffers).length) return;
-      if (!buffers || (!snap.historicalJobCallKeys && Object.keys(buffers).some(k => parseNotificationSlotKey(k)?.kind === "extjob_bare"))) {
-        const view = await this.deps.recoveryOrchestrator.reconstructRunState(snap.runId);
-        if (!view) throw new Error("Cannot read the parked run for wake confirmation.");
-        if (view.closed || view.writerEpoch !== waiter.writerEpoch) return;
-        if (!view.parkedState) {
-          if (view.version !== snap.version) return;
-          throw new Error("The current parked checkpoint is unavailable.");
-        }
-        if (!checkpointHasDecision(view.parkedState, key => view.bufferedNotifications.get(key), id => view.historicalJobCallKeys.get(id)?.size ?? 0)) return;
-      } else {
-        const rows = await this.deps.journal.read(snap.runId, waiter.parkedStateVersion - 1);
-        const entry = rows.find(row => row.version === waiter.parkedStateVersion)?.entry;
-        if (entry?.kind !== "parked_state" || !entry.state) throw new Error("The current parked checkpoint is unavailable.");
-        if (!checkpointHasDecision(entry.state, key => buffers[key], id => snap.historicalJobCallKeys?.[id]?.length ?? 0)) return;
+  async parkedWakeAt(snap: JournalRunSnapshot, waiter: ParkedRunWaiter): Promise<number | null> {
+    if (!snap.parked || !isCurrentWriter(snap, waiter.writerEpoch)) return null;
+    const buffers = snap.bufferedNotifications;
+    if (!buffers || (!snap.historicalJobCallKeys && Object.keys(buffers).some(k => parseNotificationSlotKey(k)?.kind === "extjob_bare"))) {
+      const view = await this.deps.recoveryOrchestrator.reconstructRunState(snap.runId);
+      if (!view) throw new Error("Cannot read the parked run for wake confirmation.");
+      if (view.closed || view.writerEpoch !== waiter.writerEpoch) return null;
+      if (!view.parkedState) {
+        if (view.version !== snap.version) return null;
+        throw new Error("The current parked checkpoint is unavailable.");
       }
+      return checkpointWakeAt(view.parkedState, waiter.parkedStateVersion, view,
+        key => view.bufferedNotifications.get(key), id => view.historicalJobCallKeys.get(id)?.size ?? 0);
+    } else {
+      const rows = await this.deps.journal.read(snap.runId, waiter.parkedStateVersion - 1);
+      const entry = rows.find(row => row.version === waiter.parkedStateVersion)?.entry;
+      if (entry?.kind !== "parked_state" || !entry.state) throw new Error("The current parked checkpoint is unavailable.");
+      return checkpointWakeAt(entry.state, waiter.parkedStateVersion, snap,
+        key => buffers[key], id => snap.historicalJobCallKeys?.[id]?.length ?? 0);
     }
+  }
+
+  private async wakeParkedIfReady(snap: JournalRunSnapshot, childReady: boolean): Promise<number | null> {
+    const waiter = this.deps.parkedWaiters.get(snap.runId);
+    if (!this.deps.autoResumeParked || !waiter || !isCurrentWriter(snap, waiter.writerEpoch)) return null;
+    const at = await this.parkedWakeAt(snap, waiter);
+    if (!childReady && (at === null || at > Date.now())) return at;
     if (this.deps.parkedWaiters.get(snap.runId) === waiter) await this.deps.resumeRun(snap.runId, waiter.writerEpoch);
+    return null;
   }
 
   private wakeForControl(snap: JournalRunSnapshot, cmd: EngineCommand, receipt: CommandReceipt): void {
-    if (!snap.parked || (cmd.type === "cancel" ? receipt.status !== "consumed" : receipt.status !== "accepted_in_run")) return;
+    if (!snap.parked || (cmd.type === "cancel" || cmd.type === "revoke_permission" ? receipt.status !== "consumed" : receipt.status !== "accepted_in_run")) return;
     this.scheduleParkWake(snap.runId, snap.writerEpoch);
+  }
+
+  async cancelForegroundChild(parentId: string, childId: string, reason: string, parentEpoch: number):
+      Promise<RunTerminal | "detached" | "cancelled"> {
+    const result = await this.deps.runTree.cancelForegroundChild(parentId, childId, reason, parentEpoch);
+    if (result === "cancelled") {
+      const active = this.deps.activeRuns.get(childId);
+      if (active) await this.syncActiveRunWithExternalJournal(active);
+      const parked = this.deps.parkedWaiters.get(childId);
+      if (parked) this.scheduleParkWake(childId, parked.writerEpoch);
+    }
+    return result;
+  }
+
+  /** The same version cut orders a revocation against every still-attached
+   * child's birth or promotion. Only the addressed run owns a command receipt. */
+  private async revokeForeground(
+    root: JournalRunSnapshot, fact: Extract<FactEvent, { type: "permission_revoked" }>,
+    receipt: CommandReceipt, digest: string,
+  ): Promise<void> {
+    const { journal, activeRuns, parkedWaiters } = this.deps;
+    const entries: JournalRecord["entry"][] = [
+      { kind: "fact", event: fact }, { kind: "command_receipt", commandId: fact.commandId, digest, receipt },
+    ];
+    const family = new Map([[root.runId, root]]);
+    const ops: JournalTransactionOperation[] = [
+      { runId: root.runId, expectedVersion: root.version, writerEpoch: root.writerEpoch, entries },
+    ];
+    for (const parent of family.values()) {
+      for (const [id, relation] of childMembership(parent.facts)) {
+        if (relation !== "foreground" || family.has(id)) continue;
+        const child = await journal.snapshot(id);
+        if (!child || child.closed || recordedParent(child) !== parent.runId) continue;
+        family.set(id, child);
+        const event = { ...fact, runId: id, version: child.version + 1, seq: nextControlSeq(child),
+          commandId: JSON.stringify([root.runId, fact.commandId]) };
+        ops.push({ runId: id, expectedVersion: child.version, writerEpoch: child.writerEpoch,
+          entries: [{ kind: "fact", event }] });
+      }
+    }
+    if (ops.length === 1) {
+      await journal.append(root.runId, root.version, root.writerEpoch, entries);
+      return;
+    }
+    if (!journal.commitMultiRun) throw new Error("Foreground permission changes require an atomic multi-run journal.");
+    await journal.commitMultiRun(ops);
+    family.delete(root.runId);
+    for (const [id, child] of family) {
+      const target = activeRuns.get(id) ?? parkedWaiters.get(id);
+      if (target) applyCommittedRevocation(target, fact.toolName);
+      if (child.parked) this.scheduleParkWake(id, child.writerEpoch);
+    }
   }
 
   async submitCommand(
@@ -926,6 +999,7 @@ export class DurableControlPlane {
     commandId: string,
     frozenCommand: EngineCommand,
     digest: string,
+    prepareColdControl?: (snapshot: JournalRunSnapshot) => Promise<void>,
   ): Promise<CommandReceipt> {
     const {
       journal,
@@ -934,12 +1008,9 @@ export class DurableControlPlane {
       parkedWaiters,
       closedRunOrder,
       receipts,
-      runTree,
-      recoveryOrchestrator,
-      budgetCoordinator,
-      defaultMaxInputQueueSize,
     } = this.deps;
 
+    const priority = frozenCommand.type === "cancel" || frozenCommand.type === "revoke_permission";
     const admit = () => this.deps.withRunControlLock(
       runId,
       async (): Promise<
@@ -949,6 +1020,7 @@ export class DurableControlPlane {
         const local = activeRuns.get(runId);
         const shared = this.deps.externalWritesPossible;
         const head = local && shared ? await journal.snapshot(runId) : undefined;
+        if (head && local) this.retireSuperseded(local, head.writerEpoch);
         const ctx = local && (!shared || isCurrentWriter(head, local.commitChannel.writerEpoch)) ? local : undefined;
         let prev = receipts.get(runId, commandId);
         // A cached positive consumption is final. Other shared observations may have advanced on another engine.
@@ -962,12 +1034,17 @@ export class DurableControlPlane {
         const refreshCommittedStop = async (): Promise<void> => {
           if (frozenCommand.type === "writer_termination_proof" ||
               ((frozenCommand.type === "external_job_result" || frozenCommand.type === "late_reconciliation_receipt") && frozenCommand.writerStopped)) {
-            await recoveryOrchestrator.refreshWriterProofs(runId);
+            await this.deps.recoveryOrchestrator.refreshWriterProofs(runId);
           }
         };
         if (prev) {
           if (prev.digest !== digest) {
             throw new IdempotencyConflictError(commandId);
+          }
+          if (prepareColdControl) {
+            const snap = head ?? await journal.snapshot(runId);
+            if (!snap) return { done: true, receipt: prev.receipt };
+            await prepareColdControl(snap);
           }
           if (ctx && prev.receipt.status === "consumed") {
             if (frozenCommand.type === "revoke_permission") applyCommittedRevocation(ctx, frozenCommand.toolName);
@@ -975,19 +1052,15 @@ export class DurableControlPlane {
               await this.syncActiveRunWithExternalJournalAlreadyLocked(ctx);
             }
           } else if (!ctx && this.deps.autoResumeParked && parkedWaiters.has(runId) &&
-              (prev.receipt.status === "accepted_in_run" || (frozenCommand.type === "cancel" && prev.receipt.status === "consumed"))) {
-            const current = await budgetCoordinator.readLineageSnapshot(runId, true);
+              (prev.receipt.status === "accepted_in_run" || ((frozenCommand.type === "cancel" || frozenCommand.type === "revoke_permission") && prev.receipt.status === "consumed"))) {
+            const current = await this.deps.budgetCoordinator.readLineageSnapshot(runId, true);
             if (current) this.wakeForControl(current, frozenCommand, prev.receipt);
           }
           // Observe the current committed ownership, never reapply a prior command to a new holder.
           await refreshCommittedStop();
           if (ctx && !ctx.commitChannel.closed) {
             if (ctx.closingTerminalParams !== undefined) {
-              await this.deps.sealAndCloseTerminalLocked(
-                ctx,
-                ctx.closingTerminalParams,
-                { irrevocable: true },
-              );
+              await this.deps.retryExitedSealLocked(ctx);
             } else if (prev.receipt.status === "accepted_in_run") {
               try {
                 await ctx.commitChannel.flushPendingOutcomes();
@@ -1018,7 +1091,7 @@ export class DurableControlPlane {
             return journal.snapshot(runId);
           }
           if (parkedWaiters.has(runId)) {
-            return budgetCoordinator.readLineageSnapshot(runId, true);
+            return this.deps.budgetCoordinator.readLineageSnapshot(runId, true);
           }
           const retryDelaysMs = [5, 10] as const;
           let lastErr: unknown;
@@ -1063,7 +1136,8 @@ export class DurableControlPlane {
               for (let attempt = 0; attempt < 16; attempt++) {
                 const snap = await readSnapshotForNonActiveControl();
                 if (!snap) break;
-                const seq = Math.max(snap.facts.reduce((n, f) => Math.max(n, f.seq), 0), snap.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
+                if (prepareColdControl) await prepareColdControl(snap);
+                const seq = nextControlSeq(snap);
                 try {
                   await journal.append(runId, snap.version, snap.writerEpoch, entries(seq, snap.version + 1));
                   committed = true;
@@ -1085,14 +1159,35 @@ export class DurableControlPlane {
             return { done: true, receipt: prior ?? { runId, commandId, status: "run_closed" } };
           }
           if (cmd.type === "writer_termination_proof" || cmd.writerStopped) {
-            recoveryOrchestrator.releaseVerifiedWriterLock(runId, cmd.callKey, cmd.jobId, cmd.dispatchPermit, cmd.dispatchVersion);
+            this.deps.recoveryOrchestrator.releaseVerifiedWriterLock(runId, cmd.callKey, cmd.jobId, cmd.dispatchPermit, cmd.dispatchVersion);
           }
           receipts.set(runId, commandId, digest, receipt);
           await this.syncOrFinalizeParkedWaiterFromJournal(runId);
           return { done: true, receipt };
         }
 
-        if (!ctx || frozenCommand.type === "revoke_permission") {
+        if (ctx?.closingTerminalParams) await this.deps.retryExitedSealLocked(ctx);
+        // A second cancellation has no live transition once the first was
+        // committed. This does not close the inbox or force a terminal seal.
+        const closedReceipt = async (snap?: JournalRunSnapshot) => {
+          let receipt: CommandReceipt = {
+            runId, commandId, status: "run_closed",
+            ...(snap?.terminal && { terminalSeq: snap.terminal.terminalSeq }),
+          };
+          const entries: JournalRecord["entry"][] = [{ kind: "command_receipt", commandId, digest, receipt }];
+          try {
+            if (snap) await appendCommandBatch(journal, runId, snap.version, snap.writerEpoch, entries);
+            else await ctx!.commitChannel.commitEntries(entries);
+          } catch (error) {
+            if (error instanceof CommandAlreadyAdmittedExternallyError) receipt = error.receipt;
+            else throw error;
+          }
+          receipts.set(runId, commandId, digest, receipt);
+          return { done: true as const, receipt };
+        };
+        // Admission remains open until the seal wins. Afterwards live and
+        // cold submitters share the same versioned closed receipt.
+        if (!ctx || ctx.commitChannel.closed || frozenCommand.type === "revoke_permission") {
           for (let casRetry = 0; casRetry < 6; casRetry++) {
             if (casRetry > 0) {
               const persistedRetry = await readJournalCommandReceipt(journal, runId, commandId);
@@ -1106,73 +1201,21 @@ export class DurableControlPlane {
                 return { done: true, receipt: persistedRetry.receipt };
               }
             }
-            const snap = casRetry === 0 && head ? head : await journal.snapshot(runId);
+            const snap = casRetry === 0 && head && !ctx?.commitChannel.closed ? head : await journal.snapshot(runId);
+            if (snap && prepareColdControl) await prepareColdControl(snap);
             if (snap && !snap.closed) {
               const waiter = parkedWaiters.get(runId);
               const parkedWaiter = snap.parked && waiter?.writerEpoch === snap.writerEpoch ? waiter : undefined;
-              const nextSeq =
-                Math.max(
-                  snap.facts.reduce((m, f) => Math.max(m, f.seq), 0),
-                  snap.items.reduce((m, item) => Math.max(m, item.seq), 0),
-                ) + 1;
+              const nextSeq = nextControlSeq(snap);
 
               try {
-                if (frozenCommand.type === "approval_decision") {
+                if (frozenCommand.type === "approval_decision" || frozenCommand.type === "external_job_result") {
                   const receipt: CommandReceipt = { runId, commandId, status: "accepted_in_run" };
-                  const entries: JournalRecord["entry"][] = [
-                    {
-                      kind: "buffered_notification",
-                      requestId: frozenCommand.requestId,
-                      slot: { kind: "approval", requestId: frozenCommand.requestId },
-                      commandId,
-                      payload: {
-                        notificationKind: "approval_decision",
-                        approvalRequestId: frozenCommand.requestId,
-                        approved: frozenCommand.approved,
-                        ...(frozenCommand.reason ? { reason: frozenCommand.reason } : {}),
-                        ...(frozenCommand.editedArgs
-                          ? { editedArgs: frozenCommand.editedArgs }
-                          : {}),
-                      },
-                    },
-                  ];
+                  const entries = [notification(frozenCommand, commandId)];
                   entries.push({ kind: "command_receipt", commandId, digest, receipt });
                   await appendCommandBatch(journal, runId, snap.version, snap.writerEpoch, entries);
-                  receipts.set(runId, commandId, digest, receipt);
-                  this.wakeForControl(snap, frozenCommand, receipt);
-                  return { done: true, receipt };
-                }
-
-                if (frozenCommand.type === "external_job_result") {
-                  const receipt: CommandReceipt = { runId, commandId, status: "accepted_in_run" };
-                  const jobSlot: NotificationSlotTarget = frozenCommand.callKey
-                    ? {
-                        kind: "extjob_keyed",
-                        callKey: frozenCommand.callKey,
-                        jobId: frozenCommand.jobId,
-                      }
-                    : { kind: "extjob_bare", jobId: frozenCommand.jobId };
-                  const entries: JournalRecord["entry"][] = [
-                    {
-                      kind: "buffered_notification",
-                      requestId: frozenCommand.jobId,
-                      slot: jobSlot,
-                      commandId,
-                      payload: {
-                        notificationKind: "external_job_result",
-                        jobId: frozenCommand.jobId,
-                        outcome: frozenCommand.outcome,
-                        ...(frozenCommand.callKey ? { callKey: frozenCommand.callKey } : {}),
-                        ...(frozenCommand.writerStopped !== undefined
-                          ? { writerStopped: frozenCommand.writerStopped }
-                          : {}),
-                      },
-                    },
-                  ];
-                  entries.push({ kind: "command_receipt", commandId, digest, receipt });
-                  await appendCommandBatch(journal, runId, snap.version, snap.writerEpoch, entries);
-                  if (frozenCommand.writerStopped && frozenCommand.callKey) {
-                    recoveryOrchestrator.releaseVerifiedWriterLock(runId, frozenCommand.callKey, frozenCommand.jobId);
+                  if (frozenCommand.type === "external_job_result" && frozenCommand.writerStopped && frozenCommand.callKey) {
+                    this.deps.recoveryOrchestrator.releaseVerifiedWriterLock(runId, frozenCommand.callKey, frozenCommand.jobId);
                   }
                   receipts.set(runId, commandId, digest, receipt);
                   this.wakeForControl(snap, frozenCommand, receipt);
@@ -1180,6 +1223,7 @@ export class DurableControlPlane {
                 }
 
                 if (frozenCommand.type === "cancel") {
+                  if (snap.cancelAccepted) return await closedReceipt(snap);
                   const cancelFact: FactEvent = {
                     channel: "fact",
                     runId,
@@ -1200,16 +1244,10 @@ export class DurableControlPlane {
                   await appendCommandBatch(journal, runId, snap.version, snap.writerEpoch, entries);
                   parkedWaiter?.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                   parkedWaiter?.eventHub.publishFact(cancelFact);
-                  for (const childLink of runTree.getForegroundChildren(runId)) {
-                    if (!childLink.detached) {
-                      void this.deps
-                        .submitCancelToChild(
-                          childLink.childRunId,
-                          `cascade-cancel:${runId}:${childLink.childRunId}`,
-                          frozenCommand.reason ?? "Parent run cancelled",
-                        )
-                        .catch(() => undefined);
-                    }
+                  for (const [id, membership] of childMembership(snap.facts)) {
+                    if (membership !== "foreground") continue;
+                    void this.cancelForegroundChild(runId, id, frozenCommand.reason ?? "Parent run cancelled", snap.writerEpoch)
+                      .catch(() => undefined);
                   }
                   receipts.set(runId, commandId, digest, receipt);
                   this.wakeForControl(snap, frozenCommand, receipt);
@@ -1224,13 +1262,12 @@ export class DurableControlPlane {
                   const receipt: CommandReceipt = { runId, commandId, status: "consumed" };
                   const target = ctx && isCurrentWriter(snap, ctx.commitChannel.writerEpoch) ? ctx : parkedWaiter;
                   try {
-                    await journal.append(runId, snap.version, snap.writerEpoch, [
-                      { kind: "fact", event: fact }, { kind: "command_receipt", commandId, digest, receipt },
-                    ]);
+                    await this.revokeForeground(snap, fact, receipt, digest);
                   } catch (error) {
                     const known = error instanceof CommandAlreadyAdmittedExternallyError ? error.receipt : await recheckPersistedCommandReceipt();
                     if (!known) throw error;
                     if (known.status === "consumed" && target) applyCommittedRevocation(target, name);
+                    this.wakeForControl(snap, frozenCommand, known);
                     receipts.set(runId, commandId, digest, known);
                     if (target) {
                       const latest = await journal.snapshot(runId);
@@ -1243,52 +1280,22 @@ export class DurableControlPlane {
                     target.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                     target.eventHub.publishFact(fact);
                   }
+                  this.wakeForControl(snap, frozenCommand, receipt);
                   receipts.set(runId, commandId, digest, receipt);
                   return { done: true, receipt };
                 }
 
                 if (frozenCommand.type === "append_input" || frozenCommand.type === "steer") {
-                  const effectiveMaxInputQueueSize =
-                    parkedWaiter?.spec.limits?.maxInputQueueSize ??
-                    snap.persistedSpec?.limits?.maxInputQueueSize ??
-                    defaultMaxInputQueueSize;
-                  if (countUnconsumedAcceptedInputsInSnapshot(snap) >= effectiveMaxInputQueueSize) {
-                    throw new Error(
-                      `Input queue capacity (${effectiveMaxInputQueueSize}) exceeded for run "${runId}".`,
-                    );
+                  const limit = snap.persistedSpec?.limits?.maxInputQueueSize ?? RUN_LIMITS.maxInputQueueSize;
+                  const used = countUnconsumedAcceptedInputsInSnapshot(snap);
+                  if (used >= limit) {
+                    const prior = await recheckPersistedCommandReceipt();
+                    if (prior) return { done: true, receipt: prior };
                   }
-                  const inputFact: FactEvent = {
-                    channel: "fact",
-                    runId,
-                    seq: nextSeq,
-                    version: snap.version + 1,
-                    type: "input_accepted",
-                    commandId,
-                    kind: frozenCommand.type,
-                  };
-                  const receipt: CommandReceipt = {
-                    runId,
-                    commandId,
-                    status: "accepted_in_run",
-                    acceptedSeq: nextSeq,
-                  };
-                  const entries: JournalRecord["entry"][] = [
-                    { kind: "fact", event: inputFact },
-                    {
-                      kind: "buffered_notification",
-                      requestId: commandId,
-                      slot: { kind: "input", commandId },
-                      commandId,
-                      payload: {
-                        notificationKind: "queued_input",
-                        kind: frozenCommand.type,
-                        parts: frozenCommand.parts,
-                        digest,
-                        ...(frozenCommand.metadata ? { metadata: frozenCommand.metadata } : {}),
-                      },
-                    },
-                  ];
-                  entries.push({ kind: "command_receipt", commandId, digest, receipt });
+                  assertInputCapacity(runId, used, limit);
+                  const { entries, receipt, fact: inputFact } = inputAdmission(
+                    runId, commandId, digest, frozenCommand, nextSeq, snap.version + 1, true,
+                  );
                   await appendCommandBatch(journal, runId, snap.version, snap.writerEpoch, entries);
                   parkedWaiter?.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                   parkedWaiter?.eventHub.publishFact(inputFact);
@@ -1318,45 +1325,23 @@ export class DurableControlPlane {
                 snap.terminal,
               );
             }
-            const priorClosedReceipt = await recheckPersistedCommandReceipt();
-            if (priorClosedReceipt) {
-              return { done: true, receipt: priorClosedReceipt };
+            if (!snap) {
+              const prior = await recheckPersistedCommandReceipt();
+              return { done: true, receipt: prior ?? { runId, commandId, status: "run_closed" } };
             }
-            const receipt: CommandReceipt = {
-              runId,
-              commandId,
-              status: "run_closed",
-              ...(snap?.terminal ? { terminalSeq: snap.terminal.terminalSeq } : {}),
-            };
-            receipts.set(runId, commandId, digest, receipt);
-            closedRunOrder.add(runId);
-            return { done: true, receipt };
+            try {
+              const result = await closedReceipt(snap);
+              closedRunOrder.add(runId);
+              return result;
+            } catch (error) {
+              if (!(error instanceof VersionConflictError) || casRetry === 5) throw error;
+            }
           }
           throw new VersionConflictError(runId, -1, -1);
         }
 
-        if (!ctx.commitChannel.closed && ctx.closingTerminalParams !== undefined) {
-          await this.deps.sealAndCloseTerminalLocked(ctx, ctx.closingTerminalParams, {
-            irrevocable: true,
-          });
-        }
-
-        if (ctx.commitChannel.closed) {
-          const priorClosedReceipt = await recheckPersistedCommandReceipt();
-          if (priorClosedReceipt) {
-            return { done: true, receipt: priorClosedReceipt };
-          }
-          const receipt: CommandReceipt = {
-            runId,
-            commandId,
-            status: "run_closed",
-            ...(ctx.terminal ? { terminalSeq: ctx.terminal.terminalSeq } : {}),
-          };
-          receipts.set(runId, commandId, digest, receipt);
-          return { done: true, receipt };
-        }
-
         if (frozenCommand.type === "cancel") {
+          if (head?.cancelAccepted || ctx.cancelAccepted) return closedReceipt();
           const seq = ctx.commitChannel.nextSeq();
           const fact: FactEvent = {
             channel: "fact",
@@ -1380,9 +1365,12 @@ export class DurableControlPlane {
             digest,
             receipt: finalReceipt,
           });
-          ctx.cancelPendingCount += 1;
+          const alreadyCancelled = new Error("Cancellation already accepted.");
           try {
             await ctx.commitChannel.commitEntries(cancelEntries, {
+              validateAdmission: () => {
+                if (ctx.cancelAccepted) throw alreadyCancelled;
+              },
               onFactCommitted: (committedFact) => {
                 if (
                   committedFact.type === "cancel_accepted" &&
@@ -1401,143 +1389,55 @@ export class DurableControlPlane {
               },
             });
           } catch (cancelErr) {
+            if (cancelErr === alreadyCancelled) return await closedReceipt();
             if (cancelErr instanceof CommandAlreadyAdmittedExternallyError) {
               receipts.set(runId, commandId, digest, cancelErr.receipt);
               return { done: true, receipt: cancelErr.receipt };
             }
             throw cancelErr;
-          } finally {
-            ctx.cancelPendingCount -= 1;
-            if (ctx.cancelPendingCount === 0) {
-              this.deps.notifyCancelPendingWaiters(ctx);
-              if (
-                !ctx.cancelAccepted &&
-                !ctx.commitChannel.closed &&
-                ctx.closingTerminalParams === undefined
-              ) {
-                ctx.activeScheduler?.notifyPendingGateCleared();
-              }
-            }
           }
           return { done: true, receipt: finalReceipt };
         }
 
         if (frozenCommand.type === "approval_decision") {
-          const approvalSlot: NotificationSlotTarget = {
-            kind: "approval",
-            requestId: frozenCommand.requestId,
-          };
-          if (ctx.approvalWaiters.get(frozenCommand.requestId)?.pending) {
-            await this.syncActiveRunWithExternalJournalAlreadyLocked(ctx);
-          }
-          const waiter = ctx.approvalWaiters.get(frozenCommand.requestId);
-          if (waiter) {
-            if (waiter.pending) throw waiter.pending.error;
-            const receipt: CommandReceipt = { runId, commandId, status: "consumed" };
-            const entries: JournalRecord["entry"][] = [
-              {
-                kind: "buffered_notification",
-                requestId: frozenCommand.requestId,
-                slot: approvalSlot,
-                commandId,
-                payload: {
-                  notificationKind: "approval_decision",
-                  approvalRequestId: frozenCommand.requestId,
-                  approved: frozenCommand.approved,
-                  ...(frozenCommand.reason ? { reason: frozenCommand.reason } : {}),
-                  ...(frozenCommand.editedArgs ? { editedArgs: frozenCommand.editedArgs } : {}),
-                },
-              },
-              {
-                kind: "notification_consumed",
-                requestId: frozenCommand.requestId,
-                slot: approvalSlot,
-                commandId,
-              },
-            ];
+          const requestId = frozenCommand.requestId;
+          if ((head && head.version > ctx.commitChannel.version) || ctx.approvalWaiters.get(requestId)?.pending)
+            await this.syncActiveRunWithExternalJournalAlreadyLocked(ctx, head);
+          const waiter = ctx.approvalWaiters.get(requestId);
+          if (waiter?.pending) throw waiter.pending.error;
+          const canConsume = () => waiter !== undefined && ctx.approvalWaiters.get(requestId) === waiter &&
+            !ctx.bufferedApprovals.has(requestId) && !ctx.consumedApprovalIds.has(requestId);
+          const changed = new Error("Approval owner changed before commit.");
+          for (;;) {
+            const consume = canConsume();
+            const receipt: CommandReceipt = { runId, commandId, status: consume ? "consumed" : "accepted_in_run" };
+            const entries = [notification(frozenCommand, commandId)];
+            if (consume) entries.push(approvalConsumption(ctx, frozenCommand, commandId));
             entries.push({ kind: "command_receipt", commandId, digest, receipt });
             try {
-              await this.deps.commitJournal(ctx, entries);
-            } catch (apprWaitErr) {
-              if (apprWaitErr instanceof UnconfirmedJournalAppend)
-                rememberUnconfirmedApproval(waiter, commandId, digest, frozenCommand, apprWaitErr, false);
-              if (apprWaitErr instanceof CommandAlreadyAdmittedExternallyError) {
-                receipts.set(runId, commandId, digest, apprWaitErr.receipt);
-                return { done: true, receipt: apprWaitErr.receipt };
-              }
-              throw apprWaitErr;
+              await ctx.commitChannel.commitEntries(entries, {
+                validateAdmission: () => { if (consume && !canConsume()) throw changed; },
+              });
+            } catch (error) {
+              if (error === changed) continue;
+              if (error instanceof UnconfirmedJournalAppend && consume)
+                rememberUnconfirmedApproval(waiter!, commandId, digest, frozenCommand, error, false);
+              if (!(error instanceof CommandAlreadyAdmittedExternallyError)) throw error;
+              receipts.set(runId, commandId, digest, error.receipt);
+              return { done: true, receipt: error.receipt };
             }
-            deliverApproval(ctx, waiter, frozenCommand);
             receipts.set(runId, commandId, digest, receipt);
+            if (consume) deliverApproval(ctx, waiter!, frozenCommand);
+            else if (!ctx.bufferedApprovals.has(requestId) && !ctx.consumedApprovalIds.has(requestId))
+              ctx.bufferedApprovals.set(requestId, { commandId, approved: frozenCommand.approved,
+                reason: frozenCommand.reason, editedArgs: frozenCommand.editedArgs });
             return { done: true, receipt };
           }
-          const receipt: CommandReceipt = { runId, commandId, status: "accepted_in_run" };
-          const entries: JournalRecord["entry"][] = [
-            {
-              kind: "buffered_notification",
-              requestId: frozenCommand.requestId,
-              slot: approvalSlot,
-              commandId,
-              payload: {
-                notificationKind: "approval_decision",
-                approvalRequestId: frozenCommand.requestId,
-                approved: frozenCommand.approved,
-                ...(frozenCommand.reason ? { reason: frozenCommand.reason } : {}),
-                ...(frozenCommand.editedArgs ? { editedArgs: frozenCommand.editedArgs } : {}),
-              },
-            },
-          ];
-          entries.push({ kind: "command_receipt", commandId, digest, receipt });
-          try {
-            await this.deps.commitJournal(ctx, entries);
-          } catch (apprErr) {
-            if (apprErr instanceof CommandAlreadyAdmittedExternallyError) {
-              receipts.set(runId, commandId, digest, apprErr.receipt);
-              return { done: true, receipt: apprErr.receipt };
-            }
-            throw apprErr;
-          }
-          if (
-            !ctx.bufferedApprovals.has(frozenCommand.requestId) &&
-            !ctx.consumedApprovalIds.has(frozenCommand.requestId)
-          ) {
-            ctx.bufferedApprovals.set(frozenCommand.requestId, {
-              commandId,
-              approved: frozenCommand.approved,
-              reason: frozenCommand.reason,
-              ...(frozenCommand.editedArgs ? { editedArgs: frozenCommand.editedArgs } : {}),
-            });
-          }
-          receipts.set(runId, commandId, digest, receipt);
-          return { done: true, receipt };
         }
 
         if (frozenCommand.type === "external_job_result") {
           const receipt: CommandReceipt = { runId, commandId, status: "accepted_in_run" };
-          const jobSlot: NotificationSlotTarget = frozenCommand.callKey
-            ? {
-                kind: "extjob_keyed",
-                callKey: frozenCommand.callKey,
-                jobId: frozenCommand.jobId,
-              }
-            : { kind: "extjob_bare", jobId: frozenCommand.jobId };
-          const entries: JournalRecord["entry"][] = [
-            {
-              kind: "buffered_notification",
-              requestId: frozenCommand.jobId,
-              slot: jobSlot,
-              commandId,
-              payload: {
-                notificationKind: "external_job_result",
-                jobId: frozenCommand.jobId,
-                outcome: frozenCommand.outcome,
-                ...(frozenCommand.callKey ? { callKey: frozenCommand.callKey } : {}),
-                ...(frozenCommand.writerStopped !== undefined
-                  ? { writerStopped: frozenCommand.writerStopped }
-                  : {}),
-              },
-            },
-          ];
+          const entries = [notification(frozenCommand, commandId)];
           entries.push({ kind: "command_receipt", commandId, digest, receipt });
           try {
             await this.deps.commitJournal(ctx, entries);
@@ -1550,33 +1450,39 @@ export class DurableControlPlane {
             throw jobErr;
           }
           if (frozenCommand.writerStopped && frozenCommand.callKey) {
-            recoveryOrchestrator.releaseVerifiedWriterLock(runId, frozenCommand.callKey, frozenCommand.jobId);
+            this.deps.recoveryOrchestrator.releaseVerifiedWriterLock(runId, frozenCommand.callKey, frozenCommand.jobId);
           }
           receipts.set(runId, commandId, digest, receipt);
           return { done: true, receipt };
         }
 
-        const admitted = await ctx.inbox.admitInputLocked({
-          commandId,
-          digest,
-          kind: frozenCommand.type,
-          parts: frozenCommand.parts,
-          metadata: frozenCommand.metadata,
-          supportsNativeSteer: modelPort.steerInFlight !== undefined,
-        });
-        if (admitted.mode === "native_steer") {
+        const admitted = await ctx.inbox.admitInputLocked(
+          commandId, digest, frozenCommand, modelPort.steerInFlight !== undefined,
+        );
+        if (admitted.steerPlan) {
           return { done: false, ctx, steerPlan: admitted.steerPlan };
         }
         return { done: true, receipt: admitted.receipt };
       },
+      priority,
     );
 
     // A control submission addresses the run. If an epoch changed before commit, route the same command again.
     let phase1: Awaited<ReturnType<typeof admit>>;
     for (let attempt = 0; ; attempt++) {
-      try { phase1 = await admit(); break; }
-      catch (error) {
+      const owner = priority ? activeRuns.get(runId) : undefined;
+      if (owner) owner.cancelPendingCount++;
+      try {
+        phase1 = await admit();
+        break;
+      } catch (error) {
         if (!(error instanceof StaleWriterEpochError) || !this.deps.externalWritesPossible || attempt >= 5) throw error;
+      } finally {
+        if (owner && --owner.cancelPendingCount === 0) {
+          this.deps.notifyCancelPendingWaiters(owner);
+          if (!owner.cancelAccepted && !owner.commitChannel.closed && !owner.closingTerminalParams)
+            owner.activeScheduler?.notifyPendingGateCleared();
+        }
       }
     }
     if (phase1.done) {
@@ -1586,7 +1492,7 @@ export class DurableControlPlane {
     phase1.ctx.inbox.launchNativeSteerHandoff(phase1.steerPlan, {
       modelPort,
       runAbortSignal: phase1.ctx.abortController.signal,
-      isRunStopping: () => phase1.ctx.cancelAccepted || phase1.ctx.deadlineExceeded,
+      isRunStopping: () => phase1.ctx.abortController.signal.aborted || !!phase1.ctx.closingTerminalParams,
     });
     return phase1.steerPlan.initialReceipt;
   }

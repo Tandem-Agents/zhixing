@@ -187,8 +187,8 @@ const migrationPackageSurfaces = [
     packageName: "orchestrator",
     rootAbsent: true,
     entries: [
-      ["./runtime", "runtime/index", "createAgentRuntime"],
-      ["./security", "security/index", "createSecureExecuteTool"],
+      ["./runtime", "runtime/index", "assembleSession"],
+      ["./security", "security/index", "createToolSecurity"],
       ["./profile", "profile/index", "mainProfile"],
       ["./subagent", "subagent/index", "runChildAgent"],
       ["./confirmation", "confirmation/index", "resolveSubAgentResolver"],
@@ -199,7 +199,7 @@ const migrationPackageSurfaces = [
   },
   {
     packageName: "core",
-    retired: [["./delivery/resolution-application", "delivery/resolution-application"]],
+    retired: [["./delivery/resolution-application", "delivery/resolution-application"], ["./loop", "loop/index"], ["./tool-loop", "tool-loop/index"]],
     entries: [
       ["./skills/catalog", "skills/catalog-application", "SkillCatalogApplicationService"],
       [
@@ -208,7 +208,8 @@ const migrationPackageSurfaces = [
         "createAnchorSkillCatalogManagementCorrectnessPort",
       ],
       ["./product-api", "product-api/catalog", "ProductApiDispatcher"],
-      ["./tool-loop", "tool-loop/index", "runToolLoop"],
+      ["./types", "types/index", "buildRunRecord"],
+      ["./test-support/mock-provider", "test-support/mock-provider", "MockLLMProvider"],
       ["./confirmation", "confirmation/index"],
       ["./channels", "channels/index"],
       ["./identity", "identity/index"],
@@ -465,7 +466,7 @@ await verifyOwnerKernelConversationControlExport(failures);
 await verifyOwnerKernelRetiredCompatibilitySurface(failures);
 await verifyRpcSkillCatalogClientExport(failures);
 await verifyRuntimeHostProductBoundary(failures);
-if (typeof orchestratorRuntime.createAgentRuntime !== "function") {
+if (typeof orchestratorRuntime.assembleSession !== "function") {
   failures.push("orchestrator-agent-runtime:invalid-runtime-boundary");
 }
 
@@ -1017,7 +1018,7 @@ if (
   failures.push("orchestrator-kernel-run-event:invalid-declaration-boundary");
 }
 if (
-  /\bRunResult\b/u.test(orchestratorRuntimeDeclarations) ||
+  !orchestratorRuntimeDeclarations.includes("RuntimeExecution") ||
   !orchestratorRuntimeDeclarations.includes("KernelTerminal") ||
   !orchestratorRuntimeDeclarations.includes("KernelRunCompletion") ||
   !orchestratorRuntimeDeclarations.includes("assertKernelTerminal") ||
@@ -1028,16 +1029,18 @@ if (
 const agentRuntimeDeclaration = orchestratorRuntimeDeclarations.match(
   /interface AgentRuntime \{(?<body>[\s\S]*?)\n\}/u,
 )?.groups?.body;
-const createAgentRuntimeOptionsDeclaration = orchestratorRuntimeDeclarations.match(
-  /interface CreateAgentRuntimeOptions \{(?<body>[\s\S]*?)\n\}/u,
+const assembleSessionOptionsDeclaration = orchestratorRuntimeDeclarations.match(
+  /interface SessionServicesOptions \{(?<body>[\s\S]*?)\n\}/u,
 )?.groups?.body;
 if (
   !agentRuntimeDeclaration ||
-  !orchestratorRuntimeDeclarations.includes("createAgentRuntime")
+  !orchestratorRuntimeDeclarations.includes("assembleSession")
 ) {
   failures.push("orchestrator-agent-runtime:invalid-declaration-boundary");
 }
 const expectedAgentRuntimeMembers = [
+  "engineAuthority",
+  "withRunObservation",
   "run",
   "estimateConversationRequestBudget",
   "estimateMessagesTokens",
@@ -1059,7 +1062,7 @@ const actualAgentRuntimeMembers = agentRuntimeDeclaration
   ? agentRuntimeDeclaration
       .split("\n")
       .map((line) =>
-        line.match(/^ {4}(?:readonly\s+)?(?<name>[A-Za-z_$][\w$]*)\??\s*(?::|\()/u)
+        line.match(/^ {4}(?:readonly\s+)?(?<name>[A-Za-z_$][\w$]*)\??(?:<[^>]*>)?\s*(?::|\()/u)
           ?.groups?.name,
       )
       .filter(Boolean)
@@ -1071,7 +1074,7 @@ if (
   failures.push("orchestrator-agent-runtime:public-member-exact-set-drift");
 }
 if (
-  !agentRuntimeDeclaration ||
+  !agentRuntimeDeclaration || !/run:\s*\(envelope: KernelRunEnvelope\) => Promise<KernelRunCompletion>/.test(agentRuntimeDeclaration) ||
   /\b(?:securityPipeline|permissionStore|SecurityPipeline|IPermissionStore)\b/u.test(
     agentRuntimeDeclaration,
   )
@@ -1092,9 +1095,9 @@ if (
 if (
   !agentRuntimeDeclaration ||
   /registerTurnContextProvider|turnContextProviders/u.test(agentRuntimeDeclaration) ||
-  !createAgentRuntimeOptionsDeclaration ||
+  !assembleSessionOptionsDeclaration ||
   !/readonly turnContextProviders\?: readonly TurnContextProvider\[\]/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   runtimeHostDeclarations.some((text) =>
     /registerTurnContextProvider|onRuntimeCreated/u.test(text)
@@ -1106,21 +1109,21 @@ if (
   failures.push("orchestrator-agent-runtime:turn-context-assembly-boundary");
 }
 if (
-  !createAgentRuntimeOptionsDeclaration ||
+  !assembleSessionOptionsDeclaration ||
   !/readonly modelProvider: KernelModelProviderBinding;/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   !/readonly runtimeEnvironment: KernelRuntimeEnvironment;/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   !/readonly toolImplementation: KernelToolImplementationPort;/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   !/readonly windowPrompt: KernelWindowPromptProjectionPort;/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   /providerConfiguration|ZhixingConfig|ProviderCredential/u.test(
-    createAgentRuntimeOptionsDeclaration,
+    assembleSessionOptionsDeclaration,
   ) ||
   !orchestratorRuntimeDeclarations.includes("KernelModelProviderFactory") ||
   !orchestratorRuntimeDeclarations.includes("KernelRuntimeEnvironmentFactory")
@@ -1181,9 +1184,9 @@ if (
   /\bworksceneIdentity\b|KernelRuntimeIdentityContribution|createKernelRuntimeIdentityContribution|assertKernelRuntimeIdentityContribution/u.test(
     orchestratorRuntimeDeclarations,
   ) ||
-  /runtimeIdentity|\bsceneId\b/u.test(createAgentRuntimeOptionsDeclaration ?? "") ||
+  /runtimeIdentity|\bsceneId\b/u.test(assembleSessionOptionsDeclaration ?? "") ||
   !/securityExecution: KernelSecurityExecutionFactory;/u.test(
-    createAgentRuntimeOptionsDeclaration ?? "",
+    assembleSessionOptionsDeclaration ?? "",
   )
 ) {
   failures.push("runtime-host:workscene-product-projection-boundary");
@@ -1787,7 +1790,10 @@ async function verifyAgentEnginePackageBoundary(failures) {
   const requiredEntries = [
     [".", "index"],
     ["./contracts", "contracts"],
+    ["./durable", "durable"],
     ["./strategies", "strategies"],
+    ["./schema", "schema-validator"],
+    ["./file-lock", "file-lock"],
   ];
   for (const [subpath, target] of requiredEntries) {
     const cond = manifest.exports?.[subpath];
@@ -1807,13 +1813,17 @@ async function verifyAgentEnginePackageBoundary(failures) {
     }
   }
   try {
-    const [engineMod, contractsMod, strategiesMod] = await Promise.all([
+    const [engineMod, contractsMod, strategiesMod, durableMod] = await Promise.all([
       import("../packages/agent-engine/dist/index.js"),
       import("../packages/agent-engine/dist/contracts.js"),
       import("../packages/agent-engine/dist/strategies.js"),
+      import("../packages/agent-engine/dist/durable.js"),
     ]);
     if (
       typeof engineMod.createAgentEngine !== "function" ||
+      engineMod.createAgentEngine !== durableMod.createAgentEngine ||
+      typeof durableMod.FileTransactionalJournal !== "function" ||
+      typeof durableMod.FileArtifactSpillStore !== "function" ||
       typeof engineMod.runAgent !== "function" ||
       typeof contractsMod.resolveTerminalStatus !== "function" ||
       typeof strategiesMod.createOnDemandToolSearchStrategy !== "function"

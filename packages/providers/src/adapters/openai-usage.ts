@@ -49,6 +49,7 @@
 
 import type { TokenUsage } from "@zhixing-ai/core";
 import type { UsageDialect } from "../types.js";
+import { isTokenCount, withReasoning } from "./protocol-helpers.js";
 
 // ─── Strategy 接口 ───
 
@@ -176,7 +177,11 @@ export function parseOpenAICompatibleUsage(
     return { inputTokens: 0, outputTokens: 0 };
   }
   const usage = raw as Record<string, unknown>;
+  const details = usage.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  return withReasoning(parseDialect(usage, dialect), details?.reasoning_tokens);
+}
 
+function parseDialect(usage: Record<string, unknown>, dialect: UsageDialect): TokenUsage {
   // 显式 dialect: 优先调对应策略,失败 fall through 到嗅探链/兜底
   // (容忍"声明了 deepseek 但实际请求被路由到非 DeepSeek 上游"等运维边缘场景)
   if (dialect !== "auto") {
@@ -199,8 +204,8 @@ export function parseOpenAICompatibleUsage(
 
 // ─── 内部辅助 ───
 
-/** 安全取数字字段 —— 仅当字段存在且为 number 才返回,否则 null */
+/** 仅接纳非负安全整数。 */
 function numericField(obj: Record<string, unknown>, key: string): number | null {
   const v = obj[key];
-  return typeof v === "number" ? v : null;
+  return isTokenCount(v) ? v : null;
 }

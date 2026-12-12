@@ -1,43 +1,49 @@
-import { matchingParkedDecision } from "./journal-state-reducer.js";
-import { codeModeMaxCalls } from "./code-mode-identity.js";
+import { randomUUID } from "node:crypto";
+import { permitsTurnCalls, priorToolActivity } from "./attempt-actions.js";
+import { projectAttempts } from "./attempt-state.js";
+import { storedCallOrigin } from "./journal-legacy.js";
+import type { RunCommitChannel } from "./commit-channel.js";
+import { acceptedJobBinding, jobInspector, jobReceipt, JOB_QUERY_LIMIT_MS, parkJob, queryEffect, shouldStopJob } from "./job-actions.js";
+import { CausalToolScheduler, StepEffects, type RestoredApproval, type RestoredSlot } from "./scheduler.js";
+import { readQueuedInput, type QueuedInput } from "./run-inbox.js";
+import { finishCalls, parkedTurn, turnFailure, type TurnProgress } from "./turn.js";
+import { readWhileActive } from "./stream-consumer.js";
+import { effectKey, nestedCall, type CallIdentity } from "./call-identity.js";
+export { deserializeModelTarget, runSpecSettings, serializeRunSpecHeader } from "./run-spec.js";
 import {
-  addNormalizedUsage,
-  assistantTurnText,
-  emptyNormalizedUsage,
   encodeNotificationSlotKey,
   getNotificationSlotRawId,
   type ApprovalTicketSpec,
   type ArtifactSpillPort,
-  type AssistantTurnItem,
+  type DurableTurnHeader,
   type CanonicalItem,
-  type DurabilityRequiredReason,
   type DurableInFlightTurnState,
   type DurableNestedBatchContinuation,
   type DurableParkedApprovalRecord,
-  type DurableParkedDependentCallRecord,
   type DurableParkedExternalJobRecord,
+  type DurableParkedDependentCallRecord,
   type DurableParkedRunState,
   type DurablePendingTerminalAfterTurn,
-  type EngineRunSpec,
   type EngineToolSpec,
   type FactEvent,
+  type ForegroundPort,
   type FrozenStepToolSnapshot,
-  type InputPart,
   type JournalPort,
   type AdmitStart,
   ExecutionStartRefusedError,
+  StaleWriterEpochError,
+  VersionConflictError,
   type JournalRecord,
   type JournalRunSnapshot,
-  type ModelTargetDescriptor,
+  type ApprovalWaitOutcome,
+  type JournalDispatchState,
   type NestedBatchItemResult,
   type NestedToolInvocationOutcome,
   type NestedBatchPlan,
   type ToolNestedBatchOutcome,
-  type NormalizedResourceKey,
   type NormalizedTokenUsage,
   type NotificationSlotTarget,
   type PersistedBudgetIntentRecord,
-  type PersistedBudgetSpec,
   type PersistedRunSpecHeader,
   type PolicyGate,
   type ReconcileResult,
@@ -45,86 +51,72 @@ import {
   type ToolCallItem,
   type ToolCompletedOutcome,
   type ToolAcceptedOutcome,
-  type ToolEffectClass,
-  type ToolExecutionOutcome,
   type ToolSettlementItem,
   type UnconfirmedEffectRecord,
 } from "./contracts.js";
 import {
   applyJournalEntriesToState,
+  approvalOutcome,
+  matchingParkedDecision,
   createInitialReducedRunState,
   hasVerifiedWriterStop,
-  readRunJournalView,
-  snapshotOnlyNotifications,
-  projectOpening,
+  inspectOutcome,
+  isEffectWriter,
+  readRecoveryView,
   itemsAfterOpening,
   writersStopped,
 } from "./journal-state-reducer.js";
-import { resourceKeySetsOverlap, type ResourceLockCoordinator, type ResourceLockLease } from "./resource-lock.js";
+import { acquireExecution, ExecutionSlotLimiter, journalResources, resourceKeySetsOverlap, writerKey, type ResourceLockCoordinator, type ResourceLockLease } from "./resource-lock.js";
 import { validateToolArgsObject } from "./schema-validator.js";
 import {
   applyCallTerminateBinding,
-  bindInspectedResourceVersionToTicket,
+  inspectForeground,
+  readForeground,
+  dispatchApproval,
+  dispatchEntries,
+  toolAdmission,
+  type ToolStartControl,
+  refusedFields,
+  type StartBlock,
   buildNestedBatchWrapperSettlement,
   computeArgsDigest,
   computeFrozenToolSnapshot,
-  enforceToolMaxOutputBytes,
-  limitSettlementOutput,
-  evaluatePostAcquirePolicy,
   extractSettlementText,
-  isApprovalTicketExpired,
+
   isNotStartedErrorFlag,
-  resolveToolTargetResources,
-  revalidateEditedApprovalArgs,
-  runBoundedToolExecution,
+
   sameNormalizedResourceKeySet,
   toNestedBatchItemResult,
-  verifyExpectedResourceVersionPrecondition,
   verifyLiveToolIntegrity,
 } from "./tool-invocation-pipeline.js";
 import {
-  BoundedToolAbortError,
+  completedFields,
+  effectOutcomeOf,
   type RunWriterLivenessGuard,
   type WriterLivenessTracker,
 } from "./writer-liveness.js";
 
+import { finishToolOutput } from "./tool-output.js";
 export { computeFrozenToolSnapshot };
 
-export interface ReconstructedDispatchIntent {
-  readonly dispatchPermit?: string;
-  readonly dispatchVersion?: number;
-  readonly batchPlan?: NestedBatchPlan;
-  readonly incrementalBatchPlan?: true;
-  readonly callKey: string;
+export interface ReconstructedDispatchIntent extends JournalDispatchState {
+  readonly foregroundSnapshot?: FrozenStepToolSnapshot;
   readonly providerCallId: string;
   readonly sourceIndex: number;
-  readonly toolName: string;
-  readonly toolVersion?: string;
-  readonly effectClass: ToolEffectClass;
-  readonly effectIdempotencyKey: string;
-  readonly argsDigest: string;
   readonly args: Readonly<Record<string, unknown>>;
-  readonly expectedResourceVersion?: string;
-  readonly targetResources: readonly NormalizedResourceKey[];
-  readonly conflictDomain: string;
-  readonly writerEpoch: number;
-  readonly isMetaWrapper?: boolean;
-  readonly terminateAfterCall?: boolean;
-  jobId?: string;
-  effectOutcome: "pending" | "committed" | "failed" | "uncertain";
-  writerLiveness: "alive" | "terminated_verified";
-  finalCommitEpochFenced?: boolean;
-  settledSnapshot?: ToolSettlementItem;
-  recoveryAttemptCount: number;
 }
 
-export interface ReconstructedQueuedInput {
-  readonly commandId: string;
-  readonly seq: number;
-  readonly kind: "append_input" | "steer";
-  readonly parts: readonly InputPart[];
-  readonly metadata?: Readonly<Record<string, unknown>>;
-  readonly digest?: string;
+function approvalForReplay(intent: ReconstructedDispatchIntent, parked?: ApprovalTicketSpec, edited = false): ApprovalTicketSpec | undefined {
+  // Old records only have the parked request. The intent owns the approved
+  // arguments and targets, including an edit that removed the old version.
+  if (!intent.approval && !edited) return parked;
+  const approval = intent.approval ?? parked;
+  if (!approval) return undefined;
+  return {
+    ...approval, toolName: intent.toolName, toolVersion: intent.toolVersion,
+    effectClass: intent.effectClass, argsDigest: intent.argsDigest, targetResources: intent.targetResources,
+    expectedResourceVersion: intent.expectedResourceVersion,
+  };
 }
 
 export interface ReconstructedRunState {
@@ -145,13 +137,18 @@ export interface ReconstructedRunState {
   readonly settlements: ToolSettlementItem[];
   readonly unconfirmedEffects: UnconfirmedEffectRecord[];
   readonly totalUsage: NormalizedTokenUsage;
+  readonly retry?: import("./contracts.js").RetryCheckpoint;
+  readonly overflowAdopted?: boolean;
   readonly lastAssistantText: string;
   readonly currentStep: number;
+  readonly requiresFullReplay?: boolean;
+  readonly interruptedAttemptId?: string;
   readonly nextSeq: number;
   readonly parkedState: DurableParkedRunState | null;
   readonly inFlightTurn: DurableInFlightTurnState | null;
   readonly pendingTerminalAfterTurn: DurablePendingTerminalAfterTurn | null;
   readonly allIntentsByCallKey: ReadonlyMap<string, ReconstructedDispatchIntent>;
+  readonly nestedCalls?: ReadonlyMap<string, ReadonlyMap<number, CallIdentity>>;
   readonly settledFactsByCallKey: ReadonlyMap<string, ToolSettlementItem>;
   readonly orphanMetaWrappers: readonly ReconstructedDispatchIntent[];
   readonly historicalJobCallKeys: ReadonlyMap<string, ReadonlySet<string>>;
@@ -162,8 +159,66 @@ export interface ReconstructedRunState {
     { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
   >;
   readonly consumedNotificationIds: Set<string>;
+  readonly approvalDecisions?: Readonly<Record<string, ApprovalWaitOutcome>>;
   readonly forbiddenEffectKeys: Set<string>;
-  readonly unconsumedAcceptedInputs: readonly ReconstructedQueuedInput[];
+  readonly modelAdmission?: JournalRunSnapshot["modelAdmission"];
+  readonly unconsumedAcceptedInputs: readonly QueuedInput[];
+}
+
+type WriterUpdate = Extract<JournalRecord["entry"], { kind: "writer_state_update" }>;
+type JobConsumption = Extract<JournalRecord["entry"], { kind: "notification_consumed" }>;
+type SaveWriter = (update: WriterUpdate, notification?: JobConsumption) => Promise<void | false>;
+
+interface ReplayExecution {
+  notification?: JobConsumption;
+  release?: () => Promise<void>;
+  deadline?: number;
+  permit?: string;
+  marked?: boolean;
+  superseded?: boolean;
+}
+
+interface ReplayAttempt {
+  readonly dispatchPermit: string;
+  readonly nextRecoveryAttemptCount: number;
+  readonly previousWriterStopped?: true;
+  readonly intent: ReconstructedDispatchIntent;
+}
+
+function requiresJobProbe(intent: ReconstructedDispatchIntent) {
+  return intent.jobId !== undefined || intent.executionMode === "background_job";
+}
+
+function replayEntry(intent: ReconstructedDispatchIntent): Extract<JournalRecord["entry"], { kind: "dispatch_intent" }> {
+  const { callKey, nested, providerCallId, sourceIndex, toolName, toolVersion, effectClass, effectIdempotencyKey,
+    argsDigest, args, approval, expectedResourceVersion, dispatchPermit, terminateAfterCall, targetResources,
+    conflictDomain, recoveryAttemptCount, effectOutcome, writerLiveness, finalCommitEpochFenced, isMetaWrapper } = intent;
+  return {
+    kind: "dispatch_intent", callKey, nested, providerCallId, sourceIndex, toolName, toolVersion, effectClass,
+    ...(intent.executionMode && { executionMode: intent.executionMode }),
+    effectIdempotencyKey, argsDigest, args, approval, expectedResourceVersion, dispatchPermit, terminateAfterCall,
+    targetResources, conflictDomain, recoveryAttemptCount, effectOutcome, writerLiveness, finalCommitEpochFenced, isMetaWrapper,
+  };
+}
+
+async function settleRecovered(
+  settlement: ToolSettlementItem,
+  writer: Pick<WriterUpdate, "jobId" | "writerLiveness" | "finalCommitEpochFenced">,
+  options: {
+    signal: AbortSignal; port?: ArtifactSpillPort; limit?: number; deadline?: number;
+    save?: SaveWriter; notification?: JobConsumption;
+    release?: (snapshot: ToolSettlementItem, acknowledged: boolean) => void | Promise<void>;
+  },
+) {
+  const { callKey } = settlement;
+  return finishToolOutput(settlement, {
+    ...options,
+    persist: settledSnapshot => options.save?.({
+      kind: "writer_state_update", callKey, ...writer, settledSnapshot,
+      effectOutcome: effectOutcomeOf(settledSnapshot),
+    }, options.notification),
+    attach: settledSnapshot => options.save?.({ kind: "writer_state_update", callKey, settledSnapshot }),
+  });
 }
 
 export interface ReconciledIntentResolution {
@@ -177,30 +232,24 @@ export interface ReconciledIntentResolution {
   readonly newEffectOutcome: "committed" | "failed" | "uncertain" | "pending";
 }
 
-function recordedParent(intents: ReadonlyMap<string, ReconstructedDispatchIntent>, call: {
-  callKey: string;
-  providerCallId: string;
-  sourceIndex?: number;
-}): ReconstructedDispatchIntent | undefined {
-  const suffix = /:(?:item|nested):[0-9]+$/u.exec(call.callKey);
-  if (!suffix) return undefined;
-  const parent = intents.get(call.callKey.slice(0, suffix.index));
-  if (
-    parent &&
-    (call.sourceIndex === undefined || call.sourceIndex === parent.sourceIndex) &&
-    call.providerCallId === parent.providerCallId + suffix[0]
-  )
-    return parent;
-  return undefined;
-}
-
 interface RecoveredExecutionScope {
+  readonly interruptedAttemptId?: string;
+  readonly replayChannel?: RunCommitChannel;
+  readonly admitStart?: AdmitStart;
+  readonly tryAcquireExecutionSlot?: JournalPort["tryAcquireExecutionSlot"];
   readonly hasPriorChild?: boolean;
+  readonly ordinaryChild?: boolean;
+  readonly effects?: StepEffects;
+  readonly readOnlyParent?: boolean;
   readonly slots?: import("./resource-lock.js").ExecutionSlotLimiter;
   readonly bindParent?: () => import("./tool-invocation-pipeline.js").ParentToolDelegation | undefined;
 }
 
-const DEFAULT_RECONCILE_TIMEOUT_MS = 3_000;
+type ProposedStart = (signal?: AbortSignal) => Promise<ReconciledIntentResolution>;
+type ProbedIntent = ReconciledIntentResolution | ProposedStart;
+// Only the whole-step driver has inspected every sibling and owns the causal slots.
+const scheduledProbe = Symbol("step scheduler");
+
 
 interface SharedReconstructedLockRegistry {
   readonly inFlightDomains: Map<string, Promise<void>>;
@@ -218,21 +267,21 @@ interface SharedReconstructedLockRegistry {
       readonly jobId?: string;
     }
   >;
-  readonly liveLocalWriterKeys: Set<string>;
+  readonly liveLocalWriterKeys: Map<string, number>;
 }
 
 const sharedCoordinatorRegistries = new WeakMap<
   ResourceLockCoordinator,
-  Map<string, SharedReconstructedLockRegistry>
+  WeakMap<object, SharedReconstructedLockRegistry>
 >();
 
 function getSharedLockRegistry(
   coordinator: ResourceLockCoordinator,
-  authorityKey: string,
+  authorityKey: object,
 ): SharedReconstructedLockRegistry {
   let byAuthority = sharedCoordinatorRegistries.get(coordinator);
   if (!byAuthority) {
-    byAuthority = new Map();
+    byAuthority = new WeakMap();
     sharedCoordinatorRegistries.set(coordinator, byAuthority);
   }
   let reg = byAuthority.get(authorityKey);
@@ -241,7 +290,7 @@ function getSharedLockRegistry(
       inFlightDomains: new Map(),
       acquiringWriterKeys: new Set(),
       heldLocksByWriterKey: new Map(),
-      liveLocalWriterKeys: new Set(),
+      liveLocalWriterKeys: new Map(),
     };
     byAuthority.set(authorityKey, reg);
   }
@@ -250,8 +299,8 @@ function getSharedLockRegistry(
 
 export class DurableRecoveryOrchestrator {
   readonly admitStart: AdmitStart | undefined;
+  readonly tryAcquireExecutionSlot: JournalPort["tryAcquireExecutionSlot"];
   private readonly forbiddenByRun = new Map<string, Set<string>>();
-  private readonly authorityKey: string;
   private readonly registry: SharedReconstructedLockRegistry;
 
   constructor(
@@ -259,14 +308,19 @@ export class DurableRecoveryOrchestrator {
     private readonly lockCoordinator: ResourceLockCoordinator,
     private readonly writerLiveness: WriterLivenessTracker,
     private readonly watchWriter?: (runId: string) => void,
+    private readonly publishStop?: (runId: string, callKey: string, dispatchPermit?: string, dispatchVersion?: number) => Promise<void>,
   ) {
     this.admitStart = journal.admitStart?.bind(journal);
-    this.authorityKey = journal.authorityId ?? "default-journal";
-    this.registry = getSharedLockRegistry(lockCoordinator, this.authorityKey);
+    this.tryAcquireExecutionSlot = journal.tryAcquireExecutionSlot?.bind(journal);
+    this.registry = getSharedLockRegistry(lockCoordinator, journalResources(journal));
   }
 
   isEffectKeyForbidden(runId: string, key: string): boolean {
     return this.forbiddenByRun.get(runId)?.has(key) ?? false;
+  }
+
+  get isDurableJournal(): boolean {
+    return this.journal.isDurable;
   }
 
   forbidEffectKey(runId: string, key: string): void {
@@ -280,22 +334,50 @@ export class DurableRecoveryOrchestrator {
   }
 
   markLocalWriterActive(runId: string, callKey: string): void {
-    this.registry.liveLocalWriterKeys.add(`${runId}::${callKey}`);
+    // The old writer can exit while its successor is checking the same call.
+    const key = writerKey(runId, callKey);
+    const owners = this.registry.liveLocalWriterKeys;
+    owners.set(key, (owners.get(key) ?? 0) + 1);
   }
 
-  unmarkLocalWriterActive(runId: string, callKey: string): void {
-    this.registry.liveLocalWriterKeys.delete(`${runId}::${callKey}`);
+  unmarkLocalWriterActive(runId: string, callKey: string, latePermit?: string): void {
+    const key = writerKey(runId, callKey);
+    const owners = this.registry.liveLocalWriterKeys;
+    const count = owners.get(key) ?? 0;
+    if (count > 1) owners.set(key, count - 1);
+    else owners.delete(key);
+    if (latePermit !== undefined) this.recordLateStop(runId, callKey, latePermit);
+  }
+
+  private recordLateStop(runId: string, callKey: string, permit?: string, version?: number): void {
+    // A failed publication leaves the durable writer protected for subsequent reconciliation.
+    if (permit === undefined && version === undefined) return;
+    const publication = this.publishStop
+      ? this.publishStop(runId, callKey, permit, version)
+      : this.appendAtCurrentVersion(runId, state => {
+          if (state.facts.some(fact => fact.type === "writer_termination_verified" &&
+            fact.callKey === callKey && fact.dispatchPermit === permit && fact.dispatchVersion === version &&
+            fact.jobId === undefined)) return;
+          const seq = Math.max(state.facts.reduce((n, f) => Math.max(n, f.seq), 0),
+            state.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
+          return { kind: "fact", event: {
+            type: "writer_termination_verified", runId, channel: "fact", seq, version: state.version + 1,
+            callKey, dispatchPermit: permit, dispatchVersion: version, evidence: "Local execution verified writer termination.",
+          } };
+        });
+    void publication.catch(() => undefined);
   }
 
   releaseVerifiedWriterLock(runId: string, callKey: string, jobId?: string, dispatchPermit?: string, dispatchVersion?: number): void {
-    const holder = this.registry.heldLocksByWriterKey.get(runId + "::" + callKey);
-    const proof = { callKey, jobId, dispatchPermit, dispatchVersion };
+    const holder = this.registry.heldLocksByWriterKey.get(writerKey(runId, callKey));
+    // The legacy proof command uses an empty callKey to identify a job alone.
+    const proof = { callKey: callKey === "" ? undefined : callKey, jobId, dispatchPermit, dispatchVersion };
     holder?.tracker.markWriterTerminated(runId, proof);
     if (holder?.tracker !== this.writerLiveness) this.writerLiveness.markWriterTerminated(runId, proof);
   }
 
   private retainWriterLease(runId: string, callKey: string, conflictDomain: string, jobId: string | undefined, lease: ResourceLockLease): void {
-    const key = runId + "::" + callKey;
+    const key = writerKey(runId, callKey);
     let released = false;
     const release = () => {
       if (released) return;
@@ -303,67 +385,72 @@ export class DurableRecoveryOrchestrator {
       if (this.registry.heldLocksByWriterKey.get(key)?.release === release) this.registry.heldLocksByWriterKey.delete(key);
       lease.release();
     };
-    this.registry.heldLocksByWriterKey.set(key, { release, lease, tracker: this.writerLiveness, runId, callKey, conflictDomain, targets: lease.keys, ...(jobId ? { jobId } : {}) });
+    this.registry.heldLocksByWriterKey.set(key, { release, lease, tracker: this.writerLiveness, runId, callKey, conflictDomain, targets: lease.keys, ...(jobId !== undefined ? { jobId } : {}) });
     if (this.writerLiveness.registerLiveWriterLock(runId, callKey, release, jobId)) release();
     else this.watchWriter?.(runId);
   }
 
   private async withReplayResource(
     runId: string,
+    writerEpoch: number,
     intent: ReconstructedDispatchIntent,
     readOnly: boolean,
     signal: AbortSignal,
     scope: RecoveredExecutionScope | undefined,
     confirmedUnstarted: boolean,
-    blocked: () => ReconciledIntentResolution,
+    replay: ReplayExecution,
+    blocked: (block: Omit<StartBlock, "blocked">) => ReconciledIntentResolution,
     execute: (lease: ResourceLockLease | undefined) => Promise<ReconciledIntentResolution>,
   ): Promise<ReconciledIntentResolution> {
-    const key = runId + "::" + intent.callKey;
-    let releaseSlot: (() => void) | undefined;
+    const key = writerKey(runId, intent.callKey);
+    let releaseSlot: (() => void | Promise<void>) | undefined;
     let acquired: ResourceLockLease | undefined;
     let transferred = false;
+    const release = async () => {
+      replay.release = undefined;
+      if (!transferred) acquired?.release();
+      if (confirmedUnstarted || replay.marked) this.unmarkLocalWriterActive(runId, intent.callKey);
+      await releaseSlot?.();
+    };
     if (confirmedUnstarted) {
       this.markLocalWriterActive(runId, intent.callKey);
-      this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, intent.dispatchPermit);
+      this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, intent.dispatchPermit, intent.dispatchVersion);
     }
     try {
-      await this.ensureDomainLocksReconstructed(intent.conflictDomain);
-      const held = this.registry.heldLocksByWriterKey.get(key);
-      if (
-        held &&
-        (confirmedUnstarted ||
-          !sameNormalizedResourceKeySet(held.lease.keys, intent.targetResources) ||
-          [...this.registry.heldLocksByWriterKey.entries()].some(
-            ([other, holder]) =>
-              other !== key && resourceKeySetsOverlap(holder.targets, intent.targetResources),
-          ))
-      )
-        return blocked();
-      if (held) {
-        acquired = this.lockCoordinator.retain(held.lease);
-        releaseSlot = await scope?.slots?.acquire(signal);
-      } else {
-        acquired = await this.lockCoordinator.acquire(
-          intent.targetResources,
-          readOnly ? "read" : "write",
-          signal,
-          scope?.slots
-            ? {
-                execution: {
-                  slots: scope.slots,
-                  granted: (release) => {
-                    releaseSlot = release;
-                  },
-                },
-              }
-            : undefined,
+      const holders = this.registry.heldLocksByWriterKey;
+      let held: ReturnType<typeof holders.get>;
+      try {
+        const execution = await acquireExecution(
+          this.lockCoordinator, intent.targetResources, readOnly ? "read" : "write", signal,
+          {
+            runId, writerEpoch, callKey: intent.callKey, toolName: intent.toolName,
+            conflictDomain: intent.conflictDomain,
+            replay: { writerEpoch: intent.writerEpoch, effectIdempotencyKey: intent.effectIdempotencyKey },
+            slots: scope?.slots, tryAcquireExecutionSlot: scope?.tryAcquireExecutionSlot ?? this.tryAcquireExecutionSlot,
+            prepare: () => this.ensureDomainLocksReconstructed(intent.conflictDomain),
+            retained: () => {
+              held = holders.get(key);
+              if (held && (confirmedUnstarted ||
+                !sameNormalizedResourceKeySet(held.lease.keys, intent.targetResources) ||
+                [...holders].some(([other, holder]) =>
+                  other !== key && resourceKeySetsOverlap(holder.targets, intent.targetResources))))
+                throw new ExecutionStartRefusedError(
+                  "conflicting_writer_unverified", "denied", "Another unresolved writer holds the recorded resource.",
+                );
+              return held?.lease;
+            },
+          },
         );
-        if (scope?.slots && !releaseSlot)
-          throw new ExecutionStartRefusedError(
-            "execution_slot_unavailable",
-            "denied",
-            "The coordinator did not grant execution capacity.",
-          );
+        acquired = execution.lease;
+        releaseSlot = execution.releaseSlot;
+      } catch (err) {
+        if (signal.reason instanceof ExecutionStartRefusedError) err = signal.reason;
+        if (err instanceof ExecutionStartRefusedError)
+          return blocked({ notStartedReason: err.reason, status: err.status, text: err.message });
+        if (signal.aborted) return blocked({
+          notStartedReason: "cancelled_before_dispatch", status: "cancelled", text: "Cancelled before recovery execution.",
+        });
+        throw err;
       }
       const resolution = await execute(acquired);
       if (
@@ -386,11 +473,10 @@ export class DurableRecoveryOrchestrator {
           transferred = true;
         }
       }
+      replay.release = release;
       return resolution;
     } finally {
-      if (!transferred) acquired?.release();
-      releaseSlot?.();
-      if (confirmedUnstarted) this.unmarkLocalWriterActive(runId, intent.callKey);
+      if (!replay.release) await release();
     }
   }
 
@@ -401,8 +487,8 @@ export class DurableRecoveryOrchestrator {
     const reduced = new Map<string, ReturnType<typeof createInitialReducedRunState>>();
     for (const holder of holders) {
       const { runId, callKey, jobId } = holder;
-      const writerKey = runId + "::" + callKey;
-      const registered = this.registry.heldLocksByWriterKey.get(writerKey);
+      const key = writerKey(runId, callKey);
+      const registered = this.registry.heldLocksByWriterKey.get(key);
       const tracker = registered?.tracker ?? this.writerLiveness;
       const finish = tracker.captureHolderStop(runId, callKey);
       if (!finish) continue;
@@ -426,7 +512,7 @@ export class DurableRecoveryOrchestrator {
           const snapshot = observed?.runId === runId ? observed : await this.journal.snapshot(runId);
           const projectedWriter = snapshot?.recoveredWriters?.[callKey];
           if (projectedWriter) {
-            if (writersStopped(projectedWriter) && this.registry.heldLocksByWriterKey.get(writerKey) === registered) finish();
+            if (writersStopped(projectedWriter) && this.registry.heldLocksByWriterKey.get(key) === registered) finish();
             continue;
           }
           state.facts = [...(snapshot?.facts ?? [])];
@@ -450,7 +536,7 @@ export class DurableRecoveryOrchestrator {
         }
         stopped = hasVerifiedWriterStop(state, callKey, jobId);
       }
-      if (stopped && this.registry.heldLocksByWriterKey.get(writerKey) === registered) {
+      if (stopped && this.registry.heldLocksByWriterKey.get(key) === registered) {
         finish();
       }
     }
@@ -488,7 +574,6 @@ export class DurableRecoveryOrchestrator {
   private async reconstructSingleDomain(conflictDomain: string): Promise<void> {
     const entries = await this.journal.listUnverifiedWritersInDomain!(conflictDomain);
     const activeWriterKeys = new Set<string>();
-    const coHolderGroup = `reconstructed:${this.authorityKey}`;
     for (const entry of entries) {
       if (entry.finalCommitEpochFenced === true) continue;
       if (
@@ -498,29 +583,33 @@ export class DurableRecoveryOrchestrator {
       ) {
         continue;
       }
-      const writerKey = `${entry.runId}::${entry.callKey}`;
-      activeWriterKeys.add(writerKey);
+      const key = writerKey(entry.runId, entry.callKey);
+      activeWriterKeys.add(key);
       if (
-        this.registry.heldLocksByWriterKey.has(writerKey) ||
-        this.registry.acquiringWriterKeys.has(writerKey) ||
-        this.registry.liveLocalWriterKeys.has(writerKey) ||
+        this.registry.heldLocksByWriterKey.has(key) ||
+        this.registry.acquiringWriterKeys.has(key) ||
+        this.registry.liveLocalWriterKeys.has(key) ||
         this.writerLiveness.hasActiveHolder(entry.runId, entry.callKey)
       ) {
         continue;
       }
 
-      this.registry.acquiringWriterKeys.add(writerKey);
+      this.registry.acquiringWriterKeys.add(key);
       try {
         const lease = await this.lockCoordinator.acquire(
           entry.targetResources,
           "write",
           undefined,
-          { coHolderGroup },
+          { coHolderGroup: this.registry },
         );
+        if (this.registry.liveLocalWriterKeys.has(key)) {
+          lease.release();
+          continue;
+        }
         if (entry.writerScope) this.writerLiveness.restoreWriter(entry.runId, entry.callKey, entry.writerScope);
         this.retainWriterLease(entry.runId, entry.callKey, entry.conflictDomain, entry.jobId, lease);
       } finally {
-        this.registry.acquiringWriterKeys.delete(writerKey);
+        this.registry.acquiringWriterKeys.delete(key);
       }
     }
 
@@ -531,7 +620,7 @@ export class DurableRecoveryOrchestrator {
       }
     }
     for (const holder of this.writerLiveness.listActiveHolders()) {
-      const key = holder.runId+"::"+holder.callKey;
+      const key = writerKey(holder.runId, holder.callKey);
       if (!activeWriterKeys.has(key)) candidates.set(key,holder);
     }
     // The registered observer owns retries if a proof read is temporarily unavailable.
@@ -543,15 +632,19 @@ export class DurableRecoveryOrchestrator {
    * `journal-state-reducer` state machine over `JournalPort.snapshot` + `read`.
    */
   async reconstructRunState(runId: string): Promise<ReconstructedRunState | undefined> {
-    const view = await readRunJournalView(this.journal, runId);
+    const view = await readRecoveryView(this.journal, runId);
     if (!view) return undefined;
-    const { snapshot: snap, records } = view;
-
-    const items: CanonicalItem[] = [...snap.items];
-    const { index: openingIndex, normalizedFacts } = projectOpening(snap, records);
-    const facts = normalizedFacts ?? [...snap.facts];
+    const { snapshot: snap, reduced, openingIndex } = view;
+    const items = [...snap.items];
+    const facts = [...snap.facts];
     const settlements: ToolSettlementItem[] = [];
-    const canonicalSettledCallKeys = new Set<string>();
+    const pairedRoots = new Set<string>();
+    const roots = new Set<string>();
+    const metaWrapperCallKeys = new Set<string>();
+    const noteRoot = (call: { callKey: string; isMetaWrapper?: boolean }) => {
+      roots.add(call.callKey);
+      if (call.isMetaWrapper) metaWrapperCallKeys.add(call.callKey);
+    };
     const settledCallKeys = new Set<string>();
     const settledFactsByCallKey = new Map<string, ToolSettlementItem>();
     const dispatchedFactsByCallKey = new Map<
@@ -561,9 +654,6 @@ export class DurableRecoveryOrchestrator {
     const seenUserInputCommandIds = new Set<string>();
     const unconfirmedEffects: UnconfirmedEffectRecord[] = [];
     const unconfirmedKeys = new Set<string>();
-    let totalUsage: NormalizedTokenUsage = emptyNormalizedUsage();
-    let lastAssistantText = "";
-    let currentStep = 0;
     let maxSeq = openingIndex !== undefined ? items[openingIndex]!.seq : 0;
 
     for (const item of itemsAfterOpening(items, openingIndex)) {
@@ -571,15 +661,11 @@ export class DurableRecoveryOrchestrator {
       if (item.kind === "user_input") {
         seenUserInputCommandIds.add(item.commandId);
       } else if (item.kind === "assistant_turn") {
-        currentStep += 1;
-        if (item.usage) {
-          totalUsage = addNormalizedUsage(totalUsage, item.usage);
-        }
-        const text = assistantTurnText(item.blocks);
-        if (text) lastAssistantText = text;
+        for (const block of item.blocks) if (block.type === "tool_call") noteRoot(block);
       } else if (item.kind === "tool_settlement") {
+        noteRoot(item);
         settlements.push(item);
-        canonicalSettledCallKeys.add(item.callKey);
+        pairedRoots.add(item.callKey);
         settledCallKeys.add(item.callKey);
       }
     }
@@ -587,70 +673,15 @@ export class DurableRecoveryOrchestrator {
     for (const fact of facts) {
       if (fact.seq > maxSeq) maxSeq = fact.seq;
       if (fact.type === "tool_dispatched") {
+        if (fact.isMetaWrapper) metaWrapperCallKeys.add(fact.callKey);
         dispatchedFactsByCallKey.set(fact.callKey, fact);
       } else if (fact.type === "tool_settled") {
+        if (fact.settlement.isMetaWrapper) metaWrapperCallKeys.add(fact.settlement.callKey);
         settledFactsByCallKey.set(fact.settlement.callKey, fact.settlement);
         settledCallKeys.add(fact.settlement.callKey);
       }
     }
 
-    const reduced = createInitialReducedRunState({
-      runId,
-      inputId: snap.openInputId ?? runId,
-      payloadDigest: "",
-      writerEpoch: snap.writerEpoch,
-      ...(snap.persistedSpec ? { persistedSpec: snap.persistedSpec } : {}),
-      freezeSpec: false,
-    });
-    reduced.inFlightTurn = snap.inFlightTurn ?? null;
-    reduced.pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn ?? null;
-    reduced.revokedTools = [...(snap.revokedTools ?? [])];
-    reduced.allToolsRevoked = snap.allToolsRevoked === true;
-    reduced.forbiddenEffectKeys = [...(snap.forbiddenEffectKeys ?? [])];
-    reduced.notificationSlotByCommandId = { ...(snap.notificationSlotByCommandId ?? {}) };
-
-    for (const fact of facts) {
-      if (fact.type === "permission_revoked") {
-        if (fact.toolName) {
-          if (!reduced.revokedTools.includes(fact.toolName)) {
-            reduced.revokedTools.push(fact.toolName);
-          }
-        } else {
-          reduced.allToolsRevoked = true;
-        }
-      }
-    }
-
-    for (const { key, slotKey, entry } of snapshotOnlyNotifications(snap, records)) {
-      reduced.bufferedNotifications[slotKey] = {
-        requestId: key,
-        ...(entry.commandId ? { commandId: entry.commandId } : {}),
-        payload: entry.payload,
-        version: entry.version ?? 0,
-      };
-      if (entry.commandId) {
-        reduced.notificationSlotByCommandId[entry.commandId] = slotKey;
-      }
-    }
-
-    for (const rec of records) {
-      reduced.version = rec.version - 1;
-      applyJournalEntriesToState(reduced, rec.writerEpoch, [rec.entry], {
-        nowMs: rec.timestampMs,
-        cloneAndFreezeEntries: false,
-        storeRecords: false,
-        skipItemsAndFactsPush: true,
-        openingInputSeq: openingIndex !== undefined ? items[openingIndex]!.seq : undefined,
-      });
-    }
-
-    for (const [callKey, writer] of Object.entries(snap.recoveredWriters ?? {})) {
-      const current = reduced.intentStates[callKey];
-      if (current) {
-        current.writerLiveness = writer.writerLiveness;
-        current.priorWriter = writer.priorWriter;
-      }
-    }
     const forbiddenEffectKeys = new Set<string>(reduced.forbiddenEffectKeys);
     for (const fk of forbiddenEffectKeys) {
       this.forbidEffectKey(runId, fk);
@@ -658,35 +689,11 @@ export class DurableRecoveryOrchestrator {
 
     const intentsByCallKey = new Map<string, ReconstructedDispatchIntent>();
     for (const [ck, st] of Object.entries(reduced.intentStates)) {
+      if (st.isMetaWrapper) metaWrapperCallKeys.add(ck);
+      const foregroundSnapshot = dispatchedFactsByCallKey.get(ck)?.foregroundSnapshot;
       intentsByCallKey.set(ck, {
-        callKey: st.callKey,
-        dispatchPermit: st.dispatchPermit,
-        dispatchVersion: st.dispatchVersion,
-        providerCallId: st.providerCallId ?? st.callKey,
-        sourceIndex: st.sourceIndex ?? 0,
-        toolName: st.toolName,
-        ...(st.toolVersion ? { toolVersion: st.toolVersion } : {}),
-        effectClass: st.effectClass,
-        effectIdempotencyKey: st.effectIdempotencyKey,
-        argsDigest: st.argsDigest,
-        args: st.args ?? {},
-        ...(st.expectedResourceVersion !== undefined
-          ? { expectedResourceVersion: st.expectedResourceVersion }
-          : {}),
-        targetResources: st.targetResources,
-        conflictDomain: st.conflictDomain,
-        writerEpoch: st.writerEpoch,
-        ...(st.isMetaWrapper ? { isMetaWrapper: true } : {}),
-        ...(st.terminateAfterCall ? { terminateAfterCall: true } : {}),
-        ...(st.jobId ? { jobId: st.jobId } : {}),
-        effectOutcome: st.effectOutcome,
-        writerLiveness: st.writerLiveness,
-        ...(st.finalCommitEpochFenced !== undefined
-          ? { finalCommitEpochFenced: st.finalCommitEpochFenced }
-          : {}),
-        ...(st.batchPlan ? { batchPlan: st.batchPlan, incrementalBatchPlan:st.incrementalBatchPlan } : {}),
-        ...(st.settledSnapshot ? { settledSnapshot: st.settledSnapshot } : {}),
-        recoveryAttemptCount: st.recoveryAttemptCount,
+        ...st, ...(foregroundSnapshot ? { foregroundSnapshot } : {}),
+        providerCallId: st.providerCallId ?? st.callKey, sourceIndex: st.sourceIndex ?? 0, args: st.args ?? {},
       });
     }
 
@@ -695,35 +702,10 @@ export class DurableRecoveryOrchestrator {
     let pendingTerminalAfterTurn = reduced.pendingTerminalAfterTurn ?? null;
 
     if (parkedState) {
-      if (parkedState.step > currentStep) {
-        currentStep = parkedState.step;
-      }
-      if (parkedState.lastAssistantText.length > 0) {
-        lastAssistantText = parkedState.lastAssistantText;
-      }
-      if (parkedState.usage) {
-        totalUsage = addNormalizedUsage(totalUsage, parkedState.usage);
-      }
       for (const s of parkedState.completedSettlements) {
+        noteRoot(s);
+        pairedRoots.add(s.callKey);
         settledCallKeys.add(s.callKey);
-      }
-      for (const app of parkedState.pendingApprovals) {
-        const cont = app.nestedBatchContinuation;
-        if (cont) {
-          for (let k = 0; k < cont.priorResults.length; k++) {
-            settledCallKeys.add(`${cont.batchCallKey}:nested:${k}`);
-            settledCallKeys.add(`${cont.batchCallKey}:item:${k}`);
-          }
-        }
-      }
-      for (const job of parkedState.pendingExternalJobs) {
-        const cont = job.nestedBatchContinuation;
-        if (cont) {
-          for (let k = 0; k < cont.priorResults.length; k++) {
-            settledCallKeys.add(`${cont.batchCallKey}:nested:${k}`);
-            settledCallKeys.add(`${cont.batchCallKey}:item:${k}`);
-          }
-        }
       }
       for (const u of parkedState.unconfirmedEffects) {
         if (!unconfirmedKeys.has(u.callKey)) {
@@ -733,73 +715,55 @@ export class DurableRecoveryOrchestrator {
           this.forbidEffectKey(runId, u.effectIdempotencyKey);
         }
       }
-    } else if (inFlightTurn) {
-      if (inFlightTurn.step > currentStep) {
-        currentStep = inFlightTurn.step;
-      }
-      if (inFlightTurn.lastAssistantText.length > 0) {
-        lastAssistantText = inFlightTurn.lastAssistantText;
-      }
-      if (inFlightTurn.usage) {
-        totalUsage = addNormalizedUsage(totalUsage, inFlightTurn.usage);
-      }
     }
 
-    const metaWrapperCallKeys = new Set<string>();
-    for (const intent of intentsByCallKey.values()) {
-      if (intent.isMetaWrapper === true) {
-        metaWrapperCallKeys.add(intent.callKey);
-      }
-    }
-    for (const item of itemsAfterOpening(items, openingIndex)) {
-      if (item.kind === "assistant_turn") {
-        for (const blk of item.blocks) {
-          if (blk.type === "tool_call" && blk.isMetaWrapper === true) {
-            metaWrapperCallKeys.add(blk.callKey);
-          }
-        }
-      } else if (item.kind === "tool_settlement" && item.isMetaWrapper === true) {
-        metaWrapperCallKeys.add(item.callKey);
-      }
-    }
-    for (const blk of parkedState?.assistantBlocks ?? []) {
-      if (blk.type === "tool_call" && blk.isMetaWrapper === true) {
-        metaWrapperCallKeys.add(blk.callKey);
-      }
-    }
-    for (const blk of inFlightTurn?.assistantBlocks ?? []) {
-      if (blk.type === "tool_call" && blk.isMetaWrapper === true) {
-        metaWrapperCallKeys.add(blk.callKey);
-      }
-    }
-    for (const s of parkedState?.completedSettlements ?? []) {
-      if (s.isMetaWrapper === true) metaWrapperCallKeys.add(s.callKey);
-    }
-    for (const s of settledFactsByCallKey.values()) {
-      if (s.isMetaWrapper === true) metaWrapperCallKeys.add(s.callKey);
-    }
-    for (const f of dispatchedFactsByCallKey.values()) {
-      if (f.isMetaWrapper === true) metaWrapperCallKeys.add(f.callKey);
-    }
+    const budgetIntents = Object.values(snap.budgetIntents ?? reduced.budgetIntents);
+    const attempts = projectAttempts({
+      items: itemsAfterOpening(items, openingIndex), facts, holds: budgetIntents, checkpoint: parkedState ?? inFlightTurn,
+      modelAdmission: snap.modelAdmission,
+    });
 
-    const settledMetaWrapperPrefixes: string[] = [];
-    for (const wKey of metaWrapperCallKeys) {
-      if (
-        canonicalSettledCallKeys.has(wKey) ||
-        (parkedState?.completedSettlements ?? []).some((s) => s.callKey === wKey)
-      ) {
-        settledMetaWrapperPrefixes.push(`${wKey}:nested:`, `${wKey}:item:`);
+    for (const block of (parkedState ?? inFlightTurn)?.assistantBlocks ?? []) {
+      if (block.type === "tool_call") noteRoot(block);
+    }
+    const nestedCalls = new Map<string, Map<number, CallIdentity>>();
+    const progress = new Map<string, number>();
+    function indexChild(call: CallIdentity, nested: NonNullable<CallIdentity["nested"]>) {
+      const { parentCallKey, index } = nested;
+      const siblings = nestedCalls.get(parentCallKey) ?? new Map<number, CallIdentity>();
+      const existing = siblings.get(index);
+      if (roots.has(call.callKey) || existing && existing.callKey !== call.callKey) {
+        throw new Error("Ambiguous recorded child identity: " + call.callKey);
+      }
+      siblings.set(index, { callKey: call.callKey, providerCallId: call.providerCallId, nested,
+        ...(call.effectIdempotencyKey !== undefined ? { effectIdempotencyKey: call.effectIdempotencyKey } : {}) });
+      nestedCalls.set(parentCallKey, siblings);
+    }
+    if (parkedState) {
+      for (const deferred of parkedState.deferredCalls) noteRoot(deferred);
+      for (const pending of [...parkedState.pendingApprovals, ...parkedState.pendingExternalJobs]) {
+        const cont = pending.nestedBatchContinuation;
+        if (!cont) continue;
+        const index = cont.priorResults.length;
+        progress.set(cont.batchCallKey, index);
+        metaWrapperCallKeys.add(cont.batchCallKey);
+        indexChild(pending, { parentCallKey: cont.batchCallKey, index });
       }
     }
-    if (settledMetaWrapperPrefixes.length > 0) {
-      for (const intentKey of intentsByCallKey.keys()) {
-        for (const pre of settledMetaWrapperPrefixes) {
-          if (intentKey.startsWith(pre) && /^\d+$/.test(intentKey.slice(pre.length))) {
-            settledCallKeys.add(intentKey);
-            break;
-          }
-        }
+    for (const [key, intent] of intentsByCallKey) {
+      const nested = storedCallOrigin(intent, roots, intentsByCallKey);
+      if (!nested) continue;
+      if (!intent.nested) intentsByCallKey.set(key, { ...intent, nested });
+      indexChild(intent, nested);
+      const parent = nested.parentCallKey;
+      if (nested.index < (progress.get(parent) ?? 0) || metaWrapperCallKeys.has(parent) && pairedRoots.has(parent)) {
+        settledCallKeys.add(key);
       }
+    }
+    for (const settled of settledFactsByCallKey.values()) {
+      if (intentsByCallKey.has(settled.callKey)) continue;
+      const nested = storedCallOrigin(settled, roots, intentsByCallKey);
+      if (nested) indexChild(settled, nested);
     }
 
     const recordReconstructedUncertain = (
@@ -812,9 +776,9 @@ export class DurableRecoveryOrchestrator {
       }
       const intent = intentsByCallKey.get(callKey);
       const dispFact = dispatchedFactsByCallKey.get(callKey);
+      if (intent?.foreground || dispFact?.foreground) return; // Its child owns each unresolved effect.
       const toolName = intent?.toolName ?? dispFact?.toolName ?? fallbackToolName;
-      const effectIdempotencyKey =
-        intent?.effectIdempotencyKey ?? dispFact?.effectIdempotencyKey ?? `${runId}:${callKey}`;
+      const effectIdempotencyKey = effectKey(runId, intent ?? dispFact ?? { callKey });
       const targetResources = intent?.targetResources ?? dispFact?.targetResources ?? [];
       const reason =
         reasonText && reasonText.length > 0
@@ -853,26 +817,9 @@ export class DurableRecoveryOrchestrator {
       }
     }
 
-    const parkedBlockCallKeys = new Set(
-      (parkedState?.assistantBlocks ?? [])
-        .filter((b): b is ToolCallItem => b.type === "tool_call")
-        .map((b) => b.callKey),
-    );
-    const orphanMetaWrapperMap = new Map<string, ReconstructedDispatchIntent>();
-    if (!parkedState) {
-      for (const intent of intentsByCallKey.values()) {
-        if (
-          intent.isMetaWrapper === true && !intent.jobId &&
-          !canonicalSettledCallKeys.has(intent.callKey) &&
-          !parkedBlockCallKeys.has(intent.callKey)
-        ) {
-          orphanMetaWrapperMap.set(intent.callKey, intent);
-        }
-      }
-    }
-    const orphanMetaWrappers = [...orphanMetaWrapperMap.values()].sort(
-      (a, b) => a.sourceIndex - b.sourceIndex,
-    );
+    const orphanMetaWrappers = parkedState ? [] : [...intentsByCallKey.values()]
+      .filter(intent => intent.isMetaWrapper && intent.jobId === undefined && !pairedRoots.has(intent.callKey))
+      .sort((a, b) => a.sourceIndex - b.sourceIndex);
 
     const parkedJobCallKeys = new Set(
       (parkedState?.pendingExternalJobs ?? []).map((j) => j.callKey),
@@ -882,13 +829,22 @@ export class DurableRecoveryOrchestrator {
     );
     const unsettledIntents: ReconstructedDispatchIntent[] = [];
     for (const intent of intentsByCallKey.values()) {
-      if (intent.isMetaWrapper === true && !intent.jobId) continue;
-      if (intent.effectClass === "pure_read" && !parkedApprovalCallKeys.has(intent.callKey)) {
-        const owner = recordedParent(intentsByCallKey, intent);
+      if (intent.isMetaWrapper === true && intent.jobId === undefined) continue;
+      // A closed tool call may already have run when the model stream was
+      // interrupted before a turn checkpoint. Preserve its original evidence.
+      if (!parkedState && !inFlightTurn && attempts.interruptedAttemptId !== undefined &&
+          dispatchedFactsByCallKey.get(intent.callKey)?.attemptId === attempts.interruptedAttemptId &&
+          !pairedRoots.has(intent.callKey) && !intent.nested) {
+        unsettledIntents.push(intent);
+        continue;
+      }
+      // Even a pure read owns its accepted job until the original result is paired.
+      if (!intent.foreground && !requiresJobProbe(intent) && intent.effectClass === "pure_read" && !parkedApprovalCallKeys.has(intent.callKey)) {
+        const owner = intent.nested && intentsByCallKey.get(intent.nested.parentCallKey);
         if (!owner || owner.isMetaWrapper || settledCallKeys.has(owner.callKey)) continue;
       }
       if (settledCallKeys.has(intent.callKey)) continue;
-      if (parkedJobCallKeys.has(intent.callKey)) continue;
+      if (!intent.foreground && parkedJobCallKeys.has(intent.callKey)) continue;
       unsettledIntents.push(intent);
     }
 
@@ -899,40 +855,19 @@ export class DurableRecoveryOrchestrator {
     for (const [sk, entry] of Object.entries(reduced.bufferedNotifications)) {
       if (!reduced.consumedNotifications[sk]) {
         bufferedNotifications.set(sk, {
-          ...(entry.commandId ? { commandId: entry.commandId } : {}),
+          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
           payload: entry.payload,
         });
       }
     }
     const consumedNotificationIds = new Set<string>(Object.keys(reduced.consumedNotifications));
 
-    const unconsumedAcceptedInputs: ReconstructedQueuedInput[] = [];
-    for (const fact of facts) {
-      if (fact.type === "input_accepted" && !seenUserInputCommandIds.has(fact.commandId)) {
+    const unconsumedAcceptedInputs: QueuedInput[] = [];
+    if (!snap.closed) {
+      for (const fact of facts) {
+        if (fact.type !== "input_accepted" || seenUserInputCommandIds.has(fact.commandId)) continue;
         const inputSlot = encodeNotificationSlotKey({ kind: "input", commandId: fact.commandId });
-        const payloadRec = bufferedNotifications.get(inputSlot);
-        const payloadKind = payloadRec?.payload["notificationKind"];
-        if (
-          payloadRec &&
-          (payloadKind === undefined || payloadKind === "queued_input") &&
-          Array.isArray(payloadRec.payload["parts"])
-        ) {
-          unconsumedAcceptedInputs.push({
-            commandId: fact.commandId,
-            seq: fact.seq,
-            kind: fact.kind,
-            parts: payloadRec.payload["parts"] as readonly InputPart[],
-            ...(typeof payloadRec.payload["digest"] === "string"
-              ? { digest: payloadRec.payload["digest"] }
-              : {}),
-            ...(payloadRec.payload["metadata"] &&
-            typeof payloadRec.payload["metadata"] === "object"
-              ? {
-                  metadata: payloadRec.payload["metadata"] as Readonly<Record<string, unknown>>,
-                }
-              : {}),
-          });
-        }
+        unconsumedAcceptedInputs.push(readQueuedInput(fact, bufferedNotifications.get(inputSlot), snap.modelAdmission));
       }
     }
 
@@ -949,19 +884,12 @@ export class DurableRecoveryOrchestrator {
       for (const ck of callKeys) noteHistoricalJob(jobId, ck);
     }
     for (const intent of intentsByCallKey.values()) {
-      if (intent.jobId) noteHistoricalJob(intent.jobId, intent.callKey);
+      if (intent.jobId !== undefined) noteHistoricalJob(intent.jobId, intent.callKey);
     }
     for (const j of parkedState?.pendingExternalJobs ?? []) {
-      noteHistoricalJob(j.jobId, j.callKey);
+      if (j.foregroundChildId === undefined) noteHistoricalJob(j.jobId, j.callKey);
     }
 
-    if (
-      !parkedState &&
-      !inFlightTurn &&
-      (unsettledIntents.length > 0 || orphanMetaWrappers.length > 0)
-    ) {
-      currentStep += 1;
-    }
 
     if (!snap.closed && !parkedState && !inFlightTurn && !pendingTerminalAfterTurn) {
       for (let i = items.length - 1; i > (openingIndex ?? -1); i--) {
@@ -987,7 +915,7 @@ export class DurableRecoveryOrchestrator {
       cancelAccepted: snap.cancelAccepted,
       ...(snap.terminal ? { terminal: snap.terminal } : {}),
       ...(snap.persistedSpec ? { persistedSpec: snap.persistedSpec } : {}),
-      ...(snap.parentRunId ? { parentRunId: snap.parentRunId } : {}),
+      ...(snap.parentRunId !== undefined ? { parentRunId: snap.parentRunId } : {}),
       ...(snap.runDeadlineAtMs !== undefined
         ? { runDeadlineAtMs: snap.runDeadlineAtMs }
         : reduced.runDeadlineAtMs !== undefined
@@ -999,78 +927,241 @@ export class DurableRecoveryOrchestrator {
       facts,
       settlements,
       unconfirmedEffects,
-      totalUsage,
-      lastAssistantText,
-      currentStep,
+      ...attempts,
       nextSeq: maxSeq,
       parkedState,
       inFlightTurn,
       pendingTerminalAfterTurn,
       allIntentsByCallKey: intentsByCallKey,
+      nestedCalls,
       settledFactsByCallKey,
       orphanMetaWrappers,
       historicalJobCallKeys,
       unsettledIntents,
-      budgetIntents: Object.values(snap.budgetIntents ?? reduced.budgetIntents),
+      budgetIntents,
       bufferedNotifications,
       consumedNotificationIds,
+      approvalDecisions: reduced.approvalDecisions,
       forbiddenEffectKeys,
+      ...(snap.modelAdmission && { modelAdmission: snap.modelAdmission }),
       unconsumedAcceptedInputs,
     };
   }
 
-  async reconcileUnsettledIntent(input: {
+  async reconcileUnsettledIntent(input: Parameters<DurableRecoveryOrchestrator["probeIntent"]>[0]): Promise<ReconciledIntentResolution> {
+    const result = await this.probeIntent(input);
+    return typeof result === "function" ? result() : result;
+  }
+
+  private standalone(state: ReconstructedRunState, intent: ReconstructedDispatchIntent) {
+    if (intent.nested || intent.sourceIndex !== 0 || intent.isMetaWrapper) return false;
+    if (state.pendingTerminalAfterTurn ||
+        state.unconfirmedEffects.length || state.nestedCalls?.size || state.settledFactsByCallKey.has(intent.callKey)) return false;
+    const turn = state.parkedState ?? state.inFlightTurn;
+    if (turn) {
+      const calls = turn.assistantBlocks.filter((b): b is ToolCallItem => b.type === "tool_call");
+      if (calls.length !== 1 || calls[0]!.callKey !== intent.callKey ||
+          !permitsTurnCalls(turn) || state.inFlightTurn && !state.inFlightTurn.mutationsUnlocked)
+        return false;
+    } else if (state.currentStep > 1 || state.settlements.length) return false;
+    const prior = state.allIntentsByCallKey.get(intent.callKey);
+    // The low-level single-call host may have opened only an empty journal.
+    if (!prior) return !turn && intent.writerEpoch === state.writerEpoch && !state.allIntentsByCallKey.size && !state.facts.some(f =>
+      f.type === "tool_dispatched" || f.type === "approval_requested" || f.type === "tool_settled" || f.type === "subrun_spawned");
+    return state.allIntentsByCallKey.size === 1 && state.unsettledIntents.length === 1;
+  }
+
+  private sameReplaySource(prior: ReconstructedDispatchIntent, intent: ReconstructedDispatchIntent, attempt: ReplayAttempt) {
+    // A former holder can publish its final stop between reconciliation and
+    // claim. The same permit may gain proof, never lose or change identity.
+    const sameWriter = prior.writerLiveness === intent.writerLiveness &&
+      !!prior.finalCommitEpochFenced === !!intent.finalCommitEpochFenced;
+    const confirmedStop = attempt.previousWriterStopped === true &&
+      (prior.writerLiveness === "terminated_verified" || prior.finalCommitEpochFenced === true);
+    return prior.writerEpoch === intent.writerEpoch && prior.dispatchPermit === intent.dispatchPermit &&
+      (intent.dispatchVersion === undefined || prior.dispatchVersion === intent.dispatchVersion) &&
+      prior.providerCallId === intent.providerCallId && prior.sourceIndex === intent.sourceIndex &&
+      prior.nested?.parentCallKey === intent.nested?.parentCallKey && prior.nested?.index === intent.nested?.index &&
+      !!prior.isMetaWrapper === !!intent.isMetaWrapper && !prior.foreground && (!prior.terminateAfterCall || intent.terminateAfterCall === true) &&
+      prior.executionMode === intent.executionMode && prior.toolVersion === intent.toolVersion && prior.conflictDomain === intent.conflictDomain &&
+      prior.expectedResourceVersion === intent.expectedResourceVersion &&
+      prior.approval?.requestId === intent.approval?.requestId && prior.approval?.deadlineMs === intent.approval?.deadlineMs &&
+      prior.recoveryAttemptCount === intent.recoveryAttemptCount && prior.effectOutcome === intent.effectOutcome &&
+      (sameWriter || confirmedStop) &&
+      prior.jobId === undefined && !prior.settledSnapshot && prior.toolName === intent.toolName &&
+      prior.argsDigest === intent.argsDigest && computeArgsDigest(prior.args) === computeArgsDigest(intent.args) && prior.effectClass === intent.effectClass &&
+      prior.effectIdempotencyKey === intent.effectIdempotencyKey && sameNormalizedResourceKeySet(prior.targetResources, intent.targetResources);
+  }
+
+  /** A fresh permit belongs only to the winner of the CAS on the inspected intent. */
+  async [scheduledProbe](
+    runId: string, epoch: number, source: ReconstructedDispatchIntent, attempt: ReplayAttempt,
+    scheduled: boolean, channel: RunCommitChannel | undefined, signal: AbortSignal, shouldAbort: () => boolean,
+    initial?: ReconstructedRunState,
+  ) {
+    const entry = {
+      ...replayEntry(attempt.intent), dispatchPermit: attempt.dispatchPermit, recoveryAttemptCount: attempt.nextRecoveryAttemptCount,
+      writerLiveness: isEffectWriter(source) ? "alive" as const : "terminated_verified" as const,
+      finalCommitEpochFenced: undefined, previousWriterStopped: attempt.previousWriterStopped, confirmOutcome: true as const,
+    };
+    for (let retry = 0; ; retry++) {
+      const state = retry === 0 && initial ? initial : await readWhileActive(signal, () => this.reconstructRunState(runId));
+      if (shouldAbort()) return false;
+      if (!state || state.closed || state.writerEpoch !== epoch) throw new StaleWriterEpochError(runId, epoch, state?.writerEpoch ?? -1);
+      const prior = state.allIntentsByCallKey.get(source.callKey);
+      if ((!scheduled && !this.standalone(state, source)) || (prior
+        ? !this.sameReplaySource(prior, source, attempt) || state.settledFactsByCallKey.has(source.callKey)
+        : scheduled)) return false;
+      // The low-level single-call API accepts an empty journal. Keep the original
+      // writer as well as the new attempt, so a later proof can still distinguish them.
+      const entries = prior ? [entry] : [replayEntry(source), entry];
+      const version = state.version;
+      try {
+        if (channel) {
+          const result = await channel.commitEntries(entries, {
+            abortIf: shouldAbort,
+            validateAdmission: () => {
+              if (channel.writerEpoch !== epoch) throw new StaleWriterEpochError(runId, epoch, channel.writerEpoch);
+              // A lagging channel catches up via its normal control-plane merge on conflict.
+              if (channel.version > version) throw new VersionConflictError(runId, version, channel.version);
+            },
+          });
+          return result.committed;
+        }
+        await this.journal.append(runId, version, epoch, entries);
+        return true;
+      } catch (err) {
+        if (err instanceof VersionConflictError && retry < 8) continue;
+        if (!channel && !(err instanceof StaleWriterEpochError) &&
+          await inspectOutcome(this.journal, runId, { version, epoch, entries }) === "committed") return true;
+        throw err;
+      }
+    }
+  }
+
+  /** Standalone hosts have no run commit channel. Recheck ownership on every CAS retry. */
+  private async appendAtCurrentVersion(
+    runId: string, prepare: (state: JournalRunSnapshot) => JournalRecord["entry"] | undefined,
+  ): Promise<void | false> {
+    for (let retry = 0; retry < 8; retry++) {
+      const state = await this.journal.snapshot(runId);
+      const entry = state && prepare(state);
+      if (!state || !entry) return false;
+      const epoch = state.writerEpoch;
+      const entries = [entry];
+      try {
+        await this.journal.append(runId, state.version, epoch, entries);
+        return;
+      } catch (err) {
+        if (err instanceof VersionConflictError || err instanceof StaleWriterEpochError) continue;
+        if (await inspectOutcome(this.journal, runId, { version: state.version, epoch, entries }) === "committed") return;
+        throw err;
+      }
+    }
+    return false;
+  }
+
+  /** Reconcile old effects immediately, return any proposed new execution without starting it. */
+  async probeIntent(input: Omit<ToolStartControl, "admitStart" | "isDurableJournal"> & {
+    readonly isDurableJournal?: boolean;
     readonly runId: string;
     readonly intent: ReconstructedDispatchIntent;
     readonly firstExecution?: RecoveredExecutionScope;
     readonly toolSpec?: EngineToolSpec;
+    readonly reconciliationTool?: EngineToolSpec;
+    readonly jobReceipt?: ReconcileResult;
+    readonly reconcileUntil?: number;
+    readonly notification?: JobConsumption;
     readonly writerEpoch: number;
     readonly cancelAccepted: boolean;
     readonly deadlineExceeded: boolean;
     readonly isCancelAccepted?: () => boolean;
     readonly isDeadlineExceeded?: () => boolean;
-    readonly isGovernanceAuthorityMissing?: () => boolean;
-    readonly isHardBudgetExceeded?: () => boolean;
-    readonly isToolRevoked: (toolName: string) => boolean;
     readonly expectedToolVersion?: string;
     readonly frozenToolSnapshot?: FrozenStepToolSnapshot;
+    readonly metaToolNames?: ReadonlySet<string>;
+    readonly metaBatchWrapperNames?: ReadonlySet<string>;
     readonly approvedTicket?: ApprovalTicketSpec;
     readonly approvedTicketWasEdited?: boolean;
-    readonly policyGate: PolicyGate;
     readonly nextSeq: () => number;
     readonly abortSignal: AbortSignal;
     readonly spillPort?: ArtifactSpillPort;
     readonly onToolProgress?: (callKey: string, delta: string) => void;
-    readonly commitRecoveryAttempt?: (info: {
-      readonly callKey: string;
-      readonly dispatchPermit: string;
-      readonly nextRecoveryAttemptCount: number;
-      readonly previousWriterStopped?: true;
-      readonly intent: ReconstructedDispatchIntent;
-    }) => Promise<void>;
     readonly nowMs?: number;
-    readonly getNowMs?: () => number;
-  }): Promise<ReconciledIntentResolution> {
+    readonly save?: SaveWriter;
+    readonly observe?: (settlement: ToolSettlementItem) => void;
+  }, owner?: typeof scheduledProbe): Promise<ProbedIntent> {
+    const replay: ReplayExecution = { notification: input.notification };
+    const { runId, intent } = input;
+    const finish = async (res: ReconciledIntentResolution) => {
+      if (replay.superseded) return res;
+      const permit = replay.permit;
+      const save = input.save ?? (permit === undefined ? undefined :
+        (update: WriterUpdate) => this.appendAtCurrentVersion(runId, state =>
+          !state.closed && state.writerEpoch === res.intent.writerEpoch &&
+          state.recoveredWriters?.[update.callKey]?.dispatchPermit === permit ? update : undefined));
+      const jobId = res.parkedJob?.jobId ?? res.intent.jobId;
+      const writer = {
+        ...(jobId !== undefined ? { jobId } : {}),
+        ...(res.parkedJob ? { acceptedJob: acceptedJobBinding(res.parkedJob) } :
+          res.intent.acceptedJob ? { acceptedJob: res.intent.acceptedJob } : {}),
+        writerLiveness: res.writerVerifiedStopped ? "terminated_verified" as const : "alive" as const,
+        ...(res.finalCommitEpochFenced ? { finalCommitEpochFenced: true } : {}),
+      };
+      const release = async (acknowledged: boolean) => {
+        if (res.writerVerifiedStopped) {
+          const permit = replay.permit ?? intent.dispatchPermit;
+          const version = permit === undefined ? intent.dispatchVersion : undefined;
+          this.releaseVerifiedWriterLock(runId, intent.callKey, jobId, permit, version);
+          if (!acknowledged || !save) this.recordLateStop(runId, intent.callKey, permit, version);
+        }
+        await replay.release?.();
+      };
+      const result = res.settlement;
+      if (result) input.observe?.(result);
+      if (!result || (intent.settledSnapshot && intent.settledSnapshot.status !== "uncertain")) {
+        const acknowledged = await save?.({
+          kind: "writer_state_update", callKey: intent.callKey, ...writer, effectOutcome: res.newEffectOutcome,
+          ...(result ? { settledSnapshot: result } : {}),
+        });
+        await release(acknowledged !== false);
+        return res;
+      }
+      const spec = input.frozenToolSnapshot ?? input.reconciliationTool ?? input.toolSpec;
+      const settlement = await settleRecovered(result, writer, {
+        save, signal: input.abortSignal, port: input.spillPort, limit: spec?.maxOutputBytes,
+        deadline: replay.deadline ?? intent.acceptedJob?.deadlineMs, notification: replay.notification,
+        release: (_, acknowledged) => release(acknowledged),
+      });
+      return { ...res, settlement };
+    };
+    const result = await this.resolveIntent(input, replay, owner === scheduledProbe);
+    if (typeof result !== "function") return finish(result);
+    let started: Promise<ReconciledIntentResolution> | undefined;
+    return (signal?: AbortSignal) => started ??= (async () => {
+      try { return await finish(await result(signal)); }
+      finally { await replay.release?.(); }
+    })();
+  }
+
+  private async resolveIntent(
+    input: Parameters<DurableRecoveryOrchestrator["probeIntent"]>[0], replay: ReplayExecution, scheduled: boolean,
+  ): Promise<ProbedIntent> {
+    if (input.intent.foreground) throw new Error("Foreground children require their original binding.");
     const {
       runId,
       intent,
       toolSpec,
-      writerEpoch,
       cancelAccepted,
       deadlineExceeded,
       isCancelAccepted,
       isDeadlineExceeded,
-      isGovernanceAuthorityMissing,
-      isHardBudgetExceeded,
-      isToolRevoked,
       expectedToolVersion,
       frozenToolSnapshot,
-      policyGate,
       nextSeq,
       abortSignal,
       spillPort,
       onToolProgress,
-      commitRecoveryAttempt,
       firstExecution: executionScope,
     } = input;
     const entryWallMs = Date.now();
@@ -1093,68 +1184,64 @@ export class DurableRecoveryOrchestrator {
     };
     const checkCancelled = (): boolean => cancelAccepted || isCancelAccepted?.() === true;
     const checkDeadline = (): boolean => deadlineExceeded || isDeadlineExceeded?.() === true;
-    const checkGovernanceMissing = (): boolean => isGovernanceAuthorityMissing?.() === true;
-    const checkHardBudgetExceeded = (): boolean => isHardBudgetExceeded?.() === true;
-
+    const prior = intent.settledSnapshot;
+    const knownOutcome = prior && prior.status !== "uncertain" &&
+      (intent.effectOutcome === "committed" || intent.effectOutcome === "failed");
+    const writerStopped = intent.writerLiveness === "terminated_verified" || intent.finalCommitEpochFenced === true;
     let rec: ReconcileResult = { state: "unknown", writerStopped: false };
-    if (toolSpec?.reconcile) {
-      try {
-        rec = await raceTimeout(
-          toolSpec.reconcile(intent.jobId ?? intent.callKey),
-          DEFAULT_RECONCILE_TIMEOUT_MS,
-          { state: "unknown", writerStopped: false },
-        );
-      } catch {
-        rec = { state: "unknown", writerStopped: false };
+    const lookup = input.reconciliationTool ?? toolSpec;
+    if (input.jobReceipt) rec = input.jobReceipt;
+    else if (intent.acceptedJob && intent.jobId !== undefined && !lookup?.reconcile) {
+      rec = { state: "running", jobId: intent.jobId };
+    } else if (!knownOutcome || !writerStopped) {
+      rec = await queryEffect(lookup, intent.callKey, intent.jobId, abortSignal.aborted ? input.reconcileUntil : undefined);
+    }
+    // A result can arrive while the endpoint is answering, including when
+    // only the original call key was known at the start of reconciliation.
+    const discovered = intent.jobId ?? rec.jobId;
+    if (discovered !== undefined && !knownOutcome && !input.jobReceipt && executionScope?.replayChannel) {
+      const latest = await jobInspector(executionScope.replayChannel)(intent.callKey, discovered);
+      if (latest.kind === "receipt") {
+        replay.notification = latest.notification;
+        effectiveIntent = { ...effectiveIntent, jobId: discovered };
+        rec = { state: "committed", jobId: discovered, outcome: latest.outcome, writerStopped: latest.writerStopped };
       }
     }
-
-    const isFencedOrStopped =
-      rec.writerStopped === true ||
-      rec.finalCommitEpochFenced === true ||
-      intent.finalCommitEpochFenced === true ||
-      intent.writerLiveness === "terminated_verified";
+    // A failed reattachment cannot revoke control of the original job.
+    if (rec.state === "unknown" && intent.acceptedJob && intent.jobId !== undefined && intent.dispatchPermit &&
+        (checkCancelled() || checkDeadline() || input.isTerminating?.() || intent.acceptedJob.deadlineMs <= getNowMs()) &&
+        this.writerLiveness.acceptedJobForPermit(runId, intent.callKey, intent.dispatchPermit) === intent.jobId)
+      rec = { ...rec, state: "running", jobId: intent.jobId };
+    const isFencedOrStopped = writerStopped || rec.writerStopped === true || rec.finalCommitEpochFenced === true;
+    // A proof about the writer can release the lease. It cannot replace a recorded tool result.
+    if (knownOutcome && prior) {
+      return {
+        intent, action: "settled", settlement: applyCallTerminateBinding(
+          { ...prior, seq: nextSeq() }, intent.terminateAfterCall === true && prior.executionStarted === true,
+        ),
+        writerVerifiedStopped: isFencedOrStopped,
+        finalCommitEpochFenced: intent.finalCommitEpochFenced === true || rec.finalCommitEpochFenced === true,
+        newEffectOutcome: intent.effectOutcome,
+      };
+    }
 
     if (rec.state === "committed") {
-      const outcome = rec.outcome
-        ? await enforceToolMaxOutputBytes(toolSpec, rec.outcome, spillPort)
-        : undefined;
-      const content: readonly InputPart[] =
-        outcome === undefined
-          ? [{ type: "text", text: `Reconciled committed effect for "${intent.toolName}".` }]
-          : typeof outcome.content === "string"
-            ? [{ type: "text", text: outcome.content }]
-            : outcome.content;
-      const isErr = outcome?.isError === true;
+      const outcome = rec.outcome;
       const settlement: ToolSettlementItem = {
         kind: "tool_settlement",
         seq: nextSeq(),
         callKey: intent.callKey,
         providerCallId: intent.providerCallId,
         toolName: intent.toolName,
-        status: isErr ? "error" : "ok",
-        content,
-        isError: isErr,
-        ...(outcome?.writeReceipt ? { writeReceipt: outcome.writeReceipt } : {}),
-        ...(outcome?.outputTruncated ? { outputTruncated: true } : {}),
-        ...(outcome?.outputSha256 ? { outputSha256: outcome.outputSha256 } : {}),
-        ...(outcome?.totalOutputBytes !== undefined
-          ? { totalOutputBytes: outcome.totalOutputBytes }
-          : {}),
-        ...(outcome?.spillRef ? { spillRef: outcome.spillRef } : {}),
-        ...(outcome?.spillStatus ? { spillStatus: outcome.spillStatus } : {}),
-        ...(outcome?.spillError ? { spillError: outcome.spillError } : {}),
+        ...completedFields(outcome ?? { kind: "completed", content: `Reconciled committed effect for "${intent.toolName}".` }),
       };
-      if (isFencedOrStopped) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, rec.jobId ?? intent.jobId, intent.dispatchPermit);
-      }
       return withTerminateStamp({
         intent,
         action: "settled",
         settlement,
         writerVerifiedStopped: isFencedOrStopped,
         finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-        newEffectOutcome: isErr ? "failed" : "committed",
+        newEffectOutcome: effectOutcomeOf(settlement),
       });
     }
 
@@ -1163,16 +1250,10 @@ export class DurableRecoveryOrchestrator {
       (intent.effectOutcome === "failed" && intent.writerLiveness === "terminated_verified")
     ) {
       const isFailed = intent.effectOutcome === "failed";
-      if (isFencedOrStopped) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, rec.jobId ?? intent.jobId, intent.dispatchPermit);
-      }
-      const snap = intent.settledSnapshot;
       return withTerminateStamp({
         intent,
         action: "settled",
-        settlement: snap
-          ? { ...snap, seq: nextSeq() }
-          : {
+        settlement: {
               kind: "tool_settlement",
               seq: nextSeq(),
               callKey: intent.callKey,
@@ -1195,62 +1276,51 @@ export class DurableRecoveryOrchestrator {
       });
     }
 
-    if (rec.state === "running" && (rec.jobId ?? intent.jobId)) {
-      const jobId = rec.jobId ?? intent.jobId!;
+    if (rec.state === "running" && (rec.jobId ?? intent.jobId) !== undefined) {
+      const jobId = intent.jobId ?? rec.jobId!;
       const currentNowMs = getNowMs();
-      const jobDeadline = rec.deadlineMs ?? currentNowMs + 60_000;
-      const shouldStop =
-        checkCancelled() ||
-        checkDeadline() ||
-        Date.now() >= jobDeadline ||
-        currentNowMs >= jobDeadline;
+      const original = intent.acceptedJob;
+      const jobDeadline = Math.min(original?.deadlineMs ?? rec.deadlineMs ?? currentNowMs + 60_000,
+        rec.deadlineMs ?? Infinity);
 
+      const job: ToolAcceptedOutcome = {
+        kind: "accepted", jobId, deadlineMs: jobDeadline, ownerEpoch: original?.ownerEpoch ?? intent.writerEpoch,
+        targetResources: original?.targetResources ?? intent.targetResources, controlHandle: rec.controlHandle,
+      };
+      const { callKey, dispatchPermit, dispatchVersion } = intent;
+      const shouldStop = shouldStopJob(job, Math.max(Date.now(), currentNowMs),
+        !!(checkCancelled() || input.isTerminating?.() || executionScope?.ordinaryChild || checkDeadline()));
+      const controllerEpoch = job.controlHandle?.cancel ? input.writerEpoch : original?.controllerEpoch;
+      const acceptedJob = acceptedJobBinding({ ...job, controllerEpoch });
+      if (controllerEpoch === input.writerEpoch && controllerEpoch !== original?.controllerEpoch && input.save) {
+        // Record the verified handoff before the new holder can request a stop.
+        const committed = await input.save({ kind: "writer_state_update", callKey, jobId, acceptedJob, effectOutcome: "pending" });
+        if (committed === false) throw new StaleWriterEpochError(runId, input.writerEpoch,
+          await this.journal.getCurrentWriterEpoch?.(runId) ?? input.writerEpoch);
+      }
+      const onLateStop = () => {
+        this.releaseVerifiedWriterLock(runId, callKey, jobId, dispatchPermit, dispatchVersion);
+        this.recordLateStop(runId, callKey, dispatchPermit, dispatchVersion);
+      };
+      const jobStopped = await this.writerLiveness.forRun(runId).retainOrReleaseAcceptedJobLock({
+        callKey, outcome: job, dispatchPermit, dispatchVersion, tryCancel: shouldStop, onLateStop, controllerEpoch,
+        inspectJob: executionScope?.replayChannel && jobInspector(executionScope.replayChannel),
+      });
+      const stopped = isFencedOrStopped || jobStopped;
       if (!shouldStop) {
         return {
           intent: effectiveIntent,
           action: "parked_external_job",
-          parkedJob: {
-            sourceIndex: effectiveIntent.sourceIndex,
-            callKey: effectiveIntent.callKey,
-            providerCallId: effectiveIntent.providerCallId,
-            toolName: effectiveIntent.toolName,
-            effectIdempotencyKey: effectiveIntent.effectIdempotencyKey,
-            conflictDomain: effectiveIntent.conflictDomain,
-            targetResources: effectiveIntent.targetResources,
-            jobId,
-            ownerEpoch: effectiveIntent.writerEpoch,
-            deadlineMs: jobDeadline,
-            ...(rec.finalCommitEpochFenced !== undefined
-              ? { finalCommitEpochFenced: rec.finalCommitEpochFenced }
-              : {}),
-            ...(effectiveIntent.terminateAfterCall ? { terminateAfterCall: true } : {}),
-          },
-          writerVerifiedStopped: rec.finalCommitEpochFenced === true,
-          finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
+          parkedJob: parkJob(effectiveIntent, { ...job, finalCommitEpochFenced: rec.finalCommitEpochFenced }, controllerEpoch),
+          writerVerifiedStopped: stopped,
+          finalCommitEpochFenced: intent.finalCommitEpochFenced === true || rec.finalCommitEpochFenced === true,
           newEffectOutcome: "pending",
         };
       }
 
-      let stoppedAfterCancel = rec.finalCommitEpochFenced === true;
-      if (!stoppedAfterCancel && rec.controlHandle?.cancel) {
-        try {
-          const cancelRes = await raceTimeout(rec.controlHandle.cancel(), 500, undefined);
-          if (
-            cancelRes &&
-            typeof cancelRes === "object" &&
-            (cancelRes.writerStopped === true || cancelRes.finalCommitEpochFenced === true)
-          ) {
-            stoppedAfterCancel = true;
-          }
-        } catch {
-          // keep conservative false
-        }
-      }
-      if (stoppedAfterCancel) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, jobId);
-      }
+      effectiveIntent = { ...effectiveIntent, jobId, acceptedJob };
       this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-      const reason = checkCancelled()
+      const reason = checkCancelled() || input.isTerminating?.() || executionScope?.ordinaryChild
         ? `External job "${jobId}" stopped/interrupted after cancel; outcome unconfirmed.`
         : `External job "${jobId}" reached deadline (${jobDeadline}); outcome unconfirmed.`;
       return withTerminateStamp({
@@ -1273,16 +1343,13 @@ export class DurableRecoveryOrchestrator {
           targetResources: intent.targetResources,
           reason,
         },
-        writerVerifiedStopped: stoppedAfterCancel,
+        writerVerifiedStopped: stopped,
         finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
         newEffectOutcome: "uncertain",
       });
     }
 
     if (intent.jobId !== undefined) {
-      if (isFencedOrStopped) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, intent.dispatchPermit);
-      }
       this.forbidEffectKey(runId, intent.effectIdempotencyKey);
       const reason = `External job "${intent.jobId}" for "${intent.toolName}" (${intent.callKey}) could not be reconciled cleanly; zero retries issued.`;
       return withTerminateStamp({
@@ -1315,542 +1382,221 @@ export class DurableRecoveryOrchestrator {
     const currentSpecPureRead = (toolSpec?.effectClass ?? "external") === "pure_read";
     const verifiedAbsentEffect = intent.effectOutcome === "pending" && rec.state === "not_started" && isFencedOrStopped &&
       !this.isEffectKeyForbidden(runId,intent.effectIdempotencyKey) && !executionScope?.hasPriorChild;
-    const confirmedUnstarted = verifiedAbsentEffect && !intent.jobId && !intent.settledSnapshot &&
+    const confirmedUnstarted = verifiedAbsentEffect && intent.jobId === undefined && !intent.settledSnapshot &&
       !this.writerLiveness.hasAcceptedJob(runId,intent.callKey);
-    const noPriorMutation = (historicalPureRead && !executionScope?.hasPriorChild) || verifiedAbsentEffect;
-    let activeApprovedTicket = input.approvedTicket;
-    const checkTicketExpired = (): boolean =>
-      isApprovalTicketExpired(activeApprovedTicket, getNowMs());
-    const isBlockedNow = (): boolean =>
-      checkCancelled() ||
-      checkDeadline() ||
-      checkGovernanceMissing() ||
-      checkHardBudgetExceeded() ||
-      checkTicketExpired() ||
-      abortSignal.aborted ||
-      isToolRevoked(intent.toolName) ||
-      this.isEffectKeyForbidden(runId, intent.effectIdempotencyKey);
-
-    const buildBlockedResolution = (
-      unstartedPrefix: "skipped" | "aborted_at_gate" | "aborted_pre_exec",
-      refusal?: ExecutionStartRefusedError,
-    ): ReconciledIntentResolution => {
-      if (noPriorMutation) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, intent.dispatchPermit);
-        const isCancelOrDeadline = checkCancelled() || checkDeadline() || abortSignal.aborted;
-        const isGovMissing = !isCancelOrDeadline && checkGovernanceMissing();
-        const isRevoked = !isCancelOrDeadline && !isGovMissing && isToolRevoked(intent.toolName);
-        const isBudgetBlocked =
-          !isCancelOrDeadline && !isGovMissing && !isRevoked && checkHardBudgetExceeded();
-        const isTicketExpired =
-          !isCancelOrDeadline &&
-          !isGovMissing &&
-          !isRevoked &&
-          !isBudgetBlocked &&
-          checkTicketExpired();
-        const text =
-          unstartedPrefix === "aborted_at_gate"
-            ? "Recovery aborted at final gate before dispatch."
-            : unstartedPrefix === "aborted_pre_exec"
-              ? "Recovery aborted immediately before tool execution."
-              : isGovMissing
-                ? `Recovery skipped unstarted tool "${intent.toolName}" because required governance authority is missing.`
-                : isRevoked
-                  ? `Recovery skipped unstarted tool "${intent.toolName}" because permission was revoked.`
-                  : isBudgetBlocked
-                    ? `Recovery skipped unstarted tool "${intent.toolName}" because hard budget is already exceeded.`
-                    : isTicketExpired
-                      ? `Approval request "${activeApprovedTicket!.requestId}" expired before execution.`
-                      : `Recovery skipped unstarted tool "${intent.toolName}" after cancel/deadline.`;
-        return withTerminateStamp({
-          intent,
-          action: "settled",
-          settlement: {
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: intent.callKey,
-            providerCallId: intent.providerCallId,
-            toolName: intent.toolName,
-            status: refusal?.status ?? (isGovMissing || isRevoked ? "denied" : "cancelled"),
-            content: [{ type: "text", text: refusal?.message ?? text }],
-            isError: true,
-            notStartedReason: refusal ? refusal.reason : isGovMissing
-              ? "governance_authority_missing"
-              : isRevoked
-                ? "permission_revoked"
-                : isBudgetBlocked
-                  ? "budget_exceeded"
-                  : isTicketExpired
-                    ? "approval_expired"
-                    : "cancelled_before_dispatch",
-          },
-          writerVerifiedStopped: true,
-          finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-          newEffectOutcome: "failed",
-        });
-      }
-      if (isFencedOrStopped) {
-        this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, intent.dispatchPermit);
-      }
+    const repeatableRead = historicalPureRead && !requiresJobProbe(intent) && !executionScope?.hasPriorChild;
+    const noPriorMutation = repeatableRead || verifiedAbsentEffect;
+    // Refusing a new execution cannot decide a previous writer's effect.
+    const blocked = (block: Omit<StartBlock, "blocked">): ReconciledIntentResolution => {
+      const base = {
+        kind: "tool_settlement" as const, seq: nextSeq(), callKey: intent.callKey,
+        providerCallId: intent.providerCallId, toolName: intent.toolName,
+      };
+      if (noPriorMutation) return {
+        intent: effectiveIntent, action: "settled", settlement: {
+          ...base, ...refusedFields(block),
+          // A denied replacement proves nothing about whether the original
+          // read ran. Only a verified absence can reopen a zero-start window.
+          ...(executionScope?.interruptedAttemptId !== undefined && !confirmedUnstarted && { notStartedReason: undefined }),
+        },
+        writerVerifiedStopped: true, finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
+        newEffectOutcome: "failed",
+      };
       this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-      const reason = refusal?.message ?? (
-        unstartedPrefix === "aborted_at_gate"
-          ? `Recovery aborted at final gate before dispatch for "${intent.toolName}" (${intent.callKey}); prior effect unconfirmed.`
-          : unstartedPrefix === "aborted_pre_exec"
-            ? `Recovery aborted immediately before tool execution for "${intent.toolName}" (${intent.callKey}); prior effect unconfirmed.`
-            : checkCancelled()
-              ? `Recovery after cancel refused writable dispatch for "${intent.toolName}" (${intent.callKey}); prior effect unconfirmed.`
-              : checkHardBudgetExceeded()
-                ? `Recovery refused writable dispatch for "${intent.toolName}" (${intent.callKey}) because hard budget is already exceeded; prior effect unconfirmed.`
-                : checkTicketExpired()
-                  ? `Recovery refused writable dispatch for "${intent.toolName}" (${intent.callKey}) because approval expired; prior effect unconfirmed.`
-                  : `Recovery refused writable dispatch for "${intent.toolName}" (${intent.callKey}) because tool is revoked or blocked; prior effect unconfirmed.`);
+      const reason = `${block.text} Prior effect unconfirmed for "${intent.toolName}" (${intent.callKey}).`;
       return withTerminateStamp({
-        intent,
-        action: "settled",
-        settlement: {
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: intent.callKey,
-          providerCallId: intent.providerCallId,
-          toolName: intent.toolName,
-          status: "uncertain",
-          content: [{ type: "text", text: reason }],
-          isError: true,
-        },
-        unconfirmed: {
-          callKey: intent.callKey,
-          toolName: intent.toolName,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-          targetResources: intent.targetResources,
-          reason,
-        },
-        writerVerifiedStopped: isFencedOrStopped,
-        finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
+        intent, action: "settled", settlement: { ...base, status: "uncertain", isError: true, content: [{ type: "text", text: reason }] },
+        unconfirmed: { callKey: intent.callKey, toolName: intent.toolName, effectIdempotencyKey: intent.effectIdempotencyKey,
+          targetResources: intent.targetResources, reason },
+        writerVerifiedStopped: isFencedOrStopped, finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
         newEffectOutcome: "uncertain",
       });
     };
-
-    if (!this.admitStart) return buildBlockedResolution("skipped", ExecutionStartRefusedError.unavailable());
-    if (isBlockedNow()) {
-      return buildBlockedResolution("skipped");
-    }
-
-    const recordedVersion = expectedToolVersion ?? intent.toolVersion;
-    const liveFrozenSnap = toolSpec ? computeFrozenToolSnapshot(toolSpec) : undefined;
-    const toolVersionMatches =
-      toolSpec !== undefined &&
-      (frozenToolSnapshot
-        ? toolSpec.version === frozenToolSnapshot.version &&
-          liveFrozenSnap!.effectClass === frozenToolSnapshot.effectClass &&
-          liveFrozenSnap!.conflictDomain === frozenToolSnapshot.conflictDomain &&
-          liveFrozenSnap!.schemaDigest === frozenToolSnapshot.schemaDigest
-        : (recordedVersion === undefined || toolSpec.version === recordedVersion) &&
-          (toolSpec.effectClass ?? "external") === intent.effectClass);
+    if (this.isEffectKeyForbidden(runId, intent.effectIdempotencyKey)) return blocked({
+      status: "denied", notStartedReason: "effect_key_forbidden", text: "The prior effect key cannot be replayed.",
+    });
+    const toolVersionMatches = verifyLiveToolIntegrity({
+      toolName: intent.toolName, spec: toolSpec, frozenSnapshot: frozenToolSnapshot,
+      expectedVersion: expectedToolVersion ?? intent.toolVersion, expectedEffectClass: intent.effectClass,
+      metaToolNames: input.metaToolNames, metaBatchWrapperNames: input.metaBatchWrapperNames,
+    }).ok;
     const argsValidation =
       toolSpec !== undefined ? validateToolArgsObject(intent.args, toolSpec.schema) : { ok: false };
     const eligibleForReplay =
       toolSpec !== undefined &&
+      toolSpec.executionMode !== "foreground" &&
+      (toolSpec.executionMode === "background_job") === requiresJobProbe(intent) &&
       intent.effectOutcome === "pending" &&
-      intent.recoveryAttemptCount < 1 &&
+      intent.recoveryAttemptCount === 0 &&
       toolVersionMatches &&
       argsValidation.ok &&
       (verifiedAbsentEffect ||
         toolSpec.supportsIdempotentReplay === true ||
-        (historicalPureRead && currentSpecPureRead && !executionScope?.hasPriorChild));
+        (repeatableRead && currentSpecPureRead));
 
-    if (eligibleForReplay && toolSpec) {
-      const previousVersion = !intent.dispatchPermit && !historicalPureRead && !isFencedOrStopped
-        ? intent.dispatchVersion ?? (await this.journal.read(runId, 0)).findLast(r =>
-            r.entry.kind === "dispatch_intent" && r.entry.callKey === intent.callKey &&
-            r.entry.effectIdempotencyKey === intent.effectIdempotencyKey && r.writerEpoch === intent.writerEpoch)?.version
-        : undefined;
-      if (!historicalPureRead && !isFencedOrStopped && !intent.dispatchPermit && previousVersion === undefined) {
-        return buildBlockedResolution("skipped", new ExecutionStartRefusedError(
-          "missing_dispatch_record", "denied", "The prior writer has no retained dispatch record for this call."));
-      }
-      return this.withReplayResource(runId, intent, historicalPureRead && currentSpecPureRead, abortSignal, executionScope, confirmedUnstarted,
-        () => buildBlockedResolution("skipped", new ExecutionStartRefusedError("conflicting_writer_unverified","denied",
-          "Another unresolved writer holds the recorded resource.")), async (dataLease) => {
-      const reauthEval = await evaluatePostAcquirePolicy({
-        mode: input.approvedTicket
-          ? {
-              kind: "post_approval_acquire",
-              approvedTicket: input.approvedTicket,
-              wasEdited: input.approvedTicketWasEdited === true,
-              isDurableJournal: true,
-              getNowMs,
-            }
-          : {
-              kind: "cold_unapproved_acquire",
-              alreadyDispatchedBeforeCrash: true,
-              allowParkOnApproval: false,
-            },
-        runId,
-        callKey: effectiveIntent.callKey,
-        writerEpoch,
-        toolName: effectiveIntent.toolName,
-        toolVersion: toolSpec.version,
-        effectClass: effectiveIntent.effectClass,
-        conflictDomain: effectiveIntent.conflictDomain,
-        targetResources: effectiveIntent.targetResources,
-        args: effectiveIntent.args,
-        argsDigest: effectiveIntent.argsDigest,
-        expectedResourceVersion: effectiveIntent.expectedResourceVersion,
-        priorTerminateAfterCall: effectiveIntent.terminateAfterCall === true,
-        policyGate,
+    const writerEpoch = input.writerEpoch;
+    if (eligibleForReplay && toolSpec) return async (signal?: AbortSignal) => {
+      const approvedTicket = approvalForReplay(intent, input.approvedTicket, input.approvedTicketWasEdited);
+      const effects = executionScope?.effects ?? new StepEffects();
+      const control = effects.control({
+        ...input, getNowMs, isDurableJournal: this.isDurableJournal && input.isDurableJournal !== false,
+        admitStart: scheduled ? executionScope?.admitStart ?? this.admitStart : this.admitStart,
+        get mutationsLocked() { return input.mutationsLocked; },
+        isDispatchFenced: () => checkCancelled() || checkDeadline() || !!input.isDispatchFenced?.() ||
+          this.isEffectKeyForbidden(runId, intent.effectIdempotencyKey),
       });
-
-      if (!reauthEval.ok) {
-        const reauthDenialReason =
-          reauthEval.kind === "denied"
-            ? reauthEval.text
-            : `Recovery reauthorization required fresh approval (${reauthEval.ticket.requestId}).`;
-        const notStartedReason =
-          reauthEval.kind === "denied"
-            ? reauthEval.notStartedReason
-            : "reauthorization_requires_approval";
-        const settlementStatus = reauthEval.kind === "denied" ? reauthEval.status : "denied";
-        if (noPriorMutation) {
-          this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, effectiveIntent.dispatchPermit);
-          return withTerminateStamp({
-            intent: effectiveIntent,
-            action: "settled",
-            settlement: {
-              kind: "tool_settlement",
-              seq: nextSeq(),
-              callKey: effectiveIntent.callKey,
-              providerCallId: effectiveIntent.providerCallId,
-              toolName: effectiveIntent.toolName,
-              status: settlementStatus,
-              content: [{ type: "text", text: `Recovery denied on acquire: ${reauthDenialReason}` }],
-              isError: true,
-              notStartedReason,
-            },
-            writerVerifiedStopped: true,
-            finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-            newEffectOutcome: "failed",
-          });
-        }
-        if (isFencedOrStopped) {
-          this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, effectiveIntent.dispatchPermit);
-        }
-        this.forbidEffectKey(runId, effectiveIntent.effectIdempotencyKey);
-        const reason = `Recovery reauthorization denied (${reauthDenialReason}); prior effect unconfirmed.`;
-        return withTerminateStamp({
-          intent: effectiveIntent,
-          action: "settled",
-          settlement: {
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: effectiveIntent.callKey,
-            providerCallId: effectiveIntent.providerCallId,
-            toolName: effectiveIntent.toolName,
-            status: "uncertain",
-            content: [{ type: "text", text: reason }],
-            isError: true,
-          },
-          unconfirmed: {
-            callKey: effectiveIntent.callKey,
-            toolName: effectiveIntent.toolName,
-            effectIdempotencyKey: effectiveIntent.effectIdempotencyKey,
-            targetResources: effectiveIntent.targetResources,
-            reason,
-          },
-          writerVerifiedStopped: isFencedOrStopped,
-          finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-          newEffectOutcome: "uncertain",
-        });
-      }
-
-      if (reauthEval.effectiveApprovalTicket) {
-        activeApprovedTicket = reauthEval.effectiveApprovalTicket;
-      }
-      if (
-        (reauthEval.terminateAfterCall && !effectiveIntent.terminateAfterCall) ||
-        (reauthEval.expectedResourceVersion !== undefined &&
-          reauthEval.expectedResourceVersion !== effectiveIntent.expectedResourceVersion)
-      ) {
-        effectiveIntent = {
-          ...effectiveIntent,
-          ...(reauthEval.terminateAfterCall ? { terminateAfterCall: true } : {}),
-          ...(reauthEval.expectedResourceVersion !== undefined
-            ? { expectedResourceVersion: reauthEval.expectedResourceVersion }
-            : {}),
-        };
-      }
-
-      {
-        const casPrecheck = await verifyExpectedResourceVersionPrecondition(
-          toolSpec,
-          effectiveIntent.effectClass,
-          effectiveIntent.args,
-          effectiveIntent.expectedResourceVersion,
-        );
-        if (!casPrecheck.ok) {
-          if (noPriorMutation) {
-            this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, effectiveIntent.dispatchPermit);
-            return withTerminateStamp({
-              intent: effectiveIntent,
-              action: "settled",
-              settlement: {
-                kind: "tool_settlement",
-                seq: nextSeq(),
-                callKey: effectiveIntent.callKey,
-                providerCallId: effectiveIntent.providerCallId,
-                toolName: effectiveIntent.toolName,
-                status: casPrecheck.status,
-                content: [{ type: "text", text: casPrecheck.text }],
-                isError: true,
-                notStartedReason: casPrecheck.notStartedReason,
-              },
-              writerVerifiedStopped: true,
-              finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-              newEffectOutcome: "failed",
-            });
-          }
-          if (isFencedOrStopped) {
-            this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, effectiveIntent.dispatchPermit);
-          }
-          this.forbidEffectKey(runId, effectiveIntent.effectIdempotencyKey);
-          const reason = `Recovery precondition check failed (${casPrecheck.text}); prior effect unconfirmed.`;
-          return withTerminateStamp({
-            intent: effectiveIntent,
-            action: "settled",
-            settlement: {
-              kind: "tool_settlement",
-              seq: nextSeq(),
-              callKey: effectiveIntent.callKey,
-              providerCallId: effectiveIntent.providerCallId,
-              toolName: effectiveIntent.toolName,
-              status: "uncertain",
-              content: [{ type: "text", text: reason }],
-              isError: true,
-            },
-            unconfirmed: {
-              callKey: effectiveIntent.callKey,
-              toolName: effectiveIntent.toolName,
-              effectIdempotencyKey: effectiveIntent.effectIdempotencyKey,
-              targetResources: effectiveIntent.targetResources,
-              reason,
-            },
-            writerVerifiedStopped: isFencedOrStopped,
-            finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-            newEffectOutcome: "uncertain",
-          });
-        }
-      }
-
-      if (isBlockedNow()) {
-        return buildBlockedResolution("aborted_at_gate");
-      }
-
-      const dispatchPermit = `permit-${writerEpoch}-${effectiveIntent.callKey}-recover-${effectiveIntent.recoveryAttemptCount + 1}`;
-      if (commitRecoveryAttempt) {
-        await commitRecoveryAttempt({
-          callKey: effectiveIntent.callKey,
-          dispatchPermit,
-          nextRecoveryAttemptCount: effectiveIntent.recoveryAttemptCount + 1,
-          ...(isFencedOrStopped && intent.writerLiveness !== "terminated_verified" && !intent.finalCommitEpochFenced
-            ? { previousWriterStopped: true } : {}),
-          intent: effectiveIntent,
-        });
-      }
-
-      if (isBlockedNow()) {
-        return buildBlockedResolution("aborted_pre_exec");
-      }
-
-      if (!confirmedUnstarted) this.markLocalWriterActive(runId, effectiveIntent.callKey);
-      let invoked = false;
+      const blockedByPredecessor = () => effects.blocks(intent, intent.effectClass, intent.targetResources);
+      const wait = effects.watch(control, signal ? AbortSignal.any([input.abortSignal, signal]) : input.abortSignal,
+        intent.toolName, blockedByPredecessor);
+      const abortSignal = wait.signal;
+      wait.limitApproval(approvedTicket);
+      const admission = toolAdmission(control, toolSpec, abortSignal, {
+        isMetaTool: input.metaToolNames?.has(intent.toolName), readOnlyParent: executionScope?.readOnlyParent,
+        ordinaryChild: executionScope?.ordinaryChild,
+        blockedByPredecessor, limitApproval: wait.limitApproval,
+      });
       try {
-        const outcome = await runBoundedToolExecution({
-          parentDelegation: executionScope?.bindParent?.(),
-          dataLease,
-          admitStart: this.admitStart,
-          checkLocalStart: () => {
-            if (isBlockedNow()) throw new ExecutionStartRefusedError("replay_blocked", "cancelled", "Recovery is blocked before execution.");
-          },
-          onAboutToInvoke: () => {
-            const dispatch = { dispatchPermit, previousPermit: intent.dispatchPermit, previousVersion, previousWriterStopped: isFencedOrStopped || historicalPureRead };
-            const owner = this.registry.heldLocksByWriterKey.get(runId + "::" + intent.callKey);
-            owner?.tracker.beginRecoveryExecution(runId, intent.callKey, confirmedUnstarted, dispatch);
-            if (owner?.tracker !== this.writerLiveness) this.writerLiveness.beginRecoveryExecution(runId, intent.callKey, confirmedUnstarted, dispatch);
-            invoked = true;
-          },
-          runId,
-          writerEpoch,
-          spec: toolSpec,
-          args: effectiveIntent.args,
-          callKey: effectiveIntent.callKey,
-          dispatchPermit,
-          effectIdempotencyKey: effectiveIntent.effectIdempotencyKey,
-          ...(effectiveIntent.expectedResourceVersion !== undefined
-            ? { expectedResourceVersion: effectiveIntent.expectedResourceVersion }
-            : {}),
-          parentAbortSignal: abortSignal,
-          ...(spillPort ? { spillPort } : {}),
-          ...(onToolProgress ? { onToolProgress } : {}),
-        });
-
-        if (outcome.kind === "accepted") {
-          return {
-            intent: effectiveIntent,
-            action: "parked_external_job",
-            parkedJob: {
-              sourceIndex: effectiveIntent.sourceIndex,
-              callKey: effectiveIntent.callKey,
-              providerCallId: effectiveIntent.providerCallId,
-              toolName: effectiveIntent.toolName,
-              effectIdempotencyKey: effectiveIntent.effectIdempotencyKey,
-              conflictDomain: effectiveIntent.conflictDomain,
-              targetResources: outcome.targetResources,
-              jobId: outcome.jobId,
-              ownerEpoch: outcome.ownerEpoch,
-              deadlineMs: outcome.deadlineMs,
-              ...(outcome.finalCommitEpochFenced !== undefined
-                ? { finalCommitEpochFenced: outcome.finalCommitEpochFenced }
-                : {}),
-              ...(effectiveIntent.terminateAfterCall ? { terminateAfterCall: true } : {}),
-            },
-            writerVerifiedStopped: outcome.finalCommitEpochFenced === true,
-            finalCommitEpochFenced: outcome.finalCommitEpochFenced === true,
-            newEffectOutcome: "pending",
-          };
+        const gate = await admission.prepare({ ...intent, runId, writerEpoch }, { approvedTicket });
+        if (gate.blocked) return blocked(gate);
+        const initial = scheduled ? undefined : await readWhileActive(abortSignal, () => this.reconstructRunState(runId));
+        if (!scheduled && !abortSignal.aborted && (!initial || initial.closed || initial.writerEpoch !== writerEpoch ||
+          !this.standalone(initial, intent))) {
+          replay.superseded = true;
+          return blocked({ status: "denied", notStartedReason: "checkpoint_required",
+            text: "Only the whole-step scheduler can start this call." });
         }
-
-        const completedOutcome = outcome;
-
-        this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, dispatchPermit);
-        const content: readonly InputPart[] =
-          typeof completedOutcome.content === "string"
-            ? [{ type: "text", text: completedOutcome.content }]
-            : completedOutcome.content;
-        const isErr = completedOutcome.isError === true;
-        return withTerminateStamp({
-          intent,
-          action: "settled",
-          settlement: {
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: intent.callKey,
-            providerCallId: intent.providerCallId,
-            toolName: intent.toolName,
-            status: isErr ? "error" : "ok",
-            content,
-            isError: isErr,
-            ...(completedOutcome.writeReceipt
-              ? { writeReceipt: completedOutcome.writeReceipt }
-              : {}),
-            ...(completedOutcome.outputTruncated ? { outputTruncated: true } : {}),
-            ...(completedOutcome.outputSha256
-              ? { outputSha256: completedOutcome.outputSha256 }
-              : {}),
-            ...(completedOutcome.totalOutputBytes !== undefined
-              ? { totalOutputBytes: completedOutcome.totalOutputBytes }
-              : {}),
-            ...(completedOutcome.spillRef ? { spillRef: completedOutcome.spillRef } : {}),
-            ...(completedOutcome.spillStatus ? { spillStatus: completedOutcome.spillStatus } : {}),
-            ...(completedOutcome.spillError ? { spillError: completedOutcome.spillError } : {}),
-          },
-          writerVerifiedStopped: true,
-          finalCommitEpochFenced: true,
-          newEffectOutcome: isErr ? "failed" : "committed",
-        });
-      } catch (err) {
-        if (!invoked && !(err instanceof ExecutionStartRefusedError)) throw err;
-        if (!invoked && err instanceof ExecutionStartRefusedError) {
-          return buildBlockedResolution("aborted_pre_exec", err.reason === "replay_blocked" ? undefined : err);
+        const previousVersion = intent.dispatchPermit === undefined && !historicalPureRead && !isFencedOrStopped
+          ? intent.dispatchVersion ?? (await readWhileActive(abortSignal, () => this.journal.read(runId, 0)))?.findLast(r =>
+              r.entry.kind === "dispatch_intent" && r.entry.callKey === intent.callKey &&
+              r.entry.effectIdempotencyKey === intent.effectIdempotencyKey && r.writerEpoch === intent.writerEpoch)?.version
+          : undefined;
+        if (!historicalPureRead && !isFencedOrStopped && intent.dispatchPermit === undefined && previousVersion === undefined) {
+          return blocked({ notStartedReason: "missing_dispatch_record", status: "denied",
+            text: "The prior writer has no retained dispatch record for this call." });
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        if (err instanceof BoundedToolAbortError && err.isStillRunning()) {
-          void err.onExecOutcome.then((late) => {
-            if (late.kind === "resolved") {
-              if (
-                typeof late.outcome === "string" ||
-                late.outcome.kind === "completed" ||
-                (late.outcome.kind === "accepted" && late.outcome.finalCommitEpochFenced === true)
-              ) {
-                this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, dispatchPermit);
-              }
-            } else {
-              const lateMeta = late.error as {
-                readonly writerStopped?: boolean;
-                readonly finalCommitEpochFenced?: boolean;
+        return await this.withReplayResource(runId, writerEpoch, intent, historicalPureRead && currentSpecPureRead, abortSignal,
+          scheduled ? executionScope : { slots: executionScope?.slots }, confirmedUnstarted,
+          replay, blocked, async dataLease => {
+          const dispatchPermit = randomUUID();
+          let invoked = false;
+          let result: Parameters<RunWriterLivenessGuard["finishExecution"]>[0];
+          try {
+            const outcome = await admission.start({
+              parentDelegation: executionScope?.bindParent?.(), dataLease,
+              onAboutToInvoke: deadline => {
+                wait.release();
+                replay.deadline = deadline;
+                invoked = true;
+              },
+              runId, writerEpoch, args: intent.args, callKey: intent.callKey, dispatchPermit,
+              effectIdempotencyKey: intent.effectIdempotencyKey, expectedResourceVersion: intent.expectedResourceVersion,
+              spillPort, onToolProgress,
+            }, {
+              argsDigest: intent.argsDigest, targetResources: intent.targetResources, conflictDomain: intent.conflictDomain,
+              terminateAfterCall: intent.terminateAfterCall || gate.authorization.terminateAfterCall, approvedTicket,
+            }, async (decision, shouldAbort) => {
+              if (shouldAbort() || writerEpoch !== input.writerEpoch) return false;
+              effectiveIntent = {
+                ...intent,
+                ...(decision.effectiveApprovalTicket ? { approval: dispatchApproval(decision.effectiveApprovalTicket) } : {}),
+                ...(decision.terminateAfterCall ? { terminateAfterCall: true } : {}),
+                ...(decision.expectedResourceVersion !== undefined ? { expectedResourceVersion: decision.expectedResourceVersion } : {}),
               };
-              if (lateMeta?.writerStopped === true || lateMeta?.finalCommitEpochFenced === true) {
-                this.releaseVerifiedWriterLock(runId, effectiveIntent.callKey, effectiveIntent.jobId, dispatchPermit);
+              const attempt: ReplayAttempt = {
+                dispatchPermit, nextRecoveryAttemptCount: intent.recoveryAttemptCount + 1,
+                ...(isFencedOrStopped && intent.writerLiveness !== "terminated_verified" && !intent.finalCommitEpochFenced
+                  ? { previousWriterStopped: true } : {}),
+                intent: effectiveIntent,
+              };
+              if (!await this[scheduledProbe](runId, writerEpoch, intent, attempt, scheduled,
+                scheduled ? executionScope?.replayChannel : undefined, abortSignal, shouldAbort, initial)) {
+                if (shouldAbort()) return false;
+                replay.superseded = true;
+                throw new ExecutionStartRefusedError("checkpoint_required", "denied", "The recorded call is no longer eligible for this replay.");
               }
+              replay.permit = dispatchPermit;
+              effectiveIntent = { ...effectiveIntent, writerEpoch, dispatchPermit, dispatchVersion: undefined,
+                recoveryAttemptCount: attempt.nextRecoveryAttemptCount, writerLiveness: historicalPureRead ? "terminated_verified" : "alive",
+                finalCommitEpochFenced: undefined };
+              if (!confirmedUnstarted) {
+                this.markLocalWriterActive(runId, intent.callKey);
+                replay.marked = true;
+              }
+              const dispatch = { dispatchPermit, previousPermit: intent.dispatchPermit, previousVersion,
+                previousWriterStopped: isFencedOrStopped || historicalPureRead };
+              const owner = this.registry.heldLocksByWriterKey.get(writerKey(runId, intent.callKey));
+              owner?.tracker.beginRecoveryExecution(runId, intent.callKey, confirmedUnstarted, dispatch);
+              if (owner?.tracker !== this.writerLiveness)
+                this.writerLiveness.beginRecoveryExecution(runId, intent.callKey, confirmedUnstarted, dispatch);
+            });
+            if (outcome.kind !== "accepted" && outcome.kind !== "completed")
+              throw new Error("A replay cannot delegate to a new child.");
+            result = outcome;
+          } catch (error) {
+            if (!invoked && abortSignal.reason instanceof ExecutionStartRefusedError) error = abortSignal.reason;
+            if (!invoked && !(error instanceof ExecutionStartRefusedError)) {
+              if (replay.permit !== undefined) this.recordLateStop(runId, intent.callKey, replay.permit);
+              throw error;
             }
+            if (replay.permit === undefined && error instanceof ExecutionStartRefusedError)
+              return blocked({ notStartedReason: error.reason, status: error.status, text: error.message });
+            result = { kind: "rejected", error };
+          }
+          const onLateStop = () => {
+            this.releaseVerifiedWriterLock(runId, intent.callKey, undefined, dispatchPermit);
+            if (!historicalPureRead) this.recordLateStop(runId, intent.callKey, dispatchPermit);
+          };
+          const decision = this.writerLiveness.forRun(runId).finishExecution(result, {
+            callKey: intent.callKey, dispatchPermit, invoked, writer: !historicalPureRead, executionMode: intent.executionMode,
+            inspectJob: executionScope?.replayChannel && jobInspector(executionScope.replayChannel),
+            writerEpoch, targetResources: intent.targetResources,
+            priorEffectUnknown: !noPriorMutation,
+            aborted: abortSignal.aborted, peerTerminated: input.isTerminating?.() && !effectiveIntent.terminateAfterCall,
+            tryCancel: () => !!executionScope?.ordinaryChild || abortSignal.aborted || checkCancelled() || checkDeadline() || !!input.isTerminating?.(),
+            onLateStop,
           });
-        }
-        const errMeta = err as {
-          readonly effectNotStarted?: boolean;
-          readonly effectFailedCleanly?: boolean;
-          readonly writerStopped?: boolean;
-          readonly finalCommitEpochFenced?: boolean;
-        };
-        const writerStoppedCleanly =
-          !(err instanceof BoundedToolAbortError && err.isStillRunning()) &&
-          (errMeta?.writerStopped === true || errMeta?.finalCommitEpochFenced === true);
-        const failedCleanly =
-          errMeta?.effectNotStarted === true || errMeta?.effectFailedCleanly === true;
-        if (writerStoppedCleanly) {
-          this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId, dispatchPermit);
-        }
-        if (failedCleanly && writerStoppedCleanly && rec.state === "not_started") {
-          return withTerminateStamp({
-            intent,
-            action: "settled",
-            settlement: {
-              kind: "tool_settlement",
-              seq: nextSeq(),
-              callKey: intent.callKey,
-              providerCallId: intent.providerCallId,
-              toolName: intent.toolName,
-              status: "error",
-              content: [{ type: "text", text: `Recovery execution failed cleanly: ${msg}` }],
-              isError: true,
-            },
-            writerVerifiedStopped: true,
-            finalCommitEpochFenced: false,
-            newEffectOutcome: "failed",
-          });
-        }
-        this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-        return withTerminateStamp({
-          intent,
-          action: "settled",
-          settlement: {
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: intent.callKey,
-            providerCallId: intent.providerCallId,
-            toolName: intent.toolName,
-            status: "uncertain",
-            content: [{ type: "text", text: `Recovery execution failed: ${msg}` }],
-            isError: true,
-          },
-          unconfirmed: {
-            callKey: intent.callKey,
-            toolName: intent.toolName,
-            effectIdempotencyKey: intent.effectIdempotencyKey,
-            targetResources: intent.targetResources,
-            reason: `Recovery execution threw without verified clean outcome: ${msg}`,
-          },
-          writerVerifiedStopped: writerStoppedCleanly,
-          finalCommitEpochFenced: false,
-          newEffectOutcome: "uncertain",
+          const { callKey, providerCallId, toolName, effectIdempotencyKey, targetResources } = intent;
+          if (decision.kind === "accepted") {
+            const { outcome } = decision;
+            if (executionScope?.ordinaryChild) {
+              const reason = `Nested job "${outcome.jobId}" has no resumable batch. Its effect is unconfirmed.`;
+              this.forbidEffectKey(runId, effectIdempotencyKey);
+              effectiveIntent = { ...effectiveIntent, jobId: outcome.jobId, acceptedJob: acceptedJobBinding(outcome, targetResources) };
+              return withTerminateStamp({
+                intent, action: "settled", settlement: { kind: "tool_settlement", seq: nextSeq(), callKey, providerCallId, toolName,
+                  status: "uncertain", isError: true, content: [{ type: "text", text: reason }] },
+                unconfirmed: { callKey, toolName, effectIdempotencyKey, targetResources, reason },
+                writerVerifiedStopped: await decision.stopped, finalCommitEpochFenced: outcome.finalCommitEpochFenced === true,
+                newEffectOutcome: "uncertain",
+              });
+            }
+            return {
+              intent: effectiveIntent, action: "parked_external_job",
+              parkedJob: parkJob(effectiveIntent, outcome, outcome.controlHandle?.cancel ? writerEpoch : undefined),
+              writerVerifiedStopped: await decision.stopped, finalCommitEpochFenced: outcome.finalCommitEpochFenced === true,
+              newEffectOutcome: "pending",
+            };
+          }
+          const settlement: ToolSettlementItem = {
+            kind: "tool_settlement", seq: nextSeq(), callKey, providerCallId, toolName,
+            ...(intent.nested ? { nested: intent.nested } : {}), ...decision.fields,
+          };
+          const uncertain = settlement.status === "uncertain";
+          if (uncertain) this.forbidEffectKey(runId, effectIdempotencyKey);
+          const res: ReconciledIntentResolution = {
+            intent: effectiveIntent, action: "settled", settlement,
+            ...(uncertain ? { unconfirmed: { callKey, toolName, effectIdempotencyKey, targetResources,
+              reason: `Effect unconfirmed after recovery of "${toolName}" (${callKey}).` } } : {}),
+            writerVerifiedStopped: decision.writerStopped, finalCommitEpochFenced: false,
+            newEffectOutcome: effectOutcomeOf(settlement),
+          };
+          return invoked || uncertain ? withTerminateStamp(res) : res;
         });
       } finally {
-        if (!confirmedUnstarted) this.unmarkLocalWriterActive(runId, effectiveIntent.callKey);
+        wait.release();
       }
-      });
-    }
+    };
 
-    if (isFencedOrStopped) {
-      this.releaseVerifiedWriterLock(runId, intent.callKey, intent.jobId);
-    }
     this.forbidEffectKey(runId, intent.effectIdempotencyKey);
     const reason = !toolVersionMatches
       ? `Tool "${intent.toolName}" version changed during recovery; zero retries issued.`
@@ -1887,44 +1633,19 @@ export class DurableRecoveryOrchestrator {
 export interface ConsumedNotificationRecord {
   readonly slot: NotificationSlotTarget;
   readonly commandId?: string;
+  readonly approval?: Extract<JournalRecord["entry"], { kind: "notification_consumed" }>["approval"];
 }
 
 export type CheckpointResumeResult =
+  | { readonly kind: "nothing_pending" }
+  | { readonly kind: "pending_terminal"; readonly pending: DurablePendingTerminalAfterTurn }
   | {
-      readonly kind: "nothing_pending";
-    }
-  | {
-      readonly kind: "still_parked";
-      readonly parkedState: DurableParkedRunState;
+      readonly kind: "turn";
+      readonly turn?: DurableTurnHeader;
+      readonly outcome: TurnProgress["outcome"];
       readonly consumedNotifications: readonly ConsumedNotificationRecord[];
-      readonly writerUpdates: readonly Extract<
-        JournalRecord["entry"],
-        { readonly kind: "writer_state_update" }
-      >[];
+      readonly writerUpdates: readonly Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }>[];
       readonly extraFactEvents: readonly FactEvent[];
-      readonly unconfirmedEffects: readonly UnconfirmedEffectRecord[];
-    }
-  | {
-      readonly kind: "turn_settled";
-      readonly assistantTurn?: AssistantTurnItem;
-      readonly settlements: readonly ToolSettlementItem[];
-      readonly unconfirmedEffects: readonly UnconfirmedEffectRecord[];
-      readonly consumedNotifications: readonly ConsumedNotificationRecord[];
-      readonly writerUpdates: readonly Extract<
-        JournalRecord["entry"],
-        { readonly kind: "writer_state_update" }
-      >[];
-      readonly extraFactEvents: readonly FactEvent[];
-      readonly terminateAfterCallTriggered: boolean;
-      readonly terminateCallFailed: boolean;
-      readonly hadToolCalls: boolean;
-      readonly isConvergenceStep: boolean;
-      readonly hardBudgetExceededAfterSettle: boolean;
-      readonly failedAfterTurnError?: string;
-      readonly durabilityRequired?: {
-        readonly reason: DurabilityRequiredReason;
-        readonly callKey?: string;
-      };
     };
 
 export interface RecoveryFailureMaterialization {
@@ -1937,23 +1658,34 @@ export interface RecoveryFailureMaterialization {
 }
 
 export async function resumeDurableCheckpoint(input: {
+  readonly failure?: { cause: unknown };
+  readonly admitStart?: AdmitStart;
+  readonly tryAcquireExecutionSlot?: JournalPort["tryAcquireExecutionSlot"];
+  readonly foreground?: ForegroundPort;
   readonly orchestrator: DurableRecoveryOrchestrator;
   readonly runId: string;
   readonly reconstructed: ReconstructedRunState;
   readonly writerEpoch: number;
   readonly catalogByName: ReadonlyMap<string, EngineToolSpec>;
+  readonly checkpointBindings?: ReadonlyMap<string, EngineToolSpec>;
   readonly metaToolNames?: ReadonlySet<string>;
   readonly metaBatchWrapperNames?: ReadonlySet<string>;
   readonly policyGate: PolicyGate;
   readonly lockCoordinator: ResourceLockCoordinator;
-  readonly executionSlots?: import("./resource-lock.js").ExecutionSlotLimiter;
+  readonly executionSlots?: ExecutionSlotLimiter;
+  readonly getLiveToolSpec?: (name: string) => EngineToolSpec | undefined;
+  readonly isDurableJournal?: boolean;
+  readonly isCancelPending?: () => boolean;
+  readonly waitForPendingCancel?: () => Promise<void>;
   readonly bindOrdinaryParent?: (identity:{callKey:string;providerCallId:string;sourceIndex:number},
     observer: import("./scheduler.js").NestedRecoveryObserver) =>
     ReturnType<import("./scheduler.js").CausalToolScheduler["bindNestedCalls"]>;
   readonly writerLivenessGuard: RunWriterLivenessGuard;
   readonly isCancelAccepted: () => boolean;
   readonly isDeadlineExceeded: () => boolean;
+  readonly getDeadlineAtMs?: () => number | undefined;
   readonly isToolRevoked: (toolName: string) => boolean;
+  readonly onRevocation?: (check: () => void) => () => void;
   readonly nextSeq: () => number;
   readonly abortSignal: AbortSignal;
   readonly spillPort?: ArtifactSpillPort;
@@ -1964,14 +1696,13 @@ export async function resumeDurableCheckpoint(input: {
     fact: FactEvent,
     extraEntries?: readonly JournalRecord["entry"][],
   ) => Promise<void>;
-  readonly commitRecoveryAttempt?: (info: {
-    readonly callKey: string;
-    readonly dispatchPermit: string;
-    readonly nextRecoveryAttemptCount: number;
-      readonly previousWriterStopped?: true;
-    readonly intent: ReconstructedDispatchIntent;
-  }) => Promise<void>;
-  readonly commitPostCallOutcome?: (entries: readonly JournalRecord["entry"][]) => Promise<void>;
+  readonly replayChannel?: RunCommitChannel;
+  readonly isDispatchFenced?: ToolStartControl["isDispatchFenced"];
+  readonly isDurabilityBlocked?: ToolStartControl["isDurabilityBlocked"];
+  readonly isTerminating?: ToolStartControl["isTerminating"];
+  readonly usageLimit?: ToolStartControl["usageLimit"];
+  readonly mutationsLocked?: boolean;
+  readonly commitPostCallOutcome?: (entries: readonly JournalRecord["entry"][]) => Promise<void | false>;
   readonly onFailureStateSnapshot?: (getter: () => RecoveryFailureMaterialization) => void;
   readonly isGovernanceAuthorityMissing?: () => boolean;
   readonly isHardBudgetExceeded?: () => boolean;
@@ -1981,7 +1712,6 @@ export async function resumeDurableCheckpoint(input: {
     orchestrator,
     runId,
     reconstructed,
-    writerEpoch,
     catalogByName,
     metaToolNames,
     metaBatchWrapperNames,
@@ -1998,7 +1728,6 @@ export async function resumeDurableCheckpoint(input: {
     spillPort,
     onToolProgress,
     commitDispatchIntent,
-    commitRecoveryAttempt,
     commitPostCallOutcome,
     onFailureStateSnapshot,
   } = input;
@@ -2012,31 +1741,14 @@ export async function resumeDurableCheckpoint(input: {
   const orphanMetaWrappers = reconstructed.orphanMetaWrappers ?? [];
 
   if (!parked && !inFlight && unsettled.length === 0 && orphanMetaWrappers.length === 0) {
-    if (pendingTerm) {
-      return {
-        kind: "turn_settled",
-        settlements: [],
-        unconfirmedEffects: [],
-        consumedNotifications: [],
-        writerUpdates: [],
-        extraFactEvents: [],
-        terminateAfterCallTriggered: pendingTerm.reason === "terminate_after_call",
-        terminateCallFailed: pendingTerm.terminateCallFailed === true,
-        hadToolCalls: false,
-        isConvergenceStep: pendingTerm.reason === "convergence_step",
-        hardBudgetExceededAfterSettle: pendingTerm.reason === "hard_budget_exceeded",
-        ...(pendingTerm.reason === "failed_after_turn"
-          ? { failedAfterTurnError: pendingTerm.errorMessage ?? "Run failed before terminal seal." }
-          : {}),
-        ...(pendingTerm.durabilityRequired
-          ? { durabilityRequired: pendingTerm.durabilityRequired }
-          : {}),
-      };
-    }
-    return { kind: "nothing_pending" };
+    return pendingTerm ? { kind: "pending_terminal", pending: pendingTerm } : { kind: "nothing_pending" };
   }
 
   const activeStepToolSnapshots = parked?.stepToolSnapshots ?? inFlight?.stepToolSnapshots;
+  const reconciliationTool = (name: string) => {
+    const prior = input.checkpointBindings?.get(name);
+    return prior?.reconcile ? prior : catalogByName.get(name);
+  };
   let observedHardBudgetExceeded =
     parked?.hardBudgetExceededAfterSettle === true ||
     inFlight?.hardBudgetExceededAfterSettle === true;
@@ -2052,13 +1764,14 @@ export async function resumeDurableCheckpoint(input: {
 
   const consumedNotifications: ConsumedNotificationRecord[] = [];
   const consumedSlotKeySet = new Set<string>(reconstructed.consumedNotificationIds);
-  const recordConsumedNotification = (slot: NotificationSlotTarget, commandId?: string): void => {
+  const recordConsumedNotification = (slot: NotificationSlotTarget, commandId?: string, approval?: ConsumedNotificationRecord["approval"]): void => {
     const slotKey = encodeNotificationSlotKey(slot);
     if (!consumedSlotKeySet.has(slotKey)) {
       consumedSlotKeySet.add(slotKey);
       consumedNotifications.push({
         slot,
-        ...(commandId ? { commandId } : {}),
+        ...(commandId !== undefined ? { commandId } : {}),
+        ...(approval ? { approval } : {}),
       });
     }
   };
@@ -2067,39 +1780,37 @@ export async function resumeDurableCheckpoint(input: {
   const verifiedTerminatedJobCallKeys = new Set<string>();
   const recordWriterUpdate = async (
     wsu: Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }>,
-    opts?: { readonly deferToBatch?: boolean },
-  ): Promise<void> => {
+    notification?: JobConsumption,
+  ): Promise<void | false> => {
     if (wsu.writerLiveness === "terminated_verified") {
       verifiedTerminatedJobCallKeys.add(wsu.callKey);
     }
-    if (commitPostCallOutcome && opts?.deferToBatch !== true) {
-      await commitPostCallOutcome([wsu]);
-      return;
-    }
+    if (commitPostCallOutcome) return commitPostCallOutcome(notification ? [wsu, notification] : [wsu]);
+    if (notification?.slot) recordConsumedNotification(notification.slot, notification.commandId);
     writerUpdates.push(wsu);
   };
+  const outputOptions = (name: string, deadline?: number) => ({
+    signal: abortSignal, port: spillPort, save: recordWriterUpdate,
+    deadline: Math.min(deadline ?? Infinity, reconstructed.runDeadlineAtMs ?? Infinity),
+    limit: (activeStepToolSnapshots?.[name] ?? reconciliationTool(name))?.maxOutputBytes,
+  });
   async function recordAcceptedJob(
     base: Omit<DurableParkedExternalJobRecord, "jobId" | "ownerEpoch" | "deadlineMs">,
-    outcome: ToolAcceptedOutcome,
-    lock?: {releaseLockOnce: () => void; markRetainLock: () => void},
+    outcome: ToolAcceptedOutcome, dispatchPermit: string,
   ): Promise<DurableParkedExternalJobRecord> {
+    const job = parkJob(base, outcome, outcome.controlHandle?.cancel ? input.writerEpoch : undefined);
     const verified = await writerLivenessGuard.retainOrReleaseAcceptedJobLock({
-      callKey: base.callKey,
-      outcome,
-      releaseLockOnce: lock?.releaseLockOnce ?? (() => undefined),
-      hasLockLease: lock !== undefined,
-      tryCancel: isCancelAccepted(),
+      callKey: base.callKey, dispatchPermit, outcome,
+      controllerEpoch: job.controllerEpoch, inspectJob: input.replayChannel && jobInspector(input.replayChannel),
+      tryCancel: shouldStopJob(outcome, getNowMs(), isCancelAccepted() || isDeadlineExceeded()),
     });
-    if (!verified) lock?.markRetainLock();
+
     await recordWriterUpdate({
-      kind: "writer_state_update", callKey: base.callKey, jobId: outcome.jobId, effectOutcome: "pending",
+      kind: "writer_state_update", callKey: base.callKey, jobId: outcome.jobId,
+      acceptedJob: acceptedJobBinding(job), effectOutcome: "pending",
       writerLiveness: verified ? "terminated_verified" : "alive", finalCommitEpochFenced: outcome.finalCommitEpochFenced,
     });
-    return {
-      ...base, jobId: outcome.jobId, ownerEpoch: outcome.ownerEpoch, deadlineMs: outcome.deadlineMs,
-      targetResources: outcome.targetResources.length ? outcome.targetResources : base.targetResources,
-      finalCommitEpochFenced: outcome.finalCommitEpochFenced,
-    };
+    return job;
   }
 
   const extraFactEvents: FactEvent[] = [];
@@ -2117,7 +1828,7 @@ export async function resumeDurableCheckpoint(input: {
   };
   const stillPendingApprovals: DurableParkedApprovalRecord[] = [];
   const stillPendingJobs: DurableParkedExternalJobRecord[] = [];
-  const orphanDeferredCalls: DurableParkedDependentCallRecord[] = [];
+
   const recoveredCallsForOrphanTurn: ToolCallItem[] = [];
   const batchPlans = new Map<string, NestedBatchPlan>();
   for (const intent of reconstructed.allIntentsByCallKey.values()) {
@@ -2132,91 +1843,116 @@ export async function resumeDurableCheckpoint(input: {
   const pendingJobMap = new Map<string, DurableParkedExternalJobRecord>(
     (parked?.pendingExternalJobs ?? []).map((j) => [j.callKey, j]),
   );
+  // A job is the original in-flight call with a fixed external owner. It never gets a second start.
+  for (const job of pendingJobMap.values()) {
+    const original = reconstructed.allIntentsByCallKey.get(job.callKey);
+    if (job.foregroundChildId !== undefined) {
+      if (!original?.foreground && !handledCallKeys.has(job.callKey)) throw new Error("Missing foreground dispatch for a parked child.");
+      continue;
+    }
+    if (original?.jobId !== undefined && original.jobId !== job.jobId) throw new Error("Conflicting external job identities.");
+    const earlier = original?.acceptedJob;
+    const acceptedJob = acceptedJobBinding(earlier ?? job);
+    acceptedJob.deadlineMs = Math.min(acceptedJob.deadlineMs, job.deadlineMs);
+    const prior = knownLeafSettlements.get(job.callKey) ?? original?.settledSnapshot;
+    unreconciledIntentMap.set(job.callKey, {
+      effectClass: "external", argsDigest: "", args: {}, recoveryAttemptCount: 0,
+      writerLiveness: job.finalCommitEpochFenced ? "terminated_verified" : "alive", effectOutcome: "pending",
+      ...original, callKey: job.callKey, providerCallId: job.providerCallId, sourceIndex: job.sourceIndex,
+      toolName: job.toolName, effectIdempotencyKey: job.effectIdempotencyKey, conflictDomain: job.conflictDomain,
+      targetResources: acceptedJob.targetResources, jobId: job.jobId, writerEpoch: acceptedJob.ownerEpoch, acceptedJob,
+      finalCommitEpochFenced: job.finalCommitEpochFenced || original?.finalCommitEpochFenced,
+      terminateAfterCall: job.terminateAfterCall || original?.terminateAfterCall,
+      ...(prior ? { settledSnapshot: prior, effectOutcome: effectOutcomeOf(prior) } : {}),
+    });
+  }
+  const foregroundChildren = new Map<string, string>();
+  for (const fact of reconstructed.facts) {
+    if (fact.type !== "subrun_spawned" || fact.parentCallKey === undefined) continue;
+    const prior = foregroundChildren.get(fact.parentCallKey);
+    if (prior !== undefined && prior !== fact.childRunId) throw new Error("Conflicting foreground child bindings.");
+    foregroundChildren.set(fact.parentCallKey, fact.childRunId);
+  }
   const pendingDeferredMap = new Map<string, DurableParkedDependentCallRecord>(
     (parked?.deferredCalls ?? []).map((d) => [d.callKey, d]),
   );
   let failingCallKey: string | undefined;
-  let terminateAfterCallTriggered = false;
-  let terminateCallFailed = false;
-  const observeSettledTermination = (s: ToolSettlementItem): void => {
-    if (s.triggeredTerminateAfterCall === true) {
-      terminateAfterCallTriggered = true;
-      if (s.terminateCallFailed === true || s.status !== "ok") {
-        terminateCallFailed = true;
-      }
-    }
-  };
-  for (const priorSettled of settlements) {
-    observeSettledTermination(priorSettled);
+  const effects = new StepEffects();
+  const nestedCalls = reconstructed.nestedCalls ?? new Map<string, ReadonlyMap<number, CallIdentity>>();
+  const activeCalls = new Set((parked ?? inFlight)?.assistantBlocks
+    .filter((block): block is ToolCallItem => block.type === "tool_call").map(block => block.callKey));
+  if (!parked && !inFlight) {
+    for (const intent of [...unsettled, ...orphanMetaWrappers]) activeCalls.add(intent.callKey);
   }
-  if (!parked) {
-    const activeTurnPrefix = inFlight ? `${inFlight.attemptId}:` : undefined;
-    for (const settledFact of reconstructed.settledFactsByCallKey.values()) {
-      if (activeTurnPrefix === undefined || settledFact.callKey.startsWith(activeTurnPrefix)) {
-        observeSettledTermination(settledFact);
-      }
-    }
+  for (const key of activeCalls) {
+    for (const child of nestedCalls.get(key)?.values() ?? []) activeCalls.add(child.callKey);
+  }
+  const observeSettlement = (settlement: ToolSettlementItem): void => {
+    const nested = settlement.nested ?? reconstructed.allIntentsByCallKey.get(settlement.callKey)?.nested;
+    effects.observe(nested ? { ...settlement, nested } : settlement);
+    if (settlement.status !== "uncertain" || settlement.isMetaWrapper) return;
+    const key = settlement.callKey;
+    const intent = reconstructed.allIntentsByCallKey.get(key);
+    // A delegation describes the allowed scope. Only its child can identify the actual writers.
+    if (intent?.foreground || foregroundChildren.has(key)) return;
+    const job = pendingJobMap.get(key);
+    const position = intent ?? job ?? (parked ?? inFlight)?.assistantBlocks.find(
+      (block): block is ToolCallItem => block.type === "tool_call" && block.callKey === key);
+    if (position) effects.unconfirmed(position, {
+      callKey: key, targetResources: job?.targetResources ?? intent?.targetResources ?? [],
+    });
+  };
+  for (const result of settlements) observeSettlement(result);
+  for (const key of activeCalls) {
+    const intent = reconstructed.allIntentsByCallKey.get(key);
+    const known = knownLeafSettlements.get(key) ?? intent?.settledSnapshot;
+    if (known) observeSettlement(applyCallTerminateBinding(known,
+      intent?.terminateAfterCall === true && known.executionStarted === true));
   }
 
-  const emitNestedLeafFact = (leafSettlement: ToolSettlementItem): void => {
-    observeSettledTermination(leafSettlement);
-    if (!knownLeafSettlements.has(leafSettlement.callKey)) {
-      knownLeafSettlements.set(leafSettlement.callKey, leafSettlement);
-      extraFactEvents.push({
-        channel: "fact",
-        runId,
-        seq: nextSeq(),
-        version: 0,
-        type: "tool_settled",
-        settlement: leafSettlement,
-      });
-    }
+  const announce = (settlement: ToolSettlementItem) => {
+    const event: FactEvent = { channel: "fact", runId, seq: nextSeq(), version: 0, type: "tool_settled", settlement };
+    if (commitPostCallOutcome) return commitPostCallOutcome([{ kind: "fact", event }]).then(() => undefined);
+    extraFactEvents.push(event);
+  };
+  const emitNestedLeafFact = (leaf: ToolSettlementItem) => {
+    observeSettlement(leaf);
+    if (knownLeafSettlements.has(leaf.callKey)) return;
+    const nested = reconstructed.allIntentsByCallKey.get(leaf.callKey)?.nested;
+    const settlement = nested && !leaf.nested ? { ...leaf, nested } : leaf;
+    knownLeafSettlements.set(leaf.callKey, settlement);
+    return announce(settlement);
   };
 
-  const parkedApprovalByCallKey = new Map<string, DurableParkedApprovalRecord>(
-    (parked?.pendingApprovals ?? []).map((a) => [a.callKey, a]),
-  );
+  const parkedApprovalByCallKey = new Map(pendingApprovalMap);
 
-  const nestedBatchPrefixes: { readonly prefix: string; readonly batchCallKey: string }[] = [];
-  const registeredBatchPrefixKeys = new Set<string>();
-  const registerBatchPrefix = (bKey: string): void => {
-    if (registeredBatchPrefixKeys.has(bKey)) return;
-    registeredBatchPrefixKeys.add(bKey);
-    nestedBatchPrefixes.push(
-      { prefix: `${bKey}:item:`, batchCallKey: bKey },
-      { prefix: `${bKey}:nested:`, batchCallKey: bKey },
-    );
-  };
   const nestedContinuationByBatchCallKey = new Map<string, DurableNestedBatchContinuation>();
-  for (const app of parked?.pendingApprovals ?? []) {
-    if (app.nestedBatchContinuation) {
-      const bKey = app.nestedBatchContinuation.batchCallKey;
-      registerBatchPrefix(bKey);
-      nestedContinuationByBatchCallKey.set(bKey, app.nestedBatchContinuation);
+  for (const pending of [...pendingApprovalMap.values(), ...pendingJobMap.values()]) {
+    const cont = pending.nestedBatchContinuation;
+    if (cont) nestedContinuationByBatchCallKey.set(cont.batchCallKey, cont);
+  }
+
+  const batchParent = (cont: DurableNestedBatchContinuation) =>
+    ({ callKey: cont.batchCallKey, providerCallId: cont.batchProviderCallId });
+  function restoredChild(parent: CallIdentity, index: number): CallIdentity {
+    const recorded = nestedCalls.get(parent.callKey)?.get(index);
+    if (recorded) return recorded;
+    const child = nestedCall(parent, index);
+    if (activeCalls.has(child.callKey) || reconstructed.allIntentsByCallKey.has(child.callKey)) {
+      throw new Error("Ambiguous legacy call identity: " + child.callKey);
     }
-    if (app.isMetaWrapper === true) registerBatchPrefix(app.callKey);
-  }
-  for (const job of parked?.pendingExternalJobs ?? []) {
-    if (job.nestedBatchContinuation) {
-      const bKey = job.nestedBatchContinuation.batchCallKey;
-      registerBatchPrefix(bKey);
-      nestedContinuationByBatchCallKey.set(bKey, job.nestedBatchContinuation);
-    }
-  }
-  for (const def of parked?.deferredCalls ?? []) {
-    if (def.isMetaWrapper === true) registerBatchPrefix(def.callKey);
-  }
-  for (const blk of parked?.assistantBlocks ?? []) {
-    if (blk.type === "tool_call" && blk.isMetaWrapper === true) registerBatchPrefix(blk.callKey);
-  }
-  for (const w of orphanMetaWrappers) registerBatchPrefix(w.callKey);
-  for (const blk of inFlight?.assistantBlocks ?? []) {
-    if (blk.type === "tool_call" && blk.isMetaWrapper === true) registerBatchPrefix(blk.callKey);
+    return child;
   }
 
   const unhandledOrphanWrappers = new Map<string, ReconstructedDispatchIntent>(
     orphanMetaWrappers.map((w) => [w.callKey, w]),
   );
+  for (const def of parked?.deferredCalls ?? []) {
+    const persisted = reconstructed.allIntentsByCallKey.get(def.callKey);
+    if (def.isMetaWrapper && persisted && !handledCallKeys.has(def.callKey)) {
+      unhandledOrphanWrappers.set(def.callKey, persisted);
+    }
+  }
   for (const app of parked?.pendingApprovals ?? []) {
     if (
       app.isMetaWrapper === true &&
@@ -2230,26 +1966,12 @@ export async function resumeDurableCheckpoint(input: {
     }
   }
 
-  const parseNestedBatchItemOwner = (
-    callKey: string,
-  ): { readonly batchCallKey: string; readonly itemIndex: number } | undefined => {
-    for (const { prefix, batchCallKey } of nestedBatchPrefixes) {
-      if (callKey.startsWith(prefix)) {
-        const suffix = callKey.slice(prefix.length);
-        if (/^\d+$/.test(suffix)) {
-          return { batchCallKey, itemIndex: Number(suffix) };
-        }
-      }
-    }
-    return undefined;
-  };
-  const isNestedBatchItemCallKey = (callKey: string): boolean =>
-    parseNestedBatchItemOwner(callKey) !== undefined;
-
   const bindParent = (identity: { callKey: string; providerCallId: string; sourceIndex: number }) =>
-    input.bindOrdinaryParent?.(identity, {
+    (input.bindOrdinaryParent ?? ((parent, observer) => scheduler.bindNestedCalls({
+      identity: parent, sourceIndex: parent.sourceIndex, nextNestedItemIndex: 0, isMetaBatchWrapper: false,
+    }, observer)))(identity, {
       unconfirmed: addUnconfirmed,
-      settled: observeSettledTermination,
+      settled: observeSettlement,
       recover(child, name, args) {
         const key = child.callKey;
         const intent = reconstructed.allIntentsByCallKey.get(key);
@@ -2274,1139 +1996,251 @@ export async function resumeDurableCheckpoint(input: {
         throw new Error("Recovered nested call has no resolved outcome: " + key);
       },
     });
-  const parentsWithProgress = new Set<string>();
-  for (const history of [
-    reconstructed.allIntentsByCallKey.values(),
-    reconstructed.settledFactsByCallKey.values(),
-    parked?.pendingApprovals ?? [],
-    parked?.pendingExternalJobs ?? [],
-    parked?.deferredCalls ?? [],
-  ]) {
-    for (const call of history) {
-      const parent = recordedParent(reconstructed.allIntentsByCallKey, call);
-      if (parent) parentsWithProgress.add(parent.callKey);
-    }
-  }
+  const executionSlots = input.executionSlots ?? new ExecutionSlotLimiter(reconstructed.persistedSpec?.limits?.maxConcurrentTools);
   const executionScopeFor = (intent: ReconstructedDispatchIntent): RecoveredExecutionScope => ({
-    slots: input.executionSlots,
-    hasPriorChild: parentsWithProgress.has(intent.callKey),
-    ...(!recordedParent(reconstructed.allIntentsByCallKey, intent) &&
-    !isNestedBatchItemCallKey(intent.callKey) &&
-    !intent.isMetaWrapper
+    interruptedAttemptId: reconstructed.interruptedAttemptId,
+    replayChannel: input.replayChannel,
+    slots: executionSlots, effects,
+    admitStart: input.admitStart, tryAcquireExecutionSlot: input.tryAcquireExecutionSlot,
+    hasPriorChild: nestedCalls.has(intent.callKey),
+    ordinaryChild: !!intent.nested && !reconstructed.allIntentsByCallKey.get(intent.nested.parentCallKey)?.isMetaWrapper,
+    readOnlyParent: intent.nested !== undefined && reconstructed.allIntentsByCallKey.get(intent.nested.parentCallKey)?.effectClass === "pure_read",
+    ...(!intent.nested && !intent.isMetaWrapper
       ? { bindParent: () => bindParent(intent) }
       : {}),
   });
 
   const reconciledNestedByCallKey = new Map<string, ReconciledIntentResolution>();
-  function nestedEvidence(parent: string, index: number) {
-    const nested = `${parent}:nested:${index}`;
-    const item = `${parent}:item:${index}`;
-    const prior = knownLeafSettlements.get(nested) ?? knownLeafSettlements.get(item)
-      ?? reconstructed.allIntentsByCallKey.get(nested)?.settledSnapshot ?? reconstructed.allIntentsByCallKey.get(item)?.settledSnapshot;
-    const reconciled = reconciledNestedByCallKey.get(nested) ?? reconciledNestedByCallKey.get(item);
-    const intent = reconstructed.allIntentsByCallKey.get(nested) ?? reconstructed.allIntentsByCallKey.get(item);
-    return {prior, reconciled, intent, settled: prior ?? reconciled?.settlement, progressed: Boolean(prior || reconciled),
-      consume() { reconciledNestedByCallKey.delete(nested); reconciledNestedByCallKey.delete(item); }};
+  function nestedEvidence(parent: CallIdentity, index: number) {
+    const id = restoredChild(parent, index);
+    const intent = reconstructed.allIntentsByCallKey.get(id.callKey);
+    const prior = knownLeafSettlements.get(id.callKey) ?? intent?.settledSnapshot;
+    const reconciled = reconciledNestedByCallKey.get(id.callKey);
+    return { id, prior, reconciled, intent, settled: prior ?? reconciled?.settlement,
+      consume() { reconciledNestedByCallKey.delete(id.callKey); } };
   }
-  const pendingNestedContinuations: {
+  const pendingNestedContinuations = new Map<string, {
     readonly cont: DurableNestedBatchContinuation;
     readonly firstRes: ReconciledIntentResolution;
-  }[] = [];
+  }>();
+
+  const turn = parked ?? inFlight;
+  const turnHeader = (orphanCalls: readonly ToolCallItem[]): DurableTurnHeader => turn ?? {
+    step: Math.max(1, reconstructed.currentStep), attemptId: reconstructed.interruptedAttemptId ?? `${runId}:recovered`,
+    lastAssistantText: reconstructed.lastAssistantText, origin: resolveRecoveredOrigin(reconstructed),
+    stopReason: "interrupted" as const, assistantBlocks: orphanCalls,
+  };
+
+  const knownSettlement = (key: string) => knownLeafSettlements.get(key) ??
+    reconstructed.allIntentsByCallKey.get(key)?.settledSnapshot;
+  // A crash may precede canonical pairing or parking even though the result itself is durable.
+  for (const call of turn?.assistantBlocks ?? []) {
+    if (call.type !== "tool_call" || handledCallKeys.has(call.callKey) || unreconciledIntentMap.has(call.callKey)) continue;
+    const known = knownSettlement(call.callKey);
+    if (!known) continue;
+    settlements.push(known);
+    observeSettlement(known);
+    handledCallKeys.add(call.callKey);
+  }
 
   onFailureStateSnapshot?.(() => {
-    const snapUnconfirmed: UnconfirmedEffectRecord[] = [
-      ...(parked?.unconfirmedEffects ?? []),
-      ...unconfirmedEffects,
-    ];
-    const seenUncKeys = new Set(snapUnconfirmed.map((u) => u.callKey));
-    const snapSettlements: ToolSettlementItem[] = [...settlements];
-    const seenSetKeys = new Set(snapSettlements.map((s) => s.callKey));
-    const snapOrphanCalls: ToolCallItem[] = [...recoveredCallsForOrphanTurn];
-    const seenOrphanKeys = new Set(snapOrphanCalls.map((c) => c.callKey));
-    const snapWriterUpdates = [...writerUpdates];
-
-    const mergedJobs: DurableParkedExternalJobRecord[] = [...stillPendingJobs];
-    const seenJobKeys = new Set(mergedJobs.map((j) => j.callKey));
-    for (const j of pendingJobMap.values()) {
-      if (!seenJobKeys.has(j.callKey)) {
-        seenJobKeys.add(j.callKey);
-        mergedJobs.push(j);
+    // Preserve only evidence that hasn't reached the scheduler yet. Pending
+    // approvals, jobs and unstarted calls go back through its normal stop pass.
+    const byKey = <T extends { callKey: string }>(rows: Iterable<T>) =>
+      new Map(Array.from(rows, row => [row.callKey, row] as const));
+    const unknown = byKey([...(parked?.unconfirmedEffects ?? []), ...unconfirmedEffects]);
+    const known = byKey(settlements);
+    const orphan = byKey(recoveredCallsForOrphanTurn);
+    const updates = [...writerUpdates];
+    const jobs = byKey([...pendingJobMap.values(), ...stillPendingJobs]);
+    const approvals = byKey([...pendingApprovalMap.values(), ...stillPendingApprovals]);
+    const rememberRoot = (intent: ReconstructedDispatchIntent) => {
+      if (turn || intent.nested || orphan.has(intent.callKey)) return;
+      orphan.set(intent.callKey, {
+        type: "tool_call", callKey: intent.callKey, providerCallId: intent.providerCallId,
+        sourceIndex: intent.sourceIndex, name: intent.toolName, args: intent.args,
+        argsDigest: intent.argsDigest, effectIdempotencyKey: intent.effectIdempotencyKey,
+        ...(intent.isMetaWrapper && { isMetaWrapper: true }),
+      });
+    };
+    const rememberBatch = (parent: CallIdentity, name: string, results: NestedBatchItemResult[], remaining: NestedBatchPlan) => {
+      if (known.has(parent.callKey)) return;
+      for (const entry of remaining) {
+        const prior = nestedEvidence(parent, results.length).settled;
+        results.push(prior ? toNestedBatchItemResult(entry.name, prior)
+          : { name: entry.name, status: "cancelled", output: "Cancelled before dispatch due to infrastructure failure.",
+            notStartedReason: "cancelled_before_dispatch" });
       }
+      known.set(parent.callKey, buildNestedBatchWrapperSettlement({
+        seq: 0, callKey: parent.callKey, providerCallId: parent.providerCallId, batchToolName: name,
+        results, forceFailedStatus: true,
+      }).settlement);
+    };
+    for (const { cont, firstRes } of pendingNestedContinuations.values()) {
+      if (firstRes.parkedJob) jobs.set(firstRes.parkedJob.callKey, { ...firstRes.parkedJob, nestedBatchContinuation: cont });
+      else if (firstRes.settlement) rememberBatch(batchParent(cont), cont.batchToolName, [
+        ...cont.priorResults, toNestedBatchItemResult(firstRes.settlement.toolName, firstRes.settlement),
+      ], cont.remainingCalls);
     }
-    const mergedApprovals: DurableParkedApprovalRecord[] = [...stillPendingApprovals];
-    const seenAppKeys = new Set(mergedApprovals.map((a) => a.callKey));
-    for (const a of pendingApprovalMap.values()) {
-      if (!seenAppKeys.has(a.callKey)) {
-        seenAppKeys.add(a.callKey);
-        mergedApprovals.push(a);
-      }
-    }
-
-    for (const { cont, firstRes } of pendingNestedContinuations) {
-      if (firstRes.action === "parked_external_job" && firstRes.parkedJob) {
-        if (!seenJobKeys.has(firstRes.parkedJob.callKey)) {
-          seenJobKeys.add(firstRes.parkedJob.callKey);
-          mergedJobs.push({
-            ...firstRes.parkedJob,
-            nestedBatchContinuation: cont,
-          });
-        }
-      } else if (firstRes.settlement && !seenSetKeys.has(cont.batchCallKey)) {
-        const batchResults: NestedBatchItemResult[] = [
-          ...cont.priorResults,
-          toNestedBatchItemResult(firstRes.settlement.toolName, firstRes.settlement),
-        ];
-        for (let idx = 0; idx < cont.remainingCalls.length; idx++) {
-          const rem = cont.remainingCalls[idx]!;
-          const itemIndex = cont.priorResults.length + 1 + idx;
-          const settled = nestedEvidence(cont.batchCallKey, itemIndex).settled;
-          if (settled) {
-            batchResults.push(toNestedBatchItemResult(rem.name, settled));
-          } else {
-            batchResults.push({
-              name: rem.name,
-              status: "cancelled",
-              output: "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason: "cancelled_before_dispatch",
-            });
-          }
-        }
-        seenSetKeys.add(cont.batchCallKey);
-        snapSettlements.push(
-          buildNestedBatchWrapperSettlement({
-            seq: 0,
-            callKey: cont.batchCallKey,
-            providerCallId: cont.batchProviderCallId,
-            batchToolName: cont.batchToolName,
-            results: batchResults,
-            forceFailedStatus: true,
-          }).settlement,
-        );
-      }
-    }
-
     for (const intent of unreconciledIntentMap.values()) {
-      const matchingApp = parkedApprovalByCallKey.get(intent.callKey);
-      const parsedOwner = parseNestedBatchItemOwner(intent.callKey);
-      const nestedCont =
-        matchingApp?.nestedBatchContinuation ??
-        (parsedOwner ? nestedContinuationByBatchCallKey.get(parsedOwner.batchCallKey) : undefined);
-      const isNested = nestedCont !== undefined || parsedOwner !== undefined;
-      const interruptedMsg = `Tool "${intent.toolName}" reconciliation interrupted before outcome could be confirmed.`;
-      if (!seenUncKeys.has(intent.callKey) && !seenSetKeys.has(intent.callKey)) {
-        seenUncKeys.add(intent.callKey);
-        snapUnconfirmed.push({
-          callKey: intent.callKey,
-          toolName: intent.toolName,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-          targetResources: intent.targetResources,
-          reason: `In-flight dispatch_intent for "${intent.toolName}" did not finish reconciliation before recovery failure.`,
-        });
-        snapWriterUpdates.push({
-          kind: "writer_state_update",
-          callKey: intent.callKey,
-          ...(intent.jobId ? { jobId: intent.jobId } : {}),
-          effectOutcome: "uncertain",
-          writerLiveness: intent.finalCommitEpochFenced ? "terminated_verified" : "alive",
-          ...(intent.finalCommitEpochFenced !== undefined
-            ? { finalCommitEpochFenced: intent.finalCommitEpochFenced }
-            : {}),
-        });
-        if (!isNested && !seenSetKeys.has(intent.callKey)) {
-          seenSetKeys.add(intent.callKey);
-          snapSettlements.push({
-            kind: "tool_settlement",
-            seq: 0,
-            callKey: intent.callKey,
-            providerCallId: intent.providerCallId,
-            toolName: intent.toolName,
-            status: "uncertain",
-            content: [{ type: "text", text: interruptedMsg }],
-            isError: true,
-          });
-        } else if (nestedCont && !seenSetKeys.has(nestedCont.batchCallKey)) {
-          seenSetKeys.add(nestedCont.batchCallKey);
-          const batchResults: NestedBatchItemResult[] = [
-            ...nestedCont.priorResults,
-            {
-              name: intent.toolName,
-              status: "uncertain",
-              output: interruptedMsg,
-            },
-            ...nestedCont.remainingCalls.map((rem) => ({
-              name: rem.name,
-              status: "cancelled",
-              output: "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason: "cancelled_before_dispatch",
-            })),
-          ];
-          snapSettlements.push(
-            buildNestedBatchWrapperSettlement({
-              seq: 0,
-              callKey: nestedCont.batchCallKey,
-              providerCallId: nestedCont.batchProviderCallId,
-              batchToolName: nestedCont.batchToolName,
-              results: batchResults,
-              forceFailedStatus: true,
-            }).settlement,
-          );
-        }
+      const { callKey, toolName, effectIdempotencyKey, targetResources, jobId, finalCommitEpochFenced } = intent;
+      rememberRoot(intent);
+      if (intent.foreground || jobs.has(callKey) || unknown.has(callKey) || known.has(callKey)) continue;
+      const prior = knownSettlement(callKey);
+      if (prior) {
+        if (!intent.nested) known.set(callKey, prior);
+        continue;
       }
-      if (!parked && !isNested && !seenOrphanKeys.has(intent.callKey)) {
-        seenOrphanKeys.add(intent.callKey);
-        snapOrphanCalls.push({
-          type: "tool_call",
-          callKey: intent.callKey,
-          providerCallId: intent.providerCallId,
-          sourceIndex: intent.sourceIndex,
-          name: intent.toolName,
-          args: intent.args,
-          argsDigest: intent.argsDigest,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-        });
-      }
+      const reason = 'Could not confirm the prior effect of "' + toolName + '" before recovery failed.';
+      unknown.set(callKey, { callKey, toolName, effectIdempotencyKey, targetResources, reason });
+      updates.push({
+        kind: "writer_state_update", callKey, jobId, effectOutcome: "uncertain", finalCommitEpochFenced,
+        writerLiveness: finalCommitEpochFenced || intent.writerLiveness === "terminated_verified" ? "terminated_verified" : "alive",
+      });
+      const cont = parkedApprovalByCallKey.get(callKey)?.nestedBatchContinuation ??
+        (intent.nested && nestedContinuationByBatchCallKey.get(intent.nested.parentCallKey));
+      if (cont) rememberBatch(batchParent(cont), cont.batchToolName, [
+        ...cont.priorResults, { name: toolName, status: "uncertain", output: reason },
+      ], cont.remainingCalls);
+      else if (!intent.nested) known.set(callKey, {
+        kind: "tool_settlement", seq: 0, callKey, providerCallId: intent.providerCallId, toolName,
+        status: "uncertain", content: [{ type: "text", text: reason }], isError: true,
+      });
     }
-
-    for (const w of unhandledOrphanWrappers.values()) {
-      if (!parked && !seenOrphanKeys.has(w.callKey)) {
-        seenOrphanKeys.add(w.callKey);
-        snapOrphanCalls.push({
-          type: "tool_call",
-          callKey: w.callKey,
-          providerCallId: w.providerCallId,
-          sourceIndex: w.sourceIndex,
-          name: w.toolName,
-          args: w.args,
-          argsDigest: w.argsDigest,
-          effectIdempotencyKey: w.effectIdempotencyKey,
-        });
-      }
-      if (!seenSetKeys.has(w.callKey)) {
-        seenSetKeys.add(w.callKey);
-        const rawCalls = batchPlans.get(w.callKey) ?? catalogByName.get(w.toolName)?.describeBatch?.(w.args) ?? [];
-        const batchResults: NestedBatchItemResult[] = [];
-        for (let k = 0; k < rawCalls.length; k++) {
-          const entry = rawCalls[k]!;
-          const settledLeaf = nestedEvidence(w.callKey, k).settled;
-          if (settledLeaf) {
-            batchResults.push(toNestedBatchItemResult(entry.name, settledLeaf));
-          } else {
-            batchResults.push({
-              name: entry.name,
-              status: "cancelled",
-              output: "Cancelled before dispatch due to infrastructure failure.",
-              notStartedReason: "cancelled_before_dispatch",
-            });
-          }
-        }
-        snapSettlements.push(
-          buildNestedBatchWrapperSettlement({
-            seq: 0,
-            callKey: w.callKey,
-            providerCallId: w.providerCallId,
-            batchToolName: w.toolName,
-            results: batchResults,
-            forceFailedStatus: true,
-          }).settlement,
-        );
-      }
+    for (const wrapper of unhandledOrphanWrappers.values()) {
+      rememberRoot(wrapper);
+      const plan = batchPlans.get(wrapper.callKey) ?? catalogByName.get(wrapper.toolName)?.describeBatch?.(wrapper.args) ?? [];
+      rememberBatch(wrapper, wrapper.toolName, [], plan);
     }
-    snapOrphanCalls.sort((a, b) => (a.sourceIndex ?? 0) - (b.sourceIndex ?? 0));
-
-    const failureParkedState: DurableParkedRunState = parked
-      ? {
-          ...parked,
-          completedSettlements: deduplicateSettlementsByCallKey(snapSettlements),
-          unconfirmedEffects: snapUnconfirmed,
-          pendingApprovals: mergedApprovals,
-          pendingExternalJobs: mergedJobs,
-          deferredCalls: [...pendingDeferredMap.values()],
-        }
-      : inFlight
-        ? {
-            step: inFlight.step,
-            attemptId: inFlight.attemptId,
-            lastAssistantText: inFlight.lastAssistantText,
-            origin: inFlight.origin,
-            stopReason: inFlight.stopReason,
-            assistantBlocks: inFlight.assistantBlocks,
-            ...(inFlight.usage ? { usage: inFlight.usage } : {}),
-            ...(inFlight.continuationToken ? { continuationToken: inFlight.continuationToken } : {}),
-            completedSettlements: deduplicateSettlementsByCallKey(snapSettlements),
-            unconfirmedEffects: snapUnconfirmed,
-            pendingApprovals: mergedApprovals,
-            pendingExternalJobs: mergedJobs,
-            deferredCalls: [...orphanDeferredCalls],
-            isConvergenceStep: inFlight.isConvergenceStep,
-            hardBudgetExceededAfterSettle: inFlight.hardBudgetExceededAfterSettle,
-            stepToolSnapshots: inFlight.stepToolSnapshots,
-          }
-        : {
-            step: Math.max(1, reconstructed.currentStep),
-            attemptId: `${runId}:recovered`,
-            lastAssistantText: reconstructed.lastAssistantText,
-            origin: resolveRecoveredOrigin(reconstructed),
-            stopReason: "interrupted",
-            assistantBlocks: snapOrphanCalls,
-            completedSettlements: deduplicateSettlementsByCallKey(snapSettlements),
-            unconfirmedEffects: snapUnconfirmed,
-            pendingApprovals: mergedApprovals,
-            pendingExternalJobs: mergedJobs,
-            deferredCalls: [],
-          };
-
-    const extraEntries: JournalRecord["entry"][] = [
-      ...consumedNotifications.map((c) => ({
-        kind: "notification_consumed" as const,
-        requestId: getNotificationSlotRawId(c.slot),
-        slot: c.slot,
-        ...(c.commandId ? { commandId: c.commandId } : {}),
-      })),
-      ...snapWriterUpdates,
-      ...extraFactEvents.map((event) => ({ kind: "fact" as const, event })),
-    ];
-    const consumedCommandIds = [
-      ...new Set(
-        consumedNotifications
-          .map((c) => c.commandId)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      ),
-    ];
+    const header = turnHeader([...orphan.values()].sort((a, b) => a.sourceIndex - b.sourceIndex));
     return {
       batchPlans,
-      parkedState: failureParkedState,
-      extraEntries,
-      consumedCommandIds,
-      ...(failingCallKey !== undefined ? { failingCallKey } : {}),
-      verifiedTerminatedJobCallKeys,
+      parkedState: parkedTurn(header, {
+        settlements: [...known.values()], unconfirmedEffects: [...unknown.values()],
+        parkedApprovals: [...approvals.values()], parkedExternalJobs: [...jobs.values()],
+        deferredCalls: [...pendingDeferredMap.values()], terminateAfterCallTriggered: effects.terminating,
+        terminateCallFailed: effects.terminateFailed,
+      }),
+      extraEntries: [
+        ...consumedNotifications.map(c => ({ kind: "notification_consumed" as const, requestId: getNotificationSlotRawId(c.slot), ...c })),
+        ...updates, ...extraFactEvents.map(event => ({ kind: "fact" as const, event })),
+      ],
+      consumedCommandIds: consumedNotifications.flatMap(c => c.commandId === undefined ? [] : [c.commandId]),
+      failingCallKey, verifiedTerminatedJobCallKeys,
     };
   });
 
-  type SingleExecResult =
-    | {
-        readonly kind: "settled";
-        readonly settlement: ToolSettlementItem;
-        readonly unconfirmed?: UnconfirmedEffectRecord;
-      }
-    | { readonly kind: "parked_approval"; readonly record: DurableParkedApprovalRecord }
-    | { readonly kind: "parked_external_job"; readonly record: DurableParkedExternalJobRecord };
-
-  type AdmittedCallPlan =
-    | { readonly kind: "early"; readonly result: SingleExecResult }
-    | {
-        readonly kind: "admitted";
-        readonly spec: EngineToolSpec;
-        readonly execArgs: Readonly<Record<string, unknown>>;
-        readonly execEffectClass: ToolEffectClass;
-        readonly execConflictDomain: string;
-        readonly execTargets: readonly NormalizedResourceKey[];
-        readonly bindTerminate: boolean;
-        readonly effectiveExpectedVersion?: string;
-        readonly activeApprovedTicket?: ApprovalTicketSpec;
-      };
-
-  const evaluateLivePreDispatchStage = (
-    toolName: string,
-    effectClass: ToolEffectClass,
-    ticket: ApprovalTicketSpec | undefined,
-    phase: "pre_acquire" | "on_acquire" | "pre_commit" | "post_commit",
-  ):
-    | { readonly blocked: false }
-    | {
-        readonly blocked: true;
-        readonly status: "cancelled" | "denied";
-        readonly notStartedReason: NonNullable<ToolSettlementItem["notStartedReason"]>;
-        readonly text: string;
-      } => {
-    if (!orchestrator.admitStart) {
-      const error = ExecutionStartRefusedError.unavailable();
-      return { blocked: true, status: error.status, notStartedReason: error.reason, text: error.message };
-    }
-    const cancelOrDeadline = isCancelAccepted() || isDeadlineExceeded() || abortSignal.aborted;
-    const revoked = !cancelOrDeadline && isToolRevoked(toolName);
-    const ticketExpired = !cancelOrDeadline && !revoked && isApprovalTicketExpired(ticket, getNowMs());
-    const budgetBlocked =
-      !cancelOrDeadline &&
-      !revoked &&
-      !ticketExpired &&
-      effectClass !== "pure_read" &&
-      checkHardBudgetExceeded();
-    if (!cancelOrDeadline && !revoked && !ticketExpired && !budgetBlocked) {
-      return { blocked: false };
-    }
-    const suffix =
-      phase === "on_acquire"
-        ? " on acquire"
-        : phase === "pre_commit"
-          ? " before dispatch"
-          : phase === "post_commit"
-            ? " immediately before execution"
-            : "";
-    return {
-      blocked: true,
-      status: revoked ? "denied" : "cancelled",
-      notStartedReason: revoked
-        ? "permission_revoked"
-        : ticketExpired
-          ? "approval_expired"
-          : budgetBlocked
-            ? "budget_exceeded"
-            : "cancelled_before_dispatch",
-      text: revoked
-        ? `Permission revoked for tool "${toolName}"${suffix}.`
-        : ticketExpired
-          ? `Approval request "${ticket!.requestId}" expired${phase === "on_acquire" ? " on acquire" : ""} before execution.`
-          : budgetBlocked
-            ? `Tool call was not started${phase === "on_acquire" ? " on acquire" : phase === "post_commit" ? " immediately before execution" : ""} because hard budget was already exceeded.`
-            : phase === "on_acquire"
-              ? "Cancelled on acquire before dispatch."
-              : phase === "post_commit"
-                ? "Cancelled immediately before execution."
-                : "Cancelled before dispatch.",
-    };
+  const approvalNotifications = new Map<string, ConsumedNotificationRecord>();
+  const requested = new Map<string, DurableParkedApprovalRecord>();
+  const approvalOwners = new Map<string, string>();
+  for (const fact of reconstructed.facts) {
+    if (fact.type !== "approval_requested" || !fact.record) continue;
+    requested.set(fact.record.callKey, fact.record);
+    if (!approvalOwners.has(fact.ticket.requestId)) approvalOwners.set(fact.ticket.requestId, fact.record.callKey);
+  }
+  for (const app of pendingApprovalMap.values()) {
+    if (!approvalOwners.has(app.ticket.requestId)) approvalOwners.set(app.ticket.requestId, app.callKey);
+  }
+  const restoreApproval = (app: DurableParkedApprovalRecord): RestoredApproval => {
+    const requestId = app.ticket.requestId;
+    if (approvalOwners.get(requestId) !== app.callKey) return { record: app };
+    const decided = reconstructed.approvalDecisions?.[app.callKey];
+    if (decided) return { record: app, decision: decided };
+    const match = matchingParkedDecision({ kind: "approval", requestId },
+      key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key));
+    if (!match) return { record: app };
+    const decision = approvalOutcome(match.entry.payload);
+    approvalNotifications.set(app.callKey, {
+      slot: match.slot, commandId: match.entry.commandId,
+      approval: { callKey: app.callKey, approved: decision.decision === "approved",
+        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+        ...(decision.editedArgs ? { editedArgs: decision.editedArgs } : {}) },
+    });
+    return { record: app, decision };
   };
-
-  /**
-   * Single unified admission gate shared by leaf calls, unstarted batch wrappers,
-   * and approved batch wrappers in recovery.
-   */
-  const admitRecoveryCallPreLockAndPolicy = async (
-    call: {
-      readonly sourceIndex: number;
-      readonly callKey: string;
-      readonly providerCallId: string;
-      readonly toolName: string;
-      readonly toolVersion?: string;
-      readonly frozenSnapshot?: FrozenStepToolSnapshot;
-      readonly args: Readonly<Record<string, unknown>>;
-      readonly argsDigest: string;
-      readonly effectClass: ToolEffectClass;
-      readonly conflictDomain: string;
-      readonly targetResources: readonly NormalizedResourceKey[];
-      readonly approvedRequestId?: string;
-      readonly approvedTicket?: ApprovalTicketSpec;
-      readonly expectedResourceVersion?: string;
-      readonly terminateAfterCall?: boolean;
-      readonly wasEdited?: boolean;
-      readonly consumeNotificationSlot?: NotificationSlotTarget;
-      readonly consumeNotificationCommandId?: string;
-      readonly allowParkOnApproval?: boolean;
-      readonly isMetaWrapper?: boolean;
-      readonly initialAuthorizeDenyReason?: "policy_denied" | "policy_denied_on_acquire";
-      readonly nestedBatchContinuation?: DurableNestedBatchContinuation;
+  const attemptView = turn && {
+    attemptId: turn.attemptId,
+    priorToolActivity: priorToolActivity(reconstructed.settlements),
+    closedCalls: turn.assistantBlocks.flatMap(block => block.type === "tool_call" ? [{ callKey: block.callKey, name: block.name }] : []),
+  };
+  const startControl = effects.control({
+    attemptView: () => attemptView ?? undefined,
+    policyGate,
+    isDurableJournal: orchestrator.isDurableJournal && input.isDurableJournal !== false,
+    isTerminating: input.failure ? () => true : input.isTerminating,
+    usageLimit: input.usageLimit,
+    isDurabilityBlocked: input.isDurabilityBlocked,
+    isCancelPending: input.isCancelPending, waitForPendingCancel: input.waitForPendingCancel,
+    get mutationsLocked() { return !!input.mutationsLocked || (!!turn && (!permitsTurnCalls(turn) ||
+      (!!inFlight && !inFlight.mutationsUnlocked))); },
+    admitStart: input.admitStart ?? orchestrator.admitStart, isToolRevoked,
+    onRevocation: input.onRevocation, isGovernanceAuthorityMissing, getNowMs,
+    isDispatchFenced: () => isCancelAccepted() || isDeadlineExceeded() || !!input.isDispatchFenced?.(),
+    getDeadlineAtMs: input.getDeadlineAtMs ?? (() => reconstructed.runDeadlineAtMs),
+    isHardBudgetExceeded: checkHardBudgetExceeded, getLiveToolSpec: input.getLiveToolSpec,
+  });
+  const scheduler = new CausalToolScheduler({
+    foreground: input.foreground,
+    effects, approvalOwners,
+    restoredChild,
+    tryAcquireExecutionSlot: input.tryAcquireExecutionSlot ?? orchestrator.tryAcquireExecutionSlot,
+    ...startControl, get mutationsLocked() { return startControl.mutationsLocked; },
+    runId, get writerEpoch() { return input.writerEpoch; }, attemptId: turn?.attemptId ?? `${runId}:recovered`,
+    catalogByName, metaToolNames, metaBatchWrapperNames,
+    hasChangedBinding: name => input.checkpointBindings?.has(name) === true &&
+      Object.hasOwn(reconstructed.persistedSpec?.toolIdentities ?? {}, name),
+    toolVersions: reconstructed.persistedSpec?.toolVersions, stepToolSnapshots: activeStepToolSnapshots,
+    slotLimiter: executionSlots, lockCoordinator,
+    nextSeq, abortSignal, onToolProgress, spillPort, writerLiveness: writerLivenessGuard,
+    ensureDomainLocksReconstructed: domain => orchestrator.ensureDomainLocksReconstructed(domain),
+    inspectJob: input.replayChannel && jobInspector(input.replayChannel),
+    onLocalWriterActive: key => orchestrator.markLocalWriterActive(runId, key),
+    onLocalWriterExited: (key, permit) => orchestrator.unmarkLocalWriterActive(runId, key, permit),
+    onDispatchFailed: key => { failingCallKey ??= key; },
+    onWriterStateUpdated: update => recordWriterUpdate({ kind: "writer_state_update", ...update }),
+    onNestedToolSettled: emitNestedLeafFact,
+    onToolSettled: commitPostCallOutcome ? announce : undefined,
+    restoreApproval: ({ callKey }) => {
+      const original = requested.get(callKey);
+      return original && restoreApproval(original);
     },
-    withHeldLock: <T>(
-      execTargets: readonly NormalizedResourceKey[],
-      execEffectClass: ToolEffectClass,
-      execConflictDomain: string,
-      fn: (lockCtrl: {
-        readonly releaseLockOnce: () => void;
-        readonly lease?: ResourceLockLease; readonly markRetainLock: () => void;
-      }) => Promise<T>,
-    ) => Promise<T>,
-    executeAdmitted?: (
-      admitted: Extract<AdmittedCallPlan, { readonly kind: "admitted" }>,
-      lockCtrl: { readonly releaseLockOnce: () => void; readonly lease?: ResourceLockLease; readonly markRetainLock: () => void },
-    ) => Promise<SingleExecResult>,
-  ): Promise<AdmittedCallPlan | SingleExecResult> => {
-    const isMetaWrapper = call.isMetaWrapper === true;
-    const isNested = call.nestedBatchContinuation !== undefined;
-    const mkSettlement = (
-      fields: Omit<ToolSettlementItem, "kind" | "seq" | "callKey" | "providerCallId" | "toolName">,
-    ): ToolSettlementItem => ({
-      kind: "tool_settlement",
-      seq: nextSeq(),
-      callKey: call.callKey,
-      providerCallId: call.providerCallId,
-      toolName: call.toolName,
-      ...(isMetaWrapper ? { isMetaWrapper: true } : {}),
-      ...fields,
-    });
-    const consumeSlotIfPresent = (): void => {
-      if (call.consumeNotificationSlot) {
-        recordConsumedNotification(call.consumeNotificationSlot, call.consumeNotificationCommandId);
+    onApprovalRequested: (ticket, record) => {
+      extraFactEvents.push({ channel: "fact", runId, seq: nextSeq(), version: 0, type: "approval_requested", ticket, record });
+    },
+    persistBatchPlan: async (key, plan, incremental) => {
+      await input.persistBatchPlan?.(key, plan, incremental);
+      batchPlans.set(key, plan);
+    },
+    onToolDispatched: async info => {
+      if (info.shouldAbort?.() || info.writerEpoch !== undefined && info.writerEpoch !== input.writerEpoch) return false;
+      const { intent, fact } = dispatchEntries(info, runId, input.writerEpoch, nextSeq());
+      const notification = approvalNotifications.get(info.callKey);
+      const extras: JournalRecord["entry"][] = [];
+      if (notification) {
+        const { slot, commandId } = notification;
+        extras.push({ kind: "notification_consumed", slot, requestId: getNotificationSlotRawId(slot),
+          ...(commandId !== undefined ? { commandId } : {}) });
       }
-    };
-
-    if (isGovernanceAuthorityMissing?.() === true) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: "denied",
-            content: [
-              {
-                type: "text",
-                text: `Refused recovery dispatch for "${call.toolName}": external governance/budget authority is required on cold resume.`,
-              },
-            ],
-            isError: true,
-            notStartedReason: "governance_authority_missing",
-          }),
-        },
-      };
-    }
-
-    if (isMetaWrapper && checkHardBudgetExceeded()) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: "cancelled",
-            content: [
-              {
-                type: "text",
-                text: "Tool call was not started because hard budget was already exceeded.",
-              },
-            ],
-            isError: true,
-            notStartedReason: "budget_exceeded",
-          }),
-        },
-      };
-    }
-
-    const integrity = verifyLiveToolIntegrity({
-      toolName: call.toolName,
-      spec: catalogByName.get(call.toolName),
-      frozenSnapshot: call.frozenSnapshot,
-      activeStepToolSnapshots,
-      expectedVersion:
-        call.toolVersion ?? reconstructed.persistedSpec?.toolVersions?.[call.toolName],
-      isNested,
-      expectMetaWrapper: isMetaWrapper,
-      metaToolNames,
-      metaBatchWrapperNames,
-    });
-    if (!integrity.ok) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: integrity.status,
-            content: [{ type: "text", text: integrity.text }],
-            isError: true,
-            notStartedReason: integrity.notStartedReason,
-          }),
-        },
-      };
-    }
-    const spec = integrity.spec;
-
-    const validatedArgs = validateToolArgsObject(call.args, spec.schema);
-    if (!validatedArgs.ok || !validatedArgs.value) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: "error",
-            content: [
-              {
-                type: "text",
-                text:
-                  validatedArgs.error ??
-                  (isMetaWrapper
-                    ? "Batch wrapper arguments failed JSON Schema validation on resume."
-                    : "Arguments failed JSON Schema validation on resume."),
-              },
-            ],
-            isError: true,
-            notStartedReason: call.wasEdited ? "edited_args_schema_invalid" : "args_schema_invalid",
-          }),
-        },
-      };
-    }
-    const execArgs = validatedArgs.value;
-    const execEffectClass = spec.effectClass ?? call.effectClass;
-    const execConflictDomain = spec.conflictDomain ?? call.conflictDomain;
-    const liveTargets = await resolveToolTargetResources(
-      spec,
-      execArgs,
-      execConflictDomain,
-      "propagate_error",
-    );
-
-    if (
-      !call.wasEdited &&
-      (call.approvedRequestId !== undefined || (isMetaWrapper && call.approvedTicket !== undefined)) &&
-      call.targetResources.length > 0 &&
-      !sameNormalizedResourceKeySet(call.targetResources, liveTargets)
-    ) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: "denied",
-            content: [
-              {
-                type: "text",
-                text: `Resolved target resources changed for "${call.toolName}" while parked; refused pre-dispatch.`,
-              },
-            ],
-            isError: true,
-            notStartedReason: "resource_identity_changed",
-          }),
-        },
-      };
-    }
-    const execTargets = liveTargets;
-
-    const preAcquireGate = evaluateLivePreDispatchStage(
-      spec.name,
-      execEffectClass,
-      call.approvedTicket,
-      "pre_acquire",
-    );
-    if (preAcquireGate.blocked) {
-      consumeSlotIfPresent();
-      return {
-        kind: "early",
-        result: {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: preAcquireGate.status,
-            content: [{ type: "text", text: preAcquireGate.text }],
-            isError: isNotStartedErrorFlag(preAcquireGate.notStartedReason),
-            notStartedReason: preAcquireGate.notStartedReason,
-          }),
-        },
-      };
-    }
-
-    return withHeldLock(execTargets, execEffectClass, execConflictDomain, async (lockCtrl) => {
-      if (!isMetaWrapper) {
-        const onAcquireGate = evaluateLivePreDispatchStage(
-          spec.name,
-          execEffectClass,
-          call.approvedTicket,
-          "on_acquire",
-        );
-        if (onAcquireGate.blocked) {
-          consumeSlotIfPresent();
-          const res: SingleExecResult = {
-            kind: "settled",
-            settlement: mkSettlement({
-              status: onAcquireGate.status,
-              content: [{ type: "text", text: onAcquireGate.text }],
-              isError: isNotStartedErrorFlag(onAcquireGate.notStartedReason),
-              notStartedReason: onAcquireGate.notStartedReason,
-            }),
-          };
-          return executeAdmitted ? res : ({ kind: "early", result: res } as const);
-        }
+      await commitDispatchIntent(intent, fact, extras);
+      if (notification) {
+        consumedSlotKeySet.add(encodeNotificationSlotKey(notification.slot));
+        approvalNotifications.delete(info.callKey);
       }
-
-      let bindTerminate = call.terminateAfterCall === true;
-      let effectiveExpectedVersion = call.expectedResourceVersion;
-      let activeApprovedTicket = call.approvedTicket;
-      const postAcquirePolicy = await evaluatePostAcquirePolicy({
-        mode: activeApprovedTicket
-          ? {
-              kind: "post_approval_acquire",
-              approvedTicket: activeApprovedTicket,
-              wasEdited: call.wasEdited === true,
-              isDurableJournal: true,
-              getNowMs,
-            }
-          : {
-              kind: "cold_unapproved_acquire",
-              alreadyDispatchedBeforeCrash: false,
-              allowParkOnApproval: call.allowParkOnApproval === true,
-              ...(call.initialAuthorizeDenyReason
-                ? { initialAuthorizeDenyReason: call.initialAuthorizeDenyReason }
-                : {}),
-            },
-        runId,
-        callKey: call.callKey,
-        writerEpoch,
-        toolName: spec.name,
-        toolVersion: spec.version,
-        effectClass: execEffectClass,
-        conflictDomain: execConflictDomain,
-        targetResources: execTargets,
-        args: execArgs,
-        argsDigest: call.argsDigest,
-        expectedResourceVersion: effectiveExpectedVersion,
-        priorTerminateAfterCall: bindTerminate,
-        policyGate,
-      });
-
-      if (!postAcquirePolicy.ok) {
-        if (postAcquirePolicy.kind === "park_approval") {
-          const ticket = await bindInspectedResourceVersionToTicket(
-            spec,
-            execArgs,
-            postAcquirePolicy.ticket,
-          );
-          extraFactEvents.push({
-            channel: "fact",
-            runId,
-            seq: nextSeq(),
-            version: 0,
-            type: "approval_requested",
-            ticket,
-          });
-          const parkRes: SingleExecResult = {
-            kind: "parked_approval",
-            record: {
-              sourceIndex: call.sourceIndex,
-              callKey: call.callKey,
-              providerCallId: call.providerCallId,
-              toolName: spec.name,
-              ...(spec.version ? { toolVersion: spec.version } : {}),
-              args: execArgs,
-              argsDigest: call.argsDigest,
-              effectClass: execEffectClass,
-              conflictDomain: execConflictDomain,
-              targetResources: execTargets,
-              ticket,
-              ...(postAcquirePolicy.terminateAfterCall ? { terminateAfterCall: true } : {}),
-              ...(isMetaWrapper ? { isMetaWrapper: true } : {}),
-              ...(call.nestedBatchContinuation
-                ? { nestedBatchContinuation: call.nestedBatchContinuation }
-                : {}),
-            },
-          };
-          return executeAdmitted ? parkRes : ({ kind: "early", result: parkRes } as const);
-        }
-        consumeSlotIfPresent();
-        const denyRes: SingleExecResult = {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: postAcquirePolicy.status,
-            content: [{ type: "text", text: postAcquirePolicy.text }],
-            isError: true,
-            notStartedReason: postAcquirePolicy.notStartedReason,
-          }),
-        };
-        return executeAdmitted ? denyRes : ({ kind: "early", result: denyRes } as const);
-      }
-
-      bindTerminate = postAcquirePolicy.terminateAfterCall;
-      effectiveExpectedVersion = postAcquirePolicy.expectedResourceVersion;
-      if (postAcquirePolicy.effectiveApprovalTicket) {
-        activeApprovedTicket = postAcquirePolicy.effectiveApprovalTicket;
-      }
-
-      {
-        const casPrecheck = await verifyExpectedResourceVersionPrecondition(
-          spec,
-          execEffectClass,
-          execArgs,
-          effectiveExpectedVersion,
-        );
-        if (!casPrecheck.ok) {
-          consumeSlotIfPresent();
-          const casRes: SingleExecResult = {
-            kind: "settled",
-            settlement: mkSettlement({
-              status: casPrecheck.status,
-              content: [{ type: "text", text: casPrecheck.text }],
-              isError: true,
-              notStartedReason: casPrecheck.notStartedReason,
-            }),
-          };
-          return executeAdmitted ? casRes : ({ kind: "early", result: casRes } as const);
-        }
-      }
-
-      const preCommitGate = evaluateLivePreDispatchStage(
-        spec.name,
-        execEffectClass,
-        activeApprovedTicket,
-        "pre_commit",
-      );
-      if (preCommitGate.blocked) {
-        consumeSlotIfPresent();
-        const gateRes: SingleExecResult = {
-          kind: "settled",
-          settlement: mkSettlement({
-            status: preCommitGate.status,
-            content: [{ type: "text", text: preCommitGate.text }],
-            isError: isNotStartedErrorFlag(preCommitGate.notStartedReason),
-            notStartedReason: preCommitGate.notStartedReason,
-          }),
-        };
-        return executeAdmitted ? gateRes : ({ kind: "early", result: gateRes } as const);
-      }
-
-      const admittedPlan: Extract<AdmittedCallPlan, { readonly kind: "admitted" }> = {
-        kind: "admitted",
-        spec,
-        execArgs,
-        execEffectClass,
-        execConflictDomain,
-        execTargets,
-        bindTerminate,
-        ...(effectiveExpectedVersion !== undefined ? { effectiveExpectedVersion } : {}),
-        ...(activeApprovedTicket ? { activeApprovedTicket } : {}),
-      };
-      return executeAdmitted ? executeAdmitted(admittedPlan, lockCtrl) : admittedPlan;
-    });
-  };
-
-  const executeApprovedOrDeferredCall = async (call: {
-    readonly scopeSignal?: AbortSignal;
-    readonly sourceIndex: number;
-    readonly callKey: string;
-    readonly providerCallId: string;
-    readonly toolName: string;
-    readonly toolVersion?: string;
-    readonly frozenSnapshot?: FrozenStepToolSnapshot;
-    readonly args: Readonly<Record<string, unknown>>;
-    readonly argsDigest: string;
-    readonly effectClass: ToolEffectClass;
-    readonly conflictDomain: string;
-    readonly targetResources: readonly NormalizedResourceKey[];
-    readonly approvedRequestId?: string;
-    readonly approvedTicket?: ApprovalTicketSpec;
-    readonly expectedResourceVersion?: string;
-    readonly terminateAfterCall?: boolean;
-    readonly wasEdited?: boolean;
-    readonly consumeNotificationSlot?: NotificationSlotTarget;
-    readonly consumeNotificationCommandId?: string;
-    readonly allowParkOnApproval?: boolean;
-    readonly nestedBatchContinuation?: DurableNestedBatchContinuation;
-  }): Promise<SingleExecResult> => {
-    const abortSignal = call.scopeSignal ?? input.abortSignal;
-    const effectIdempotencyKey = `${runId}:${call.callKey}`;
-    const mkSettlement = (
-      fields: Omit<ToolSettlementItem, "kind" | "seq" | "callKey" | "providerCallId" | "toolName">,
-    ): ToolSettlementItem => ({
-      kind: "tool_settlement",
-      seq: nextSeq(),
-      callKey: call.callKey,
-      providerCallId: call.providerCallId,
-      toolName: call.toolName,
-      ...fields,
-    });
-
-    const outcome = await admitRecoveryCallPreLockAndPolicy(
-      call,
-      async (execTargets, execEffectClass, execConflictDomain, fn) => {
-        await orchestrator.ensureDomainLocksReconstructed(execConflictDomain);
-        let releaseSlot: (()=>void) | undefined;
-        const lockLease = await lockCoordinator.acquire(
-          execTargets,
-          execEffectClass === "pure_read" ? "read" : "write",
-          abortSignal,
-          input.executionSlots ? {execution:{slots:input.executionSlots,granted:(release)=>{releaseSlot=release;}}} : undefined,
-        );
-        if (input.executionSlots && !releaseSlot) {
-          lockLease.release();
-          throw new ExecutionStartRefusedError("execution_slot_unavailable","denied","The coordinator did not grant execution capacity.");
-        }
-        let lockReleased = false;
-        let retainLock = false;
-        const releaseLockOnce = (): void => {
-          if (lockReleased) return;
-          lockReleased = true;
-          lockLease.release();
-        };
-        try {
-          return await fn({
-            lease:lockLease,
-            releaseLockOnce,
-            markRetainLock: () => {
-              retainLock = true;
-            },
-          });
-        } finally {
-          releaseSlot?.();
-          if (!retainLock) {
-            releaseLockOnce();
-          }
-        }
-      },
-      async (admitted, lockCtrl) => {
-        const {
-          spec,
-          execArgs,
-          execEffectClass,
-          execConflictDomain,
-          execTargets,
-          bindTerminate,
-          effectiveExpectedVersion,
-          activeApprovedTicket,
-        } = admitted;
-        const dispatchPermit = `permit-${writerEpoch}-${call.callKey}`;
-        if (execEffectClass !== "pure_read") {
-          writerLivenessGuard.markDispatchedUnbound(call.callKey, dispatchPermit);
-        }
-
-        const preCommitExtras: JournalRecord["entry"][] = [];
-        let newlyAddedConsumedSlotKey: string | undefined;
-        if (call.consumeNotificationSlot) {
-          const consumedSlotKey = encodeNotificationSlotKey(call.consumeNotificationSlot);
-          if (!consumedSlotKeySet.has(consumedSlotKey)) {
-            consumedSlotKeySet.add(consumedSlotKey);
-            newlyAddedConsumedSlotKey = consumedSlotKey;
-            preCommitExtras.push({
-              kind: "notification_consumed",
-              requestId: getNotificationSlotRawId(call.consumeNotificationSlot),
-              slot: call.consumeNotificationSlot,
-              ...(call.consumeNotificationCommandId
-                ? { commandId: call.consumeNotificationCommandId }
-                : {}),
-            });
-          }
-        }
-
-        try {
-          await commitDispatchIntent(
-            {
-              kind: "dispatch_intent",
-              callKey: call.callKey,
-              providerCallId: call.providerCallId,
-              sourceIndex: call.sourceIndex,
-              toolName: spec.name,
-              ...(spec.version ? { toolVersion: spec.version } : {}),
-              effectClass: execEffectClass,
-              effectIdempotencyKey,
-              argsDigest: call.argsDigest,
-              args: execArgs,
-              ...(effectiveExpectedVersion !== undefined
-                ? { expectedResourceVersion: effectiveExpectedVersion }
-                : {}),
-              dispatchPermit,
-              ...(bindTerminate ? { terminateAfterCall: true } : {}),
-              targetResources: execTargets,
-              conflictDomain: execConflictDomain,
-              effectOutcome: "pending",
-              writerLiveness: "alive",
-            },
-            {
-              channel: "fact",
-              runId,
-              seq: nextSeq(),
-              version: 0,
-              type: "tool_dispatched",
-              dispatchPermit,
-              callKey: call.callKey,
-              toolName: spec.name,
-              effectClass: execEffectClass,
-              targetResources: execTargets,
-              writerEpoch,
-              effectIdempotencyKey,
-            },
-            preCommitExtras,
-          );
-        } catch (commitErr) {
-          if (newlyAddedConsumedSlotKey !== undefined) {
-            consumedSlotKeySet.delete(newlyAddedConsumedSlotKey);
-          }
-          if (execEffectClass !== "pure_read") {
-            writerLivenessGuard.recordLocalStoppedNoJob(call.callKey);
-          }
-          throw commitErr;
-        }
-
-        let execOutcome: ToolExecutionOutcome;
-        let invoked = false;
-        const delegation = !call.nestedBatchContinuation ? bindParent(call) : undefined;
-        orchestrator.markLocalWriterActive(runId, call.callKey);
-        try {
-          execOutcome = await runBoundedToolExecution({
-            parentDelegation:delegation,dataLease:lockCtrl.lease,
-            admitStart: orchestrator.admitStart,
-            checkLocalStart: () => {
-              const gate = evaluateLivePreDispatchStage(spec.name, execEffectClass, activeApprovedTicket, "post_commit");
-              if (gate.blocked) throw new ExecutionStartRefusedError(gate.notStartedReason, gate.status, gate.text);
-            },
-            onAboutToInvoke: () => { invoked = true; },
-            runId,
-            writerEpoch,
-            spec,
-            args: execArgs,
-            callKey: call.callKey,
-            dispatchPermit,
-            effectIdempotencyKey,
-            ...(effectiveExpectedVersion !== undefined
-              ? { expectedResourceVersion: effectiveExpectedVersion }
-              : {}),
-            parentAbortSignal: abortSignal,
-            ...(spillPort ? { spillPort } : {}),
-            ...(onToolProgress ? { onToolProgress } : {}),
-          });
-        } catch (err) {
-          if (!invoked && !(err instanceof ExecutionStartRefusedError)) throw err;
-          if (!invoked && err instanceof ExecutionStartRefusedError) {
-            const gateSettlement = mkSettlement({
-              status: err.status,
-              content: [{ type: "text", text: err.message }],
-              isError: isNotStartedErrorFlag(err.reason),
-              notStartedReason: err.reason,
-            });
-            if (execEffectClass !== "pure_read") {
-              writerLivenessGuard.recordLocalStoppedNoJob(call.callKey);
-              await recordWriterUpdate({
-                kind: "writer_state_update",
-                callKey: call.callKey,
-                effectOutcome: "failed",
-                writerLiveness: "terminated_verified",
-                settledSnapshot: gateSettlement,
-              });
-            }
-            return {
-              kind: "settled",
-              settlement: gateSettlement,
-            };
-          }
-          const msg = err instanceof Error ? err.message : String(err);
-          const isNonReadWriter = execEffectClass !== "pure_read";
-          let isMutationUncertain = false;
-          let retainLock = false;
-          if (isNonReadWriter && err instanceof BoundedToolAbortError && err.isStillRunning()) {
-            isMutationUncertain = true;
-            retainLock = true;
-            lockCtrl.markRetainLock();
-            writerLivenessGuard.retainLockForLateWriter({
-              callKey: call.callKey,
-              err,
-              releaseLockOnce: lockCtrl.releaseLockOnce,
-              shouldTryCancelAccepted: () => abortSignal.aborted || isCancelAccepted(),
-            });
-          } else {
-            const reconciled = writerLivenessGuard.reconcileRejectedWriter({
-              callKey: call.callKey,
-              err,
-              isNonReadWriter,
-              isMetaBatchWrapper: false,
-              toolExecuteInvoked: true,
-              lockLeaseHeld: true,
-              releaseLockOnce: lockCtrl.releaseLockOnce,
-              holderAlreadyRegistered: false,
-            });
-            isMutationUncertain = reconciled.isMutationUncertain;
-            retainLock = reconciled.retainLockUntilWriterStops;
-            if (retainLock) lockCtrl.markRetainLock();
-          }
-          let unconfirmed: UnconfirmedEffectRecord | undefined;
-          if (isMutationUncertain) {
-            orchestrator.forbidEffectKey(runId, effectIdempotencyKey);
-            unconfirmed = {
-              callKey: call.callKey,
-              toolName: spec.name,
-              effectIdempotencyKey,
-              targetResources: execTargets,
-              reason: `Resumed execution failed without verified clean outcome: ${msg}`,
-            };
-          }
-          const errSettlement = applyCallTerminateBinding(
-            mkSettlement({
-              status: isMutationUncertain ? "uncertain" : "error",
-              content: [{ type: "text", text: msg }],
-              isError: true,
-            }),
-            bindTerminate,
-          );
-          observeSettledTermination(errSettlement);
-          await recordWriterUpdate({
-            kind: "writer_state_update",
-            callKey: call.callKey,
-            effectOutcome: isMutationUncertain ? "uncertain" : "failed",
-            writerLiveness: retainLock ? "alive" : "terminated_verified",
-            settledSnapshot: errSettlement,
-          });
-          return {
-            kind: "settled",
-            settlement: errSettlement,
-            ...(unconfirmed ? { unconfirmed } : {}),
-          };
-        } finally {
-          orchestrator.unmarkLocalWriterActive(runId, call.callKey);
-        }
-
-        if (execOutcome.kind === "accepted") {
-          const record = await recordAcceptedJob({
-            sourceIndex: call.sourceIndex, callKey: call.callKey, providerCallId: call.providerCallId, toolName: spec.name, effectIdempotencyKey,
-            conflictDomain: execConflictDomain, targetResources: execTargets,
-            ...(bindTerminate ? {terminateAfterCall: true} : {}),
-            ...(call.nestedBatchContinuation ? {nestedBatchContinuation: call.nestedBatchContinuation} : {}),
-          }, execOutcome, lockCtrl);
-          return {kind: "parked_external_job", record};
-        }
-
-        const completedOutcome = execOutcome;
-        const isErr = completedOutcome.isError === true;
-        const content: readonly InputPart[] =
-          typeof completedOutcome.content === "string"
-            ? [{ type: "text", text: completedOutcome.content }]
-            : completedOutcome.content;
-        const okSettlement = applyCallTerminateBinding(
-          mkSettlement({
-            status: isErr ? "error" : "ok",
-            content,
-            isError: isErr,
-            ...(completedOutcome.writeReceipt
-              ? { writeReceipt: completedOutcome.writeReceipt }
-              : {}),
-            ...(completedOutcome.outputTruncated ? { outputTruncated: true } : {}),
-            ...(completedOutcome.outputSha256
-              ? { outputSha256: completedOutcome.outputSha256 }
-              : {}),
-            ...(completedOutcome.totalOutputBytes !== undefined
-              ? { totalOutputBytes: completedOutcome.totalOutputBytes }
-              : {}),
-            ...(completedOutcome.spillRef ? { spillRef: completedOutcome.spillRef } : {}),
-            ...(completedOutcome.spillStatus ? { spillStatus: completedOutcome.spillStatus } : {}),
-            ...(completedOutcome.spillError ? { spillError: completedOutcome.spillError } : {}),
-          }),
-          bindTerminate,
-        );
-        observeSettledTermination(okSettlement);
-        if (execEffectClass !== "pure_read") {
-          writerLivenessGuard.recordLocalStoppedNoJob(call.callKey);
-          await recordWriterUpdate({
-            kind: "writer_state_update",
-            callKey: call.callKey,
-            effectOutcome: isErr ? "failed" : "committed",
-            writerLiveness: "terminated_verified",
-            settledSnapshot: okSettlement,
-          });
-        }
-        return {
-          kind: "settled",
-          settlement: okSettlement,
-        };
-      },
-    );
-
-    if ("result" in outcome && outcome.kind === "early") {
-      return outcome.result;
-    }
-    return outcome as SingleExecResult;
-  };
+    },
+  });
 
   const failNestedBatchAndCancelRemainder = (
     cont: DurableNestedBatchContinuation,
     failedToolName: string,
-    failedCallKey: string,
-    failedProviderCallId: string,
+    failed: CallIdentity,
     errMsg: string,
-    startItemIndex: number,
-    priorBatchResults: readonly NestedBatchItemResult[],
-    remainingAfterFailed: readonly {
-      readonly name: string;
-      readonly args: Readonly<Record<string, unknown>>;
-    }[],
-    keyStyle: "item" | "nested",
   ): void => {
     emitNestedLeafFact({
       kind: "tool_settlement",
       seq: nextSeq(),
-      callKey: failedCallKey,
-      providerCallId: failedProviderCallId,
+      callKey: failed.callKey,
+      providerCallId: failed.providerCallId,
+      nested: failed.nested,
       toolName: failedToolName,
       status: "error",
       content: [{ type: "text", text: errMsg }],
@@ -3414,7 +2248,7 @@ export async function resumeDurableCheckpoint(input: {
       notStartedReason: "dispatch_failed",
     });
     const batchResults: NestedBatchItemResult[] = [
-      ...priorBatchResults,
+      ...cont.priorResults,
       {
         name: failedToolName,
         status: "error",
@@ -3422,24 +2256,23 @@ export async function resumeDurableCheckpoint(input: {
         notStartedReason: "dispatch_failed",
       },
     ];
-    for (let rIdx = 0; rIdx < remainingAfterFailed.length; rIdx++) {
-      const rest = remainingAfterFailed[rIdx]!;
-      const idx = startItemIndex + rIdx;
-      const restCallKey = `${cont.batchCallKey}:${keyStyle}:${idx}`;
-      const restProviderCallId = `${cont.batchProviderCallId}:${keyStyle}:${idx}`;
-      const evidence = nestedEvidence(cont.batchCallKey, idx);
+    for (const rest of cont.remainingCalls) {
+      const idx = batchResults.length;
+      const evidence = nestedEvidence(batchParent(cont), idx);
       const recRest = evidence.settled;
       if (recRest) {
         evidence.consume();
         emitNestedLeafFact(recRest);
         batchResults.push(toNestedBatchItemResult(rest.name, recRest));
       } else {
+        const child = evidence.id;
         const cancelText = "Cancelled before dispatch due to infrastructure failure.";
         emitNestedLeafFact({
           kind: "tool_settlement",
           seq: nextSeq(),
-          callKey: restCallKey,
-          providerCallId: restProviderCallId,
+          callKey: child.callKey,
+          providerCallId: child.providerCallId,
+          nested: child.nested,
           toolName: rest.name,
           status: "cancelled",
           content: [{ type: "text", text: cancelText }],
@@ -3475,9 +2308,9 @@ export async function resumeDurableCheckpoint(input: {
     readonly sourceIndex: number;
     readonly toolName: string;
     readonly wrapperTerminateAfterCall?: boolean;
-  }, keyStyle: "item" | "nested", wrapperTriggeredTerminate: boolean, priorLeaf?: (index: number) => NestedBatchPlan[number] | undefined) {
+  }, wrapperTriggeredTerminate: boolean, priorLeaf?: (index: number) => NestedBatchPlan[number] | undefined) {
     function verifyIdentity(index: number, entry: NestedBatchPlan[number]) {
-      const evidence = nestedEvidence(w.callKey, index);
+      const evidence = nestedEvidence(w, index);
       const original = priorLeaf?.(index);
       if (evidence.settled || evidence.intent || evidence.reconciled) {
         const name = original?.name ?? evidence.intent?.toolName;
@@ -3491,19 +2324,21 @@ export async function resumeDurableCheckpoint(input: {
     }
 
     async function invokeLeaf(name: string, args: Readonly<Record<string, unknown>>, scopeSignal: AbortSignal,
-      k: number, remaining: NestedBatchPlan, batchResults: readonly NestedBatchItemResult[]): Promise<NestedToolInvocationOutcome> {
+      k: number, remaining: NestedBatchPlan, batchResults: readonly NestedBatchItemResult[],
+      declaredBatch = true, finalLeaf = false): Promise<NestedToolInvocationOutcome> {
       const entry = { name, args };
-      const nestedKey = `${w.callKey}:${keyStyle}:${k}`;
+      const identity = restoredChild(w, k);
+      if (retries.has(identity.callKey)) {
+        verifyIdentity(k, entry);
+        await retry(identity.callKey, scopeSignal);
+      }
       const evidence = verifyIdentity(k, entry);
+      const id = evidence.id;
       const settledLeaf = evidence.prior;
       if (settledLeaf) {
         evidence.consume();
         emitNestedLeafFact(settledLeaf);
-        if (settledLeaf.triggeredTerminateAfterCall === true) {
-          terminateAfterCallTriggered = true;
-          wrapperTriggeredTerminate = true;
-          if (settledLeaf.terminateCallFailed) terminateCallFailed = true;
-        }
+        if (settledLeaf.triggeredTerminateAfterCall) wrapperTriggeredTerminate = true;
         return { kind: "settled", settlement: settledLeaf };
       }
 
@@ -3537,138 +2372,35 @@ export async function resumeDurableCheckpoint(input: {
         }
       }
 
-      const frozenLeaf = activeStepToolSnapshots?.[entry.name];
-      if (
-        (activeStepToolSnapshots !== undefined &&
-          (frozenLeaf === undefined || frozenLeaf.isMetaTool === true)) ||
-        metaToolNames?.has(entry.name) === true
-      ) {
-        const missingMsg = `Unknown or unavailable nested tool "${entry.name}".`;
-        const settlement: ToolSettlementItem = {
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: nestedKey,
-          providerCallId: `${w.providerCallId}:${keyStyle}:${k}`,
-          toolName: entry.name,
-          status: "error",
-          content: [{ type: "text", text: missingMsg }],
-          isError: true,
-          notStartedReason: "tool_removed",
-        };
-        emitNestedLeafFact(settlement);
-        return { kind: "settled", settlement };
-      }
-      const leafEffectClass =
-        frozenLeaf?.effectClass ?? catalogByName.get(entry.name)?.effectClass ?? "external";
-      const leafBudgetBlocked = checkHardBudgetExceeded() && leafEffectClass !== "pure_read";
-      const leafMutationsLocked =
-        (inFlight !== null && !inFlight.mutationsUnlocked && leafEffectClass !== "pure_read") ||
-        leafBudgetBlocked;
-      const hasPriorUncertain =
-        batchResults.some((r) => r.status === "uncertain") ||
-        reconstructed.unconfirmedEffects.length > 0 ||
-        unconfirmedEffects.length > 0;
-      if (
-        leafMutationsLocked ||
-        hasPriorUncertain ||
-        isCancelAccepted() ||
-        isDeadlineExceeded() ||
-        terminateAfterCallTriggered ||
-        scopeSignal.aborted
-      ) {
-        const skipReason = leafMutationsLocked
-          ? leafBudgetBlocked || inFlight?.hardBudgetExceededAfterSettle
-            ? "budget_exceeded"
-            : "truncated_before_turn_end"
-          : hasPriorUncertain
-            ? "predecessor_uncertain"
-            : terminateAfterCallTriggered
-              ? "terminated_by_peer_call"
-              : "cancelled_before_dispatch";
-        const skipText = leafMutationsLocked
-          ? leafBudgetBlocked || inFlight?.hardBudgetExceededAfterSettle
-            ? "Tool call was not started because hard budget was already exceeded on this turn."
-            : "Tool call was not executed because the model turn did not complete cleanly."
-          : hasPriorUncertain
-            ? "Paused/skipped because predecessor effect is uncertain."
-            : terminateAfterCallTriggered
-              ? "Not started because a peer call triggered terminateAfterCall."
-              : "Cancelled before dispatch.";
-        const settlement: ToolSettlementItem = {
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: nestedKey,
-          providerCallId: `${w.providerCallId}:${keyStyle}:${k}`,
-          toolName: entry.name,
-          status: "cancelled",
-          content: [{ type: "text", text: skipText }],
-          isError: isNotStartedErrorFlag(skipReason),
-          notStartedReason: skipReason,
-        };
-        emitNestedLeafFact(settlement);
-        return { kind: "settled", settlement };
-      }
-
-      let execRes: SingleExecResult;
+      let execRes: NestedToolInvocationOutcome;
       try {
-        const remSpec = catalogByName.get(entry.name);
-        const remDigest = computeArgsDigest(entry.args);
-        const remDomain = frozenLeaf?.conflictDomain ?? remSpec?.conflictDomain ?? "*";
-        const remTargets = remSpec
-          ? await resolveToolTargetResources(remSpec, entry.args, remDomain, "propagate_error")
-          : [`domain:${remDomain}:*`];
-        execRes = await executeApprovedOrDeferredCall({
-          scopeSignal,
-          sourceIndex: w.sourceIndex,
-          callKey: nestedKey,
-          providerCallId: `${w.providerCallId}:${keyStyle}:${k}`,
-          toolName: entry.name,
-          ...(frozenLeaf ? { frozenSnapshot: frozenLeaf } : {}),
-          args: entry.args,
-          argsDigest: remDigest,
-          effectClass: leafEffectClass,
-          conflictDomain: remDomain,
-          targetResources: remTargets,
-          allowParkOnApproval: true,
-          nestedBatchContinuation: nextCont,
-        });
+        execRes = await scheduler.resumeNested(id, w.sourceIndex, k, name, args, scopeSignal, undefined, declaredBatch, finalLeaf);
       } catch (nestedErr) {
-        failingCallKey = nestedKey;
+        failingCallKey = id.callKey;
         const errMsg = nestedErr instanceof Error ? nestedErr.message : String(nestedErr);
         unhandledOrphanWrappers.delete(w.callKey);
-        failNestedBatchAndCancelRemainder(
-          nextCont,
-          entry.name,
-          nestedKey,
-          `${w.providerCallId}:${keyStyle}:${k}`,
-          errMsg,
-          k + 1,
-          batchResults,
-          remaining,
-          keyStyle,
-        );
+        failNestedBatchAndCancelRemainder(nextCont, entry.name, id, errMsg);
         throw nestedErr;
       }
 
       if (execRes.kind === "parked_approval") {
-        stillPendingApprovals.push(execRes.record);
+        stillPendingApprovals.push({ ...execRes.record, nestedBatchContinuation: nextCont });
         unhandledOrphanWrappers.delete(w.callKey);
         return { kind: "parked_approval", record: execRes.record, ticket: execRes.record.ticket };
       }
       if (execRes.kind === "parked_external_job") {
-        stillPendingJobs.push(execRes.record);
+        stillPendingJobs.push({ ...execRes.record, nestedBatchContinuation: nextCont });
         unhandledOrphanWrappers.delete(w.callKey);
         return { kind: "parked_external_job", record: execRes.record };
       }
-      if (execRes.unconfirmed) addUnconfirmed(execRes.unconfirmed);
-      emitNestedLeafFact(execRes.settlement);
+
       if (execRes.settlement.triggeredTerminateAfterCall === true) {
         wrapperTriggeredTerminate = true;
       }
       return { kind: "settled", settlement: execRes.settlement };
     }
 
-    async function finishBatch(result: ToolNestedBatchOutcome | ToolCompletedOutcome): Promise<void> {
+    async function finishBatch(result: ToolNestedBatchOutcome | ToolCompletedOutcome, deadline?: number): Promise<void> {
       if ((result.kind !== "nested_batch" || !result.parked) && !handledCallKeys.has(w.callKey)) {
         handledCallKeys.add(w.callKey);
         unhandledOrphanWrappers.delete(w.callKey);
@@ -3682,31 +2414,31 @@ export async function resumeDurableCheckpoint(input: {
           forceFailedStatus: result.kind === "completed" && result.isError,
           wrapperTerminateAfterCall: w.wrapperTerminateAfterCall === true,
           leafTriggeredTerminate: wrapperTriggeredTerminate,
-          leafTerminateFailed: terminateCallFailed,
+          leafTerminateFailed: effects.terminateFailed,
         });
-        if (built.terminateTriggered) {
-          terminateAfterCallTriggered = true;
-          if (built.terminateFailed) terminateCallFailed = true;
-        }
-        let settlement = built.settlement;
+        effects.observe(built.settlement);
+        let settlement: ToolSettlementItem = { ...built.settlement, executionStarted: true };
         if (result.kind === "completed") {
-          const { kind: _kind, content, ...metadata } = result;
-          settlement = { ...settlement, ...metadata, content: typeof content === "string" ? [{ type: "text", text: content }] : content };
+          settlement = { ...settlement, ...completedFields(result) };
         }
-        settlement = await limitSettlementOutput(settlement,
-          activeStepToolSnapshots?.[w.toolName]?.maxOutputBytes ?? catalogByName.get(w.toolName)?.maxOutputBytes, spillPort);
-        await recordWriterUpdate({          
-kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isError ? "failed" : "committed",
-          writerLiveness: "terminated_verified", settledSnapshot: settlement        
-});
-        settlements.push(settlement);
+        settlements.push(await settleRecovered(settlement, { writerLiveness: "terminated_verified" },
+          outputOptions(w.toolName, deadline)));
       }
     }
-    return { invokeLeaf, finishBatch, verifyIdentity };
+    async function finishPlan(plan: NestedBatchPlan, results: NestedBatchItemResult[], signal: AbortSignal) {
+      for (const [offset, call] of plan.entries()) {
+        const nested = await invokeLeaf(call.name, call.args, signal, results.length, plan.slice(offset + 1), results,
+          true, offset === plan.length - 1);
+        if (nested.kind !== "settled") return;
+        results.push(toNestedBatchItemResult(call.name, nested.settlement));
+      }
+      await finishBatch({ kind: "nested_batch", results });
+    }
+    return { invokeLeaf, finishBatch, verifyIdentity, finishPlan };
   }
 
   const advanceNestedBatchContinuation = async (
-    cont: DurableNestedBatchContinuation, settledItem: ToolSettlementItem,
+    cont: DurableNestedBatchContinuation, settledItem: ToolSettlementItem, signal: AbortSignal,
   ): Promise<void> => {
     emitNestedLeafFact(settledItem);
     // The program already returned this typed continuation before releasing its stack.
@@ -3714,153 +2446,85 @@ kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isErr
     const driver = recoveredBatchDriver({
       callKey: cont.batchCallKey, providerCallId: cont.batchProviderCallId, sourceIndex: cont.batchSourceIndex,
       toolName: cont.batchToolName, wrapperTerminateAfterCall: cont.wrapperTerminateAfterCall,
-    }, "item", settledItem.triggeredTerminateAfterCall === true, index => cont.remainingCalls[index - cont.priorResults.length - 1]);
-    for (const [offset, call] of cont.remainingCalls.entries()) {
-      const nested = await driver.invokeLeaf(call.name, call.args, abortSignal, results.length, cont.remainingCalls.slice(offset + 1), results);
-      if (nested.kind !== "settled") return;
-      results.push(toNestedBatchItemResult(call.name, nested.settlement));
-    }
-    await driver.finishBatch({ kind: "nested_batch", results });
+    }, settledItem.triggeredTerminateAfterCall === true, index => cont.remainingCalls[index - cont.priorResults.length - 1]);
+    await driver.finishPlan(cont.remainingCalls, results, signal);
   };
 
-  // 1A. Reconcile ALL unsettled `dispatch_intent`s (Cutpoint 2) FIRST before advancing any nested batch suffix!
-  // Resolve each admitted child's own effect before its ordinary parent can request it again.
-  const ordinaryChildren = new Map<string, ReconstructedDispatchIntent[]>();
-  for (const intent of unsettled) {
-    const owner = recordedParent(reconstructed.allIntentsByCallKey, intent);
-    if (!owner || owner.isMetaWrapper) continue;
-    const children = ordinaryChildren.get(owner.callKey) ?? [];
-    children.push(intent);
-    ordinaryChildren.set(owner.callKey, children);
-  }
-  for (const intent of unsettled.flatMap(intent => [...(ordinaryChildren.get(intent.callKey) ?? []), intent])) {
-    if (handledCallKeys.has(intent.callKey)) continue;
-    handledCallKeys.add(intent.callKey);
+  const childEffect = (intent: ReconstructedDispatchIntent) => (effect: UnconfirmedEffectRecord) => {
+    effects.unconfirmed(intent, effect);
+    addUnconfirmed(effect);
+  };
 
-    const matchingParkedApproval = parkedApprovalByCallKey.get(intent.callKey);
-    if (matchingParkedApproval) {
-      const appSlot: NotificationSlotTarget = {
-        kind: "approval",
-        requestId: matchingParkedApproval.ticket.requestId,
-      };
-      const appSlotKey = encodeNotificationSlotKey(appSlot);
-      recordConsumedNotification(
-        appSlot,
-        reconstructed.bufferedNotifications.get(appSlotKey)?.commandId,
-      );
+  async function recoverForeground(intent: ReconstructedDispatchIntent, following?: AbortSignal): Promise<ReconciledIntentResolution> {
+    const { callKey, providerCallId, toolName } = intent;
+    const base = { intent, writerVerifiedStopped: true, finalCommitEpochFenced: false };
+    const childRunId = foregroundChildren.get(callKey);
+    const waiting = pendingJobMap.get(callKey);
+    if (waiting && (childRunId === undefined || waiting.foregroundChildId !== childRunId)) {
+      throw new Error("Foreground wait does not match its recorded child.");
     }
-
-    const toolSpec = catalogByName.get(intent.toolName);
-    const effectiveReconcileIntent =
-      matchingParkedApproval?.terminateAfterCall === true && !intent.terminateAfterCall
-        ? { ...intent, terminateAfterCall: true }
-        : intent;
-    let res: ReconciledIntentResolution;
-    try {
-      res = await orchestrator.reconcileUnsettledIntent({
-        runId,
-        intent: effectiveReconcileIntent,
-        firstExecution: executionScopeFor(effectiveReconcileIntent),
-        toolSpec,
-        writerEpoch,
-        cancelAccepted: isCancelAccepted(),
-        deadlineExceeded: isDeadlineExceeded(),
-        isCancelAccepted,
-        isDeadlineExceeded,
-        isGovernanceAuthorityMissing,
-        isHardBudgetExceeded: checkHardBudgetExceeded,
-        isToolRevoked,
-        expectedToolVersion:
-          intent.toolVersion ??
-          matchingParkedApproval?.toolVersion ??
-          reconstructed.persistedSpec?.toolVersions?.[intent.toolName],
-        ...(activeStepToolSnapshots?.[intent.toolName]
-          ? { frozenToolSnapshot: activeStepToolSnapshots[intent.toolName] }
-          : {}),
-        ...(matchingParkedApproval
-          ? {
-              approvedTicket:
-                matchingParkedApproval.argsDigest !== intent.argsDigest
-                  ? {
-                      ...matchingParkedApproval.ticket,
-                      argsDigest: intent.argsDigest,
-                      targetResources: intent.targetResources,
-                      ...(intent.expectedResourceVersion !== undefined
-                        ? { expectedResourceVersion: intent.expectedResourceVersion }
-                        : {}),
-                    }
-                  : matchingParkedApproval.ticket,
-              approvedTicketWasEdited: matchingParkedApproval.argsDigest !== intent.argsDigest,
-            }
-          : {}),
-        policyGate,
-        nextSeq,
-        abortSignal,
-        spillPort,
-        onToolProgress,
-        commitRecoveryAttempt,
-        getNowMs,
+    let settlement = intent.settledSnapshot;
+    if (!settlement) {
+      const identity = { kind: "tool_settlement" as const, callKey, providerCallId, toolName };
+      if (childRunId === undefined) {
+        // An intent alone proves neither execution nor creation. Never call the handoff again.
+        settlement = { ...identity, seq: nextSeq(), status: "error", isError: true,
+          content: [{type: "text", text: "Foreground handoff interrupted before child creation."}] };
+      } else {
+        if (!input.foreground) throw new Error("The foreground authority is unavailable.");
+        const signal = effects.terminating || isCancelAccepted() || isDeadlineExceeded()
+          ? AbortSignal.abort() : following ?? abortSignal;
+        const snapshot = activeStepToolSnapshots?.[toolName] ?? intent.foregroundSnapshot;
+        const spec = catalogByName.get(toolName);
+        let project: EngineToolSpec["projectForegroundResult"] | null = null;
+        if (snapshot?.foreground && !snapshot.projectsForegroundResult) project = undefined;
+        else if (snapshot?.projectsForegroundResult && spec?.projectForegroundResult && verifyLiveToolIntegrity({
+          toolName, spec, frozenSnapshot: snapshot, metaToolNames, metaBatchWrapperNames,
+        }).ok) project = spec.projectForegroundResult;
+        const result = await readForeground(input.foreground, runId, intent.writerEpoch, intent,
+          childRunId, signal, childEffect(intent), project, !following);
+        if (result.job) return { ...base, action: "parked_external_job", parkedJob: result.job, newEffectOutcome: "pending" };
+        settlement = applyCallTerminateBinding(
+          { ...identity, seq: nextSeq(), ...result.fields }, intent.terminateAfterCall === true,
+        );
+      }
+      observeSettlement(settlement);
+      const options = outputOptions(toolName);
+      settlement = await settleRecovered(settlement, { writerLiveness: "terminated_verified" }, {
+        ...options, limit: (activeStepToolSnapshots?.[toolName] ?? intent.foregroundSnapshot)?.maxOutputBytes ?? options.limit,
       });
-    } catch (recErr) {
-      failingCallKey = intent.callKey;
-      throw recErr;
-    }
+    } else observeSettlement(settlement);
+    return { ...base, action: "settled", settlement, newEffectOutcome: effectOutcomeOf(settlement) };
+  }
 
-    await recordWriterUpdate({
-      kind: "writer_state_update",
-      callKey: intent.callKey,
-      ...(res.parkedJob?.jobId ?? intent.jobId
-        ? { jobId: res.parkedJob?.jobId ?? intent.jobId }
-        : {}),
-      effectOutcome: res.newEffectOutcome,
-      writerLiveness: res.writerVerifiedStopped ? "terminated_verified" : "alive",
-      ...(res.finalCommitEpochFenced ? { finalCommitEpochFenced: true } : {}),
-      ...(res.settlement ? { settledSnapshot: res.settlement } : {}),
-    });
-
+  function adopt(res: ReconciledIntentResolution) {
+    const { intent } = res;
+    handledCallKeys.add(intent.callKey);
+    const matchingParkedApproval = parkedApprovalByCallKey.get(intent.callKey);
     unreconciledIntentMap.delete(intent.callKey);
+    const continuation = matchingParkedApproval?.nestedBatchContinuation ?? pendingJobMap.get(intent.callKey)?.nestedBatchContinuation;
+    pendingJobMap.delete(intent.callKey);
     if (matchingParkedApproval) {
       pendingApprovalMap.delete(matchingParkedApproval.callKey);
     }
-    if (res.settlement) {
-      observeSettledTermination(res.settlement);
-    }
-
-    const owner = recordedParent(reconstructed.allIntentsByCallKey, intent);
-    if (owner && !owner.isMetaWrapper && !isNestedBatchItemCallKey(intent.callKey)) {
+    const owner = intent.nested && reconstructed.allIntentsByCallKey.get(intent.nested.parentCallKey);
+    if (intent.nested && !owner?.isMetaWrapper && !continuation) {
       if (res.unconfirmed) addUnconfirmed(res.unconfirmed);
       if (res.parkedJob) stillPendingJobs.push(res.parkedJob);
       if (res.settlement) emitNestedLeafFact(res.settlement);
-      continue;
+      return;
     }
 
-    const isNestedItem =
-      matchingParkedApproval?.nestedBatchContinuation !== undefined ||
-      isNestedBatchItemCallKey(intent.callKey);
-
-    if (isNestedItem) {
+    if (continuation || intent.nested) {
       if (res.unconfirmed) addUnconfirmed(res.unconfirmed);
       reconciledNestedByCallKey.set(intent.callKey, res);
-      if (matchingParkedApproval?.nestedBatchContinuation) {
-        pendingNestedContinuations.push({
-          cont: matchingParkedApproval.nestedBatchContinuation,
+      if (continuation) {
+        pendingNestedContinuations.set(continuation.batchCallKey, {
+          cont: continuation,
           firstRes: res,
         });
       }
-      continue;
-    }
-
-    if (!parked) {
-      recoveredCallsForOrphanTurn.push({
-        type: "tool_call",
-        callKey: intent.callKey,
-        providerCallId: intent.providerCallId,
-        sourceIndex: intent.sourceIndex,
-        name: intent.toolName,
-        args: intent.args,
-        argsDigest: intent.argsDigest,
-        effectIdempotencyKey: intent.effectIdempotencyKey,
-      });
+      return;
     }
 
     if (res.action === "parked_external_job" && res.parkedJob) {
@@ -3871,154 +2535,200 @@ kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isErr
     }
   }
 
-  const executeOrphanBatchWrapper = async (w: {
-    readonly callKey: string;
-    readonly providerCallId: string;
-    readonly sourceIndex: number;
-    readonly toolName: string;
-    readonly args: Readonly<Record<string, unknown>>;
-    readonly argsDigest: string;
-    readonly effectIdempotencyKey: string;
-    readonly persistWrapperIntentFirst?: boolean;
-    readonly wrapperTerminateAfterCall?: boolean;
+  // First collect every existing outcome, including job notifications, without entering a tool.
+  // Only then can a replay inspect the complete set of sibling and predecessor effects.
+  for (const key of activeCalls) {
+    const intent = reconstructed.allIntentsByCallKey.get(key);
+    const childId = foregroundChildren.get(key);
+    if (!intent?.foreground && childId === undefined) continue;
+    const prior = knownSettlement(key) ?? settlements.find(result => result.callKey === key);
+    if (prior?.status !== "uncertain") continue;
+    if (!intent?.foreground || childId === undefined || !input.foreground)
+      throw new Error("Missing foreground dispatch, child binding or authority.");
+    const child = await inspectForeground(input.foreground, runId, key, childId, AbortSignal.abort(), childEffect(intent));
+    if (child === "waiting" || child === "detached" || !child.unconfirmedEffects.length)
+      throw new Error("Missing foreground effects for a previously settled delegation.");
+  }
+  const retries = new Map<string, ProposedStart>();
+  const orderedIntents = [...unreconciledIntentMap.values()].sort((a, b) =>
+    a.sourceIndex - b.sourceIndex || (a.nested?.index ?? Infinity) - (b.nested?.index ?? Infinity));
+  for (const intent of orderedIntents) {
+    if (handledCallKeys.has(intent.callKey)) continue;
+    if (input.failure && (!requiresJobProbe(intent) || !activeCalls.has(intent.callKey))) continue;
+    const matchingParkedApproval = parkedApprovalByCallKey.get(intent.callKey);
+    if (matchingParkedApproval) {
+      const slot = { kind: "approval" as const, requestId: matchingParkedApproval.ticket.requestId };
+      const buffered = reconstructed.bufferedNotifications.get(encodeNotificationSlotKey(slot));
+      if (buffered) recordConsumedNotification(slot, buffered.commandId);
+    }
+    const jobId = intent.jobId;
+    const match = jobId !== undefined && !intent.foreground && !intent.settledSnapshot ? jobReceipt(
+      intent.callKey, jobId, key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key),
+      reconstructed.historicalJobCallKeys.get(jobId),
+    ) : undefined;
+    const outcome = match?.entry.payload.outcome as ToolCompletedOutcome | undefined;
+    const toolSpec = catalogByName.get(intent.toolName);
+    const effectiveReconcileIntent =
+      matchingParkedApproval?.terminateAfterCall === true && !intent.terminateAfterCall
+        ? { ...intent, terminateAfterCall: true }
+        : intent;
+    try {
+      const probe = intent.foreground ? await recoverForeground(effectiveReconcileIntent) : await orchestrator.probeIntent({
+        reconcileUntil: entryWallMs + JOB_QUERY_LIMIT_MS,
+        jobReceipt: outcome ? { state: "committed", outcome, writerStopped: match?.entry.payload.writerStopped === true } : undefined,
+        notification: match && outcome ? {
+          kind: "notification_consumed", requestId: getNotificationSlotRawId(match.slot),
+          slot: match.slot, commandId: match.entry.commandId,
+        } : undefined,
+        runId,
+        ...startControl, get mutationsLocked() { return startControl.mutationsLocked; },
+        intent: effectiveReconcileIntent,
+        firstExecution: executionScopeFor(effectiveReconcileIntent),
+        metaToolNames, metaBatchWrapperNames,
+        toolSpec,
+        reconciliationTool: reconciliationTool(intent.toolName),
+        get writerEpoch() { return input.writerEpoch; },
+        cancelAccepted: isCancelAccepted(),
+        deadlineExceeded: isDeadlineExceeded(),
+        isCancelAccepted,
+        isDeadlineExceeded,
+        expectedToolVersion:
+          intent.toolVersion ??
+          matchingParkedApproval?.toolVersion ??
+          reconstructed.persistedSpec?.toolVersions?.[intent.toolName],
+        ...(activeStepToolSnapshots?.[intent.toolName]
+          ? { frozenToolSnapshot: activeStepToolSnapshots[intent.toolName] }
+          : {}),
+        approvedTicket: matchingParkedApproval?.ticket,
+        approvedTicketWasEdited: !!matchingParkedApproval && matchingParkedApproval.argsDigest !== intent.argsDigest,
+        nextSeq,
+        abortSignal,
+        spillPort,
+        onToolProgress,
+        save: recordWriterUpdate, observe: observeSettlement,
+      }, scheduledProbe);
+      if (typeof probe === "function") retries.set(intent.callKey, probe);
+      else if (probe.parkedJob?.foregroundChildId !== undefined)
+        retries.set(intent.callKey, signal => recoverForeground(effectiveReconcileIntent, signal ?? abortSignal));
+      else adopt(probe);
+    } catch (error) {
+      failingCallKey = intent.callKey;
+      throw error;
+    }
+  }
+  // Failure closes the turn after the same receipt/stop pass, before any replay or new start.
+  if (input.failure && inFlight) {
+    for (const settlement of settlements) knownLeafSettlements.set(settlement.callKey, settlement);
+    for (const prior of reconstructed.unconfirmedEffects) addUnconfirmed(prior);
+    const failed = turnFailure(inFlight, input.failure.cause, knownSettlement, unconfirmedEffects,
+      key => reconstructed.allIntentsByCallKey.has(key));
+    return { kind: "turn", ...failed, consumedNotifications, writerUpdates, extraFactEvents };
+  }
+
+  async function retry(key: string, signal: AbortSignal) {
+    const start = retries.get(key);
+    if (!start) return;
+    retries.delete(key);
+    try { adopt(await start(signal)); }
+    catch (error) {
+      failingCallKey = key;
+      throw error;
+    }
+  }
+
+  const executeOrphanBatchWrapper = async (w: ReconstructedDispatchIntent & {
+    wrapperTerminateAfterCall?: boolean;
     readonly approvedTicket?: ApprovalTicketSpec;
-    readonly consumeNotificationSlot?: NotificationSlotTarget;
-    readonly consumeNotificationCommandId?: string;
-  }): Promise<void> => {
+  }, signal: AbortSignal): Promise<void> => {
     if (handledCallKeys.has(w.callKey)) {
       unhandledOrphanWrappers.delete(w.callKey);
       return;
     }
-    if (!parked && !inFlight) {
-      recoveredCallsForOrphanTurn.push({
-        type: "tool_call",
-        callKey: w.callKey,
-        providerCallId: w.providerCallId,
-        sourceIndex: w.sourceIndex,
-        name: w.toolName,
-        args: w.args,
-        argsDigest: w.argsDigest,
-        effectIdempotencyKey: w.effectIdempotencyKey,
-        isMetaWrapper: true,
-      });
-    }
-    const existingWrapperIntent = reconstructed.allIntentsByCallKey.get(w.callKey);
-    if (existingWrapperIntent?.settledSnapshot) {
+    if (w.settledSnapshot) {
       handledCallKeys.add(w.callKey);
       unhandledOrphanWrappers.delete(w.callKey);
       const adopted = {
-        ...existingWrapperIntent.settledSnapshot,
+        ...w.settledSnapshot,
         seq: nextSeq(),
       };
-      observeSettledTermination(adopted);
+      observeSettlement(adopted);
       settlements.push(adopted);
       return;
-    }
-    if (w.persistWrapperIntentFirst && !existingWrapperIntent) {
-      const preCommitExtras: JournalRecord["entry"][] = [];
-      let newlyAddedConsumedSlotKey: string | undefined;
-      if (w.consumeNotificationSlot) {
-        const consumedSlotKey = encodeNotificationSlotKey(w.consumeNotificationSlot);
-        if (!consumedSlotKeySet.has(consumedSlotKey)) {
-          consumedSlotKeySet.add(consumedSlotKey);
-          newlyAddedConsumedSlotKey = consumedSlotKey;
-          preCommitExtras.push({
-            kind: "notification_consumed",
-            requestId: getNotificationSlotRawId(w.consumeNotificationSlot),
-            slot: w.consumeNotificationSlot,
-            ...(w.consumeNotificationCommandId
-              ? { commandId: w.consumeNotificationCommandId }
-              : {}),
-          });
-        }
-      }
-      try {
-        await commitDispatchIntent(
-          {
-            kind: "dispatch_intent",
-            callKey: w.callKey,
-            providerCallId: w.providerCallId,
-            sourceIndex: w.sourceIndex,
-            toolName: w.toolName,
-            effectClass: "external",
-            effectIdempotencyKey: w.effectIdempotencyKey,
-            argsDigest: w.argsDigest,
-            args: w.args,
-            targetResources: ["domain:*:*"],
-            conflictDomain: "*",
-            isMetaWrapper: true,
-            ...(w.wrapperTerminateAfterCall ? { terminateAfterCall: true } : {}),
-            effectOutcome: "committed",
-            writerLiveness: "terminated_verified",
-          },
-          {
-            channel: "fact",
-            runId,
-            seq: nextSeq(),
-            version: 0,
-            type: "tool_dispatched",
-            callKey: w.callKey,
-            toolName: w.toolName,
-            isMetaWrapper: true,
-            effectClass: "external",
-            targetResources: ["domain:*:*"],
-            writerEpoch,
-            effectIdempotencyKey: w.effectIdempotencyKey,
-          },
-          preCommitExtras,
-        );
-      } catch (wrapperCommitErr) {
-        if (newlyAddedConsumedSlotKey !== undefined) {
-          consumedSlotKeySet.delete(newlyAddedConsumedSlotKey);
-        }
-        failingCallKey = w.callKey;
-        throw wrapperCommitErr;
-      }
     }
 
     const spec = catalogByName.get(w.toolName);
     const recordedPlan = batchPlans.get(w.callKey);
-    const driver = recoveredBatchDriver(w, "nested", false, index => recordedPlan?.[index]);
-    let wrapperStarted = false;
+    const driver = recoveredBatchDriver(w, false, index => recordedPlan?.[index]);
+    let wrapperDeadline: number | undefined;
+    const blockedByPredecessor = () => effects.blocks(w, w.effectClass, w.targetResources);
+    const wait = effects.watch(startControl, signal, w.toolName, blockedByPredecessor);
+    wait.limitApproval(w.approvedTicket);
     try {
       const integrity = verifyLiveToolIntegrity({
         toolName: w.toolName, spec, frozenSnapshot: activeStepToolSnapshots?.[w.toolName], activeStepToolSnapshots,
-        expectedVersion: existingWrapperIntent?.toolVersion, isNested: false, expectMetaWrapper: true, metaToolNames, metaBatchWrapperNames,
+        expectedVersion: w.toolVersion, isNested: false, expectMetaWrapper: true, metaToolNames, metaBatchWrapperNames,
       });
       if (!integrity.ok) throw new ExecutionStartRefusedError(integrity.notStartedReason, "denied", integrity.text);
       if (!spec?.isBatchWrapper || !metaToolNames?.has(w.toolName)) {
         throw new ExecutionStartRefusedError("tool_removed", "denied", "The declarative batch strategy is unavailable.");
       }
-      const result = await runBoundedToolExecution({
-        admitStart: orchestrator.admitStart, runId, writerEpoch, spec, callKey: w.callKey, args: w.args,
-        effectIdempotencyKey: w.effectIdempotencyKey, dispatchPermit: `permit-${writerEpoch}-${w.callKey}`,
-        parentAbortSignal: abortSignal, isMetaBatchWrapper: true,
-        checkLocalStart: () => {
-          const gate = evaluateLivePreDispatchStage(w.toolName, "external", w.approvedTicket, "post_commit");
-          if (gate.blocked) throw new ExecutionStartRefusedError(gate.notStartedReason, gate.status, gate.text);
-        },
-        onAboutToInvoke: () => { wrapperStarted = true; },
+      const admission = toolAdmission(startControl, spec, wait.signal, {
+        isMetaTool: true, isMetaBatchWrapper: true, blockedByPredecessor, limitApproval: wait.limitApproval,
+      });
+      const writerEpoch = input.writerEpoch;
+      const gate = await admission.prepare({ ...w, runId, writerEpoch }, { approvedTicket: w.approvedTicket });
+      if (gate.blocked) throw new ExecutionStartRefusedError(gate.notStartedReason, gate.status, gate.text);
+      const dispatchPermit = randomUUID();
+      const result = await admission.start({
+        runId, writerEpoch, callKey: w.callKey, args: w.args,
+        effectIdempotencyKey: w.effectIdempotencyKey, dispatchPermit,
+        expectedResourceVersion: w.expectedResourceVersion,
+        onAboutToInvoke: deadline => { wait.release(); wrapperDeadline = deadline; }, spillPort,
         nestedPlan: batchPlans.get(w.callKey),
-        incrementalBatchPlan: existingWrapperIntent?.incrementalBatchPlan,
+        incrementalBatchPlan: w.incrementalBatchPlan,
         persistPlan: async (calls, incremental) => {
           calls.forEach((entry, index) => driver.verifyIdentity(index, entry));
           await input.persistBatchPlan?.(w.callKey, calls, incremental);
           batchPlans.set(w.callKey, calls);
         },
         invokeNestedToolWithPark: driver.invokeLeaf,
+      }, {
+        argsDigest: w.argsDigest, targetResources: w.targetResources,
+        conflictDomain: w.conflictDomain, approvedTicket: w.approvedTicket,
+        terminateAfterCall: w.wrapperTerminateAfterCall || gate.authorization.terminateAfterCall,
+      }, async (decision, shouldAbort) => {
+        if (shouldAbort() || writerEpoch !== input.writerEpoch) return false;
+        w.wrapperTerminateAfterCall = decision.terminateAfterCall;
+        const claimed = await orchestrator[scheduledProbe](runId, writerEpoch, w, {
+          dispatchPermit, nextRecoveryAttemptCount: w.recoveryAttemptCount + 1, previousWriterStopped: true,
+          intent: { ...w, terminateAfterCall: decision.terminateAfterCall,
+            approval: decision.effectiveApprovalTicket ? dispatchApproval(decision.effectiveApprovalTicket) : w.approval,
+            expectedResourceVersion: decision.expectedResourceVersion },
+        }, true, input.replayChannel, wait.signal, shouldAbort);
+        if (!claimed) return false;
       });
       if (result.kind === "accepted") {
         const job = await recordAcceptedJob({
           sourceIndex:w.sourceIndex,callKey:w.callKey,providerCallId:w.providerCallId,toolName:w.toolName,effectIdempotencyKey:w.effectIdempotencyKey,
           conflictDomain:spec.conflictDomain ?? "*",targetResources:["domain:*:*"],terminateAfterCall:w.wrapperTerminateAfterCall,
-        },result);
+        }, result, dispatchPermit);
         stillPendingJobs.push(job);
         unhandledOrphanWrappers.delete(w.callKey);
         return;
       }
-      await driver.finishBatch(result);
+      if (result.kind === "delegate") throw new Error("A batch wrapper cannot delegate.");
+      await driver.finishBatch(result, wrapperDeadline);
     } catch (err) {
-      if (wrapperStarted || !(err instanceof ExecutionStartRefusedError)) throw err;
+      if (wrapperDeadline === undefined && wait.signal.reason instanceof ExecutionStartRefusedError) err = wait.signal.reason;
+      if (wrapperDeadline !== undefined || !(err instanceof ExecutionStartRefusedError)) throw err;
+      if (recordedPlan?.some((_, index) => {
+        const { prior, reconciled, id } = nestedEvidence(w, index);
+        return prior || reconciled || retries.has(id.callKey);
+      })) {
+        // Materialize completed leaves and pair the stopped suffix without restarting the wrapper.
+        await driver.finishPlan(recordedPlan, [], err.reason === "predecessor_uncertain" ? signal : AbortSignal.abort());
+        return;
+      }
       handledCallKeys.add(w.callKey);
       unhandledOrphanWrappers.delete(w.callKey);
       const wrapperGateSettlement: ToolSettlementItem = {
@@ -4033,1417 +2743,159 @@ kind: "writer_state_update", callKey: w.callKey, effectOutcome: settlement.isErr
         isError: isNotStartedErrorFlag(err.reason),
         notStartedReason: err.reason,
       };
-      await recordWriterUpdate({
-        kind: "writer_state_update",
-        callKey: w.callKey,
-        effectOutcome: "failed",
-        writerLiveness: "terminated_verified",
-        settledSnapshot: wrapperGateSettlement,
-      });
-      settlements.push(wrapperGateSettlement);
+      settlements.push(await settleRecovered(wrapperGateSettlement, { writerLiveness: "terminated_verified" },
+        outputOptions(w.toolName)));
+    } finally {
+      wait.release();
     }
-
 
   };
 
-  const admitAndExecuteBatchWrapper = async (call: {
-    readonly sourceIndex: number;
-    readonly callKey: string;
-    readonly providerCallId: string;
-    readonly toolName: string;
-    readonly toolVersion?: string;
-    readonly args: Readonly<Record<string, unknown>>;
-    readonly argsDigest: string;
-    readonly effectIdempotencyKey: string;
-    readonly targetResources?: readonly NormalizedResourceKey[];
-    readonly approvedTicket?: ApprovalTicketSpec;
-    readonly expectedResourceVersion?: string;
-    readonly terminateAfterCall?: boolean;
-    readonly wasEdited?: boolean;
-    readonly allowParkOnApproval?: boolean;
-    readonly consumeNotificationSlot?: NotificationSlotTarget;
-    readonly consumeNotificationCommandId?: string;
-  }): Promise<
-    | { readonly kind: "executed" }
-    | { readonly kind: "parked" }
-    | { readonly kind: "rejected"; readonly settlement: ToolSettlementItem }
-  > => {
-    let admitted: AdmittedCallPlan | SingleExecResult;
-    try {
-      admitted = await admitRecoveryCallPreLockAndPolicy(
-        {
-          sourceIndex: call.sourceIndex,
-          callKey: call.callKey,
-          providerCallId: call.providerCallId,
-          toolName: call.toolName,
-          ...(call.toolVersion ? { toolVersion: call.toolVersion } : {}),
-          args: call.args,
-          argsDigest: call.argsDigest,
-          effectClass: "external",
-          conflictDomain: "*",
-          targetResources: call.targetResources ?? [],
-          ...(call.approvedTicket
-            ? {
-                approvedRequestId: call.approvedTicket.requestId,
-                approvedTicket: call.approvedTicket,
-              }
-            : {}),
-          ...(call.expectedResourceVersion !== undefined
-            ? { expectedResourceVersion: call.expectedResourceVersion }
-            : {}),
-          ...(call.terminateAfterCall ? { terminateAfterCall: true } : {}),
-          ...(call.wasEdited ? { wasEdited: true } : {}),
-          ...(call.allowParkOnApproval ? { allowParkOnApproval: true } : {}),
-          isMetaWrapper: true,
-          initialAuthorizeDenyReason: "policy_denied",
-          ...(call.consumeNotificationSlot
-            ? { consumeNotificationSlot: call.consumeNotificationSlot }
-            : {}),
-          ...(call.consumeNotificationCommandId
-            ? { consumeNotificationCommandId: call.consumeNotificationCommandId }
-            : {}),
-        },
-        async (_targets, _eff, _dom, fn) =>
-          fn({
-            releaseLockOnce: () => {},
-            markRetainLock: () => {},
-          }),
-      );
-    } catch (err) {
-      failingCallKey = call.callKey;
-      throw err;
+  // Keep retries, unfinished programs and child follows at their original causal
+  // positions. A parked leaf resumes its typed suffix without entering the wrapper.
+  const roots = new Map<string, ReconstructedDispatchIntent>();
+  const children = new Map<string, ReconstructedDispatchIntent[]>();
+  for (const intent of orderedIntents) {
+    const parent = intent.nested?.parentCallKey;
+    if (parent === undefined) roots.set(intent.callKey, intent);
+    else if (retries.has(intent.callKey)) {
+      const group = children.get(parent) ?? [];
+      group.push(intent);
+      children.set(parent, group);
     }
+  }
+  for (const [key, wrapper] of unhandledOrphanWrappers) roots.set(key, wrapper);
+  if (!turn) {
+    for (const w of roots.values()) recoveredCallsForOrphanTurn.push({
+      type: "tool_call", callKey: w.callKey, providerCallId: w.providerCallId, sourceIndex: w.sourceIndex,
+      name: w.toolName, args: w.args, argsDigest: w.argsDigest, effectIdempotencyKey: w.effectIdempotencyKey,
+      ...(w.isMetaWrapper ? { isMetaWrapper: true } : {}),
+    });
+    recoveredCallsForOrphanTurn.sort((a, b) => a.sourceIndex - b.sourceIndex);
+  }
 
-    if ("result" in admitted && admitted.kind === "early") {
-      if (admitted.result.kind === "parked_approval") {
-        stillPendingApprovals.push(admitted.result.record);
-        return { kind: "parked" };
-      }
-      if (admitted.result.kind === "settled") {
-        return { kind: "rejected", settlement: admitted.result.settlement };
-      }
-    }
-
-    if ("spec" in admitted && admitted.kind === "admitted") {
+  const byParent = (record: DurableParkedApprovalRecord | DurableParkedExternalJobRecord) =>
+    record.nestedBatchContinuation?.batchCallKey ?? record.callKey;
+  const approvals = new Map<string, RestoredApproval>();
+  for (const app of pendingApprovalMap.values()) {
+    if (!unreconciledIntentMap.has(app.callKey) && !handledCallKeys.has(app.callKey) &&
+        (app.nestedBatchContinuation || !reconstructed.allIntentsByCallKey.has(app.callKey)))
+      approvals.set(byParent(app), restoreApproval(app));
+  }
+  async function continueRoot(key: string, signal: AbortSignal) {
+    const wrapper = unhandledOrphanWrappers.get(key);
+    if (wrapper) {
+      const app = parkedApprovalByCallKey.get(key);
       await executeOrphanBatchWrapper({
-        callKey: call.callKey,
-        providerCallId: call.providerCallId,
-        sourceIndex: call.sourceIndex,
-        toolName: admitted.spec.name,
-        args: admitted.execArgs,
-        argsDigest: call.argsDigest,
-        effectIdempotencyKey: call.effectIdempotencyKey,
-        persistWrapperIntentFirst: true,
-        ...(admitted.activeApprovedTicket
-          ? { approvedTicket: admitted.activeApprovedTicket }
-          : {}),
-        ...(admitted.bindTerminate ? { wrapperTerminateAfterCall: true } : {}),
-        ...(call.consumeNotificationSlot
-          ? { consumeNotificationSlot: call.consumeNotificationSlot }
-          : {}),
-        ...(call.consumeNotificationCommandId
-          ? { consumeNotificationCommandId: call.consumeNotificationCommandId }
-          : {}),
-      });
+        ...wrapper, wrapperTerminateAfterCall: wrapper.terminateAfterCall || app?.terminateAfterCall,
+        approvedTicket: approvalForReplay(wrapper, app?.ticket),
+      }, signal);
+      return;
     }
-    return { kind: "executed" };
-  };
+    for (const child of children.get(key) ?? []) await retry(child.callKey, signal);
+    await retry(key, signal);
+    const pending = pendingNestedContinuations.get(key);
+    if (pending) {
+      const { cont, firstRes } = pending;
+      reconciledNestedByCallKey.delete(firstRes.intent.callKey);
+      if (firstRes.parkedJob) stillPendingJobs.push({ ...firstRes.parkedJob, nestedBatchContinuation: cont });
+      else if (firstRes.settlement) await advanceNestedBatchContinuation(cont, firstRes.settlement, signal);
+      pendingNestedContinuations.delete(key);
+      return;
+    }
+    const restored = approvals.get(key);
+    const app = restored?.record;
+    const cont = app?.nestedBatchContinuation;
+    if (!app || !cont) return;
+    const known = knownSettlement(app.callKey);
+    if (known) {
+      pendingApprovalMap.delete(app.callKey);
+      return advanceNestedBatchContinuation(cont, known, signal);
+    }
+    const id = restoredChild(batchParent(cont), cont.priorResults.length);
+    let child: NestedToolInvocationOutcome;
+    try {
+      child = await scheduler.resumeNested(id, app.sourceIndex, cont.priorResults.length,
+        app.toolName, app.args, signal, restored, true, cont.remainingCalls.length === 0);
+    } catch (error) {
+      failingCallKey = app.callKey;
+      pendingApprovalMap.delete(app.callKey);
+      failNestedBatchAndCancelRemainder(cont, app.toolName, id, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+    pendingApprovalMap.delete(app.callKey);
+    if (child.kind === "parked_approval") stillPendingApprovals.push({ ...child.record, nestedBatchContinuation: cont });
+    else if (child.kind === "parked_external_job") stillPendingJobs.push({ ...child.record, nestedBatchContinuation: cont });
+    else await advanceNestedBatchContinuation(cont, child.settlement, signal);
+  }
 
-  // 1C. Recover orphan meta-wrappers whose `dispatch_intent` was persisted before crash.
-  for (const w of orphanMetaWrappers) {
-    await executeOrphanBatchWrapper({
-      ...w,
-      ...(w.terminateAfterCall ? { wrapperTerminateAfterCall: true } : {}),
+  const header = turnHeader(recoveredCallsForOrphanTurn);
+  const known = new Map(settlements.map(s => [s.callKey, s]));
+  const jobs = new Map(stillPendingJobs.map(record => [byParent(record), record]));
+  const slots: RestoredSlot[] = [];
+  for (const call of header.assistantBlocks) {
+    if (call.type !== "tool_call") continue;
+    const key = call.callKey;
+    const approval = approvals.get(key);
+    const root = roots.get(key) ?? reconstructed.allIntentsByCallKey.get(key);
+    const nested = children.get(key);
+    const pending = pendingNestedContinuations.has(key) || approval?.record.nestedBatchContinuation;
+    if (retries.has(key) || unhandledOrphanWrappers.has(key) || pending || nested) {
+      const leaf = approval?.record.nestedBatchContinuation?.remainingCalls.length === 0 ? approval.record : undefined;
+      slots.push({ call, resume: {
+        targetResources: leaf?.targetResources ?? root?.targetResources ?? ["domain:*:*"],
+        effectClass: leaf?.effectClass ?? root?.effectClass ?? "external",
+        editing: !!approval?.decision?.editedArgs,
+        follow: root?.foreground && !nested && !pending,
+        async run(signal) {
+          await continueRoot(key, signal);
+          return {
+            prior: settlements.find(s => s.callKey === key),
+            parkedApproval: stillPendingApprovals.find(record => byParent(record) === key),
+            job: stillPendingJobs.find(record => byParent(record) === key),
+          };
+        },
+      } });
+    } else slots.push({
+      call, prior: known.get(key), approval, deferred: pendingDeferredMap.get(key),
+      job: jobs.get(key), invalidArgs: inFlight?.invalidCallErrors?.[key],
     });
   }
-
-  // 1D. Process closed `inFlightTurn` tool calls in exact `sourceIndex` order.
-  if (inFlight) {
-    for (const blk of inFlight.assistantBlocks) {
-      if (blk.type !== "tool_call") continue;
-      if (
-        handledCallKeys.has(blk.callKey) ||
-        stillPendingApprovals.some((a) => a.callKey === blk.callKey) ||
-        stillPendingJobs.some((j) => j.callKey === blk.callKey)
-      ) {
-        continue;
-      }
-
-      const priorSettled = reconstructed.settledFactsByCallKey.get(blk.callKey);
-      if (priorSettled) {
-        handledCallKeys.add(blk.callKey);
-        if (priorSettled.triggeredTerminateAfterCall === true) {
-          terminateAfterCallTriggered = true;
-          if (priorSettled.terminateCallFailed) terminateCallFailed = true;
-        }
-        settlements.push(priorSettled);
-        continue;
-      }
-
-      const parseErr = inFlight.invalidCallErrors?.[blk.callKey];
-      if (parseErr !== undefined) {
-        handledCallKeys.add(blk.callKey);
-        if (!inFlight.mutationsUnlocked || checkHardBudgetExceeded()) {
-          const skipReason =
-            inFlight.hardBudgetExceededAfterSettle || checkHardBudgetExceeded()
-              ? "budget_exceeded"
-              : "truncated_before_turn_end";
-          settlements.push({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            toolName: blk.name,
-            status: "cancelled",
-            ...(blk.isMetaWrapper ? { isMetaWrapper: true } : {}),
-            content: [
-              {
-                type: "text",
-                text:
-                  skipReason === "budget_exceeded"
-                    ? "Tool call was not started because hard budget was already exceeded on this turn."
-                    : "Tool call was not executed because the model turn did not complete cleanly.",
-              },
-            ],
-            isError: true,
-            notStartedReason: skipReason,
-          });
-        } else {
-          settlements.push({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            toolName: blk.name,
-            status: "error",
-            ...(blk.isMetaWrapper ? { isMetaWrapper: true } : {}),
-            content: [{ type: "text", text: parseErr }],
-            isError: true,
-            ...(parseErr.startsWith("protocol_conflict:")
-              ? { notStartedReason: "protocol_conflict" }
-              : {}),
-          });
-        }
-        continue;
-      }
-
-      if (blk.isMetaWrapper === true) {
-        const persistedInFlightWrapper = reconstructed.allIntentsByCallKey.get(blk.callKey);
-        if (persistedInFlightWrapper) {
-          await executeOrphanBatchWrapper({
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            sourceIndex: blk.sourceIndex,
-            toolName: persistedInFlightWrapper.toolName || blk.name,
-            args: persistedInFlightWrapper.args ?? blk.args,
-            argsDigest: persistedInFlightWrapper.argsDigest || blk.argsDigest,
-            effectIdempotencyKey:
-              persistedInFlightWrapper.effectIdempotencyKey || blk.effectIdempotencyKey,
-            ...(persistedInFlightWrapper.terminateAfterCall
-              ? { wrapperTerminateAfterCall: true }
-              : {}),
-          });
-          continue;
-        }
-        if (!inFlight.mutationsUnlocked || checkHardBudgetExceeded()) {
-          handledCallKeys.add(blk.callKey);
-          const skipReason =
-            inFlight.hardBudgetExceededAfterSettle || checkHardBudgetExceeded()
-              ? "budget_exceeded"
-              : "truncated_before_turn_end";
-          settlements.push({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            toolName: blk.name,
-            status: "cancelled",
-            isMetaWrapper: true,
-            content: [
-              {
-                type: "text",
-                text:
-                  skipReason === "budget_exceeded"
-                    ? "Tool call was not started because hard budget was already exceeded on this turn."
-                    : "Tool call was not executed because the model turn did not complete cleanly.",
-              },
-            ],
-            isError: true,
-            notStartedReason: skipReason,
-          });
-          continue;
-        }
-        if (
-          (stillPendingApprovals.length > 0 || stillPendingJobs.length > 0) &&
-          !terminateAfterCallTriggered &&
-          !isCancelAccepted() &&
-          !isDeadlineExceeded() &&
-          !abortSignal.aborted
-        ) {
-          orphanDeferredCalls.push({
-            sourceIndex: blk.sourceIndex,
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            toolName: blk.name,
-            args: blk.args,
-            argsDigest: blk.argsDigest,
-            effectClass: "external",
-            conflictDomain: "*",
-            targetResources: ["domain:*:*"],
-            isMetaWrapper: true,
-          });
-          continue;
-        }
-        const hasUncertainPredecessorForBatch =
-          reconstructed.unconfirmedEffects.length > 0 ||
-          unconfirmedEffects.length > 0 ||
-          settlements.some((s) => s.status === "uncertain");
-        if (terminateAfterCallTriggered || hasUncertainPredecessorForBatch) {
-          const skipReason = terminateAfterCallTriggered
-            ? "terminated_by_peer_call"
-            : "predecessor_uncertain";
-          handledCallKeys.add(blk.callKey);
-          settlements.push({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: blk.callKey,
-            providerCallId: blk.providerCallId,
-            toolName: blk.name,
-            status: "cancelled",
-            isMetaWrapper: true,
-            content: [
-              {
-                type: "text",
-                text: terminateAfterCallTriggered
-                  ? "Not started because a peer call triggered terminateAfterCall."
-                  : "Paused/skipped because predecessor effect is uncertain.",
-              },
-            ],
-            isError: isNotStartedErrorFlag(skipReason),
-            notStartedReason: skipReason,
-          });
-          continue;
-        }
-        const admRes = await admitAndExecuteBatchWrapper({
-          sourceIndex: blk.sourceIndex,
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          args: blk.args,
-          argsDigest: blk.argsDigest,
-          effectIdempotencyKey: blk.effectIdempotencyKey,
-          allowParkOnApproval: true,
-        });
-        if (admRes.kind === "rejected") {
-          handledCallKeys.add(blk.callKey);
-          settlements.push(admRes.settlement);
-        }
-        continue;
-      }
-
-      const frozenSnap = activeStepToolSnapshots?.[blk.name];
-      const liveSpec = catalogByName.get(blk.name);
-      const tcEffectClass = frozenSnap?.effectClass ?? liveSpec?.effectClass ?? "external";
-      const tcConflictDomain = frozenSnap?.conflictDomain ?? liveSpec?.conflictDomain ?? "*";
-
-      if ((!inFlight.mutationsUnlocked || checkHardBudgetExceeded()) && tcEffectClass !== "pure_read") {
-        handledCallKeys.add(blk.callKey);
-        const skipReason =
-          inFlight.hardBudgetExceededAfterSettle || checkHardBudgetExceeded()
-            ? "budget_exceeded"
-            : "truncated_before_turn_end";
-        settlements.push({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          status: "cancelled",
-          content: [
-            {
-              type: "text",
-              text:
-                skipReason === "budget_exceeded"
-                  ? "Tool call was not started because hard budget was already exceeded on this turn."
-                  : "Tool call was not executed because the model turn did not complete cleanly.",
-            },
-          ],
-          isError: true,
-          notStartedReason: skipReason,
-        });
-        continue;
-      }
-
-      if (activeStepToolSnapshots !== undefined && frozenSnap === undefined) {
-        handledCallKeys.add(blk.callKey);
-        settlements.push({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          status: "error",
-          content: [{ type: "text", text: `Unknown tool "${blk.name}".` }],
-          isError: true,
-          notStartedReason: "tool_removed",
-        });
-        continue;
-      }
-
-      let tcTargets: readonly NormalizedResourceKey[];
-      try {
-        tcTargets = liveSpec
-          ? await resolveToolTargetResources(liveSpec, blk.args, tcConflictDomain, "propagate_error")
-          : [`domain:${tcConflictDomain}:*`];
-      } catch (resErr) {
-        failingCallKey = blk.callKey;
-        throw resErr;
-      }
-
-      if (
-        (stillPendingApprovals.length > 0 || stillPendingJobs.length > 0) &&
-        !terminateAfterCallTriggered &&
-        !isCancelAccepted() &&
-        !isDeadlineExceeded() &&
-        !abortSignal.aborted
-      ) {
-        orphanDeferredCalls.push({
-          sourceIndex: blk.sourceIndex,
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          args: blk.args,
-          argsDigest: blk.argsDigest,
-          effectClass: tcEffectClass,
-          conflictDomain: tcConflictDomain,
-          targetResources: tcTargets,
-        });
-        continue;
-      }
-
-      handledCallKeys.add(blk.callKey);
-      const hasUncertainPredecessor =
-        reconstructed.unconfirmedEffects.length > 0 ||
-        unconfirmedEffects.length > 0 ||
-        settlements.some((s) => s.status === "uncertain");
-      if (terminateAfterCallTriggered || hasUncertainPredecessor) {
-        const skipReason = terminateAfterCallTriggered
-          ? "terminated_by_peer_call"
-          : "predecessor_uncertain";
-        settlements.push({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          status: "cancelled",
-          content: [
-            {
-              type: "text",
-              text: terminateAfterCallTriggered
-                ? "Not started because a peer call triggered terminateAfterCall."
-                : "Paused/skipped because predecessor effect is uncertain.",
-            },
-          ],
-          isError: isNotStartedErrorFlag(skipReason),
-          notStartedReason: skipReason,
-        });
-        continue;
-      }
-
-      let inFlightRes: SingleExecResult;
-      try {
-        inFlightRes = await executeApprovedOrDeferredCall({
-          sourceIndex: blk.sourceIndex,
-          callKey: blk.callKey,
-          providerCallId: blk.providerCallId,
-          toolName: blk.name,
-          ...(frozenSnap ? { frozenSnapshot: frozenSnap } : {}),
-          args: blk.args,
-          argsDigest: blk.argsDigest,
-          effectClass: tcEffectClass,
-          conflictDomain: tcConflictDomain,
-          targetResources: tcTargets,
-          allowParkOnApproval: true,
-        });
-      } catch (inFlightErr) {
-        failingCallKey = blk.callKey;
-        throw inFlightErr;
-      }
-
-      if (inFlightRes.kind === "parked_approval") {
-        stillPendingApprovals.push(inFlightRes.record);
-      } else if (inFlightRes.kind === "parked_external_job") {
-        stillPendingJobs.push(inFlightRes.record);
-      } else {
-        if (inFlightRes.unconfirmed) addUnconfirmed(inFlightRes.unconfirmed);
-        settlements.push(inFlightRes.settlement);
-      }
+  await scheduler.restoreSlots(slots);
+  // A dispatch-only embedding has no model response to classify. If a model
+  // was contacted, only that attempt can grant or withhold execution.
+  const source = turn ?? (reconstructed.interruptedAttemptId !== undefined ? header : undefined);
+  const outcome = await finishCalls(scheduler, source, input.failure ? "dispatch_failed" : input.usageLimit);
+  for (const record of outcome.unconfirmedEffects) {
+    addUnconfirmed(record);
+    orchestrator.forbidEffectKey(runId, record.effectIdempotencyKey);
+  }
+  const finalSettlements = outcome.settlements;
+  for (const settled of finalSettlements) {
+    observeSettlement(settled);
+    if (!known.has(settled.callKey) && !handledCallKeys.has(settled.callKey)) settlements.push(settled);
+    pendingApprovalMap.delete(settled.callKey);
+    pendingDeferredMap.delete(settled.callKey);
+  }
+  for (const [key, { slot, commandId, approval }] of approvalNotifications) {
+    if (knownLeafSettlements.has(key) || finalSettlements.some(s => s.callKey === key)) recordConsumedNotification(slot, commandId);
+    else if (approval?.approved && slot.kind === "approval" && outcome.parkedApprovals?.some(app =>
+      app.callKey === key && app.ticket.requestId === slot.requestId)) {
+      // The decision was used to move this call behind another pending source. Keep its
+      // binding on the same parking cut so a restart can resume it without another vote.
+      recordConsumedNotification(slot, commandId ?? slot.requestId, approval);
     }
   }
-
-  recoveredCallsForOrphanTurn.sort((a, b) => (a.sourceIndex ?? 0) - (b.sourceIndex ?? 0));
-
-  // 1B. Advance nested batch continuations AFTER all persisted nested intents have reconciled!
-  while (pendingNestedContinuations.length > 0) {
-    const { cont, firstRes } = pendingNestedContinuations.shift()!;
-    reconciledNestedByCallKey.delete(firstRes.intent.callKey);
-    if (firstRes.action === "parked_external_job" && firstRes.parkedJob) {
-      stillPendingJobs.push({
-        ...firstRes.parkedJob,
-        nestedBatchContinuation: cont,
-      });
-    } else if (firstRes.settlement) {
-      if (firstRes.unconfirmed) addUnconfirmed(firstRes.unconfirmed);
-      await advanceNestedBatchContinuation(cont, firstRes.settlement);
-    }
-  }
-
-  // 2. Process parked approvals (Cutpoint 3).
-  if (parked) {
-    for (const app of parked.pendingApprovals) {
-      const matchedApproval = matchingParkedDecision(
-        { kind: "approval", requestId: app.ticket.requestId }, key => reconstructed.bufferedNotifications.get(key),
-      );
-      const emitApprovalSettlement = async (
-        settlement: ToolSettlementItem,
-        unconfirmed?: UnconfirmedEffectRecord,
-      ): Promise<void> => {
-        observeSettledTermination(settlement);
-        if (unconfirmed) addUnconfirmed(unconfirmed);
-        if (app.nestedBatchContinuation) {
-          await advanceNestedBatchContinuation(app.nestedBatchContinuation, settlement);
-        } else {
-          settlements.push(
-            app.isMetaWrapper && settlement.isMetaWrapper !== true
-              ? { ...settlement, isMetaWrapper: true }
-              : settlement,
-          );
-        }
-      };
-
-      if (!handledCallKeys.has(app.callKey)) {
-        const priorSettledApp =
-          reconstructed.settledFactsByCallKey.get(app.callKey) ??
-          reconstructed.allIntentsByCallKey.get(app.callKey)?.settledSnapshot;
-        if (priorSettledApp) {
-          handledCallKeys.add(app.callKey);
-          pendingApprovalMap.delete(app.callKey);
-          if (matchedApproval) {
-            recordConsumedNotification(matchedApproval.slot, matchedApproval.entry.commandId);
-          }
-          if (priorSettledApp.triggeredTerminateAfterCall === true) {
-            terminateAfterCallTriggered = true;
-            if (priorSettledApp.terminateCallFailed) terminateCallFailed = true;
-          }
-          await emitApprovalSettlement(priorSettledApp);
-          continue;
-        }
-      }
-
-      if (
-        !handledCallKeys.has(app.callKey) &&
-        app.isMetaWrapper === true &&
-        !app.nestedBatchContinuation &&
-        reconstructed.allIntentsByCallKey.has(app.callKey)
-      ) {
-        if (matchedApproval) {
-          recordConsumedNotification(matchedApproval.slot, matchedApproval.entry.commandId);
-        }
-        pendingApprovalMap.delete(app.callKey);
-        const persistedWrapper = reconstructed.allIntentsByCallKey.get(app.callKey)!;
-        await executeOrphanBatchWrapper({
-          callKey: app.callKey,
-          providerCallId: app.providerCallId,
-          sourceIndex: app.sourceIndex,
-          toolName: persistedWrapper.toolName || app.toolName,
-          args: persistedWrapper.args ?? app.args,
-          argsDigest: persistedWrapper.argsDigest || app.argsDigest,
-          effectIdempotencyKey: persistedWrapper.effectIdempotencyKey || `${runId}:${app.callKey}`,
-          persistWrapperIntentFirst: false,
-          approvedTicket: app.ticket,
-          ...(persistedWrapper.terminateAfterCall === true || app.terminateAfterCall === true
-            ? { wrapperTerminateAfterCall: true }
-            : {}),
-        });
-        continue;
-      }
-
-      if (handledCallKeys.has(app.callKey) || reconstructed.allIntentsByCallKey.has(app.callKey)) {
-        if (matchedApproval) {
-          recordConsumedNotification(matchedApproval.slot, matchedApproval.entry.commandId);
-        }
-        pendingApprovalMap.delete(app.callKey);
-        continue;
-      }
-
-      if (
-        isCancelAccepted() ||
-        isDeadlineExceeded() ||
-        terminateAfterCallTriggered ||
-        abortSignal.aborted
-      ) {
-        const skipReason = terminateAfterCallTriggered
-          ? "terminated_by_peer_call"
-          : "cancelled_before_dispatch";
-        handledCallKeys.add(app.callKey);
-        pendingApprovalMap.delete(app.callKey);
-        await emitApprovalSettlement({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: app.callKey,
-          providerCallId: app.providerCallId,
-          toolName: app.toolName,
-          status: "cancelled",
-          content: [
-            { type: "text", text: `Approval request "${app.ticket.requestId}" was cancelled.` },
-          ],
-          isError: isNotStartedErrorFlag(skipReason),
-          notStartedReason: skipReason,
-        });
-        continue;
-      }
-
-      const buffered = matchedApproval?.entry;
-      const matchedApprovalSlot = matchedApproval?.slot;
-      const expired = isApprovalTicketExpired(app.ticket, getNowMs());
-
-      if (buffered && matchedApprovalSlot) {
-        const approved = buffered.payload["approved"] === true;
-        const reason =
-          typeof buffered.payload["reason"] === "string" ? buffered.payload["reason"] : undefined;
-        const editedArgs =
-          buffered.payload["editedArgs"] &&
-          typeof buffered.payload["editedArgs"] === "object" &&
-          !Array.isArray(buffered.payload["editedArgs"])
-            ? (buffered.payload["editedArgs"] as Readonly<Record<string, unknown>>)
-            : undefined;
-
-        if (!approved) {
-          handledCallKeys.add(app.callKey);
-          pendingApprovalMap.delete(app.callKey);
-          recordConsumedNotification(matchedApprovalSlot, buffered.commandId);
-          await emitApprovalSettlement({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: app.callKey,
-            providerCallId: app.providerCallId,
-            toolName: app.toolName,
-            status: "denied",
-            content: [
-              {
-                type: "text",
-                text: reason ?? `Approval request "${app.ticket.requestId}" was denied.`,
-              },
-            ],
-            isError: true,
-            notStartedReason: "approval_denied",
-          });
-          continue;
-        }
-
-        if (expired) {
-          handledCallKeys.add(app.callKey);
-          pendingApprovalMap.delete(app.callKey);
-          recordConsumedNotification(matchedApprovalSlot, buffered.commandId);
-          await emitApprovalSettlement({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: app.callKey,
-            providerCallId: app.providerCallId,
-            toolName: app.toolName,
-            status: "cancelled",
-            content: [
-              {
-                type: "text",
-                text: `Approval request "${app.ticket.requestId}" expired before decision took effect.`,
-              },
-            ],
-            isError: true,
-            notStartedReason: "approval_expired",
-          });
-          continue;
-        }
-
-        const appEffectClassForBudget = app.isMetaWrapper
-          ? "external"
-          : (catalogByName.get(app.toolName)?.effectClass ?? app.effectClass);
-        if (checkHardBudgetExceeded() && appEffectClassForBudget !== "pure_read") {
-          handledCallKeys.add(app.callKey);
-          pendingApprovalMap.delete(app.callKey);
-          recordConsumedNotification(matchedApprovalSlot, buffered.commandId);
-          await emitApprovalSettlement({
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: app.callKey,
-            providerCallId: app.providerCallId,
-            toolName: app.toolName,
-            ...(app.isMetaWrapper ? { isMetaWrapper: true } : {}),
-            status: "cancelled",
-            content: [
-              {
-                type: "text",
-                text: "Tool call was not started because hard budget was already exceeded.",
-              },
-            ],
-            isError: true,
-            notStartedReason: "budget_exceeded",
-          });
-          continue;
-        }
-
-        let execArgs = app.args;
-        let execDigest = app.argsDigest;
-        let execTargets = app.targetResources;
-        const wasEdited = editedArgs !== undefined;
-        let editedTerminateAfterCall = false;
-        let effectiveAppTicket: ApprovalTicketSpec = app.ticket;
-        let effectiveAppExpectedVersion = app.ticket.expectedResourceVersion;
-
-        if (editedArgs !== undefined) {
-          const spec = catalogByName.get(app.toolName);
-          if (!spec) {
-            handledCallKeys.add(app.callKey);
-            pendingApprovalMap.delete(app.callKey);
-            recordConsumedNotification(matchedApprovalSlot, buffered.commandId);
-            await emitApprovalSettlement({
-              kind: "tool_settlement",
-              seq: nextSeq(),
-              callKey: app.callKey,
-              providerCallId: app.providerCallId,
-              toolName: app.toolName,
-              status: "denied",
-              content: [
-                { type: "text", text: `Tool "${app.toolName}" unavailable for edited args.` },
-              ],
-              isError: true,
-              notStartedReason: "tool_removed",
-            });
-            continue;
-          }
-          try {
-            const revalidated = await revalidateEditedApprovalArgs({
-              runId,
-              callKey: app.callKey,
-              writerEpoch,
-              spec,
-              editedArgs,
-              conflictDomain: app.conflictDomain,
-              effectClass: app.effectClass,
-              policyGate,
-              approvedTicket: app.ticket,
-              previousTargetResources: app.targetResources,
-              previousExpectedResourceVersion: app.ticket.expectedResourceVersion,
-              resolveResourcesMode: "propagate_error",
-            });
-            if (!revalidated.ok) {
-              handledCallKeys.add(app.callKey);
-              pendingApprovalMap.delete(app.callKey);
-              recordConsumedNotification(matchedApprovalSlot, buffered.commandId);
-              await emitApprovalSettlement({
-                kind: "tool_settlement",
-                seq: nextSeq(),
-                callKey: app.callKey,
-                providerCallId: app.providerCallId,
-                toolName: app.toolName,
-                status: revalidated.status,
-                content: [{ type: "text", text: revalidated.text }],
-                isError: true,
-                notStartedReason: revalidated.notStartedReason,
-              });
-              continue;
-            }
-            execArgs = revalidated.args;
-            execDigest = revalidated.argsDigest;
-            execTargets = revalidated.targetResources;
-            effectiveAppExpectedVersion = revalidated.expectedResourceVersion;
-            effectiveAppTicket = revalidated.refreshedApprovedTicket ?? app.ticket;
-            if (revalidated.terminateAfterCall) {
-              editedTerminateAfterCall = true;
-            }
-          } catch (editPrepErr) {
-            handledCallKeys.add(app.callKey);
-            failingCallKey = app.callKey;
-            if (app.nestedBatchContinuation) {
-              pendingApprovalMap.delete(app.callKey);
-              const errMsg =
-                editPrepErr instanceof Error ? editPrepErr.message : String(editPrepErr);
-              const cont = app.nestedBatchContinuation;
-              failNestedBatchAndCancelRemainder(
-                cont,
-                app.toolName,
-                app.callKey,
-                app.providerCallId,
-                errMsg,
-                cont.priorResults.length + 1,
-                cont.priorResults,
-                cont.remainingCalls,
-                "item",
-              );
-            }
-            throw editPrepErr;
-          }
-        }
-
-        if (app.isMetaWrapper === true && !app.nestedBatchContinuation) {
-          pendingApprovalMap.delete(app.callKey);
-          const wrapRes = await admitAndExecuteBatchWrapper({
-            sourceIndex: app.sourceIndex,
-            callKey: app.callKey,
-            providerCallId: app.providerCallId,
-            toolName: app.toolName,
-            ...(app.toolVersion ? { toolVersion: app.toolVersion } : {}),
-            args: execArgs,
-            argsDigest: execDigest,
-            effectIdempotencyKey: `${runId}:${app.callKey}`,
-            targetResources: execTargets,
-            approvedTicket: effectiveAppTicket,
-            ...(effectiveAppExpectedVersion !== undefined
-              ? { expectedResourceVersion: effectiveAppExpectedVersion }
-              : {}),
-            terminateAfterCall: app.terminateAfterCall === true || editedTerminateAfterCall,
-            wasEdited,
-            allowParkOnApproval: false,
-            consumeNotificationSlot: matchedApprovalSlot,
-            ...(buffered.commandId ? { consumeNotificationCommandId: buffered.commandId } : {}),
-          });
-          if (wrapRes.kind === "rejected") {
-            handledCallKeys.add(app.callKey);
-            await emitApprovalSettlement(wrapRes.settlement);
-          }
-          continue;
-        }
-
-        handledCallKeys.add(app.callKey);
-        let execRes: SingleExecResult;
-        try {
-          execRes = await executeApprovedOrDeferredCall({
-            sourceIndex: app.sourceIndex,
-            callKey: app.callKey,
-            providerCallId: app.providerCallId,
-            toolName: app.toolName,
-            ...(app.toolVersion ? { toolVersion: app.toolVersion } : {}),
-            args: execArgs,
-            argsDigest: execDigest,
-            effectClass: app.effectClass,
-            conflictDomain: app.conflictDomain,
-            targetResources: execTargets,
-            approvedRequestId: effectiveAppTicket.requestId,
-            approvedTicket: effectiveAppTicket,
-            ...(effectiveAppExpectedVersion !== undefined
-              ? { expectedResourceVersion: effectiveAppExpectedVersion }
-              : {}),
-            terminateAfterCall: app.terminateAfterCall === true || editedTerminateAfterCall,
-            wasEdited,
-            consumeNotificationSlot: matchedApprovalSlot,
-            ...(buffered.commandId ? { consumeNotificationCommandId: buffered.commandId } : {}),
-            ...(app.nestedBatchContinuation
-              ? { nestedBatchContinuation: app.nestedBatchContinuation }
-              : {}),
-          });
-        } catch (appExecErr) {
-          failingCallKey = app.callKey;
-          if (app.nestedBatchContinuation) {
-            pendingApprovalMap.delete(app.callKey);
-            const errMsg = appExecErr instanceof Error ? appExecErr.message : String(appExecErr);
-            const cont = app.nestedBatchContinuation;
-            failNestedBatchAndCancelRemainder(
-              cont,
-              app.toolName,
-              app.callKey,
-              app.providerCallId,
-              errMsg,
-              cont.priorResults.length + 1,
-              cont.priorResults,
-              cont.remainingCalls,
-              "item",
-            );
-          }
-          throw appExecErr;
-        }
-        pendingApprovalMap.delete(app.callKey);
-        if (execRes.kind === "parked_external_job") {
-          stillPendingJobs.push(execRes.record);
-        } else if (execRes.kind === "parked_approval") {
-          stillPendingApprovals.push(execRes.record);
-        } else {
-          await emitApprovalSettlement(execRes.settlement, execRes.unconfirmed);
-        }
-        continue;
-      }
-
-      if (expired) {
-        handledCallKeys.add(app.callKey);
-        pendingApprovalMap.delete(app.callKey);
-        await emitApprovalSettlement({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: app.callKey,
-          providerCallId: app.providerCallId,
-          toolName: app.toolName,
-          status: "cancelled",
-          content: [
-            {
-              type: "text",
-              text: `Approval request "${app.ticket.requestId}" expired before decision.`,
-            },
-          ],
-          isError: true,
-          notStartedReason: "approval_expired",
-        });
-        continue;
-      }
-
-      const unbufferedAppEffectClass = app.isMetaWrapper
-        ? "external"
-        : (catalogByName.get(app.toolName)?.effectClass ?? app.effectClass);
-      if (checkHardBudgetExceeded() && unbufferedAppEffectClass !== "pure_read") {
-        handledCallKeys.add(app.callKey);
-        pendingApprovalMap.delete(app.callKey);
-        await emitApprovalSettlement({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: app.callKey,
-          providerCallId: app.providerCallId,
-          toolName: app.toolName,
-          ...(app.isMetaWrapper ? { isMetaWrapper: true } : {}),
-          status: "cancelled",
-          content: [
-            {
-              type: "text",
-              text: "Tool call was not started because hard budget was already exceeded.",
-            },
-          ],
-          isError: true,
-          notStartedReason: "budget_exceeded",
-        });
-        continue;
-      }
-
-      pendingApprovalMap.delete(app.callKey);
-      stillPendingApprovals.push(app);
-    }
-
-    // 3. Process parked external jobs (Cutpoint 2/3, joint `(callKey, jobId)` match & bare-jobId ambiguity guard).
-    const pendingJobIdCounts = new Map<string, number>();
-    const historicalCallKeysByJobId = new Map<string, Set<string>>();
-    const registerJobOwner = (jobId: string, callKey: string): void => {
-      let set = historicalCallKeysByJobId.get(jobId);
-      if (!set) {
-        set = new Set();
-        historicalCallKeysByJobId.set(jobId, set);
-      }
-      set.add(callKey);
-    };
-    for (const [jobId, callKeys] of reconstructed.historicalJobCallKeys.entries()) {
-      for (const callKey of callKeys) registerJobOwner(jobId, callKey);
-    }
-    for (const intent of reconstructed.allIntentsByCallKey.values()) {
-      if (intent.jobId) registerJobOwner(intent.jobId, intent.callKey);
-    }
-    for (const j of parked.pendingExternalJobs) {
-      registerJobOwner(j.jobId, j.callKey);
-      if (!handledCallKeys.has(j.callKey)) {
-        pendingJobIdCounts.set(j.jobId, (pendingJobIdCounts.get(j.jobId) ?? 0) + 1);
-      }
-    }
-    for (const job of parked.pendingExternalJobs) {
-      if (handledCallKeys.has(job.callKey)) {
-        pendingJobMap.delete(job.callKey);
-        continue;
-      }
-      const priorSettledJob =
-        reconstructed.settledFactsByCallKey.get(job.callKey) ??
-        reconstructed.allIntentsByCallKey.get(job.callKey)?.settledSnapshot;
-      if (priorSettledJob) {
-        handledCallKeys.add(job.callKey);
-        pendingJobMap.delete(job.callKey);
-        observeSettledTermination(priorSettledJob);
-        if (job.nestedBatchContinuation) {
-          await advanceNestedBatchContinuation(job.nestedBatchContinuation, priorSettledJob);
-        } else {
-          settlements.push(priorSettledJob);
-        }
-        continue;
-      }
-      handledCallKeys.add(job.callKey);
-
-      const match = matchingParkedDecision(
-        { kind: "extjob_keyed", callKey: job.callKey, jobId: job.jobId },
-        key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key),
-        (historicalCallKeysByJobId.get(job.jobId)?.size ?? 0) <= 1 && pendingJobIdCounts.get(job.jobId) === 1,
-      );
-      const matchedNotificationSlot = match?.slot;
-      const bufferedJob = match?.entry;
-      const jobBindTerminate = job.terminateAfterCall === true || reconstructed.allIntentsByCallKey.get(job.callKey)?.terminateAfterCall === true;
-      const toolSpec = catalogByName.get(job.toolName);
-
-      if (bufferedJob && matchedNotificationSlot && bufferedJob.payload["outcome"]) {
-        recordConsumedNotification(matchedNotificationSlot, bufferedJob.commandId);
-        const rawJobOutcome = bufferedJob.payload["outcome"] as ToolCompletedOutcome;
-        const outcome = await enforceToolMaxOutputBytes(toolSpec, rawJobOutcome, spillPort);
-        const writerStopped =
-          bufferedJob.payload["writerStopped"] === true || job.finalCommitEpochFenced === true;
-        const content: readonly InputPart[] =
-          typeof outcome.content === "string"
-            ? [{ type: "text", text: outcome.content }]
-            : outcome.content;
-        const jobSettlement: ToolSettlementItem = applyCallTerminateBinding(
-          {
-            kind: "tool_settlement",
-            seq: nextSeq(),
-            callKey: job.callKey,
-            providerCallId: job.providerCallId,
-            toolName: job.toolName,
-            status: outcome.isError ? "error" : "ok",
-            content,
-            isError: outcome.isError === true,
-            ...(outcome.writeReceipt ? { writeReceipt: outcome.writeReceipt } : {}),
-            ...(outcome.outputTruncated ? { outputTruncated: true } : {}),
-            ...(outcome.outputSha256 ? { outputSha256: outcome.outputSha256 } : {}),
-            ...(outcome.totalOutputBytes !== undefined
-              ? { totalOutputBytes: outcome.totalOutputBytes }
-              : {}),
-            ...(outcome.spillRef ? { spillRef: outcome.spillRef } : {}),
-            ...(outcome.spillStatus ? { spillStatus: outcome.spillStatus } : {}),
-            ...(outcome.spillError ? { spillError: outcome.spillError } : {}),
-          },
-          jobBindTerminate,
-        );
-        observeSettledTermination(jobSettlement);
-        const deferJobWsuToBatch =
-          !job.nestedBatchContinuation &&
-          parked.deferredCalls.length === 0 &&
-          parked.pendingExternalJobs.every(
-            (other) =>
-              other.callKey === job.callKey ||
-              handledCallKeys.has(other.callKey) ||
-              !catalogByName.get(other.toolName)?.reconcile,
-          );
-        if (writerStopped) {
-          writerLivenessGuard.recordLocalOutcome(job.callKey, {
-            writerStopped: true,
-            jobOutcome: "no_job",
-          });
-          orchestrator.releaseVerifiedWriterLock(runId, job.callKey, job.jobId);
-          await recordWriterUpdate(
-            {
-              kind: "writer_state_update",
-              callKey: job.callKey,
-              jobId: job.jobId,
-              effectOutcome: outcome.isError ? "failed" : "committed",
-              writerLiveness: "terminated_verified",
-              settledSnapshot: jobSettlement,
-            },
-            { deferToBatch: deferJobWsuToBatch },
-          );
-        } else {
-          await recordWriterUpdate(
-            {
-              kind: "writer_state_update",
-              callKey: job.callKey,
-              jobId: job.jobId,
-              effectOutcome: outcome.isError ? "failed" : "committed",
-              writerLiveness: "alive",
-              settledSnapshot: jobSettlement,
-            },
-            { deferToBatch: deferJobWsuToBatch },
-          );
-        }
-        pendingJobMap.delete(job.callKey);
-        if (job.nestedBatchContinuation) {
-          await advanceNestedBatchContinuation(job.nestedBatchContinuation, jobSettlement);
-        } else {
-          settlements.push(jobSettlement);
-        }
-        continue;
-      }
-
-      const currentJobNowMs = getNowMs();
-      const jobDeadlineExceeded =
-        isDeadlineExceeded() ||
-        (Number.isFinite(job.deadlineMs) && job.deadlineMs > 0 && currentJobNowMs >= job.deadlineMs);
-      if (!toolSpec?.reconcile && !isCancelAccepted() && !jobDeadlineExceeded) {
-        pendingJobMap.delete(job.callKey);
-        stillPendingJobs.push(job);
-        continue;
-      }
-      const reconciledJob = await orchestrator.reconcileUnsettledIntent({
-        runId,
-        firstExecution: {hasPriorChild:parentsWithProgress.has(job.callKey)},
-        intent: {
-          callKey: job.callKey,
-          providerCallId: job.providerCallId,
-          sourceIndex: job.sourceIndex,
-          toolName: job.toolName,
-          effectClass: "external",
-          effectIdempotencyKey: job.effectIdempotencyKey,
-          argsDigest: "",
-          args: {},
-          targetResources: job.targetResources,
-          conflictDomain: job.conflictDomain,
-          writerEpoch: job.ownerEpoch,
-          jobId: job.jobId,
-          effectOutcome: "pending",
-          writerLiveness: job.finalCommitEpochFenced ? "terminated_verified" : "alive",
-          finalCommitEpochFenced: job.finalCommitEpochFenced,
-          ...(jobBindTerminate ? { terminateAfterCall: true } : {}),
-          recoveryAttemptCount: 0,
-        },
-        toolSpec,
-        writerEpoch,
-        cancelAccepted: isCancelAccepted(),
-        deadlineExceeded: jobDeadlineExceeded,
-        isCancelAccepted,
-        isDeadlineExceeded,
-        isGovernanceAuthorityMissing,
-        isHardBudgetExceeded: checkHardBudgetExceeded,
-        isToolRevoked,
-        policyGate,
-        nextSeq,
-        abortSignal,
-        spillPort,
-        onToolProgress,
-        getNowMs,
-      });
-
-      pendingJobMap.delete(job.callKey);
-      if (reconciledJob.action === "parked_external_job" && reconciledJob.parkedJob) {
-        stillPendingJobs.push({
-          ...reconciledJob.parkedJob,
-          ...(jobBindTerminate ? { terminateAfterCall: true } : {}),
-          ...(job.nestedBatchContinuation
-            ? { nestedBatchContinuation: job.nestedBatchContinuation }
-            : {}),
-        });
-      } else if (reconciledJob.settlement) {
-        observeSettledTermination(reconciledJob.settlement);
-        await recordWriterUpdate({
-          kind: "writer_state_update",
-          callKey: job.callKey,
-          jobId: job.jobId,
-          effectOutcome: reconciledJob.newEffectOutcome,
-          writerLiveness: reconciledJob.writerVerifiedStopped ? "terminated_verified" : "alive",
-          ...(reconciledJob.finalCommitEpochFenced ? { finalCommitEpochFenced: true } : {}),
-          settledSnapshot: reconciledJob.settlement,
-        });
-        if (reconciledJob.unconfirmed) addUnconfirmed(reconciledJob.unconfirmed);
-        if (job.nestedBatchContinuation) {
-          await advanceNestedBatchContinuation(
-            job.nestedBatchContinuation,
-            reconciledJob.settlement,
-          );
-        } else {
-          settlements.push(reconciledJob.settlement);
-        }
-      }
-    }
-  }
-
-  if (stillPendingApprovals.length > 0 || stillPendingJobs.length > 0) {
-    const nextParkedState: DurableParkedRunState = parked
-      ? {
-          ...parked,
-          completedSettlements: deduplicateSettlementsByCallKey(settlements),
-          unconfirmedEffects: [...parked.unconfirmedEffects, ...unconfirmedEffects],
-          pendingApprovals: stillPendingApprovals,
-          pendingExternalJobs: stillPendingJobs,
-        }
-      : inFlight
-        ? {
-            step: inFlight.step,
-            attemptId: inFlight.attemptId,
-            lastAssistantText: inFlight.lastAssistantText,
-            origin: inFlight.origin,
-            stopReason: inFlight.stopReason,
-            assistantBlocks: inFlight.assistantBlocks,
-            ...(inFlight.usage ? { usage: inFlight.usage } : {}),
-            ...(inFlight.continuationToken ? { continuationToken: inFlight.continuationToken } : {}),
-            completedSettlements: deduplicateSettlementsByCallKey(settlements),
-            unconfirmedEffects,
-            pendingApprovals: stillPendingApprovals,
-            pendingExternalJobs: stillPendingJobs,
-            deferredCalls: orphanDeferredCalls,
-            isConvergenceStep: inFlight.isConvergenceStep,
-            hardBudgetExceededAfterSettle: inFlight.hardBudgetExceededAfterSettle,
-            stepToolSnapshots: inFlight.stepToolSnapshots,
-          }
-        : {
-            step: Math.max(1, reconstructed.currentStep),
-            attemptId: `${runId}:recovered`,
-            lastAssistantText: reconstructed.lastAssistantText,
-            origin: resolveRecoveredOrigin(reconstructed),
-            stopReason: "tool_use",
-            assistantBlocks: recoveredCallsForOrphanTurn,
-            completedSettlements: deduplicateSettlementsByCallKey(settlements),
-            unconfirmedEffects,
-            pendingApprovals: stillPendingApprovals,
-            pendingExternalJobs: stillPendingJobs,
-            deferredCalls: [],
-          };
-
-    return {
-      kind: "still_parked",
-      parkedState: nextParkedState,
-      consumedNotifications,
-      writerUpdates,
-      extraFactEvents,
-      unconfirmedEffects,
-    };
-  }
-
-  // 4. All parked items resolved! Execute deferred dependent sibling calls in source order.
-  if (parked && parked.deferredCalls.length > 0) {
-    for (const def of parked.deferredCalls) {
-      if (handledCallKeys.has(def.callKey)) {
-        pendingDeferredMap.delete(def.callKey);
-        continue;
-      }
-      const priorSettledDef =
-        reconstructed.settledFactsByCallKey.get(def.callKey) ??
-        reconstructed.allIntentsByCallKey.get(def.callKey)?.settledSnapshot;
-      if (priorSettledDef) {
-        handledCallKeys.add(def.callKey);
-        pendingDeferredMap.delete(def.callKey);
-        observeSettledTermination(priorSettledDef);
-        settlements.push(priorSettledDef);
-        continue;
-      }
-      handledCallKeys.add(def.callKey);
-
-      if (def.isMetaWrapper === true && reconstructed.allIntentsByCallKey.has(def.callKey)) {
-        handledCallKeys.delete(def.callKey);
-        const persistedDefWrapper = reconstructed.allIntentsByCallKey.get(def.callKey)!;
-        await executeOrphanBatchWrapper({
-          callKey: def.callKey,
-          providerCallId: def.providerCallId,
-          sourceIndex: def.sourceIndex,
-          toolName: persistedDefWrapper.toolName || def.toolName,
-          args: persistedDefWrapper.args ?? def.args,
-          argsDigest: persistedDefWrapper.argsDigest || def.argsDigest,
-          effectIdempotencyKey:
-            persistedDefWrapper.effectIdempotencyKey || `${runId}:${def.callKey}`,
-          persistWrapperIntentFirst: false,
-          ...(persistedDefWrapper.terminateAfterCall ? { wrapperTerminateAfterCall: true } : {}),
-        });
-        pendingDeferredMap.delete(def.callKey);
-        if (stillPendingApprovals.length > 0 || stillPendingJobs.length > 0) {
-          return {
-            kind: "still_parked",
-            parkedState: {
-              ...parked,
-              completedSettlements: deduplicateSettlementsByCallKey(settlements),
-              unconfirmedEffects: [...parked.unconfirmedEffects, ...unconfirmedEffects],
-              pendingApprovals: stillPendingApprovals,
-              pendingExternalJobs: stillPendingJobs,
-              deferredCalls: [...pendingDeferredMap.values()],
-            },
-            consumedNotifications,
-            writerUpdates,
-            extraFactEvents,
-            unconfirmedEffects,
-          };
-        }
-        continue;
-      }
-
-      const defEffectClass = def.isMetaWrapper
-        ? "external"
-        : (catalogByName.get(def.toolName)?.effectClass ?? def.effectClass);
-      const defBudgetBlocked = checkHardBudgetExceeded() && defEffectClass !== "pure_read";
-      const hasUncertainPredecessor =
-        unconfirmedEffects.length > 0 || settlements.some((s) => s.status === "uncertain");
-      if (defBudgetBlocked || terminateAfterCallTriggered || hasUncertainPredecessor) {
-        pendingDeferredMap.delete(def.callKey);
-        const skipReason = defBudgetBlocked
-          ? "budget_exceeded"
-          : terminateAfterCallTriggered
-            ? "terminated_by_peer_call"
-            : "predecessor_uncertain";
-        settlements.push({
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: def.callKey,
-          providerCallId: def.providerCallId,
-          toolName: def.toolName,
-          status: "cancelled",
-          ...(def.isMetaWrapper ? { isMetaWrapper: true } : {}),
-          content: [
-            {
-              type: "text",
-              text: defBudgetBlocked
-                ? "Tool call was not started because hard budget was already exceeded."
-                : terminateAfterCallTriggered
-                  ? "Not started because a peer call triggered terminateAfterCall."
-                  : "Paused/skipped because predecessor effect is uncertain.",
-            },
-          ],
-          isError: isNotStartedErrorFlag(skipReason),
-          notStartedReason: skipReason,
-        });
-        continue;
-      }
-
-      if (def.isMetaWrapper === true) {
-        handledCallKeys.delete(def.callKey);
-        const batchAdm = await admitAndExecuteBatchWrapper({
-          sourceIndex: def.sourceIndex,
-          callKey: def.callKey,
-          providerCallId: def.providerCallId,
-          toolName: def.toolName,
-          args: def.args,
-          argsDigest: def.argsDigest,
-          effectIdempotencyKey: `${runId}:${def.callKey}`,
-          allowParkOnApproval: true,
-        });
-        pendingDeferredMap.delete(def.callKey);
-        if (batchAdm.kind === "rejected") {
-          handledCallKeys.add(def.callKey);
-          settlements.push(batchAdm.settlement);
-        }
-        if (
-          batchAdm.kind === "parked" ||
-          stillPendingApprovals.length > 0 ||
-          stillPendingJobs.length > 0
-        ) {
-          return {
-            kind: "still_parked",
-            parkedState: {
-              ...parked,
-              completedSettlements: deduplicateSettlementsByCallKey(settlements),
-              unconfirmedEffects: [...parked.unconfirmedEffects, ...unconfirmedEffects],
-              pendingApprovals: stillPendingApprovals,
-              pendingExternalJobs: stillPendingJobs,
-              deferredCalls: [...pendingDeferredMap.values()],
-            },
-            consumedNotifications,
-            writerUpdates,
-            extraFactEvents,
-            unconfirmedEffects,
-          };
-        }
-        continue;
-      }
-
-      let defRes: SingleExecResult;
-      try {
-        defRes = await executeApprovedOrDeferredCall({
-          sourceIndex: def.sourceIndex,
-          callKey: def.callKey,
-          providerCallId: def.providerCallId,
-          toolName: def.toolName,
-          args: def.args,
-          argsDigest: def.argsDigest,
-          effectClass: def.effectClass,
-          conflictDomain: def.conflictDomain,
-          targetResources: def.targetResources,
-          allowParkOnApproval: true,
-        });
-      } catch (defErr) {
-        failingCallKey = def.callKey;
-        throw defErr;
-      }
-      pendingDeferredMap.delete(def.callKey);
-      if (defRes.kind === "parked_approval" || defRes.kind === "parked_external_job") {
-        if (defRes.kind === "parked_approval") stillPendingApprovals.push(defRes.record);
-        else stillPendingJobs.push(defRes.record);
-        return {
-          kind: "still_parked",
-          parkedState: {
-            ...parked,
-            completedSettlements: deduplicateSettlementsByCallKey(settlements),
-            unconfirmedEffects: [...parked.unconfirmedEffects, ...unconfirmedEffects],
-            pendingApprovals: stillPendingApprovals,
-            pendingExternalJobs: stillPendingJobs,
-            deferredCalls: [...pendingDeferredMap.values()],
-          },
-          consumedNotifications,
-          writerUpdates,
-          extraFactEvents,
-          unconfirmedEffects,
-        };
-      }
-      if (defRes.unconfirmed) addUnconfirmed(defRes.unconfirmed);
-      observeSettledTermination(defRes.settlement);
-      settlements.push(defRes.settlement);
-    }
-  }
-
-  const orderedSourceBlocks = parked?.assistantBlocks ?? inFlight?.assistantBlocks;
-  const dedupedSettlements = deduplicateSettlementsByCallKey(settlements);
-  const finalSettlements: ToolSettlementItem[] = orderedSourceBlocks
-    ? (() => {
-        const byCallKey = new Map(dedupedSettlements.map((s) => [s.callKey, s]));
-        const orderedOut: ToolSettlementItem[] = [];
-        for (const blk of orderedSourceBlocks) {
-          if (blk.type === "tool_call") {
-            const match = byCallKey.get(blk.callKey);
-            if (match) {
-              orderedOut.push(match);
-              byCallKey.delete(blk.callKey);
-            }
-          }
-        }
-        for (const rem of byCallKey.values()) {
-          orderedOut.push(rem);
-        }
-        return orderedOut;
-      })()
-    : dedupedSettlements;
-
-  let assistantTurn: AssistantTurnItem | undefined;
-  if (parked) {
-    assistantTurn = {
-      kind: "assistant_turn",
-      seq: nextSeq(),
-      attemptId: parked.attemptId,
-      origin: parked.origin,
-      blocks: parked.assistantBlocks,
-      stopReason: parked.stopReason,
-      ...(parked.usage ? { usage: parked.usage } : {}),
-      ...(parked.continuationToken ? { continuationToken: parked.continuationToken } : {}),
-    };
-  } else if (inFlight) {
-    assistantTurn = {
-      kind: "assistant_turn",
-      seq: nextSeq(),
-      attemptId: inFlight.attemptId,
-      origin: inFlight.origin,
-      blocks: inFlight.assistantBlocks,
-      stopReason: inFlight.stopReason,
-      ...(inFlight.usage ? { usage: inFlight.usage } : {}),
-      ...(inFlight.continuationToken ? { continuationToken: inFlight.continuationToken } : {}),
-    };
-  } else if (recoveredCallsForOrphanTurn.length > 0) {
-    assistantTurn = {
-      kind: "assistant_turn",
-      seq: nextSeq(),
-      attemptId: `${runId}:recovered`,
-      origin: resolveRecoveredOrigin(reconstructed),
-      blocks: recoveredCallsForOrphanTurn,
-      stopReason: "interrupted",
-    };
-  }
+  if (outcome.fatalDispatchError) throw outcome.fatalDispatchError;
 
   return {
-    kind: "turn_settled",
-    ...(assistantTurn ? { assistantTurn } : {}),
-    settlements: finalSettlements,
-    unconfirmedEffects,
-    consumedNotifications,
-    writerUpdates,
-    extraFactEvents,
-    terminateAfterCallTriggered,
-    terminateCallFailed,
-    hadToolCalls:
-      finalSettlements.length > 0 ||
-      Boolean(assistantTurn?.blocks.some((b) => b.type === "tool_call")),
-    isConvergenceStep: parked?.isConvergenceStep === true || inFlight?.isConvergenceStep === true,
-    hardBudgetExceededAfterSettle:
-      parked?.hardBudgetExceededAfterSettle === true ||
-      inFlight?.hardBudgetExceededAfterSettle === true ||
-      observedHardBudgetExceeded ||
-      checkHardBudgetExceeded(),
+    kind: "turn",
+    ...(turn || recoveredCallsForOrphanTurn.length ? { turn: header } : {}),
+    outcome: {
+      ...outcome, unconfirmedEffects: [...(parked?.unconfirmedEffects ?? []), ...unconfirmedEffects],
+      hardBudgetExceeded: outcome.hardBudgetExceeded || checkHardBudgetExceeded(),
+    },
+    consumedNotifications, writerUpdates, extraFactEvents,
   };
 }
 
@@ -5463,115 +2915,4 @@ function resolveRecoveredOrigin(reconstructed: ReconstructedRunState) {
         protocol: "recovered",
         model: "recovered",
       };
-}
-
-function deduplicateSettlementsByCallKey(
-  items: readonly ToolSettlementItem[],
-): ToolSettlementItem[] {
-  const seen = new Set<string>();
-  const out: ToolSettlementItem[] = [];
-  for (const s of items) {
-    if (seen.has(s.callKey)) continue;
-    seen.add(s.callKey);
-    out.push(s);
-  }
-  return out;
-}
-
-export function runSpecSettings(spec: EngineRunSpec): PersistedRunSpecHeader {
-  const { toolCallIdPattern, ...restTarget } = spec.target;
-  const maxCalls = codeModeMaxCalls(spec.toolVisibilityStrategy);
-  return {
-    ...(maxCalls !== undefined ? {codeModeMaxCalls:maxCalls} : {}),
-    target: {
-      ...restTarget,
-      ...(toolCallIdPattern
-        ? {
-            toolCallIdPatternSource: toolCallIdPattern.source,
-            toolCallIdPatternFlags: toolCallIdPattern.flags,
-          }
-        : {}),
-    },
-    ...(spec.systemPrompt !== undefined ? { systemPrompt: spec.systemPrompt } : {}),
-    ...(spec.catalogRev !== undefined ? { catalogRev: spec.catalogRev } : {}),
-    ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
-    ...(spec.temperature !== undefined ? { temperature: spec.temperature } : {}),
-    ...(spec.stopSequences !== undefined ? { stopSequences: [...spec.stopSequences] } : {}),
-    ...(spec.pricing !== undefined ? { pricing: spec.pricing } : {}),
-    ...(spec.pricingKnown !== undefined ? { pricingKnown: spec.pricingKnown } : {}),
-    ...(spec.lossyModalityPolicy !== undefined
-      ? { lossyModalityPolicy: spec.lossyModalityPolicy }
-      : {}),
-    ...(spec.exposeRawReasoningProgress !== undefined
-      ? { exposeRawReasoningProgress: spec.exposeRawReasoningProgress }
-      : {}),
-    ...(spec.initialContext !== undefined ? { initialContext: spec.initialContext } : {}),
-    ...(spec.limits !== undefined ? { limits: spec.limits } : {}),
-    ...(spec.branchId !== undefined ? { branchId: spec.branchId } : {}),
-    ...(spec.metadata !== undefined ? { metadata: spec.metadata } : {}),
-    ...(spec.unattendedPolicy !== undefined ? { unattendedPolicy: spec.unattendedPolicy } : {}),
-    ...(spec.parentRunId !== undefined ? { parentRunId: spec.parentRunId } : {}),
-    ...(spec.subRunDepth !== undefined ? { subRunDepth: spec.subRunDepth } : {}),
-  };
-}
-
-export function serializeRunSpecHeader(
-  spec: EngineRunSpec,
-  extras?: {
-    readonly allowedTools?: readonly string[];
-    readonly policyAuthorityRequired?: boolean;
-    readonly autoGrantStrategyMetaTools?: boolean;
-    readonly budgetSpec?: PersistedBudgetSpec;
-    readonly effectiveLimits?: EngineRunSpec["limits"];
-  },
-): PersistedRunSpecHeader {
-  const toolVersions: Record<string, string> = {};
-  for (const t of spec.tools ?? []) {
-    if (t.version !== undefined) {
-      toolVersions[t.name] = t.version;
-    }
-  }
-  return {
-    ...runSpecSettings(spec),
-    ...(extras?.effectiveLimits !== undefined ? { limits: extras.effectiveLimits } : {}),
-    ...(extras?.allowedTools !== undefined ? { allowedTools: [...extras.allowedTools] } : {}),
-    ...(extras?.policyAuthorityRequired !== undefined
-      ? { policyAuthorityRequired: extras.policyAuthorityRequired }
-      : {}),
-    ...(extras?.autoGrantStrategyMetaTools !== undefined
-      ? { autoGrantStrategyMetaTools: extras.autoGrantStrategyMetaTools }
-      : {}),
-    ...(Object.keys(toolVersions).length > 0 ? { toolVersions } : {}),
-    ...(extras?.budgetSpec !== undefined ? { budgetSpec: extras.budgetSpec } : {}),
-  };
-}
-
-export function deserializeModelTarget(
-  headerTarget: PersistedRunSpecHeader["target"],
-): ModelTargetDescriptor {
-  const { toolCallIdPatternSource, toolCallIdPatternFlags, ...rest } = headerTarget;
-  return {
-    ...rest,
-    ...(toolCallIdPatternSource !== undefined
-      ? { toolCallIdPattern: new RegExp(toolCallIdPatternSource, toolCallIdPatternFlags ?? "") }
-      : {}),
-  };
-}
-
-async function raceTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  fallback: T,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }

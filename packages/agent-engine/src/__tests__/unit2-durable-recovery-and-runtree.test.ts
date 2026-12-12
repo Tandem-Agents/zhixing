@@ -34,7 +34,7 @@ import {
   type ModelTargetDescriptor,
   type PolicyGate,
   type ToolSettlementItem,
-} from "../index.js";
+} from "../durable.js";
 import { createCodeModeOrchestrationStrategy } from "../strategies.js";
 
 const TEST_TARGET: ModelTargetDescriptor = {
@@ -400,7 +400,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const journalDir = path.join(tmpDir, "journal-crash");
     const readyFile = path.join(tmpDir, "worker-ready.txt");
     const workerScript = path.join(tmpDir, "crash-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
 
     // REAL child process driving `createAgentEngine` + `FileTransactionalJournal` until `dispatch_intent`
     // is durably committed and `charge_card.execute()` begins -> hard-killed with OS SIGKILL!
@@ -1277,7 +1277,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const counterFile = path.join(tmpDir, "effect-counter.txt");
     const committedMarker = path.join(tmpDir, "effect-committed.txt");
     const workerScript = path.join(tmpDir, "approval-crash-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     await fs.writeFile(counterFile, "0", "utf8");
 
     await fs.writeFile(
@@ -1568,7 +1568,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const jDir = path.join(tmpDir, "journal-p1-cold-state");
     const readyFile = path.join(tmpDir, "cold-input-ready.txt");
     const workerScript = path.join(tmpDir, "cold-input-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
 
     // Real child process: starts model attempt (reserving 199 tokens via exact counter + maxOutputTokens),
     // accepts `submit(append_input)` returning `accepted_in_run`, then gets SIGKILL!
@@ -1585,7 +1585,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
         "const streamStarted = new Promise((r) => { streamStartedResolve = r; });",
         "const port = {",
         "  canContinue: () => true,",
-        "  countInputTokensUpperBound: () => 99,",
+        "  countInputTokensUpperBound: () => 149,",
         "  stream() {",
         "    return (async function* () {",
         '      yield { type: "turn_start", frameSeq: 1 };',
@@ -1595,7 +1595,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
         "  },",
         "};",
         "const engine = createAgentEngine({ modelPort: port, journal });",
-        'await engine.open("run-cold-199", { target: { provider: "mock", endpoint: "https://mock.local", authDomain: "default", protocol: "openai-responses", model: "mock-model-1" }, input: "initial", maxOutputTokens: 100, limits: { deadlineMs: 120_000 }, governance: { budgetLease: budget } }, "in-cold-0");',
+        'await engine.open("run-cold-199", { target: { provider: "mock", endpoint: "https://mock.local", authDomain: "default", protocol: "openai-responses", model: "mock-model-1" }, input: "initial", maxOutputTokens: 50, limits: { deadlineMs: 120_000 }, governance: { budgetLease: budget } }, "in-cold-0");',
         "await streamStarted;",
         'const rec = await engine.submit("run-cold-199", "cmd-follow-1", { type: "append_input", parts: [{ type: "text", text: "follow-up-after-crash" }] });',
         'await fs.writeFile(readyFile, JSON.stringify({ status: rec.status, pending: budget.snapshot().reservedPendingTokens }), "utf8");',
@@ -1625,7 +1625,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
     // Cold restart on brand-new FileTransactionalJournal:
     // 1) Absolute deadline was persisted (NOT null);
-    // 2) `budget_intent` persisted 199 pending tokens -> attempting a 200-token request fails `budget_exceeded` (199 + 200 > 300)!
+    // 2) `budget_intent` persisted 199 pending tokens -> attempting a 150-token request fails `budget_exceeded` (199 + 150 > 300)!
     const jCold1 = new FileTransactionalJournal({ rootDir: jDir });
     const snapBefore = await jCold1.snapshot("run-cold-199");
     expect(snapBefore?.runDeadlineAtMs).toBeTypeOf("number");
@@ -1633,7 +1633,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     // First verify restored 199-token pending reservation blocks an over-cap attempt!
     const overCapPort: ModelPort = {
       canContinue: () => true,
-      countInputTokensUpperBound: () => 50,
+      countInputTokensUpperBound: () => 100,
       stream() {
         return (async function* () {
           yield { type: "turn_start", frameSeq: 1 } as const;
@@ -1661,7 +1661,10 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       modelPort: overCapPort,
       journal: new FileTransactionalJournal({ rootDir: jDirOverCap }),
     });
-    const overCapTerm = await (await engOverCap.resume("run-cold-199")).waitForTerminal();
+    // A different lease with more headroom cannot replace the already committed root.
+    const overCapTerm = await (await engOverCap.resume("run-cold-199", {
+      governance: { budgetLease: new HierarchicalBudgetLease({ maxTotalTokens: 350, hardBudget: true }) },
+    })).waitForTerminal();
     expect(overCapTerm.status).toBe("limit_exceeded");
     expect(overCapTerm.error?.code).toBe("budget_exceeded");
     // Unconsumed input MUST be reported honestly in terminal.unconsumedInputs & persisted receipt `sealed_unconsumed`!
@@ -1712,6 +1715,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     });
     const fitTerm = await fitHandle.waitForTerminal();
     expect(fitTerm.status).toBe("completed");
+    expect(deliveredRequests[0]?.maxOutputTokens).toBe(50);
     expect(
       deliveredRequests.some((r) =>
         JSON.stringify(r.messages).includes("follow-up-after-crash"),
@@ -2362,13 +2366,13 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
   // ─── 12. R2 #1 (P0): Nested 2-Item Batch SIGKILL Mid-Item-2 -> Reconciles Both Without Self-Deadlock ───
 
-  it("R2 #1: reconciles 2-item run_tool_batch after approval + SIGKILL mid-item-2 with 0 self-deadlock, both files === 1, and unique wrapper settlement", async () => {
+  it("R2 #1: restores committed item 1 and reconciles item 2 in run_tool_batch after approval + SIGKILL mid-item-2 with 0 self-deadlock, both files === 1, and unique wrapper settlement", async () => {
     const jDir = path.join(tmpDir, "journal-r2-batch-kill");
     const file1 = path.join(tmpDir, "batch-item-1.txt");
     const file2 = path.join(tmpDir, "batch-item-2.txt");
     const item2ReadyFile = path.join(tmpDir, "item2-written.flag");
     const workerScript = path.join(tmpDir, "r2-batch-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const distStrategiesUrl = pathToFileURL(path.resolve(__dirname, "../../dist/strategies.js")).href;
     await fs.writeFile(file1, "0", "utf8");
     await fs.writeFile(file2, "0", "utf8");
@@ -2535,7 +2539,12 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     });
     const term = await handle.waitForTerminal();
     expect(term.status).toBe("completed");
-    expect(w1Reconciles).toBe(1);
+    // Item 1 committed its result before item 2 began. Only the interrupted write needs reconciliation.
+    expect(w1Reconciles).toBe(0);
+    const text = term.settlements.find(s => s.toolName === "run_tool_batch")?.content[0];
+    expect(text?.type === "text" && JSON.parse(text.text).results).toMatchObject([
+      { name: "w1", output: "w1-ok" }, { name: "w2", output: "w2-reconciled" },
+    ]);
     expect(w2Reconciles).toBe(1);
     expect(w1ReExecs).toBe(0);
     expect(w2ReExecs).toBe(0);
@@ -2936,7 +2945,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const jOrphDir = path.join(tmpDir, "journal-r2-orphan-job");
     const enteredFlag = path.join(tmpDir, "orphan-job-entered.flag");
     const workerScript = path.join(tmpDir, "r2-orphan-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     await fs.writeFile(
       workerScript,
       [
@@ -3525,7 +3534,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const sharedFile = path.join(tmpDir, "shared-target.txt");
     const readyFlag = path.join(tmpDir, "r3-same-res-ready.flag");
     const workerScript = path.join(tmpDir, "r3-same-res-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const distStrategiesUrl = pathToFileURL(path.resolve(__dirname, "../../dist/strategies.js")).href;
     await fs.writeFile(sharedFile, "", "utf8");
 
@@ -3695,7 +3704,11 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       ),
     ]);
     expect(term.status).toBe("completed");
-    expect(firstReconciles).toBe(1);
+    expect(firstReconciles).toBe(0);
+    const text = term.settlements.find(s => s.toolName === "run_tool_batch")?.content[0];
+    expect(text?.type === "text" && JSON.parse(text.text).results).toMatchObject([
+      { name: "append_first", output: "first-ok" }, { name: "append_second", output: "second-reconciled" },
+    ]);
     expect(secondReconciles).toBe(1);
     expect(firstReExecs).toBe(0);
     expect(secondReExecs).toBe(0);
@@ -4438,7 +4451,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const jDir = path.join(tmpDir, "journal-r4-subtree-slice");
     const readyFlag = path.join(tmpDir, "r4-subtree-ready.flag");
     const workerScript = path.join(tmpDir, "r4-subtree-worker.mjs");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
 
     await fs.writeFile(
       workerScript,
@@ -4845,7 +4858,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       maxArtifactBytes: 100,
       retentionTtlMs: 60_000,
     });
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const workerCode = [
       'import crypto from "node:crypto";',
       'import { parentPort, workerData } from "node:worker_threads";',
@@ -5291,10 +5304,10 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
           effectClass: "external",
           conflictDomain: "ext",
           resolveResources: () => ["job:ext5"],
-          execute: async () => ({
+          execute: async (_args, ctx) => ({
             kind: "accepted" as const,
             jobId: reusedJobId,
-            ownerEpoch: 1,
+            ownerEpoch: ctx.writerEpoch,
             targetResources: ["job:ext5"],
             deadlineMs: Date.now() + 60_000,
             finalCommitEpochFenced: true,
@@ -5504,7 +5517,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       staleLockAgeMs: 1_000,
     });
 
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const sab = new SharedArrayBuffer(4);
     const workerCode = [
       'import crypto from "node:crypto";',
@@ -6129,7 +6142,8 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     expect(recheckRec.status).toBe("consumed");
     expect(Object.keys(await jInReal.getBufferedNotifications("run-61-input"))).toHaveLength(0);
 
-    // 35.2: Interleaved cross-engine commits before tool-turn commit -> strictly monotonic seq & 3-way identical settlement seq!
+    // Completion precedes concurrent submissions. The canonical and terminal
+    // records share the later rebased cursor and exactly the original result.
     const jDirSeq = path.join(tmpDir, "journal-r6-6-2-seq");
     const jSeqReal = new FileTransactionalJournal({ rootDir: jDirSeq });
     let hitToolCommitPause!: () => void;
@@ -6263,7 +6277,15 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const settledFact = snapSeqP.facts.find(
       (f): f is Extract<FactEvent, { type: "tool_settled" }> => f.type === "tool_settled",
     )!;
-    expect(canonicalSettlement.seq).toBe(settledFact.settlement.seq);
+    expect(snapSeqP.facts.filter(event => event.type === "tool_settled")).toHaveLength(1);
+    expect(settledFact.seq).toBe(settledFact.settlement.seq);
+    expect(settledFact.seq).toBeLessThan(canonicalSettlement.seq);
+    expect({ ...settledFact.settlement, seq: canonicalSettlement.seq }).toEqual(canonicalSettlement);
+    expect(termSeqP.settlements).toEqual([canonicalSettlement]);
+    await jSeqReal.compactRun("run-62-P");
+    const reopened = await new FileTransactionalJournal({ rootDir: jDirSeq }).snapshot("run-62-P");
+    expect(reopened!.facts.filter(event => event.type === "tool_settled")).toEqual([settledFact]);
+    expect(reopened!.terminal?.settlements).toEqual([canonicalSettlement]);
     expect(termSeqP.settlements[0]?.seq).toBe(canonicalSettlement.seq);
 
     // 35.3: Secondary engine with default config clamps built-in durable budget headroom (120 - 40 - 40 = 40, NOT 100)!
@@ -6444,7 +6466,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
   it("R6 #8: protects live Worker 1 spill stream when sibling Worker 2 calls prune(retentionTtlMs=0) and sweeps dead Worker 3 stream", async () => {
     const wtDir = path.join(tmpDir, "spill-r6-sibling-worker-prune");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
 
     const writerScriptPath = path.join(tmpDir, "r6-spill-writer-worker.mjs");
     await fs.writeFile(
@@ -7417,7 +7439,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
   it("R7 #8: binds OS-kernel liveness endpoint before creating .part so main-thread and sibling-worker prune() cannot delete an opening stream", async () => {
     const wtDir = path.join(tmpDir, "spill-r7-open-window");
-    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/index.js")).href;
+    const distEngineUrl = pathToFileURL(path.resolve(__dirname, "../../dist/durable.js")).href;
     const mainStore = new FileArtifactSpillStore({
       rootDir: wtDir,
       maxTotalBytes: 100,
@@ -8374,6 +8396,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
         schema: { type: "object", properties: {}, additionalProperties: false },
         effectClass: "external",
         conflictDomain: `dom-${fixedJobId}`,
+        resolveResources: () => [`res:${fixedJobId}`],
         executionMode: "background_job",
         async execute(_args, ctx) {
           return {

@@ -63,6 +63,11 @@ export interface ModelOrigin {
   readonly model: string;
 }
 
+export function isSameReasoningOrigin(a: ModelOrigin, b: ModelOrigin): boolean {
+  return a.protocol === b.protocol && a.provider === b.provider && a.endpoint === b.endpoint &&
+    a.authDomain === b.authDomain && a.model === b.model;
+}
+
 /** Narrow any `ModelOrigin` / `ModelTargetDescriptor` to pure serializable 5-field `ModelOrigin`. */
 export function pickModelOrigin(origin: ModelOrigin): ModelOrigin {
   return Object.freeze({
@@ -92,6 +97,7 @@ export interface NormalizedTokenUsage {
   readonly uncachedInputTokens: number;
   readonly cacheReadTokens: number;
   readonly cacheWriteTokens: number;
+  /** Includes reasoning tokens. Missing breakdown is distinct from an explicit zero. */
   readonly outputTokens: number;
   readonly reasoningTokens?: number;
   /** Authoritative micro-dollar cost when pricing is known and verified. */
@@ -110,18 +116,60 @@ export function emptyNormalizedUsage(): NormalizedTokenUsage {
   };
 }
 
+/** Snapshots of one attempt are alternatives, never additive charges. A disputed
+ * split is unknown, so the pricing layer applies its existing worst-rate rule. */
+export function mergeAttemptUsage(
+  prior: NormalizedTokenUsage | undefined, raw: NormalizedTokenUsage,
+): NormalizedTokenUsage {
+  const count = (n?: number): n is number => n !== undefined && Number.isSafeInteger(n) && n >= 0;
+  const known = (n?: number) => count(n) ? n : 0;
+  const { totalInputTokens, uncachedInputTokens, cacheReadTokens, cacheWriteTokens,
+    outputTokens, reasoningTokens, costMicros } = raw;
+  const split = known(uncachedInputTokens) + known(cacheReadTokens) + known(cacheWriteTokens);
+  const validInputs = [totalInputTokens, uncachedInputTokens, cacheReadTokens, cacheWriteTokens].every(count) &&
+    split === totalInputTokens;
+  const validReasoning = reasoningTokens === undefined || (count(reasoningTokens) && reasoningTokens <= outputTokens);
+  const next: NormalizedTokenUsage = {
+    totalInputTokens: Math.max(known(totalInputTokens), split),
+    uncachedInputTokens: known(uncachedInputTokens),
+    cacheReadTokens: known(cacheReadTokens),
+    cacheWriteTokens: known(cacheWriteTokens),
+    outputTokens: Math.max(known(outputTokens), known(reasoningTokens)),
+    ...(count(reasoningTokens) && validReasoning ? { reasoningTokens } : {}),
+    ...(count(costMicros) ? { costMicros } : {}),
+    authoritative: raw.authoritative === true && validInputs && count(outputTokens) && validReasoning,
+  };
+  if (!prior) return next;
+  const sameInput = prior.totalInputTokens === next.totalInputTokens &&
+    prior.uncachedInputTokens === next.uncachedInputTokens && prior.cacheReadTokens === next.cacheReadTokens &&
+    prior.cacheWriteTokens === next.cacheWriteTokens;
+  const sameOutput = prior.outputTokens === next.outputTokens && prior.reasoningTokens === next.reasoningTokens;
+  if (sameInput && sameOutput && prior.costMicros === next.costMicros && prior.authoritative === next.authoritative)
+    return prior;
+  return {
+    totalInputTokens: Math.max(prior.totalInputTokens, next.totalInputTokens),
+    uncachedInputTokens: sameInput ? next.uncachedInputTokens : 0,
+    cacheReadTokens: sameInput ? next.cacheReadTokens : 0,
+    cacheWriteTokens: sameInput ? next.cacheWriteTokens : 0,
+    outputTokens: Math.max(prior.outputTokens, next.outputTokens),
+    ...(sameOutput && next.reasoningTokens !== undefined ? { reasoningTokens: next.reasoningTokens } : {}),
+    ...(prior.costMicros !== undefined || next.costMicros !== undefined
+      ? { costMicros: Math.max(prior.costMicros ?? 0, next.costMicros ?? 0) } : {}),
+    authoritative: false,
+  };
+}
+
 export function addNormalizedUsage(
   a: NormalizedTokenUsage,
   b: NormalizedTokenUsage,
 ): NormalizedTokenUsage {
-  const costMicros =
-    a.costMicros !== undefined && b.costMicros !== undefined
-      ? a.costMicros + b.costMicros
-      : undefined;
-  const reasoningTokens =
-    a.reasoningTokens !== undefined || b.reasoningTokens !== undefined
-      ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0)
-      : undefined;
+  const costKnown = (u: NormalizedTokenUsage) => u.costMicros !== undefined ||
+    (u.authoritative && u.totalInputTokens === 0 && u.outputTokens === 0);
+  const reasoningKnown = (u: NormalizedTokenUsage) => u.reasoningTokens !== undefined || u.outputTokens === 0;
+  const costMicros = (a.costMicros !== undefined || b.costMicros !== undefined) && costKnown(a) && costKnown(b)
+    ? (a.costMicros ?? 0) + (b.costMicros ?? 0) : undefined;
+  const reasoningTokens = (a.reasoningTokens !== undefined || b.reasoningTokens !== undefined) &&
+    reasoningKnown(a) && reasoningKnown(b) ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) : undefined;
   return {
     totalInputTokens: a.totalInputTokens + b.totalInputTokens,
     uncachedInputTokens: a.uncachedInputTokens + b.uncachedInputTokens,
@@ -173,7 +221,19 @@ export interface ReasoningBlock {
   readonly opaqueStep?: string;
 }
 
+export type ToolActivity = "none" | "started" | "unknown";
+
+export interface ToolAttemptView {
+  readonly attemptId: string;
+  readonly priorToolActivity: ToolActivity;
+  readonly closedCalls: readonly Pick<ToolCallItem, "callKey" | "name">[];
+}
+
 export interface ToolCallItem {
+  /** A port can defer this proposal without changing frame order or model history. */
+  readonly release?: "after_turn";
+  /** Original input when no argument object could be decoded. Never executable. */
+  readonly invalidArgsJson?: string;
   readonly maxOutputBytes?: number;
   readonly type: "tool_call";
   readonly callKey: string;
@@ -193,8 +253,10 @@ export interface ContinuationHandle {
   readonly origin: ModelOrigin;
   readonly responseId: string;
   readonly projectedItemCount: number;
-  /** SHA-256 digest of `{ systemPrompt, prefixMessages }` covered by `responseId`. */
+  /** Canonical message prefix, system prompt and visible tool declarations covered by the response. */
   readonly prefixDigest?: string;
+  /** Digest of the complete adapter-projected input, before the response itself. */
+  readonly inputDigest?: string;
   /** Latest compaction checkpoint seq active when `responseId` was produced (0 if none). */
   readonly compactionSeq?: number;
 }
@@ -255,7 +317,19 @@ export interface AssistantTurnItem {
   readonly continuationToken?: ContinuationHandle;
 }
 
+export function isCompleteTurn(reason: AssistantTurnItem["stopReason"]): boolean {
+  return reason === "tool_use" || reason === "end_turn" || reason === "stop_sequence";
+}
+
+export interface NestedCallOrigin {
+  readonly parentCallKey: string;
+  readonly index: number;
+}
+
 export interface ToolSettlementItem {
+  readonly nested?: NestedCallOrigin;
+  /** The controlled tool entry point was reached, independently of the effect outcome. */
+  readonly executionStarted?: true;
   readonly kind: "tool_settlement";
   readonly seq: number;
   readonly callKey: string;
@@ -327,6 +401,7 @@ export type EngineErrorCode =
   | "deadline_exceeded"
   | "context_overflow"
   | "model_error"
+  | "model_stream_limit"
   | "protocol_conflict"
   | "cancelled"
   | "run_not_found";
@@ -760,6 +835,37 @@ export interface ToolAcceptedOutcome {
   readonly controlHandle?: ExternalJobControlHandle;
 }
 
+/** A foreground tool hands its entire continuation to the engine. */
+export interface ToolDelegateOutcome {
+  readonly kind: "delegate";
+  readonly input: string;
+  readonly allowedTools?: readonly string[];
+  readonly limits?: EngineLimits;
+  readonly budgetSlice?: SubRunSpec["budgetSlice"];
+}
+
+export interface ForegroundPort {
+  spawn(parentRunId: string, writerEpoch: number, callKey: string, request: ToolDelegateOutcome,
+    resources: readonly NormalizedResourceKey[], readOnly: boolean, systemPrompt?: string): Promise<string>;
+  inspect(parentRunId: string, callKey: string, childRunId: string,
+    signal?: AbortSignal): Promise<(RunTerminal & { readonly durationMs?: number }) | "detached" | "waiting">;
+}
+
+/** Only final child evidence and the admitted call are visible to the text formatter. */
+export interface ForegroundResult {
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly providerCallId: string;
+  readonly runId: string;
+  readonly status: RunTerminalStatus;
+  readonly cancelAccepted: boolean;
+  readonly finalOutputText: string;
+  readonly error?: Pick<StructuredEngineError, "code" | "message" | "details">;
+  readonly usage: NormalizedTokenUsage;
+  readonly toolUses: number;
+  /** Wall time from child opening to terminal seal, including any parked interval. */
+  readonly durationMs?: number;
+}
+
 export type NestedBatchPlan = readonly { readonly name: string; readonly args: Readonly<Record<string, unknown>> }[];
 
 export interface NestedBatchItemResult {
@@ -803,6 +909,7 @@ export interface ToolNestedBatchOutcome {
 export type ToolExecutionOutcome =
   | ToolCompletedOutcome
   | ToolAcceptedOutcome
+  | ToolDelegateOutcome
   | ToolNestedBatchOutcome;
 
 export interface ReconcileResult {
@@ -818,6 +925,10 @@ export interface ReconcileResult {
 }
 
 export interface ToolExecutionRuntimeContext {
+  /** Resources authorized at admission, for verification at the effect boundary. */
+  readonly targetResources?: readonly NormalizedResourceKey[];
+  /** Return completed output immediately. The engine owns clipping and deferred storage. */
+  readonly deferOutput?: true;
   /** Submit the strategy's ordered leaves for durable execution. */
   readonly runBatch?: (plan: NestedBatchPlan) => Promise<ToolNestedBatchOutcome>;
   readonly runId: string;
@@ -851,8 +962,14 @@ export interface EngineToolSpec {
   /** Defaults to "*" when omitted. */
   readonly conflictDomain?: string;
   readonly durabilityRequirement?: "memory_ok" | "durable_journal_required";
-  /** Declare `"background_job"` for tools that hand off persistent background jobs so non-durable journals refuse pre-dispatch with 0 side effects. */
-  readonly executionMode?: "inline" | "background_job";
+  /** Background jobs require durability. Foreground tools only construct a delegate request.
+   * Their effect class and resources bound every operation in the delegated subtree. */
+  readonly executionMode?: "inline" | "background_job" | "foreground";
+  /** Fixed by the host when registering a foreground delegate. Never read from model arguments. */
+  readonly foregroundSystemPrompt?: string;
+  /** Pure synchronous projection. A formatter may reject an unusable answer, never
+   * manufacture success or an effect receipt. Bump the tool version when it changes. */
+  readonly projectForegroundResult?: (result: ForegroundResult) => string | { readonly text: string; readonly isError: true };
   /** True ONLY when calling `execute` with the same `effectIdempotencyKey` is guaranteed by the target endpoint to be effect-side idempotent. */
   readonly supportsIdempotentReplay?: boolean;
   /** True ONLY when `execute` enforces `expectedResourceVersion` CAS / exclusive precondition checks before mutation. */
@@ -890,6 +1007,7 @@ export interface EngineToolSpec {
 }
 
 export interface ApprovalTicketSpec {
+  readonly requestedAtMs?: number;
   readonly requestId: string;
   readonly subject?: string;
   readonly toolName: string;
@@ -903,6 +1021,7 @@ export interface ApprovalTicketSpec {
 }
 
 export interface PolicyAuthorizationContext {
+  readonly attempt?: ToolAttemptView;
   readonly runId: string;
   readonly callKey: string;
   readonly toolName: string;
@@ -932,9 +1051,13 @@ export type PolicyDecision =
       readonly decision: "require_approval";
       readonly ticket: ApprovalTicketSpec;
       readonly policyRev: string;
+      /** A pending approval can also carry a pre-dispatch termination binding. */
+      readonly terminateAfterCall?: boolean;
     };
 
 export interface PolicyGate {
+  /** Stable identity for externally managed policy, when required on handoff. */
+  readonly authorityId?: string;
   readonly policyRev?: () => string;
   authorize(ctx: PolicyAuthorizationContext): Promise<PolicyDecision> | PolicyDecision;
   reauthorizeOnAcquire?(
@@ -980,6 +1103,8 @@ export interface BudgetSettlementInput {
   readonly pricing?: ModelPricingRates;
   /** True when stream failed before terminal usage frame or aborted after delivery. */
   readonly terminalUsageMissing: boolean;
+  /** Absolute deadline fixed when the attempt first became conservative. */
+  readonly reconcileDeadlineMs?: number;
 }
 
 export interface BudgetSnapshot {
@@ -999,7 +1124,11 @@ export interface BudgetSnapshot {
 }
 
 export interface BudgetLease {
+  /** Stable identity of an external budget account, independent of the current client. */
+  readonly authorityId?: string;
   reserve(req: BudgetReservationRequest): Promise<BudgetReservationReceipt> | BudgetReservationReceipt;
+  /** Resolve only after accepting the charge. An uncertain acknowledgement
+   * can be retried with the same attemptId and must not debit it twice. */
   settle(input: BudgetSettlementInput): Promise<void> | void;
   /**
    * Required idempotent revocation hook (§4.2 3.3): called ONLY when a request is proven
@@ -1033,6 +1162,8 @@ export type InlineToolDelta =
   | { readonly action: "remove"; readonly name: string };
 
 export interface ProjectedModelMessage {
+  /** Structural provenance for adapters rendering the adopted summary in their native format. */
+  readonly compactionSummary?: string;
   readonly role: "user" | "assistant";
   readonly blocks: readonly (
     | TextPart
@@ -1049,7 +1180,19 @@ export interface ProjectedModelMessage {
   )[];
 }
 
+/** An adapter can return its actual send view with the bound. It stays local
+ * to this attempt and is returned unchanged to stream, never to the journal. */
+export interface PreparedModelInput {
+  /** The measured send view may reduce, never exceed, the caller's output cap. */
+  readonly maxOutputTokens?: number;
+  readonly tokenUpperBound: number;
+  readonly inputDigest?: string;
+  readonly canContinue: boolean;
+}
+
 export interface ModelStreamRequest {
+  readonly preparedInput?: PreparedModelInput;
+  readonly priorToolActivity?: ToolActivity;
   readonly runId: string;
   readonly attemptId: string;
   readonly target: ModelTargetDescriptor;
@@ -1065,7 +1208,9 @@ export interface ModelStreamRequest {
   readonly abortSignal: AbortSignal;
 }
 
-export type ModelStreamFrame =
+/** Position among *all* response items, independent of the tool-only sourceIndex.
+ * Ports without indexed items retain first-observed order. */
+export type ModelStreamFrame = { readonly outputIndex?: number } & (
   | {
       readonly type: "turn_start";
       readonly frameSeq?: number;
@@ -1109,6 +1254,7 @@ export type ModelStreamFrame =
     }
   | {
       readonly type: "tool_call_end";
+      readonly release?: "after_turn";
       readonly frameSeq?: number;
       readonly sourceIndex: number;
       readonly providerCallId: string;
@@ -1129,14 +1275,19 @@ export type ModelStreamFrame =
   | {
       readonly type: "stream_error";
       readonly frameSeq?: number;
+      /** Amount observed before interruption, never proof of a complete bill. */
+      readonly usage?: NormalizedTokenUsage;
       readonly error: Error;
       readonly status?: number;
+      /** Stable classification supplied by the transport, independent of host error types. */
+      readonly category?: string;
       readonly retryable?: boolean;
       readonly retryAfterMs?: number;
       readonly contextOverflow?: boolean;
       readonly undelivered?: boolean;
       readonly streamInterrupted?: boolean;
-    };
+    }
+);
 
 export interface ModelPort {
   stream(request: ModelStreamRequest): AsyncIterable<ModelStreamFrame>;
@@ -1150,8 +1301,8 @@ export interface ModelPort {
   ): boolean;
   /** Optional model-exact input token upper bound over the complete frozen request. */
   countInputTokensUpperBound?(
-    request: Omit<ModelStreamRequest, "abortSignal">,
-  ): Promise<number | undefined> | number | undefined;
+    request: Omit<ModelStreamRequest, "abortSignal" | "preparedInput">,
+  ): Promise<number | PreparedModelInput | undefined> | number | PreparedModelInput | undefined;
   /** Optional hook when underlying transport supports verifiable mid-stream steering. */
   steerInFlight?(attemptId: string, parts: readonly InputPart[]): Promise<boolean>;
   /** Optional adapter-owned deterministic toolCallId encoder; validated by SendViewProjector against target length, pattern, and bijection. */
@@ -1173,6 +1324,7 @@ export interface UnconfirmedEffectRecord {
 }
 
 export interface UnconsumedInputRecord {
+  readonly metadata?: Readonly<Record<string,unknown>>;
   readonly commandId: string;
   readonly seq: number;
   readonly kind: "append_input" | "steer";
@@ -1229,6 +1381,15 @@ export type ProgressEvent =
   | {
       readonly channel: "progress";
       readonly runId: string;
+      readonly type: "model_idle_warning";
+      readonly timeoutMs: number;
+      readonly framesReceived: number;
+      readonly idleMs: number;
+      readonly progressGap?: boolean;
+    }
+  | {
+      readonly channel: "progress";
+      readonly runId: string;
       readonly type: "text_delta";
       readonly blockId: string;
       readonly text: string;
@@ -1258,6 +1419,7 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "run_opened";
+      readonly openedAtMs?: number;
       readonly inputId: string;
       readonly initialHistoryLength?: number;
     }
@@ -1287,6 +1449,7 @@ export type FactEvent =
       readonly version: number;
       readonly type: "cancel_accepted";
       readonly commandId: string;
+      readonly cascadeParentRunId?: string;
       readonly reason?: string;
     }
   | {
@@ -1305,6 +1468,15 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "tool_dispatched";
+      readonly nested?: NestedCallOrigin;
+      /** Authorized dispatch, not proof that execution began. */
+      readonly args?: Readonly<Record<string, unknown>>;
+      readonly atMs?: number;
+      readonly providerCallId?: string;
+      readonly attemptId?: string;
+      readonly foreground?: true;
+      /** A read can delegate before its closed turn and step catalog have been recorded. */
+      readonly foregroundSnapshot?: FrozenStepToolSnapshot;
       readonly callKey: string;
       readonly dispatchPermit?: string;
       readonly toolName: string;
@@ -1319,7 +1491,18 @@ export type FactEvent =
       readonly runId: string;
       readonly seq: number;
       readonly version: number;
+      /** A tool turn and all its results are now readable in source order. */
+      readonly type: "turn_committed";
+      readonly attemptId: string;
+      readonly step: number;
+    }
+  | {
+      readonly channel: "fact";
+      readonly runId: string;
+      readonly seq: number;
+      readonly version: number;
       readonly type: "tool_settled";
+      readonly atMs?: number;
       readonly settlement: ToolSettlementItem;
     }
   | {
@@ -1329,6 +1512,8 @@ export type FactEvent =
       readonly version: number;
       readonly type: "approval_requested";
       readonly ticket: ApprovalTicketSpec;
+      /** The actual invocation, including the inspected precondition, for a replacement writer. */
+      readonly record?: DurableParkedApprovalRecord;
     }
   | {
       readonly channel: "fact";
@@ -1336,7 +1521,7 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "run_parked";
-      readonly reason: "awaiting_approval" | "awaiting_external_job";
+      readonly reason: "awaiting_approval" | "awaiting_external_job" | "awaiting_subrun";
       readonly requestIdOrJobId: string;
     }
   | {
@@ -1346,6 +1531,12 @@ export type FactEvent =
       readonly version: number;
       readonly type: "budget_updated";
       readonly snapshot: BudgetSnapshot;
+      readonly attemptId?: string;
+      readonly usageDelta?: NormalizedTokenUsage;
+      /** Last completed or explicitly superseded step at this transport outcome. */
+      readonly completedStep?: number;
+      readonly requiresFullReplay?: boolean;
+      readonly retry?: RetryCheckpoint;
     }
   | {
       readonly channel: "fact";
@@ -1409,6 +1600,7 @@ export type FactEvent =
       readonly type: "subrun_spawned";
       readonly childRunId: string;
       readonly childInputId?: string;
+      readonly parentCallKey?: string;
       readonly depth: number;
       readonly contextMode: "isolated" | "fork_prefix";
     }
@@ -1427,6 +1619,8 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "subrun_detached_from_parent";
+      /** Payers debited by the transfer transaction, before any later promotion. */
+      readonly debitScopeIds?: readonly string[];
       readonly transferId: string;
       readonly childRunId: string;
       readonly requestDigest?: string;
@@ -1448,6 +1642,11 @@ export type FactEvent =
       readonly transferredCostMicros?: number;
       readonly deadlineMs?: number;
       readonly allowedTools?: readonly string[];
+      readonly approvalRequiredTools?: readonly string[];
+      readonly terminateAfterTools?: readonly string[];
+      /** Required global authority at the promotion cut. Null denotes an unnamed external gate. */
+      readonly retainedAuthorityId?: string | null;
+      readonly retainedPolicyEpochs?: Readonly<Record<string, number>>;
       readonly preDetachAttemptIds?: readonly string[];
       /** Transfer IDs observed at this subtree’s promotion cut. Amounts remain on their original payment facts. */
       readonly preDetachTransferIds?: readonly string[];
@@ -1458,6 +1657,7 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "run_terminal";
+      readonly sealedAtMs?: number;
       readonly terminal: RunTerminal;
     };
 
@@ -1497,6 +1697,10 @@ export interface DurableParkedApprovalRecord {
 }
 
 export interface DurableParkedExternalJobRecord {
+  /** Committed owner with a usable cancellation capability. A job id by itself cannot transfer control. */
+  readonly controllerEpoch?: number;
+  /** Only the bound child journal can complete this wait. */
+  readonly foregroundChildId?: string;
   readonly sourceIndex: number;
   readonly callKey: string;
   readonly providerCallId: string;
@@ -1526,6 +1730,9 @@ export interface DurableParkedDependentCallRecord {
 }
 
 export interface FrozenStepToolSnapshot {
+  readonly foreground?: true;
+  readonly projectsForegroundResult?: true;
+  readonly foregroundPromptDigest?: string;
   readonly maxOutputBytes?: number;
   readonly version?: string;
   readonly effectClass: ToolEffectClass;
@@ -1535,57 +1742,56 @@ export interface FrozenStepToolSnapshot {
   readonly isMetaWrapper?: boolean;
 }
 
+export type UsageLimitCode = "budget_exceeded" | "context_overflow";
+
 export interface DurablePendingTerminalAfterTurn {
   readonly reason:
     | "terminate_after_call"
     | "hard_budget_exceeded"
+    | UsageLimitCode
     | "convergence_step"
     | "durability_required"
     | "natural_end_turn"
     | "failed_after_turn";
   readonly terminateCallFailed?: boolean;
   readonly errorMessage?: string;
+  readonly errorCode?: "journal_error";
   readonly durabilityRequired?: {
     readonly reason: DurabilityRequiredReason;
     readonly callKey?: string;
   };
 }
 
-export interface DurableInFlightTurnState {
+export interface DurableTurnHeader {
+  readonly requiresFullReplay?: boolean;
   readonly step: number;
   readonly attemptId: string;
   readonly lastAssistantText: string;
-  readonly turnText?: string;
   readonly origin: ModelOrigin;
   readonly stopReason: AssistantTurnItem["stopReason"];
   readonly assistantBlocks: readonly AssistantBlock[];
   readonly usage?: NormalizedTokenUsage;
   readonly continuationToken?: ContinuationHandle;
   readonly isConvergenceStep?: boolean;
-  readonly budgetSettled?: boolean;
   readonly hardBudgetExceededAfterSettle?: boolean;
+  readonly stepToolSnapshots?: Readonly<Record<string, FrozenStepToolSnapshot>>;
+}
+
+export interface DurableInFlightTurnState extends DurableTurnHeader {
+  readonly reconcileDeadlineMs?: number;
+  readonly turnText?: string;
+  readonly budgetSettled?: boolean;
   readonly mutationsUnlocked: boolean;
   readonly stepToolSnapshots: Readonly<Record<string, FrozenStepToolSnapshot>>;
   readonly invalidCallErrors?: Readonly<Record<string, string>>;
 }
 
-export interface DurableParkedRunState {
-  readonly step: number;
-  readonly attemptId: string;
-  readonly lastAssistantText: string;
-  readonly origin: ModelOrigin;
-  readonly stopReason: AssistantTurnItem["stopReason"];
-  readonly assistantBlocks: readonly AssistantBlock[];
-  readonly usage?: NormalizedTokenUsage;
-  readonly continuationToken?: ContinuationHandle;
+export interface DurableParkedRunState extends DurableTurnHeader {
   readonly completedSettlements: readonly ToolSettlementItem[];
   readonly unconfirmedEffects: readonly UnconfirmedEffectRecord[];
   readonly pendingApprovals: readonly DurableParkedApprovalRecord[];
   readonly pendingExternalJobs: readonly DurableParkedExternalJobRecord[];
   readonly deferredCalls: readonly DurableParkedDependentCallRecord[];
-  readonly isConvergenceStep?: boolean;
-  readonly hardBudgetExceededAfterSettle?: boolean;
-  readonly stepToolSnapshots?: Readonly<Record<string, FrozenStepToolSnapshot>>;
 }
 
 export interface WriterIdentity {
@@ -1596,6 +1802,8 @@ export interface WriterIdentity {
 
 /** Current dispatch and the sole possible outstanding predecessor after a recovery attempt. */
 export interface WriterStopState extends WriterIdentity {
+  readonly dispatchEpoch?: number;
+  readonly controllerEpoch?: number;
   recoveryAttemptCount: number;
   writerLiveness: "alive" | "terminated_verified";
   priorWriter?: WriterIdentity;
@@ -1617,23 +1825,55 @@ export interface DurableActiveWriterEntry {
 
 export interface PersistedBudgetScopeCap {
   readonly scopeId: string;
+  /** This scope's own mode. Absent only on records written before per-scope limits. */
+  readonly hardBudget?: boolean;
   readonly maxTotalTokens?: number;
   readonly maxCostMicros?: number;
 }
 
 export interface PersistedBudgetSpec {
+  readonly reconcileWindowMs?: number;
+  readonly authorityId?: string;
   readonly hardBudget: boolean;
   readonly maxTotalTokens?: number;
   readonly maxCostMicros?: number;
   readonly externalAuthorityRequired?: boolean;
+  /** The paying account's original terms, independent of the engine's subtree limits. */
+  readonly externalRoot?: Pick<BudgetSnapshot, "hardBudget" | "maxTotalTokens" | "maxCostMicros">;
   readonly rootLeaseId?: string;
+  /** Legacy root projections. New records carry root terms in lineageScopes[0]. */
   readonly rootMaxTotalTokens?: number;
   readonly rootMaxCostMicros?: number;
+  /** Older paths used local lease names as keys at every level. */
+  readonly scopeKeyVersion?: 2;
   readonly lineageScopes?: readonly PersistedBudgetScopeCap[];
 }
 
-export interface PersistedRunSpecHeader {
-  readonly codeModeMaxCalls?: number;
+/** The maximum effect footprint inherited from a foreground delegation. */
+export interface ForegroundScope {
+  readonly resources: readonly NormalizedResourceKey[];
+  readonly readOnly: boolean;
+}
+
+/** Tool obligations survive every writer; dynamic callbacks still require reattachment. */
+export interface PolicyTerms {
+  readonly allowedTools?: readonly string[];
+  readonly approvalRequiredTools?: readonly string[];
+  readonly terminateAfterTools?: readonly string[];
+  readonly policyAuthorityRequired?: boolean;
+  readonly policyAuthorityId?: string;
+}
+
+export interface PersistedRunSpecHeader extends PolicyTerms {
+  readonly foregroundScope?: ForegroundScope;
+  readonly toolVisibility?: {
+    readonly id: string;
+    readonly configuration?: Readonly<Record<string, unknown>>;
+  };
+  readonly contextTransformId?: string;
+  /** Snapshot of the transformation allowed to propose actions from a text response. */
+  readonly textActionBinding?: string;
+  readonly toolIdentities?: Readonly<Record<string, string>>;
   readonly target: Omit<ModelTargetDescriptor, "toolCallIdPattern"> & {
     readonly toolCallIdPatternSource?: string;
     readonly toolCallIdPatternFlags?: string;
@@ -1654,24 +1894,52 @@ export interface PersistedRunSpecHeader {
   readonly unattendedPolicy?: UnattendedApprovalPolicy;
   readonly parentRunId?: string;
   readonly subRunDepth?: number;
-  readonly allowedTools?: readonly string[];
-  readonly policyAuthorityRequired?: boolean;
   readonly autoGrantStrategyMetaTools?: boolean;
   readonly toolVersions?: Readonly<Record<string, string>>;
   readonly budgetSpec?: PersistedBudgetSpec;
 }
 
+/** Disposition of an interrupted attempt, retained across a change of writer. */
+export interface RetryCheckpoint {
+  /** An accepted steering command actually interrupted the stream. */
+  readonly preemptedBy?: string;
+  /** When no further send is allowed, replay this disposition unchanged. */
+  readonly failure?: { readonly nominalStatus: "failed" | "limit_exceeded"; readonly error: StructuredEngineError };
+  readonly step: number;
+  readonly used: number;
+  /** Transient transport retries only. A scheduled delay does not prove a later model contact. */
+  readonly backoff?: {
+    readonly maxRetries: number;
+    readonly maxDelayMs: number;
+  } & ({ readonly delayMs: number } | { readonly stopped: "exhausted" | "delay_limit" | "deadline" });
+  readonly earliestMs?: number;
+  readonly overflow?: boolean;
+  readonly repaired?: boolean;
+}
+
 export interface PersistedBudgetIntentRecord {
   readonly attemptId: string;
+  /** Attempt exposed to transport, not yet covered by a settled turn or usage fact. */
+  readonly contact?: Pick<RetryCheckpoint, "step" | "used" | "repaired">;
   readonly estimatedInputTokens: number;
   readonly effectiveMaxOutputTokens: number;
   readonly reservedTokens: number;
   readonly reservedCostMicros?: number;
   readonly actualTokens?: number;
   readonly actualCostMicros?: number;
+  /** Once reserved, identifies the original reservation. JournalRecord.writerEpoch fences the append. */
   readonly writerEpoch?: number;
   readonly firstVersion?: number;
+  /** This reservation was recorded before permission to enter the model was committed. */
+  readonly undelivered?: boolean;
+  /** Still owed to the external payer, even after local expiry projects status "settled". */
+  readonly paymentPending?: true;
+  /** Keep the attempt's exact bill independent of transcript retention until acknowledged. */
+  readonly paymentBasis?: Pick<BudgetSettlementInput, "usage" | "terminalUsageMissing">;
   readonly conservativeSettled?: boolean;
+  readonly reconcileDeadlineMs?: number;
+  /** Charged the retained upper bound at the deadline, without a final meter reading. */
+  readonly usageUnknown?: true;
   readonly status: "pending" | "reserved" | "settled" | "released";
 }
 
@@ -1682,11 +1950,22 @@ export interface JournalRecord {
   readonly entry: (
     | { readonly kind: "compacted_outcome"; readonly fromVersion: number; readonly digest: string }
     | { readonly kind: "release_ephemeral" }
-    | { readonly kind: "writer_claim"; readonly claimId: string; readonly previousWriterEpoch?: number }
+    | { readonly kind: "writer_claim"; readonly claimId: string; readonly previousWriterEpoch?: number;
+        readonly maxInputQueueSize?: number; readonly limits?: EngineLimits; readonly runDeadlineAtMs?: number;
+        readonly policy?: PolicyTerms }
+    | {
+        readonly kind: "tool_catalog";
+        readonly catalogRev: string;
+        readonly toolIdentities: Readonly<Record<string, string>>;
+        readonly toolVersions: Readonly<Record<string, string>>;
+      }
     | { readonly kind: "canonical"; readonly item: CanonicalItem }
     | { readonly kind: "fact"; readonly event: FactEvent }
     | {
         readonly kind: "dispatch_intent";
+        readonly executionMode?: EngineToolSpec["executionMode"];
+        readonly foreground?: true;
+        readonly nested?: NestedCallOrigin;
         readonly callKey: string;
         readonly providerCallId?: string;
         readonly sourceIndex?: number;
@@ -1697,6 +1976,8 @@ export interface JournalRecord {
         readonly argsDigest: string;
         readonly args?: Readonly<Record<string, unknown>>;
         readonly expectedResourceVersion?: string;
+        /** Effective approval after edits and rechecks. The dispatch itself binds the call and targets. */
+        readonly approval?: Pick<ApprovalTicketSpec, "requestId" | "subject" | "deadlineMs" | "requiresCrossRestartDurability">;
         readonly dispatchPermit?: string;
         readonly jobId?: string;
         readonly finalCommitEpochFenced?: boolean;
@@ -1711,6 +1992,7 @@ export interface JournalRecord {
       }
     | {
         readonly kind: "writer_state_update";
+        readonly acceptedJob?: Pick<DurableParkedExternalJobRecord, "ownerEpoch" | "deadlineMs" | "targetResources" | "controllerEpoch">;
         readonly batchPlan?: NestedBatchPlan;
         /** True when legacy leaf calls have only revealed a prefix. */
         readonly incrementalBatchPlan?: true;
@@ -1746,6 +2028,13 @@ export interface JournalRecord {
         readonly requestId: string;
         readonly slot?: NotificationSlotTarget;
         readonly commandId?: string;
+        /** A hot waiter can lose its writer after the decision but before dispatch or refusal. */
+        readonly approval?: {
+          readonly callKey: string;
+          readonly approved: boolean;
+          readonly reason?: string;
+          readonly editedArgs?: Readonly<Record<string, unknown>>;
+        };
       }
     | {
         readonly kind: "command_receipt";
@@ -1753,27 +2042,74 @@ export interface JournalRecord {
         readonly digest: string;
         readonly receipt: CommandReceipt;
       }
-    | {
+    | (Omit<PersistedBudgetIntentRecord, "firstVersion" | "reservedTokens"> & {
         readonly kind: "budget_intent";
-        readonly attemptId: string;
-        readonly estimatedInputTokens: number;
-        readonly effectiveMaxOutputTokens: number;
         readonly reservedTokens?: number;
-        readonly reservedCostMicros?: number;
-        readonly actualTokens?: number;
-        readonly actualCostMicros?: number;
-        readonly writerEpoch?: number;
-        readonly conservativeSettled?: boolean;
-        readonly status: "pending" | "reserved" | "settled" | "released";
-      }
+      })
     | {
         readonly kind: "coordination_state";
+        /** Read condition for a single-stream reservation in a forwarded memory journal. */
+        readonly requireActive?: { readonly runId: string; readonly expectedVersion: number; readonly writerEpoch: number };
         readonly doc: Readonly<Record<string, unknown>>;
       }
   ) & { readonly confirmOutcome?: true };
 }
 
+export interface ApprovalWaitOutcome {
+  readonly decision: "approved" | "denied" | "expired" | "cancelled";
+  readonly reason?: string;
+  readonly editedArgs?: Readonly<Record<string, unknown>>;
+}
+
+export interface JournalDispatchState extends WriterStopState {
+  readonly nested?: NestedCallOrigin;
+  readonly executionMode?: Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>["executionMode"];
+  readonly foreground?: true;
+  batchPlan?: NestedBatchPlan;
+  incrementalBatchPlan?: true;
+  readonly callKey: string;
+  readonly providerCallId?: string;
+  readonly sourceIndex?: number;
+  readonly toolName: string;
+  readonly toolVersion?: string;
+  readonly effectClass: ToolEffectClass;
+  readonly effectIdempotencyKey: string;
+  readonly argsDigest: string;
+  readonly args?: Readonly<Record<string, unknown>>;
+  readonly approval?: Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>["approval"];
+  readonly expectedResourceVersion?: string;
+  readonly dispatchPermit?: string;
+  readonly targetResources: readonly NormalizedResourceKey[];
+  readonly conflictDomain: string;
+  readonly writerEpoch: number;
+  readonly isMetaWrapper?: boolean;
+  readonly terminateAfterCall?: boolean;
+  jobId?: string;
+  acceptedJob?: Extract<JournalRecord["entry"], { kind: "writer_state_update" }>["acceptedJob"];
+  effectOutcome: "pending" | "committed" | "failed" | "uncertain";
+  finalCommitEpochFenced?: boolean;
+  settledSnapshot?: ToolSettlementItem;
+}
+
+export interface JournalRecoveryCheckpoint {
+  readonly intentStates: Readonly<Record<string, Readonly<JournalDispatchState>>>;
+  readonly parkedState: DurableParkedRunState | null;
+  readonly consumedNotifications: Readonly<Record<string, boolean>>;
+  readonly approvalDecisions?: Readonly<Record<string, ApprovalWaitOutcome>>;
+}
+
 export interface JournalRunSnapshot {
+  /** Input ordering cut at the most recent model admission. It does not prove remote delivery. */
+  readonly modelAdmission?: {
+    readonly attemptId: string;
+    readonly throughVersion: number;
+    /** An append included in the request may still be awaiting delivery proof. */
+    readonly appendCommandId?: string;
+  };
+  /** Requested only for a handoff. Forwarding journals may supply the same data through read(). */
+  readonly checkpoint?: JournalRecoveryCheckpoint;
+  /** Storage identity from the actual read, preserved by forwarding adapters. */
+  readonly authorityId?: string;
   /** Identity is reserved, but no complete opening or recoverable legacy work has been committed. */
   readonly openingPending?: true;
   readonly openPayloadDigest?: string;
@@ -1784,6 +2120,8 @@ export interface JournalRunSnapshot {
   readonly writerEpoch: number;
   readonly closed: boolean;
   readonly parked?: boolean;
+  /** The current checkpoint only. Historical approval events do not reopen requests. */
+  readonly pendingApprovals?: readonly DurableParkedApprovalRecord[];
   readonly cancelAccepted: boolean;
   readonly items: readonly CanonicalItem[];
   readonly facts: readonly FactEvent[];
@@ -1815,8 +2153,22 @@ export interface JournalRunSnapshot {
 
 export type ExecutionStartRequest = {
   readonly runId: string; readonly writerEpoch: number;
-} & ({ readonly kind: "model" } | { readonly kind: "tool"; readonly toolName: string });
-export type AdmitStart = (request: ExecutionStartRequest, begin: () => void) => void | Promise<void>;
+  readonly deadlineAtMs?: number;
+  readonly approvalDeadlineMs?: number;
+} & ({
+  readonly kind: "model";
+  readonly attemptId?: string;
+  readonly appendCommandId?: string;
+  /** Refuse with steer_pending if a steer was accepted after this inbox snapshot. */
+  readonly inputVersion?: number;
+} | {
+  readonly kind: "tool"; readonly toolName: string; readonly effectClass?: ToolEffectClass;
+  /** Foreground bindings used to recheck an ancestor's dynamic authority. */
+  readonly parentEpochs?: Readonly<Record<string, number>>;
+  readonly strategyTool?: true;
+  readonly callKey?: string; readonly dispatchPermit?: string;
+});
+export type AdmitStart = (request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void) => void | Promise<void>;
 export class ExecutionStartRefusedError extends Error {
   override readonly name = "ExecutionStartRefusedError";
   static unavailable(): ExecutionStartRefusedError {
@@ -1863,12 +2215,39 @@ export type RunOpeningEntry =
 
 export interface JournalPort {
   /** Required for model requests and tool execution. Check current controls and call begin synchronously in the same
-   * authority as control commits. Return without awaiting the invoked tool's work. */
+   * authority as control commits. For recovery, retain the model admission cut
+   * before releasing that authority. Never await the external result. */
   admitStart?: AdmitStart;
+  /** Test actual target conflicts and ancestor capacity together. Return an idempotent release
+   * or undefined to wait outside the transaction. A grant never replaces admitStart. */
+  tryAcquireExecutionSlot?(request: Extract<ExecutionStartRequest, { kind: "tool" }> & {
+    readonly callKey: string;
+    readonly resources?: {
+      readonly keys: readonly NormalizedResourceKey[];
+      readonly mode: "read" | "write";
+      readonly conflictDomain: string;
+      /** Ephemeral execution identity. Nested waits may also depend on local-only locks. */
+      readonly segmentId?: string;
+      readonly waiting?: {
+        readonly localBlockers?: () => readonly string[];
+        readonly register: (release: () => Promise<void>) => void;
+      };
+      /** Ordinary nested calls borrow only their executing parent's capacity. */
+      readonly parentCallKey?: string;
+      /** A command still controlled by this scheduler has not yet entered
+       * its effect. Any held physical segment still participates in exclusion. */
+      readonly ownsPendingStart?: (callKey: string) => boolean;
+      /** Only a replay may use its own recorded writer's targets. */
+      readonly replay?: { readonly writerEpoch: number; readonly effectIdempotencyKey: string };
+    };
+  }): Promise<(() => Promise<void>) | undefined>;
   readonly isDurable: boolean;
   readonly authorityId?: string;
   openRun(input: {
-    /** Short-lived run() identity. The owning engine releases it after terminal and writer cleanup. */
+    /** Local preconditions only. Never persisted in the opening payload. */
+    readonly expectedAuthorityId?: string;
+    readonly localLockId?: string;
+    /** Short-lived run() identity. Retirement follows the terminal consumers across writer claims. */
     readonly ephemeral?: boolean;
     readonly runId: JournalAddress;
     readonly inputId: string;
@@ -1876,19 +2255,24 @@ export interface JournalPort {
     readonly writerEpoch: number;
     readonly initialEntries?: readonly RunOpeningEntry[];
     readonly persistedSpec?: PersistedRunSpecHeader;
-  }): Promise<{ readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }>;
+  }): Promise<{ readonly authorityId?: string; readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }>;
   append(
     runId: JournalAddress,
     expectedVersion: number,
     writerEpoch: number,
     entries: readonly JournalRecord["entry"][],
-  ): Promise<{ readonly version: number }>;
+  ): Promise<{
+    readonly version: number;
+    /** Actual result of a release_ephemeral request. */
+    readonly released?: boolean;
+  }>;
   commitMultiRun?(ops: readonly JournalTransactionOperation[]): Promise<void>;
   claimRun?(
     runId: string,
     requestedWriterEpoch?: number,
     claimId?: string,
-  ): Promise<{ readonly version: number; readonly writerEpoch: number; readonly closed: boolean }>;
+    maxInputQueueSize?: number,
+  ): Promise<{ readonly authorityId?: string; readonly version: number; readonly writerEpoch: number; readonly closed: boolean }>;
   getCurrentWriterEpoch?(runId: string): Promise<number | undefined> | number | undefined;
   getCommandReceipt?(
     runId: string,
@@ -1921,7 +2305,7 @@ export interface JournalPort {
     upToVersion?: number,
   ): Promise<{ readonly compactedThroughVersion: number }>;
   read(runId: JournalAddress, fromVersion?: number): Promise<readonly JournalRecord[]>;
-  snapshot(runId: JournalAddress): Promise<JournalRunSnapshot | undefined>;
+  snapshot(runId: JournalAddress, options?: { readonly checkpoint?: boolean }): Promise<JournalRunSnapshot | undefined>;
 }
 
 export interface ArtifactSpillStreamWriter {
@@ -1950,13 +2334,19 @@ export interface ToolVisibilityPlan {
   readonly catalogRev: string;
   readonly visibleTools: readonly ProjectedToolDeclaration[];
   readonly inlineToolDeltas?: readonly InlineToolDelta[];
-  /** Extra synthetic strategy tools (e.g., `tool_search`) executed by the strategy itself. */
+  /** Extra synthetic tools executed by the strategy itself. */
   readonly metaTools?: readonly EngineToolSpec[];
 }
 
 export interface ToolVisibilityStrategy {
+  /** Optional restriction. It cannot widen the run's own permissions. */
+  readonly policyGate?: PolicyGate;
+  discoveredToolNamesFromSettlement?(settlement: ToolSettlementItem): readonly string[];
   readonly id: string;
+  onRunClosed?(ctx: { readonly runId: string; readonly scopeId?: string }): void;
   planVisibleTools(ctx: {
+    /** Unique to this projection lifetime, including across same-name journals. */
+    readonly scopeId?: string;
     readonly runId?: string;
     readonly step: number;
     readonly target: ModelTargetDescriptor;
@@ -1968,6 +2358,7 @@ export interface ToolVisibilityStrategy {
 }
 
 export interface ContextTransformContext {
+  readonly scopeId?: string;
   readonly runId?: string;
   readonly step: number;
   readonly branchId: string;
@@ -1998,6 +2389,8 @@ export interface ContextTransformResult {
 
 export interface ContextTransformPort {
   readonly id: string;
+  /** After the turn is durable, outside the control lock, before the atomic inbox check. */
+  beforeNaturalClose?(ctx: Pick<ContextTransformContext, "runId" | "step" | "items">): Promise<void> | void;
   beforeModelStep?(ctx: ContextTransformContext): Promise<ContextTransformResult | void> | ContextTransformResult | void;
   onContextOverflow?(ctx: ContextTransformContext): Promise<ContextTransformResult["compactionCandidate"] | undefined>;
   afterTextOnlyTurn?(ctx: {
@@ -2007,14 +2400,24 @@ export interface ContextTransformPort {
     readonly allowedToolNames: ReadonlySet<string>;
   }): Promise<ContextTransformResult["repairedToolProposals"] | undefined> | ContextTransformResult["repairedToolProposals"] | undefined;
   /** Optional cleanup hook called when a run seals its terminal so branch/run scoped speculative buffers are reclaimed. */
-  onRunClosed?(ctx: { readonly runId: string; readonly branchId: string }): void;
+  onRunClosed?(ctx: { readonly runId: string; readonly branchId: string; readonly scopeId?: string }): void;
 }
 
 // ─── Engine Control Surface & Run Specification ───
 
 export interface EngineLimits {
+  /** Stop after reported input (including cache reads and writes) exceeds this in one attempt. */
+  readonly softMaxInputTokensPerAttempt?: number;
+  /** Run-local reported input + output. Does not reserve or constrain the first request. */
+  readonly softMaxTotalTokens?: number;
+  /** Silence while waiting for a model frame. Zero explicitly disables the idle timeout. */
+  readonly modelIdleTimeoutMs?: number;
+  /** Per attempt, before coalescing progress or retaining a turn. */
+  readonly maxModelStreamBytes?: number;
+  readonly maxModelStreamFrames?: number;
   readonly maxSteps?: number;
   readonly maxModelRetriesPerStep?: number;
+  /** Maximum concurrently executing tools in this foreground subtree (root default: 4). */
   readonly maxConcurrentTools?: number;
   readonly maxInputQueueSize?: number;
   readonly maxProgressBufferSize?: number;
@@ -2050,6 +2453,9 @@ export type UnattendedApprovalPolicy =
     };
 
 export interface EngineRunSpec {
+  /** Local progress only. Warn once per idle interval at this fraction of the timeout, in (0, 1). */
+  readonly modelIdleWarnThresholdRatio?: number;
+  readonly foregroundScope?: ForegroundScope;
   readonly target: ModelTargetDescriptor;
   readonly systemPrompt?: string;
   readonly input: string | readonly InputPart[];
@@ -2079,6 +2485,8 @@ export interface EngineRunSpec {
 
 export interface SubRunSpec {
   readonly runId: string;
+  /** Verified rates for this child's target. Parent rates apply only to the same model origin. */
+  readonly pricing?: ModelPricingRates;
   readonly input: string | readonly InputPart[];
   readonly target?: ModelTargetDescriptor;
   readonly systemPrompt?: string;
@@ -2131,7 +2539,13 @@ export interface DetachSubRunReceipt {
 }
 
 export interface ResumeRunOptions {
+  /** An original authority holding its exclusive executor lease may reclaim
+   * only a matching opening and its committed foreground descendants. */
+  readonly reconnect?: { readonly inputId: string; readonly cancelOnly?: boolean };
+  /** Applies to a new driver; an attached live driver keeps its current observation settings. */
+  readonly modelIdleWarnThresholdRatio?: number;
   readonly writerEpoch?: number;
+  /** Rebinds implementations and outstanding effects. Versioned catalogs never gain entries through binding. */
   readonly tools?: readonly EngineToolSpec[];
   readonly governance?: GovernancePort;
   readonly toolVisibilityStrategy?: ToolVisibilityStrategy;
@@ -2231,11 +2645,12 @@ export interface EngineControlSurface {
     handleOrRunId: RunHandle | string,
     cursor?: number,
   ): AsyncIterable<ObservedEventEnvelope>;
+  /** Replaces the live catalog immediately. Await the returned write before handing a shared run to another engine. */
   updateToolCatalog?(
     runId: string,
     tools: readonly EngineToolSpec[],
     catalogRev: string,
-  ): void;
+  ): void | Promise<void>;
   spawnSubRun?(
     parentRunId: string,
     spec: SubRunSpec,

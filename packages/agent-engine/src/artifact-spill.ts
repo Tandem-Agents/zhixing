@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
-import * as net from "node:net";
+import { currentWorkerKey, holderMayBeAlive, listenForOwner, ownerEndpoint, ownerMayBeAlive } from "./owner-liveness.js";
 import * as path from "node:path";
 import { threadId } from "node:worker_threads";
 import {
@@ -50,6 +50,7 @@ interface SpillIndexDoc {
 
 interface PersistedPinDoc {
   readonly pid: number;
+  readonly workerKey?: string;
   readonly count: number;
 }
 
@@ -60,6 +61,27 @@ const DEFAULT_RETENTION_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const DEFAULT_STALE_LOCK_MS = 30_000;
 const SPILL_ID_PREFIX = "sha256-";
+
+// A transient deletion error must not recreate a logical reader. A path is
+// private to one holder; re-pinning that path cancels its pending handback.
+const pendingUnpins = new Map<string, ReturnType<typeof setTimeout>>();
+function cancelUnpin(file: string): void {
+  clearTimeout(pendingUnpins.get(file));
+  pendingUnpins.delete(file);
+}
+
+function retirePin(file: string, delay = 100): void {
+  cancelUnpin(file);
+  try {
+    fsSync.unlinkSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    const timer = setTimeout(() => {
+      if (pendingUnpins.get(file) === timer) retirePin(file, Math.min(30_000, delay * 2));
+    }, delay);
+    pendingUnpins.set(file, timer.unref());
+  }
+}
 const ACTIVE_TMP_FILES_SYM = Symbol.for("zhixing.artifactSpill.activeTmpFiles");
 
 /** Normalized `.part` paths actively open in the CURRENT JS thread (shared across src/dist loads in this isolate). */
@@ -91,6 +113,7 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
   private readonly tmpDir: string;
   private readonly pinsDir: string;
   private readonly indexPath: string;
+  private readonly pendingPath: string;
   private readonly lockFilePath: string;
   private readonly maxArtifactBytes: number;
   private readonly maxArtifactCount: number;
@@ -107,6 +130,7 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     this.tmpDir = path.join(this.rootDir, "tmp");
     this.pinsDir = path.join(this.rootDir, "pins");
     this.indexPath = path.join(this.rootDir, "index.json");
+    this.pendingPath = path.join(this.tmpDir, "pending");
     this.lockFilePath = path.join(this.rootDir, "spill.lock");
     this.maxArtifactBytes = Math.max(
       1,
@@ -134,28 +158,25 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
   /** Pin an artifact across ALL instances/processes sharing `rootDir` so `prune()` never deletes it. */
   pin(spillId: string): void {
     const sha256 = parseSpillSha256(spillId);
-    const next = (this.pinCounts.get(spillId) ?? 0) + 1;
-    this.pinCounts.set(spillId, next);
-    this.syncPinFile(sha256, next);
+    const next = (this.pinCounts.get(sha256) ?? 0) + 1;
+    if (next === 1) this.publishPin(sha256);
+    this.pinCounts.set(sha256, next);
   }
 
   /** Release one reader pin for `spillId`. */
   unpin(spillId: string): void {
     const sha256 = parseSpillSha256(spillId);
-    const next = (this.pinCounts.get(spillId) ?? 0) - 1;
-    if (next <= 0) {
-      this.pinCounts.delete(spillId);
-      this.syncPinFile(sha256, 0);
-    } else {
-      this.pinCounts.set(spillId, next);
-      this.syncPinFile(sha256, next);
-    }
+    const next = (this.pinCounts.get(sha256) ?? 0) - 1;
+    if (next < 0) return;
+    if (next === 0) {
+      this.pinCounts.delete(sha256);
+      retirePin(this.pinFilePath(sha256));
+    } else this.pinCounts.set(sha256, next);
   }
 
   isPinned(spillId: string): boolean {
-    if ((this.pinCounts.get(spillId) ?? 0) > 0) return true;
     const sha256 = parseSpillSha256(spillId);
-    return this.isPinnedOnDiskSync(sha256);
+    return (this.pinCounts.get(sha256) ?? 0) > 0 || this.isPinnedOnDiskSync(sha256);
   }
 
   async openSpillStream(): Promise<ArtifactSpillStreamWriter> {
@@ -165,33 +186,12 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
       `spill-${process.pid}-${threadId}-${crypto.randomUUID()}.part`,
     );
     const tmpNormKey = normalizeFilesystemPathKey(tmpPath);
-    activeInCurrentThreadTmpFiles.add(tmpNormKey);
     // Bind the OS-kernel liveness endpoint (Windows named pipe / POSIX Unix domain socket)
     // STRICTLY BEFORE creating the `.part` file on disk so there is ZERO window where another
     // thread/process scanning `tmpDir` can observe `.part` before its liveness endpoint is live!
-    const livenessEndpoint = getStreamLivenessEndpoint(tmpPath, tmpNormKey);
-    const livenessServer = net.createServer((sock) => {
-      sock.destroy();
-    });
-    livenessServer.unref();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onErr = (err: Error): void => {
-          livenessServer.off("listening", onListen);
-          reject(err);
-        };
-        const onListen = (): void => {
-          livenessServer.off("error", onErr);
-          resolve();
-        };
-        livenessServer.once("error", onErr);
-        livenessServer.once("listening", onListen);
-        livenessServer.listen(livenessEndpoint);
-      });
-    } catch (err) {
-      activeInCurrentThreadTmpFiles.delete(tmpNormKey);
-      throw err;
-    }
+    const livenessEndpoint = ownerEndpoint(tmpNormKey);
+    const livenessServer = listenForOwner(tmpNormKey);
+    activeInCurrentThreadTmpFiles.add(tmpNormKey);
 
     let fh: fs.FileHandle;
     try {
@@ -276,64 +276,17 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
           if (closed) throw new Error("Cannot write to a closed ArtifactSpillStreamWriter.");
           if (chunk.byteLength === 0) return;
           try {
+            const nextTotal = writtenBytes + chunk.byteLength;
+            this.checkSize(nextTotal);
             await this.withSharedLock(async () => {
-              if (failed) throw failed;
-              if (closed) {
-                throw new Error("Cannot write to a closed ArtifactSpillStreamWriter.");
-              }
-              const nextTotal = writtenBytes + chunk.byteLength;
-              if (nextTotal > this.maxArtifactBytes) {
-                throw new ArtifactLimitExceededError(
-                  "max_artifact_bytes",
-                  this.maxArtifactBytes,
-                  nextTotal,
-                );
-              }
-              if (nextTotal > this.maxTotalBytes) {
-                throw new ArtifactLimitExceededError(
-                  "max_total_bytes",
-                  this.maxTotalBytes,
-                  nextTotal,
-                );
-              }
               const now = Date.now();
-              const index = await this.readIndex();
-              let publishedBytes = Object.values(index.entries).reduce(
-                (sum, e) => sum + e.totalBytes,
-                0,
+              const { index, inFlightBytes } = await this.inventoryLocked(
+                now, writtenBytes === 0, tmpNormKey,
               );
-              const otherInFlightBytes = await this.sweepAndMeasureInFlightTmpBytesLocked(
-                now,
-                tmpNormKey,
-              );
-              let projectedTotal = publishedBytes + otherInFlightBytes + nextTotal;
-              if (projectedTotal > this.maxTotalBytes) {
-                const evictedShas: string[] = [];
-                for (const entry of Object.values(index.entries)) {
-                  if (this.isPinned(entry.spillId)) continue;
-                  if (now - entry.lastAccessAtMs >= this.retentionTtlMs) {
-                    delete index.entries[entry.spillId];
-                    evictedShas.push(entry.sha256);
-                  }
-                }
-                if (evictedShas.length > 0) {
-                  for (const sha of evictedShas) {
-                    await fs.unlink(this.blobPath(sha)).catch(() => undefined);
-                  }
-                  await this.writeIndex(index);
-                  publishedBytes = Object.values(index.entries).reduce(
-                    (sum, e) => sum + e.totalBytes,
-                    0,
-                  );
-                  projectedTotal = publishedBytes + otherInFlightBytes + nextTotal;
-                }
-              }
-              if (projectedTotal > this.maxTotalBytes) {
-                throw new ArtifactLimitExceededError(
-                  "max_total_bytes",
-                  this.maxTotalBytes,
-                  projectedTotal,
-                );
+              const requested = inFlightBytes + nextTotal;
+              if (publishedBytes(index) + requested > this.maxTotalBytes) {
+                await this.evictLocked(index, now);
+                this.checkTotal(publishedBytes(index) + requested);
               }
 
               let offset = 0;
@@ -372,22 +325,6 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
               `Artifact spill integrity mismatch: expected (${meta.totalBytes}B, ${meta.sha256}), wrote (${writtenBytes}B, ${computedSha256}).`,
             );
           }
-          if (writtenBytes > this.maxArtifactBytes) {
-            await cleanupTmp();
-            throw new ArtifactLimitExceededError(
-              "max_artifact_bytes",
-              this.maxArtifactBytes,
-              writtenBytes,
-            );
-          }
-          if (writtenBytes > this.maxTotalBytes) {
-            await cleanupTmp();
-            throw new ArtifactLimitExceededError(
-              "max_total_bytes",
-              this.maxTotalBytes,
-              writtenBytes,
-            );
-          }
           try {
             await fh.sync();
             closed = true;
@@ -414,20 +351,7 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     readonly totalBytes: number;
     readonly sha256: string;
   }): Promise<ArtifactSpillRef> {
-    if (input.totalBytes > this.maxArtifactBytes) {
-      throw new ArtifactLimitExceededError(
-        "max_artifact_bytes",
-        this.maxArtifactBytes,
-        input.totalBytes,
-      );
-    }
-    if (input.totalBytes > this.maxTotalBytes) {
-      throw new ArtifactLimitExceededError(
-        "max_total_bytes",
-        this.maxTotalBytes,
-        input.totalBytes,
-      );
-    }
+    this.checkSize(input.totalBytes);
     const writer = await this.openSpillStream();
     try {
       for (const chunk of input.chunks) {
@@ -452,8 +376,16 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     if (safeLimit === 0) {
       return new Uint8Array(0);
     }
-    this.pin(spillId);
+    let pinned = false;
     try {
+      await this.withSharedLock(async () => {
+        const index = await this.readIndex();
+        if (!index.entries[`${SPILL_ID_PREFIX}${sha256}`]) {
+          throw Object.assign(new Error(`No published artifact "${spillId}".`), { code: "ENOENT" });
+        }
+        this.pin(spillId);
+        pinned = true;
+      });
       const fh = await fs.open(blobPath, "r");
       try {
         const st = await fh.stat();
@@ -468,31 +400,28 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
         await fh.close();
       }
     } finally {
-      this.unpin(spillId);
+      if (pinned) this.unpin(spillId);
     }
   }
 
   async prune(nowMs = Date.now()): Promise<{ readonly removedIds: readonly string[] }> {
     return this.withSharedLock(async () => {
-      await this.ensureDirs();
-      await this.sweepAndMeasureInFlightTmpBytesLocked(nowMs);
-      const index = await this.readIndex();
-      const removedIds: string[] = [];
-
-      for (const entry of Object.values(index.entries)) {
-        if (this.isPinned(entry.spillId)) continue;
-        if (nowMs - entry.lastAccessAtMs >= this.retentionTtlMs) {
-          await fs.unlink(this.blobPath(entry.sha256)).catch(() => undefined);
-          delete index.entries[entry.spillId];
-          removedIds.push(entry.spillId);
-        }
-      }
-
-      if (removedIds.length > 0) {
-        await this.writeIndex(index);
-      }
-      return { removedIds };
+      const { index } = await this.inventoryLocked(nowMs, true);
+      return { removedIds: await this.evictLocked(index, nowMs) };
     });
+  }
+
+  private checkSize(bytes: number): void {
+    if (bytes > this.maxArtifactBytes) {
+      throw new ArtifactLimitExceededError("max_artifact_bytes", this.maxArtifactBytes, bytes);
+    }
+    this.checkTotal(bytes);
+  }
+
+  private checkTotal(bytes: number): void {
+    if (bytes > this.maxTotalBytes) {
+      throw new ArtifactLimitExceededError("max_total_bytes", this.maxTotalBytes, bytes);
+    }
   }
 
   private async publishBlobFromTmp(input: {
@@ -502,144 +431,149 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     readonly totalBytes: number;
     readonly inlineBytes: number;
   }): Promise<ArtifactSpillRef> {
-    const spillId = `${SPILL_ID_PREFIX}${input.sha256}`;
+    const { sha256, totalBytes, inlineBytes } = input;
+    const spillId = `${SPILL_ID_PREFIX}${sha256}`;
     return this.withSharedLock(async () => {
-      await this.ensureDirs();
-      const index = await this.readIndex();
       const now = Date.now();
+      const { index, inFlightBytes } = await this.inventoryLocked(now, true, input.tmpNormKey);
       const existing = index.entries[spillId];
-      const finalBlobPath = this.blobPath(input.sha256);
-
       if (existing) {
+        if (existing.totalBytes !== totalBytes) throw new Error("Artifact size mismatch.");
         existing.lastAccessAtMs = now;
-        await fs.unlink(input.tmpPath).catch(() => undefined);
+        await fs.unlink(input.tmpPath);
         await this.writeIndex(index);
-        return {
-          spillId,
-          sha256: input.sha256,
-          totalBytes: input.totalBytes,
-          inlineBytes: input.inlineBytes,
-        };
-      }
-
-      const otherInFlightBytes = await this.sweepAndMeasureInFlightTmpBytesLocked(
-        now,
-        input.tmpNormKey,
-      );
-      const toUnlink: string[] = [];
-      for (const entry of Object.values(index.entries)) {
-        if (this.isPinned(entry.spillId)) continue;
-        if (now - entry.lastAccessAtMs >= this.retentionTtlMs) {
-          delete index.entries[entry.spillId];
-          toUnlink.push(entry.sha256);
+      } else {
+        await this.evictLocked(index, now);
+        const count = Object.keys(index.entries).length + 1;
+        if (count > this.maxArtifactCount) {
+          throw new ArtifactLimitExceededError("max_artifact_count", this.maxArtifactCount, count);
         }
+        this.checkTotal(publishedBytes(index) + inFlightBytes + totalBytes);
+        await this.changeBlobsLocked(async () => {
+          await atomicRenameWithRetry(input.tmpPath, this.blobPath(sha256));
+          index.entries[spillId] = {
+            spillId, sha256, totalBytes, createdAtMs: now, lastAccessAtMs: now,
+          };
+          await this.writeIndex(index);
+        });
       }
-
-      const remainingCount = Object.keys(index.entries).length;
-      const remainingBytes = Object.values(index.entries).reduce((sum, e) => sum + e.totalBytes, 0);
-
-      if (remainingCount + 1 > this.maxArtifactCount) {
-        throw new ArtifactLimitExceededError(
-          "max_artifact_count",
-          this.maxArtifactCount,
-          remainingCount + 1,
-        );
-      }
-      if (remainingBytes + otherInFlightBytes + input.totalBytes > this.maxTotalBytes) {
-        throw new ArtifactLimitExceededError(
-          "max_total_bytes",
-          this.maxTotalBytes,
-          remainingBytes + otherInFlightBytes + input.totalBytes,
-        );
-      }
-
-      for (const oldSha of toUnlink) {
-        if (oldSha !== input.sha256) {
-          await fs.unlink(this.blobPath(oldSha)).catch(() => undefined);
-        }
-      }
-
-      await atomicRenameWithRetry(input.tmpPath, finalBlobPath);
-      index.entries[spillId] = {
-        spillId,
-        sha256: input.sha256,
-        totalBytes: input.totalBytes,
-        createdAtMs: now,
-        lastAccessAtMs: now,
-      };
-      await this.writeIndex(index);
-
-      return {
-        spillId,
-        sha256: input.sha256,
-        totalBytes: input.totalBytes,
-        inlineBytes: input.inlineBytes,
-      };
+      return { spillId, sha256, totalBytes, inlineBytes };
     });
   }
 
-  private async sweepAndMeasureInFlightTmpBytesLocked(
+  /** Under spill.lock, a leftover marker means a peer may have died between blob and
+   * index changes. Even an already open stream must repair that gap before growing. */
+  private async changeBlobsLocked(change: () => Promise<void>): Promise<void> {
+    await fs.writeFile(this.pendingPath, "", { flush: true });
+    await change();
+    await fs.unlink(this.pendingPath);
+  }
+
+  private async evictLocked(index: SpillIndexDoc, now: number): Promise<string[]> {
+    const expired = Object.values(index.entries).filter(
+      (entry) => now - entry.lastAccessAtMs >= this.retentionTtlMs && !this.isPinned(entry.spillId),
+    );
+    if (!expired.length) return [];
+    const removed: string[] = [];
+    await this.changeBlobsLocked(async () => {
+      for (const entry of expired) delete index.entries[entry.spillId];
+      await this.writeIndex(index);
+      for (const entry of expired) {
+        // A synchronous pin can arrive while the replacement index is being synced.
+        if (this.isPinned(entry.spillId)) {
+          index.entries[entry.spillId] = entry;
+        } else {
+          await unlinkIfPresent(this.blobPath(entry.sha256));
+          removed.push(entry.spillId);
+        }
+      }
+      if (removed.length < expired.length) await this.writeIndex(index);
+    });
+    return removed;
+  }
+
+  private async inventoryLocked(
     nowMs: number,
+    reconcile: boolean,
     excludeNormKey?: string,
-  ): Promise<number> {
-    let files: string[];
-    try {
-      files = await fs.readdir(this.tmpDir);
-    } catch {
-      return 0;
+  ): Promise<{ index: SpillIndexDoc; inFlightBytes: number }> {
+    const files = await fs.readdir(this.tmpDir);
+    const index = await this.readIndex();
+    const interrupted = files.includes(path.basename(this.pendingPath));
+    if (reconcile || interrupted) {
+      await this.reconcileBlobsLocked(index);
+      if (interrupted) await fs.unlink(this.pendingPath);
     }
-    let totalInFlight = 0;
+    let inFlightBytes = 0;
     for (const file of files) {
       if (!file.endsWith(".part")) continue;
       const fullPath = path.join(this.tmpDir, file);
       const normKey = normalizeFilesystemPathKey(fullPath);
+      if (normKey === excludeNormKey) continue;
+      const st = await statIfPresent(fullPath);
+      if (!st) continue;
       const threadTagged = /^spill-(\d+)-(\d+)-.+\.part$/u.exec(file);
-      if (threadTagged) {
-        const ownerPid = Number(threadTagged[1]);
-        const alive = await isStreamEndpointAlive(fullPath, normKey, ownerPid);
-        if (!alive) {
-          await fs.unlink(fullPath).catch(() => undefined);
-          if (process.platform !== "win32") {
-            await fs.unlink(getStreamLivenessEndpoint(fullPath, normKey)).catch(() => undefined);
-          }
-          continue;
-        }
+      const active = threadTagged
+        ? activeInCurrentThreadTmpFiles.has(normKey) ||
+          (isOsProcessAlive(Number(threadTagged[1])) && await ownerMayBeAlive(normKey))
+        : nowMs - st.mtimeMs < this.staleLockAgeMs;
+      if (active) {
+        inFlightBytes += st.size;
       } else {
-        const stUnknown = await fs.stat(fullPath).catch(() => undefined);
-        if (!stUnknown) continue;
-        if (nowMs - stUnknown.mtimeMs >= this.staleLockAgeMs) {
-          await fs.unlink(fullPath).catch(() => undefined);
-          continue;
+        await unlinkIfPresent(fullPath);
+        if (threadTagged && process.platform !== "win32") {
+          await fs.unlink(ownerEndpoint(normKey)).catch(() => undefined);
         }
-      }
-      if (excludeNormKey && normKey === excludeNormKey) {
-        continue;
-      }
-      const st = await fs.stat(fullPath).catch(() => undefined);
-      if (st) {
-        totalInFlight += st.size;
       }
     }
-    return totalInFlight;
+    return { index, inFlightBytes };
+  }
+
+  /** The index is the publication boundary. Discard missing entries and reclaim
+   * unpublished/retired blobs unless a reader still owns one. Never ignore a failed unlink. */
+  private async reconcileBlobsLocked(index: SpillIndexDoc): Promise<void> {
+    let changed = false;
+    const missing = new Set(Object.keys(index.entries));
+    for await (const file of await fs.opendir(this.blobsDir)) {
+      const sha256 = /^([a-f0-9]{64})\.bin$/u.exec(file.name)?.[1];
+      if (!sha256) continue;
+      if (!file.isFile()) throw new Error(`Expected a regular blob for ${sha256}.`);
+      const spillId = `${SPILL_ID_PREFIX}${sha256}`;
+      const blob = this.blobPath(sha256);
+      const entry = index.entries[spillId];
+      if (!entry && !this.isPinned(spillId)) {
+        await unlinkIfPresent(blob);
+        continue;
+      }
+      const st = await fs.stat(blob);
+      if (!entry) {
+        index.entries[spillId] = {
+          spillId, sha256, totalBytes: st.size, createdAtMs: st.mtimeMs, lastAccessAtMs: st.mtimeMs,
+        };
+        changed = true;
+      } else if (entry.totalBytes !== st.size || entry.sha256 !== sha256 || entry.spillId !== spillId) {
+        throw new Error(`Invalid published artifact "${spillId}".`);
+      }
+      missing.delete(spillId);
+    }
+    for (const id of missing) delete index.entries[id];
+    if (changed || missing.size) await this.writeIndex(index);
   }
 
   private pinFilePath(sha256: string): string {
     return path.join(this.pinsDir, `${sha256}.${this.holderId}.pin.json`);
   }
 
-  private syncPinFile(sha256: string, count: number): void {
+  private publishPin(sha256: string): void {
     const filePath = this.pinFilePath(sha256);
-    if (count <= 0) {
-      try {
-        fsSync.unlinkSync(filePath);
-      } catch {
-        // already removed
-      }
+    if (pendingUnpins.has(filePath) && fsSync.existsSync(filePath)) {
+      cancelUnpin(filePath);
       return;
     }
+    cancelUnpin(filePath);
     fsSync.mkdirSync(this.pinsDir, { recursive: true });
     const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
-    const doc: PersistedPinDoc = { pid: process.pid, count };
+    const doc: PersistedPinDoc = { pid: process.pid, workerKey: currentWorkerKey(), count: 1 };
     fsSync.writeFileSync(tmpPath, JSON.stringify(doc), "utf8");
     try {
       fsSync.renameSync(tmpPath, filePath);
@@ -657,18 +591,23 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     let files: string[];
     try {
       files = fsSync.readdirSync(this.pinsDir);
-    } catch {
-      return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
     }
     const prefix = `${sha256}.`;
     for (const file of files) {
       if (!file.startsWith(prefix) || !file.endsWith(".pin.json")) continue;
       const fullPath = path.join(this.pinsDir, file);
+      if (pendingUnpins.has(fullPath)) {
+        retirePin(fullPath);
+        if (!pendingUnpins.has(fullPath)) continue;
+      }
       try {
         const raw = fsSync.readFileSync(fullPath, "utf8");
         const parsed = JSON.parse(raw) as Partial<PersistedPinDoc>;
         if (typeof parsed.count === "number" && parsed.count > 0 && typeof parsed.pid === "number") {
-          if (parsed.pid === process.pid || isOsProcessAlive(parsed.pid)) {
+          if (holderMayBeAlive(parsed.pid, parsed.workerKey)) {
             return true;
           }
           try {
@@ -698,9 +637,11 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
     try {
       const raw = await fs.readFile(this.indexPath, "utf8");
       const parsed = JSON.parse(raw) as SpillIndexDoc;
-      if (parsed && parsed.schemaVersion === 1 && parsed.entries) {
-        return parsed;
+      if (parsed?.schemaVersion !== 1 || !parsed.entries ||
+          typeof parsed.entries !== "object" || Array.isArray(parsed.entries)) {
+        throw new Error("Invalid spill index.");
       }
+      return parsed;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
         throw err;
@@ -729,6 +670,27 @@ export class FileArtifactSpillStore implements ArtifactSpillPort {
   }
 }
 
+function publishedBytes(index: SpillIndexDoc): number {
+  return Object.values(index.entries).reduce((sum, entry) => sum + entry.totalBytes, 0);
+}
+
+async function unlinkIfPresent(file: string): Promise<void> {
+  try {
+    await fs.unlink(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+async function statIfPresent(file: string): Promise<fsSync.Stats | undefined> {
+  try {
+    return await fs.stat(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return undefined;
+  }
+}
+
 function parseSpillSha256(spillId: string): string {
   const sha = spillId.startsWith(SPILL_ID_PREFIX) ? spillId.slice(SPILL_ID_PREFIX.length) : spillId;
   if (!/^[a-f0-9]{64}$/u.test(sha)) {
@@ -737,76 +699,3 @@ function parseSpillSha256(spillId: string): string {
   return sha;
 }
 
-function getStreamLivenessEndpoint(_tmpPath: string, tmpNormKey: string): string {
-  const digest = crypto.createHash("sha256").update(tmpNormKey, "utf8").digest("hex");
-  if (process.platform === "win32") {
-    return `\\\\.\\pipe\\zhixing-spill-${digest.slice(0, 32)}`;
-  }
-  return `/tmp/zx-spill-${digest.slice(0, 32)}.sock`;
-}
-
-async function isStreamEndpointAlive(
-  tmpPath: string,
-  tmpNormKey: string,
-  ownerPid?: number,
-): Promise<boolean> {
-  if (activeInCurrentThreadTmpFiles.has(tmpNormKey)) {
-    return true;
-  }
-  if (ownerPid !== undefined && ownerPid !== process.pid && !isOsProcessAlive(ownerPid)) {
-    return false;
-  }
-  const endpoint = getStreamLivenessEndpoint(tmpPath, tmpNormKey);
-  if (process.platform === "win32") {
-    const probe = net.createServer();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onErr = (err: Error): void => {
-          probe.off("listening", onListen);
-          reject(err);
-        };
-        const onListen = (): void => {
-          probe.off("error", onErr);
-          resolve();
-        };
-        probe.once("error", onErr);
-        probe.once("listening", onListen);
-        probe.listen(endpoint);
-      });
-      await new Promise<void>((resolve) => probe.close(() => resolve()));
-      return false;
-    } catch {
-      try {
-        probe.close();
-      } catch {
-        // ignore
-      }
-      return true;
-    }
-  }
-  return await new Promise<boolean>((resolve) => {
-    let settled = false;
-    const done = (alive: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(alive);
-    };
-    const socket = net.connect(endpoint);
-    const timer = setTimeout(() => {
-      done(ownerPid === undefined || ownerPid === process.pid || isOsProcessAlive(ownerPid));
-    }, 80);
-    timer.unref?.();
-    socket.once("connect", () => done(true));
-    socket.once("error", (err) => {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ECONNREFUSED" || code === "ENOENT") {
-        void fs.unlink(endpoint).catch(() => undefined);
-        done(false);
-        return;
-      }
-      done(true);
-    });
-  });
-}

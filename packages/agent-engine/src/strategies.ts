@@ -1,4 +1,4 @@
-import { identifyCodeMode } from "./code-mode-identity.js";
+import { bindTextMode, recoverableStrategy } from "./strategy-binding.js";
 import type {
   CanonicalItem,
   ContextTransformContext,
@@ -17,11 +17,7 @@ import {
   computeModelOriginKey,
   sliceFromLatestAdoptedCompaction,
 } from "./projector.js";
-import {
-  canonicalJsonStringify,
-  normalizeJsonSchemaDeterministically,
-  validateToolArgsObject,
-} from "./schema-validator.js";
+import { canonicalJsonStringify } from "./schema-validator.js";
 
 // ─── ToolVisibilityStrategy: On-Demand Tool Search (8 -> 800) ───
 
@@ -45,7 +41,7 @@ function toProjectedDeclaration(
   return {
     name: tool.name,
     ...(tool.description !== undefined ? { description: tool.description } : {}),
-    schema: normalizeJsonSchemaDeterministically(tool.schema),
+    schema: tool.schema,
     ...(deferLoading === true || tool.deferLoading === true ? { deferLoading: true } : {}),
   };
 }
@@ -102,6 +98,8 @@ export function createOnDemandToolSearchStrategy(
     }
   >();
   const MAX_TRACKED_SESSIONS = 256;
+  const baselineKey = (ctx: { scopeId?: string; runId?: string }) =>
+    ctx.scopeId ? "instance:" + ctx.scopeId : ctx.runId !== undefined ? "run:" + ctx.runId : "__direct__";
 
   const setBaseline = (
     key: string,
@@ -118,10 +116,25 @@ export function createOnDemandToolSearchStrategy(
     });
   };
 
-  return {
+  return recoverableStrategy({
     id: "on-demand-tool-search",
+    discoveredToolNamesFromSettlement(settlement) {
+      if (settlement.toolName !== "tool_search" || settlement.isError) return [];
+      const names: string[] = [];
+      for (const part of settlement.content) {
+        if (part.type !== "text") continue;
+        try {
+          const result = JSON.parse(part.text) as { discoveredTools?: unknown };
+          if (Array.isArray(result?.discoveredTools)) {
+            for (const name of result.discoveredTools) if (typeof name === "string") names.push(name);
+          }
+        } catch { /* Clipped or opaque results reveal no tools. */ }
+      }
+      return names;
+    },
+    onRunClosed(ctx) { sessionBaselines.delete(baselineKey(ctx)); },
     planVisibleTools(ctx): ToolVisibilityPlan {
-      const sessionKey = ctx.runId ? `run:${ctx.runId}` : "__direct__";
+      const sessionKey = baselineKey(ctx);
       if (ctx.previousCatalogRev === undefined && ctx.step <= 1) {
         sessionBaselines.delete(sessionKey);
       }
@@ -278,7 +291,13 @@ export function createOnDemandToolSearchStrategy(
         metaTools: [searchTool],
       };
     },
-  };
+  }, {
+    directExposureThreshold: threshold,
+    maxSearchResults: maxResults,
+    preferNativeDeferLoading: preferNativeDefer,
+    preferInlineToolDeltas: preferInline,
+    alwaysDirectTools: [...alwaysDirect].sort(),
+  });
 }
 
 // ─── ToolVisibilityStrategy: Controlled Batch / Code-Mode Orchestration ───
@@ -301,10 +320,10 @@ export function createCodeModeOrchestrationStrategy(
 ): ToolVisibilityStrategy {
   const maxNested = options.maxNestedCallsPerBatch ?? 16;
 
-  return identifyCodeMode({
+  return recoverableStrategy({
     id: "code-mode-orchestration",
+    policyGate: options.policyGate,
     planVisibleTools(ctx): ToolVisibilityPlan {
-      const byName = new Map(ctx.catalog.map((t) => [t.name, t]));
       const metaTool: EngineToolSpec = {
         name: "run_tool_batch",
         description:
@@ -340,134 +359,13 @@ export function createCodeModeOrchestrationStrategy(
         execute: async (batchArgs, runtimeCtx) => {
           const calls = batchArgs.calls as readonly { name: string; args: Record<string, unknown> }[];
           if (runtimeCtx.runBatch) return runtimeCtx.runBatch(calls);
-          const results: {
-            name: string;
-            status: string;
-            output: string;
-            notStartedReason?: string;
-          }[] = [];
-
-          const pushSettled = (
-            callName: string,
-            settled: import("./contracts.js").ToolSettlementItem,
-          ): void => {
-            const output = settled.content
-              .map((p) => (p.type === "text" ? p.text : `[media:${p.media.mediaId}]`))
-              .join("\n");
-            results.push({
-              name: callName,
-              status: settled.status,
-              output,
-              ...(settled.notStartedReason ? { notStartedReason: settled.notStartedReason } : {}),
-            });
-          };
-
-          if (runtimeCtx.invokeNestedToolWithPark) {
-            for (let i = 0; i < calls.length; i++) {
-              const entry = calls[i]!;
-              const outcome = await runtimeCtx.invokeNestedToolWithPark(entry.name, entry.args);
-              if (outcome.kind !== "settled") {
-                return {
-                  kind: "nested_batch",
-                  results: [...results],
-                  parked: {
-                    outcome,
-                    remainingCalls: calls.slice(i + 1),
-                  },
-                };
-              }
-              pushSettled(entry.name, outcome.settlement);
-            }
-            return {
-              kind: "nested_batch",
-              results,
-            };
-          }
-
-          for (let i = 0; i < calls.length; i++) {
-            const entry = calls[i]!;
-            if (runtimeCtx.invokeNestedTool) {
-              const settled = await runtimeCtx.invokeNestedTool(entry.name, entry.args);
-              pushSettled(entry.name, settled);
-              continue;
-            }
-
-            // Fallback ONLY when metaTool.execute() is invoked directly outside createAgentEngine.
-            const tool = byName.get(entry.name);
-            if (!tool) {
-              results.push({
-                name: entry.name,
-                status: "error",
-                output: `Unknown tool "${entry.name}"`,
-              });
-              continue;
-            }
-            const validated = validateToolArgsObject(entry.args, tool.schema);
-            if (!validated.ok || !validated.value) {
-              results.push({
-                name: entry.name,
-                status: "error",
-                output: validated.error ?? "Invalid arguments",
-              });
-              continue;
-            }
-            const effectClass = tool.effectClass ?? "external";
-            const conflictDomain = tool.conflictDomain ?? "*";
-            const resources = tool.resolveResources
-              ? await tool.resolveResources(validated.value)
-              : [`domain:${conflictDomain}:*`];
-            const auth = await options.policyGate.authorize({
-              runId: runtimeCtx.runId,
-              callKey: `${runtimeCtx.callKey}:nested:${i}`,
-              toolName: tool.name,
-              toolVersion: tool.version,
-              effectClass,
-              conflictDomain,
-              targetResources: resources,
-              args: validated.value,
-              argsDigest: JSON.stringify(validated.value),
-              writerEpoch: options.writerEpoch ?? runtimeCtx.writerEpoch,
-            });
-            if (auth.decision !== "allow") {
-              results.push({
-                name: tool.name,
-                status: "denied",
-                output:
-                  auth.decision === "deny"
-                    ? `Permission denied: ${auth.reason}`
-                    : `Requires approval (${auth.ticket.requestId})`,
-              });
-              continue;
-            }
-            const outcome = await tool.execute(validated.value, {
-              ...runtimeCtx,
-              callKey: `${runtimeCtx.callKey}:nested:${i}`,
-            });
-            const text =
-              typeof outcome === "string"
-                ? outcome
-                : outcome.kind === "completed"
-                  ? typeof outcome.content === "string"
-                    ? outcome.content
-                    : outcome.content
-                        .map((p) => (p.type === "text" ? p.text : `[media:${p.media.mediaId}]`))
-                        .join("\n")
-                  : outcome.kind === "nested_batch"
-                    ? JSON.stringify({ results: outcome.results })
-                    : `accepted:${outcome.jobId}`;
-            results.push({
-              name: tool.name,
-              status:
-                typeof outcome !== "string" && outcome.kind === "completed" && outcome.isError
-                  ? "error"
-                  : "ok",
-              output: text,
-            });
-          }
-
+          // A detached declaration cannot reproduce the scheduler's authority,
+          // approval or recovery decisions by invoking tools itself.
           return {
-            kind: "completed",
-            content: JSON.stringify({ results }),
+            kind: "completed", isError: true,
+            content: JSON.stringify({ results: calls.map(({ name }) => ({
+              name, status: "denied", output: "Nested calls require a controlled execution context.",
+            })) }),
           };
         },
       };
@@ -478,7 +376,7 @@ export function createCodeModeOrchestrationStrategy(
         metaTools: [metaTool],
       };
     },
-  }, maxNested);
+  }, { maxNestedCallsPerBatch: maxNested });
 }
 
 // ─── Detachable ContextTransformPort (Per-Model-Version Compensations) ───
@@ -513,7 +411,7 @@ export interface ContextTransformPipelineOptions {
 }
 
 function modelMatches(target: ModelTargetDescriptor, pattern?: RegExp): boolean {
-  return pattern === undefined || pattern.test(target.model);
+  return pattern === undefined || new RegExp(pattern.source, pattern.flags.replace(/[gy]/gu, "")).test(target.model);
 }
 
 function sliceReplaceableCompactionPrefix(
@@ -585,14 +483,7 @@ const MAX_READY_SPECULATIVE_SCOPES = 256;
 export function createContextTransformPipeline(
   options: ContextTransformPipelineOptions = {},
 ): ContextTransformPort {
-  const inFlightByScope = new Map<
-    string,
-    {
-      readonly token: number;
-      readonly runId?: string;
-      readonly task: Promise<ContextTransformResult["compactionCandidate"]>;
-    }
-  >();
+  const inFlightByScope = new Map<string, number>();
   const readyByScope = new Map<
     string,
     {
@@ -601,6 +492,8 @@ export function createContextTransformPipeline(
     }
   >();
   const scopesByRunId = new Map<string, Set<string>>();
+  const scopeOwner = (ctx: { scopeId?: string; runId?: string }) =>
+    ctx.scopeId ? "instance:" + ctx.scopeId : ctx.runId === undefined ? undefined : "run:" + ctx.runId;
   let nextToken = 1;
 
   // Unambiguous 2-tuple encoding so `(runId="project|east", branchId="main")`
@@ -649,7 +542,11 @@ export function createContextTransformPipeline(
     }
   };
 
-  return {
+  const repair = options.weakModelTextToolRepair;
+  const pattern = repair?.modelPattern;
+  const enabled = repair?.enabled === true;
+  const filter = pattern && new RegExp(pattern.source, pattern.flags.replace(/[gy]/gu, ""));
+  return bindTextMode({
     id: "detachable-context-transform-pipeline",
 
     async beforeModelStep(ctx: ContextTransformContext): Promise<ContextTransformResult> {
@@ -695,7 +592,7 @@ export function createContextTransformPipeline(
       }
 
       const branchId = ctx.branchId;
-      const scopeKey = makeScopeKey(ctx.runId, branchId);
+      const scopeKey = makeScopeKey(scopeOwner(ctx), branchId);
       let compactionCandidate: ContextTransformResult["compactionCandidate"];
       const readyForScope = readyByScope.get(scopeKey);
       if (readyForScope) {
@@ -724,9 +621,10 @@ export function createContextTransformPipeline(
           const summarizeFn = options.speculativePreCompaction.summarize;
           const modelOriginKey = computeModelOriginKey(ctx.target);
           const policyRev = ctx.policyRev;
-          const runIdAtLaunch = ctx.runId;
+          const runIdAtLaunch = scopeOwner(ctx);
           const token = nextToken++;
-          const task = Promise.resolve()
+          inFlightByScope.set(scopeKey, token);
+          void Promise.resolve()
             .then(async () => {
               const summaryText = summarizeFn
                 ? await summarizeFn(replaceablePrefix)
@@ -743,7 +641,7 @@ export function createContextTransformPipeline(
             .then((cand) => {
               const current = inFlightByScope.get(scopeKey);
               // Only publish if this exact in-flight task is still active (NOT cleared by `onRunClosed`).
-              if (current?.token !== token) {
+              if (current !== token) {
                 return undefined;
               }
               inFlightByScope.delete(scopeKey);
@@ -752,17 +650,12 @@ export function createContextTransformPipeline(
             })
             .catch(() => {
               const current = inFlightByScope.get(scopeKey);
-              if (current?.token === token) {
+              if (current === token) {
                 inFlightByScope.delete(scopeKey);
                 untrackRunScopeIfIdle(runIdAtLaunch, scopeKey);
               }
               return undefined;
             });
-          inFlightByScope.set(scopeKey, {
-            token,
-            ...(runIdAtLaunch !== undefined ? { runId: runIdAtLaunch } : {}),
-            task,
-          });
           trackRunScope(runIdAtLaunch, scopeKey);
         }
       }
@@ -793,8 +686,7 @@ export function createContextTransformPipeline(
 
     afterTextOnlyTurn(ctx) {
       if (
-        options.weakModelTextToolRepair?.enabled !== true ||
-        !modelMatches(ctx.target, options.weakModelTextToolRepair.modelPattern)
+        !enabled || !modelMatches(ctx.target, filter)
       ) {
         return undefined;
       }
@@ -826,17 +718,18 @@ export function createContextTransformPipeline(
     },
 
     onRunClosed(ctx) {
-      const tracked = scopesByRunId.get(ctx.runId);
+      const owner = scopeOwner(ctx)!;
+      const tracked = scopesByRunId.get(owner);
       if (tracked) {
         for (const sk of tracked) {
           readyByScope.delete(sk);
           inFlightByScope.delete(sk);
         }
-        scopesByRunId.delete(ctx.runId);
+        scopesByRunId.delete(owner);
       }
-      const directKey = makeScopeKey(ctx.runId, ctx.branchId);
+      const directKey = makeScopeKey(owner, ctx.branchId);
       readyByScope.delete(directKey);
       inFlightByScope.delete(directKey);
     },
-  };
+  }, JSON.stringify(enabled ? [true, filter?.source, filter?.flags] : [false]));
 }

@@ -1,12 +1,15 @@
-import { admitExecutionStart } from "./start-admission.js";
+import { admitExecutionStart, backgroundPromotion } from "./start-admission.js";
+import { nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
+import { RUN_LIMITS } from "./run-limits.js";
 import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { applyRunDelta, decodeRun, encodeCheckpoint, stageRun, type PersistedRunDoc } from "./run-file.js";
 import {
   IdempotencyConflictError,
+  ExecutionStartRefusedError,
   StaleWriterEpochError,
   VersionConflictError,
-  encodeNotificationSlotKey,
   resolveBufferedNotificationSlotKey,
   type CommandReceipt,
   type DispatchFenceExecutionContext,
@@ -25,13 +28,18 @@ import {
 } from "./contracts.js";
 import {
   atomicRenameWithRetry,
+  atomicRenameKeepSrcOnFail,
+  fileKeyHash, legacyFileKeyHash,
   normalizeFilesystemPathKey,
   withCrossProcessFileLock,
 } from "./file-lock.js";
+import { currentWorkerKey, holderMayBeAlive } from "./owner-liveness.js";
 import {
   applyJournalEntriesToState,
   readRunRecords,
-  checkpointHasDecision,
+  recordedParent,
+  runnableAt,
+  waitingChildren,
   applyRunOpening,
   assertJournalPreconditions,
   buildSnapshotFromReducedState,
@@ -46,7 +54,6 @@ import {
   hasVerifiedWriterStop,
   isInternalCoordinationStreamId,
   validateNotificationSlotsBeforeApply,
-  type ReducedRunJournalState,
 } from "./journal-state-reducer.js";
 
 export interface FileTransactionalJournalOptions {
@@ -62,10 +69,6 @@ export interface FileTransactionalJournalOptions {
   readonly onAfterMultiRunCommitMarker?: (txId: string) => void | Promise<void>;
 }
 
-interface PersistedRunDoc extends ReducedRunJournalState {
-  readonly schemaVersion: 1;
-}
-
 interface DomainWriterIndexDoc {
   readonly schemaVersion: 1;
   readonly conflictDomain: string;
@@ -73,15 +76,49 @@ interface DomainWriterIndexDoc {
   lastAppliedTxSeq?: number;
 }
 
+type SegmentRequest = Parameters<NonNullable<JournalPort["tryAcquireExecutionSlot"]>>[0];
+interface ActiveSegment {
+  readonly pid: number;
+  readonly workerKey?: string;
+  readonly scopes: string[];
+  readonly callKey: string;
+  readonly writerEpoch: number;
+  readonly resources?: Pick<NonNullable<SegmentRequest["resources"]>, "mode" | "keys" | "parentCallKey" | "segmentId">;
+}
+
+interface WaitingSegment extends ActiveSegment {
+  readonly resources: NonNullable<ActiveSegment["resources"]>;
+  readonly waiting: { parent: string; order: number; local: readonly string[] };
+}
+
+/** Only a live parent can be waiting. A closed job with an unknown writer can
+ * obstruct the request, but is never itself a vertex waiting for a child. */
+function closesSharedCycle(
+  request: WaitingSegment, queue: WaitingSegment[], holders: ReadonlyMap<string, ActiveSegment>,
+): boolean {
+  const pending = new Set([request]);
+  for (const item of pending) {
+    for (const [id, holder] of holders) {
+      const physical = holder.resources && resourcesConflict(item.resources, holder.resources);
+      // Only the local observer can corroborate a projected in-process chain.
+      if (!physical && (!item.waiting.local.includes(id) ||
+          (item !== request && request.waiting.local.length === 0))) continue;
+      if (id === request.waiting.parent) return true;
+      for (const next of queue) if (next.waiting.parent === id) pending.add(next);
+    }
+    for (const earlier of queue) {
+      if (earlier.waiting.order < item.waiting.order && resourcesConflict(earlier.resources, item.resources))
+        pending.add(earlier);
+    }
+  }
+  return false;
+}
+
 interface RunnableIndexEntry {
-  readonly ready?: true;
   readonly runId: string;
-  readonly status: "active_unparked" | "parked";
-  readonly wakeAtMs?: number;
-  readonly pendingRequestIds: readonly string[];
-  readonly hasMatchedNotification: boolean;
-  readonly hasUnconsumedInput: boolean;
-  readonly cancelAccepted: boolean;
+  /** Absent only on the previous index format. */
+  readonly runnableAt?: number | null;
+  readonly waitingFor?: readonly string[];
 }
 
 interface RunnableIndexDoc {
@@ -97,12 +134,13 @@ interface TxLedgerDoc {
 }
 
 interface WriteAheadCommitMarkerDoc {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
+  readonly checksum?: string;
   readonly txId: string;
   readonly txSeq: number;
   readonly runUpdates: readonly {
     readonly runFileName: string;
-    readonly doc: PersistedRunDoc;
+    readonly doc: ReturnType<typeof stageRun>;
   }[];
   readonly domainUpdates: readonly {
     readonly domainFileName: string;
@@ -117,6 +155,11 @@ const ATOMIC_WRITE_RENAME_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 120, 180, 250, 3
 
 const lastIssuedTxSeqByRoot = new Map<string, number>();
 let localTxCounter = 0;
+
+/** Exit the short journal transaction before waiting on a writer or its native helper. */
+class FinalWritePending extends Error {
+  constructor(readonly lock: string) { super("A final write is still in flight."); }
+}
 
 /**
  * Embedded crash-safe file-backed transactional `JournalPort` (§4.2 1.2, 3.3, 4.1):
@@ -169,12 +212,176 @@ export class FileTransactionalJournal implements JournalPort {
     this.onAfterMultiRunCommitMarker = options.onAfterMultiRunCommitMarker;
   }
 
-  async admitStart(request: ExecutionStartRequest, begin: () => void): Promise<void> {
-    await this.withExclusiveTx(async () => {
-      const admission = admitExecutionStart(request, begin);
-      let hop = admission.next();
-      while (!hop.done) hop = admission.next(await this.readRunDoc(hop.value));
+  async admitStart(request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void): Promise<void> {
+    await this.withExclusiveTx(() => this.checkStartLocked(request, begin));
+  }
+
+  private async checkStartLocked(
+    request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void, observe?: (scope: PersistedRunDoc) => void,
+    dispatched?: PersistedRunDoc,
+  ): Promise<void> {
+    const admission = admitExecutionStart(request, begin, !!observe || !!dispatched);
+    let run: PersistedRunDoc | undefined;
+    let hop = admission.next();
+    while (!hop.done) {
+      const scope = dispatched && hop.value === request.runId ? dispatched : await this.readRunDoc(hop.value);
+      if (hop.value === request.runId) run = scope;
+      if (scope && typeof hop.value === "string") observe?.(scope);
+      hop = admission.next(scope);
+    }
+    if (run && hop.value) {
+      run.modelAdmission = hop.value;
+      await this.commitMarkerLocked({
+        runUpdates: [{ runFileName: this.runFileName(request.runId), doc: run }], domainUpdates: [],
+      });
+    }
+  }
+
+  async tryAcquireExecutionSlot(
+    request: SegmentRequest,
+  ): Promise<(() => Promise<void>) | undefined> {
+    return this.withExclusiveTx(async () => {
+      const remaining = new Map<string, number>();
+      const parents = new Map<string, string | undefined>();
+      const remember = (doc: PersistedRunDoc) =>
+        parents.set(doc.runId, backgroundPromotion(doc) ? undefined : recordedParent(doc));
+      await this.checkStartLocked(request, () => {}, doc => {
+        remaining.set(doc.runId, doc.persistedSpec?.limits?.maxConcurrentTools ?? RUN_LIMITS.maxConcurrentTools);
+        remember(doc);
+      });
+
+      const { callKey, writerEpoch, resources } = request;
+      const parent = resources?.parentCallKey;
+      let parentSegment: ActiveSegment | undefined;
+      let blocked = false;
+      const holders = new Map<string, ActiveSegment>();
+      const waiters: WaitingSegment[] = [];
+      // A crashed or parked writer no longer occupies capacity. Its intent still protects
+      // the target. Only the exact intent under reconciliation can retain its own hold.
+      if (resources) {
+        const { replay, keys } = resources;
+        for (const writer of await this.readWritersLocked(resources.conflictDomain)) {
+          if (writer.finalCommitEpochFenced || !resourceKeySetsOverlap(keys, writer.targetResources)) continue;
+          // Same-generation, unentered work can yield its segment to an
+          // earlier edited call. A prior generation or an actual writer cannot.
+          if (writer.runId === request.runId && writer.writerEpoch === writerEpoch &&
+              !writer.writerScope?.priorWriter && writer.jobId === undefined && resources.ownsPendingStart?.(writer.callKey)) continue;
+          if (!replay || writer.runId !== request.runId || writer.callKey !== callKey ||
+              writer.writerEpoch !== replay.writerEpoch || writer.effectIdempotencyKey !== replay.effectIdempotencyKey) {
+            if (!resources.waiting) return undefined;
+            blocked = true;
+          }
+        }
+      }
+
+      // Only issuers serialize. A simultaneous release can at worst defer a grant for one probe.
+      const dir = path.join(this.rootDir, "executions");
+      await fs.mkdir(dir, { recursive: true });
+      for (const name of await readRequiredDirStrict(dir)) {
+        const file = path.join(dir, name);
+        if (name.includes(".tmp-")) {
+          await this.tryUnlinkMarkerWithRetry(file);
+          continue;
+        }
+        const owner = await readJsonIfExists<ActiveSegment>(file);
+        if (owner === undefined) continue;
+        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !Array.isArray(owner.scopes) ||
+            !owner.scopes.length || !owner.scopes.every(id => typeof id === "string") ||
+            (owner.resources && (!Array.isArray(owner.resources.keys) ||
+              !owner.resources.keys.every(key => typeof key === "string") ||
+              (owner.resources.mode !== "read" && owner.resources.mode !== "write"))))
+          throw new Error("Invalid execution slot owner.");
+        if (!holderMayBeAlive(owner.pid, owner.workerKey)) {
+          await this.tryUnlinkMarkerWithRetry(file);
+          continue;
+        }
+        if ("waiting" in owner) {
+          waiters.push(owner as WaitingSegment);
+          continue;
+        }
+        if (owner.resources?.segmentId) holders.set(owner.resources.segmentId, owner);
+        // Even a superseded generation keeps its physical segment until exit.
+        if (resources && owner.resources && resourcesConflict(resources, owner.resources)) {
+          if (!resources.waiting) return undefined;
+          blocked = true;
+        }
+        if (parent !== undefined) {
+          if (owner.pid === process.pid && owner.workerKey === currentWorkerKey() &&
+              owner.scopes[0] === request.runId &&
+              owner.writerEpoch === writerEpoch && owner.callKey === parent && owner.resources &&
+              owner.resources.parentCallKey === undefined) parentSegment = owner;
+          continue;
+        }
+        if (owner.resources?.parentCallKey !== undefined) continue;
+        // Promotion can only shorten the original path. Skip unrelated roots without
+        // reading their histories, then charge the live path regardless of epoch or cancellation.
+        if (!owner.scopes.some(id => remaining.has(id))) continue;
+        const seen = new Set<string>();
+        for (let id = owner.scopes[0]; id !== undefined; id = parents.get(id)) {
+          if (seen.has(id)) throw new Error("Cyclic execution slot ancestry.");
+          seen.add(id);
+          const free = remaining.get(id);
+          if (free !== undefined) {
+            if (free <= 1) return undefined;
+            remaining.set(id, free - 1);
+          }
+          if (!parents.has(id)) {
+            const doc = await this.readRunDoc(id);
+            if (!doc) throw new Error("Missing execution slot ancestry.");
+            remember(doc);
+          }
+        }
+      }
+      if (parent !== undefined && !parentSegment) throw new ExecutionStartRefusedError(
+        "execution_slot_unavailable", "denied", "The parent execution segment is no longer active.",
+      );
+      const file = path.join(dir, crypto.randomUUID() + ".json");
+      const segment: ActiveSegment = {
+        pid: process.pid, workerKey: currentWorkerKey(), scopes: [...remaining.keys()], callKey, writerEpoch,
+        ...(resources ? { resources: { mode: resources.mode, keys: resources.keys, parentCallKey: parent,
+          segmentId: resources.segmentId } } : {}),
+      };
+
+      const live = waiters.filter(w => holders.has(w.waiting.parent));
+      const own = live.find(w => w.resources.segmentId === resources?.segmentId);
+      const position = own?.waiting.order ?? Infinity;
+      if (resources && live.some(w => w.waiting.order < position && resourcesConflict(w.resources, resources)))
+        blocked = true;
+      if (resources?.waiting && resources.segmentId && parentSegment?.resources?.segmentId) {
+        const token = path.join(dir, "wait-" + fileKeyHash(resources.segmentId) + ".json");
+        const withdraw = () => this.releaseExecutionSlot(token);
+        if (blocked || resources.waiting.localBlockers) {
+          const local = resources.waiting.localBlockers?.() ?? [];
+          const order = own?.waiting.order ?? live.reduce((n, w) => Math.max(n, w.waiting.order + 1), 1);
+          const row: WaitingSegment = { ...segment, resources: segment.resources!,
+            waiting: { parent: parentSegment.resources.segmentId, local, order } };
+          if (closesSharedCycle(row, live.filter(w => w !== own), holders)) {
+            if (own) await withdraw();
+            throw nestedCycleError();
+          }
+          if (!own || JSON.stringify(own.waiting) !== JSON.stringify(row.waiting)) await atomicWriteJson(token, row);
+          resources.waiting.register(withdraw);
+          return undefined;
+        }
+        if (own) await withdraw();
+      } else if (blocked) return undefined;
+      await atomicWriteJson(file, segment);
+      return () => this.releaseExecutionSlot(file);
     });
+  }
+
+  private async releaseExecutionSlot(file: string): Promise<void> {
+    if (await this.tryUnlinkMarkerWithRetry(file)) return;
+    // Retire a busy token before garbage collection so this live PID cannot strand capacity.
+    const retired = file + ".tmp-released";
+    try {
+      await atomicRenameKeepSrcOnFail(file, retired);
+      await this.tryUnlinkMarkerWithRetry(retired);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        setTimeout(() => void this.releaseExecutionSlot(file), 250).unref();
+      }
+    }
   }
 
   createFenceVerifier(): DispatchFenceVerifier {
@@ -194,7 +401,7 @@ export class FileTransactionalJournal implements JournalPort {
         readonly consumePermit?: boolean;
         readonly executeUnderFence?: (ctx: DispatchFenceExecutionContext) => Promise<T>;
       }): Promise<T> => {
-        return this.withExclusiveTx(async (txCtx) => {
+        const admit = (expectedLock?: string) => this.withExclusiveTx(async () => {
           const doc = await this.readRunDoc(runId);
           if (!doc) {
             throw new StaleWriterEpochError(
@@ -245,6 +452,9 @@ export class FileTransactionalJournal implements JournalPort {
                 `No authoritative dispatch_intent recorded for "${callKey}" in run "${runId}".`,
               );
             }
+            if (expectedLock !== undefined && expectedLock !== this.finalWritePath(runId, intent.targetResources)) {
+              throw new StaleWriterEpochError(runId, writerEpoch, doc.writerEpoch, "The dispatch target has changed.");
+            }
             if (intent.writerEpoch !== writerEpoch) {
               throw new StaleWriterEpochError(runId, writerEpoch, intent.writerEpoch);
             }
@@ -265,19 +475,35 @@ export class FileTransactionalJournal implements JournalPort {
                 `Dispatch permit "${dispatchPermit ?? "<missing>"}" has no matching authoritative permit on intent "${callKey}".`,
               );
             }
+            if (requiresFullCallIdentity) {
+              // The tool already passed dynamic admission. Recheck the same durable
+              // cancellation, expiry and revocation frontier at the physical commit.
+              await this.checkStartLocked({
+                kind: "tool", runId, writerEpoch, callKey, dispatchPermit, toolName: intent.toolName,
+                effectClass: intent.effectClass, approvalDeadlineMs: intent.approval?.deadlineMs,
+              }, () => {}, undefined, doc);
+            }
           }
           if (dispatchPermit !== undefined && consumePermit) {
             doc.consumedPermits[dispatchPermit] = true;
             await this.commitMarkerLocked({
-              runUpdates: [{ runFileName: this.runFileName(runId), doc }],
+              runUpdates: [{ runFileName: this.runFileName(runId), doc, permit: dispatchPermit }],
               domainUpdates: [],
             });
           }
-          if (executeUnderFence) {
-            return await executeUnderFence({ setLockAuxPid: txCtx.setLockAuxPid });
-          }
-          return undefined as T;
         });
+        if (!executeUnderFence) {
+          await admit();
+          return undefined as T;
+        }
+        // The first read locates the target. The authority check and one-use
+        // permit consumption take place only after acquiring its physical lock.
+        const candidate = callKey && (await this.readCommittedRun(runId))?.intentStates[callKey];
+        const lock = this.finalWritePath(runId, candidate ? candidate.targetResources : []);
+        return withCrossProcessFileLock(lock, async holder => {
+          await admit(lock);
+          return executeUnderFence({ setLockAuxPid: holder.setAuxPid });
+        }, this.lockOptions());
       },
     };
   }
@@ -298,13 +524,15 @@ export class FileTransactionalJournal implements JournalPort {
   }
 
   async openRun(input: {
+    readonly expectedAuthorityId?: string;
     readonly runId: JournalAddress;
     readonly inputId: string;
     readonly payloadDigest: string;
     readonly writerEpoch: number;
     readonly initialEntries?: readonly import("./contracts.js").RunOpeningEntry[];
     readonly persistedSpec?: PersistedRunSpecHeader;
-  }): Promise<{ readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }> {
+  }): Promise<{ readonly authorityId?: string; readonly created: boolean; readonly version: number; readonly writerEpoch: number; readonly initialEntriesCommitted?: true }> {
+    verifiedAuthority(this.authorityId, input.expectedAuthorityId);
     return this.withExclusiveTx(async () => {
       const existing = await this.readRunDoc(input.runId);
       if (existing) {
@@ -313,7 +541,7 @@ export class FileTransactionalJournal implements JournalPort {
             throw new IdempotencyConflictError(input.inputId);
           }
           return {
-            created: false,
+            authorityId: this.authorityId, created: false,
             version: existing.version,
             writerEpoch: existing.writerEpoch,
           };
@@ -337,20 +565,14 @@ export class FileTransactionalJournal implements JournalPort {
 
       if (input.initialEntries) applyRunOpening(doc, input.initialEntries);
 
-      let runnableIndex: RunnableIndexDoc | undefined;
-      if (!doc.coordination) {
-        runnableIndex = await this.readRunnableIndex();
-        this.updateRunnableIndexEntry(runnableIndex, doc);
-      }
-
       await this.commitMarkerLocked({
         runUpdates: [{ runFileName: this.runFileName(input.runId), doc }],
         domainUpdates: [],
-        ...(runnableIndex ? { runnableIndex } : {}),
+        runnableIndex: await this.changedRunnableIndex([doc]),
       });
 
       return {
-        created: true,
+        authorityId: this.authorityId, created: true,
         ...(input.initialEntries?.length ? { initialEntriesCommitted: true as const } : {}),
         version: doc.version,
         writerEpoch: input.writerEpoch,
@@ -362,7 +584,8 @@ export class FileTransactionalJournal implements JournalPort {
     runId: string,
     requestedWriterEpoch?: number,
     claimId?: string,
-  ): Promise<{ readonly version: number; readonly writerEpoch: number; readonly closed: boolean }> {
+    maxInputQueueSize?: number,
+  ): Promise<{ readonly authorityId?: string; readonly version: number; readonly writerEpoch: number; readonly closed: boolean }> {
     return this.withExclusiveTx(async () => {
       const doc = await this.readRunDoc(runId);
       if (!doc) {
@@ -370,6 +593,7 @@ export class FileTransactionalJournal implements JournalPort {
       }
       if (doc.closed && requestedWriterEpoch === undefined) {
         return {
+          authorityId: this.authorityId,
           version: doc.version,
           writerEpoch: doc.writerEpoch,
           closed: true,
@@ -379,8 +603,9 @@ export class FileTransactionalJournal implements JournalPort {
       if (nextEpoch <= doc.writerEpoch) {
         throw new StaleWriterEpochError(runId, nextEpoch, doc.writerEpoch);
       }
+      await this.guardEpochChange(doc, nextEpoch);
       if (claimId !== undefined) {
-        applyJournalEntriesToState(doc, nextEpoch, [{ kind: "writer_claim", claimId, previousWriterEpoch: doc.writerEpoch }]);
+        applyJournalEntriesToState(doc, nextEpoch, [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
       }
       doc.writerEpoch = nextEpoch;
       await this.commitMarkerLocked({
@@ -388,6 +613,7 @@ export class FileTransactionalJournal implements JournalPort {
         domainUpdates: [],
       });
       return {
+        authorityId: this.authorityId,
         version: doc.version,
         writerEpoch: doc.writerEpoch,
         closed: doc.closed,
@@ -396,21 +622,17 @@ export class FileTransactionalJournal implements JournalPort {
   }
 
   async getCurrentWriterEpoch(runId: string): Promise<number | undefined> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      return doc?.writerEpoch;
-    });
+    const doc = await this.readCommittedRun(runId);
+    return doc?.writerEpoch;
   }
 
   async getCommandReceipt(
     runId: string,
     commandId: string,
   ): Promise<{ readonly digest: string; readonly receipt: CommandReceipt } | undefined> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      const entry = doc?.commandReceipts?.[commandId];
-      return entry ? deepCloneAndFreeze(entry) : undefined;
-    });
+    const doc = await this.readCommittedRun(runId);
+    const entry = doc?.commandReceipts?.[commandId];
+    return entry ? deepCloneAndFreeze(entry) : undefined;
   }
 
   async append(
@@ -427,6 +649,7 @@ export class FileTransactionalJournal implements JournalPort {
       if (writerEpoch < doc.writerEpoch) {
         throw new StaleWriterEpochError(journalAddressId(runId), writerEpoch, doc.writerEpoch);
       }
+      await this.guardEpochChange(doc, writerEpoch);
       assertJournalPreconditions(doc, entries, writerEpoch);
       if (doc.version !== expectedVersion) {
         throw new VersionConflictError(journalAddressId(runId), expectedVersion, doc.version);
@@ -438,19 +661,13 @@ export class FileTransactionalJournal implements JournalPort {
       applyJournalEntriesToState(doc, writerEpoch, entries);
 
       const touchedDomains = collectTouchedDomains(prevWriters, doc.activeWriters);
-      let runnableIndex: RunnableIndexDoc | undefined;
-      if (!doc.coordination) {
-        runnableIndex = await this.readRunnableIndex();
-        this.updateRunnableIndexEntry(runnableIndex, doc);
-      }
-
       const domainUpdates: { readonly domainFileName: string; readonly doc: DomainWriterIndexDoc }[] =
         [];
       for (const domain of touchedDomains) {
         const domainDoc = await this.readDomainIndex(domain);
         applyRunWritersToDomainDoc(domainDoc, journalAddressId(runId), prevWriters, doc.activeWriters);
         domainUpdates.push({
-          domainFileName: `${hashKey(domain)}.json`,
+          domainFileName: `${fileKeyHash(domain)}.json`,
           doc: domainDoc,
         });
       }
@@ -458,7 +675,7 @@ export class FileTransactionalJournal implements JournalPort {
       await this.commitMarkerLocked({
         runUpdates: [{ runFileName: this.runFileName(runId), doc }],
         domainUpdates,
-        ...(runnableIndex ? { runnableIndex } : {}),
+        runnableIndex: await this.changedRunnableIndex([doc]),
       });
 
       return { version: doc.version };
@@ -512,13 +729,13 @@ export class FileTransactionalJournal implements JournalPort {
             doc.version,
           );
         }
+        await this.guardEpochChange(doc, op.writerEpoch);
         assertJournalPreconditions(doc, op.entries, op.writerEpoch);
         validateNotificationSlotsBeforeApply(doc, op.entries);
         loadedDocs.set(journalAddressKey(op.runId), doc);
         prevWritersByRun.set(journalAddressKey(op.runId), { ...doc.activeWriters });
       }
 
-      let runnableIndex: RunnableIndexDoc | undefined;
       const touchedDomains = new Set<string>();
       const runUpdates: { readonly runFileName: string; readonly doc: PersistedRunDoc }[] = [];
 
@@ -530,10 +747,6 @@ export class FileTransactionalJournal implements JournalPort {
         applyJournalEntriesToState(doc, op.writerEpoch, op.entries);
         for (const d of collectTouchedDomains(prevWriters, doc.activeWriters)) {
           touchedDomains.add(d);
-        }
-        if (!doc.coordination) {
-          runnableIndex ??= await this.readRunnableIndex();
-          this.updateRunnableIndexEntry(runnableIndex, doc);
         }
         runUpdates.push({
           runFileName: this.runFileName(op.runId),
@@ -561,7 +774,7 @@ export class FileTransactionalJournal implements JournalPort {
           );
         }
         domainUpdates.push({
-          domainFileName: `${hashKey(domain)}.json`,
+          domainFileName: `${fileKeyHash(domain)}.json`,
           doc: domainDoc,
         });
       }
@@ -570,7 +783,7 @@ export class FileTransactionalJournal implements JournalPort {
         {
           runUpdates,
           domainUpdates,
-          ...(runnableIndex ? { runnableIndex } : {}),
+          runnableIndex: await this.changedRunnableIndex(runUpdates.map(update => update.doc)),
         },
         this.onAfterMultiRunCommitMarker,
       );
@@ -578,19 +791,22 @@ export class FileTransactionalJournal implements JournalPort {
   }
 
   async read(runId: JournalAddress, fromVersion = 0): Promise<readonly JournalRecord[]> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      if (!doc) return deepCloneAndFreeze([]);
-      return deepCloneAndFreeze(readRunRecords(doc, fromVersion));
-    });
+    const doc = await this.readCommittedRun(runId);
+    if (!doc) return deepCloneAndFreeze([]);
+    return deepCloneAndFreeze(readRunRecords(doc, fromVersion));
   }
 
-  async snapshot(runId: JournalAddress): Promise<JournalRunSnapshot | undefined> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      if (!doc) return undefined;
-      return buildSnapshotFromReducedState(doc);
-    });
+  async snapshot(runId: JournalAddress, options?: { readonly checkpoint?: boolean }): Promise<JournalRunSnapshot | undefined> {
+    // An authoritative cut of the affected run cannot straddle a file write
+    // and its receipt. Other runs and disjoint final targets remain independent.
+    if (typeof runId === "string") {
+      for (const file of await this.finalWriteLocks(runId)) {
+        await withCrossProcessFileLock(file, async () => {}, this.lockOptions());
+      }
+    }
+    const doc = await this.readCommittedRun(runId);
+    if (!doc) return undefined;
+    return buildSnapshotFromReducedState(doc, { authorityId: this.authorityId, checkpoint: options?.checkpoint });
   }
 
   async scanRunnable(
@@ -601,18 +817,22 @@ export class FileTransactionalJournal implements JournalPort {
       const index = await this.readRunnableIndex();
       const runnable: string[] = [];
       for (const entry of Object.values(index.runs)) {
-        const isRunnable =
-          entry.status === "active_unparked" ||
-          entry.cancelAccepted ||
-          entry.hasMatchedNotification ||
-          entry.hasUnconsumedInput ||
-          (entry.wakeAtMs !== undefined && nowMs >= entry.wakeAtMs);
-        if (!isRunnable) continue;
-        if (!entry.ready) {
-          const legacy = await this.readRunDoc(entry.runId);
-          if (!legacy || !isRunReady(legacy)) continue;
+        let at = entry.runnableAt;
+        if (at === undefined) {
+          // Old indexes used "pending input", which is true even after re-parking.
+          const doc = await this.readRunDoc(entry.runId);
+          if (!doc || doc.closed || !isRunReady(doc)) continue;
+          at = runnableAt(doc);
         }
-        runnable.push(entry.runId);
+        // Closed children leave the active index. Only follow affected references,
+        // confirming the authoritative terminal instead of treating absence as success.
+        for (const child of entry.waitingFor ?? []) {
+          if (!index.runs[child] && (await this.readRunDoc(child))?.terminal) {
+            at = 0;
+            break;
+          }
+        }
+        if (at !== null && at <= nowMs) runnable.push(entry.runId);
       }
       runnable.sort((a, b) => a.localeCompare(b, "en-US"));
       const start = Math.max(0, Math.floor(cursor));
@@ -625,32 +845,34 @@ export class FileTransactionalJournal implements JournalPort {
   async listUnverifiedWritersInDomain(
     conflictDomain: string,
   ): Promise<readonly DurableActiveWriterEntry[]> {
-    return this.withExclusiveTx(async () => {
-      const result = new Map<string, DurableActiveWriterEntry>();
-      if (conflictDomain === "*") {
-        const names = await readRequiredDirStrict(this.domainsDir);
-        for (const name of names) {
-          if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
-          const doc = await readListedJsonStrict<DomainWriterIndexDoc>(
-            path.join(this.domainsDir, name),
-          );
-          if (!doc?.writers) continue;
-          for (const [k, v] of Object.entries(doc.writers)) {
-            result.set(k, v);
-          }
+    return this.withExclusiveTx(async () => deepCloneAndFreeze(await this.readWritersLocked(conflictDomain)));
+  }
+
+  private async readWritersLocked(conflictDomain: string): Promise<DurableActiveWriterEntry[]> {
+    const entries: DurableActiveWriterEntry[] = [];
+    if (conflictDomain === "*") {
+      const legacy = new Set<string>();
+      const names = await readRequiredDirStrict(this.domainsDir);
+      for (const name of names) {
+        if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
+        const doc = await readListedJsonStrict<DomainWriterIndexDoc>(path.join(this.domainsDir, name));
+        const address = path.basename(this.domainFilePath(doc.conflictDomain));
+        if (address !== name) {
+          if (legacyFileKeyHash(doc.conflictDomain) + ".json" !== name) throw new Error("Unexpected writer domain address.");
+          legacy.add(name);
+          continue;
         }
-      } else {
-        const exactDoc = await this.readDomainIndex(conflictDomain);
-        for (const [k, v] of Object.entries(exactDoc.writers)) {
-          result.set(k, v);
-        }
-        const wildcardDoc = await this.readDomainIndex("*");
-        for (const [k, v] of Object.entries(wildcardDoc.writers)) {
-          result.set(k, v);
-        }
+        entries.push(...Object.values(doc.writers));
       }
-      return deepCloneAndFreeze([...result.values()]);
-    });
+      if (legacy.size) {
+        await this.repairDomains(legacy);
+        return this.readWritersLocked(conflictDomain);
+      }
+    } else {
+      entries.push(...Object.values((await this.readDomainIndex(conflictDomain)).writers));
+      entries.push(...Object.values((await this.readDomainIndex("*")).writers));
+    }
+    return entries;
   }
 
   async compactRun(
@@ -780,9 +1002,6 @@ export class FileTransactionalJournal implements JournalPort {
       await this.commitMarkerLocked({
         runUpdates: [{ runFileName: this.runFileName(runId), doc }],
         domainUpdates: [],
-        ...(doc.lastAppliedTxSeq !== undefined && doc.lastAppliedTxSeq > 0
-          ? { minPrevTxSeq: doc.lastAppliedTxSeq }
-          : {}),
       });
       return { compactedThroughVersion: targetVersion };
     });
@@ -793,11 +1012,9 @@ export class FileTransactionalJournal implements JournalPort {
     callKey: string,
     jobId?: string,
   ): Promise<boolean> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      if (!doc) return false;
-      return hasVerifiedWriterStop(doc,callKey,jobId);
-    });
+    const doc = await this.readCommittedRun(runId);
+    if (!doc) return false;
+    return hasVerifiedWriterStop(doc,callKey,jobId);
   }
 
   /**
@@ -836,8 +1053,8 @@ export class FileTransactionalJournal implements JournalPort {
         }
       }
       const raw = await fs.readFile(runPath, "utf8");
-      const parsed = JSON.parse(raw) as { version?: number };
-      if (typeof parsed.version === "number") {
+      const parsed = decodeRun(raw);
+      if (parsed.runId === runId) {
         // Hints are disposable. Keep polling many short runs bounded.
         if (this.versionHintCache.size >= 256 && !this.versionHintCache.has(runId)) {
           this.versionHintCache.delete(this.versionHintCache.keys().next().value!);
@@ -859,11 +1076,9 @@ export class FileTransactionalJournal implements JournalPort {
 
   /** Test & diagnostics helper: returns the latest durable `parkedState` for a run. */
   async getParkedState(runId: string): Promise<DurableParkedRunState | null | undefined> {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      if (!doc) return undefined;
-      return doc.parkedState ? deepCloneAndFreeze(doc.parkedState) : null;
-    });
+    const doc = await this.readCommittedRun(runId);
+    if (!doc) return undefined;
+    return doc.parkedState ? deepCloneAndFreeze(doc.parkedState) : null;
   }
 
   /** Test & diagnostics helper: returns all currently buffered unconsumed notifications for a run. */
@@ -877,33 +1092,61 @@ export class FileTransactionalJournal implements JournalPort {
       >
     >
   > {
-    return this.withExclusiveTx(async () => {
-      const doc = await this.readRunDoc(runId);
-      if (!doc) return {};
-      return formatExposedBufferedNotifications(doc);
-    });
+    const doc = await this.readCommittedRun(runId);
+    if (!doc) return {};
+    return formatExposedBufferedNotifications(doc);
   }
 
-  private withExclusiveTx<T>(
-    fn: (txCtx: {
-      readonly setLockAuxPid: (auxPid: number | undefined) => Promise<void>;
-    }) => Promise<T>,
-  ): Promise<T> {
-    return withCrossProcessFileLock(
-      this.lockFilePath,
-      async (lockHandle) => {
-        await fs.mkdir(this.runsDir, { recursive: true });
-        await fs.mkdir(this.domainsDir, { recursive: true });
-        await fs.mkdir(this.txDir, { recursive: true });
-        await this.rollForwardPendingTxLocked();
-        return await fn({ setLockAuxPid: lockHandle.setAuxPid });
-      },
-      {
-        lockAcquireTimeoutMs: this.lockAcquireTimeoutMs,
-        staleLockAgeMs: this.staleLockAgeMs,
-        label: "FileTransactionalJournal",
-      },
-    );
+  private lockOptions(lockAcquireTimeoutMs = this.lockAcquireTimeoutMs) {
+    return { lockAcquireTimeoutMs, staleLockAgeMs: this.staleLockAgeMs, label: "FileTransactionalJournal" };
+  }
+
+  private finalWriteDirectory(runId: string) {
+    return path.join(this.rootDir, "final", fileKeyHash(runId));
+  }
+
+  private finalWritePath(runId: string, resources: readonly string[]) {
+    return path.join(this.finalWriteDirectory(runId), fileKeyHash(JSON.stringify([...resources].sort())) + ".lock");
+  }
+
+  private async finalWriteLocks(runId: string): Promise<string[]> {
+    const directory = this.finalWriteDirectory(runId);
+    try {
+      return (await fs.readdir(directory)).filter(name => name.endsWith(".lock")).map(name => path.join(directory, name));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+  }
+
+  /** Called under the admission lock. No new final commit can pass verification
+   * until this transaction has either advanced the epoch or let the old writer drain. */
+  private async guardEpochChange(doc: PersistedRunDoc, next: number) {
+    if (doc.coordination || next <= doc.writerEpoch) return;
+    const [lock] = await this.finalWriteLocks(doc.runId);
+    if (lock) throw new FinalWritePending(lock);
+  }
+
+  private async withExclusiveTx<T>(fn: () => Promise<T>, existingOnly = false): Promise<T> {
+    const end = Date.now() + this.lockAcquireTimeoutMs;
+    for (;;) {
+      try {
+        return await withCrossProcessFileLock(this.lockFilePath, async () => {
+          if (!existingOnly) {
+            await fs.mkdir(this.runsDir, { recursive: true });
+            await fs.mkdir(this.domainsDir, { recursive: true });
+            await fs.mkdir(this.txDir, { recursive: true });
+          }
+          await this.rollForwardPendingTxLocked();
+          return fn();
+        }, { ...this.lockOptions(end - Date.now()), createParent: !existingOnly });
+      } catch (error) {
+        if (!(error instanceof FinalWritePending)) throw error;
+        const remaining = end - Date.now();
+        if (remaining <= 0) throw new Error("Timed out waiting for in-flight writes during journal handoff.");
+        await withCrossProcessFileLock(error.lock, async () => {}, this.lockOptions(remaining));
+      }
+    }
   }
 
   private async readTxLedgerLocked(): Promise<TxLedgerDoc> {
@@ -942,20 +1185,20 @@ export class FileTransactionalJournal implements JournalPort {
       readonly runUpdates: readonly {
         readonly runFileName: string;
         readonly doc: PersistedRunDoc;
+        readonly permit?: string;
       }[];
       readonly domainUpdates: readonly {
         readonly domainFileName: string;
         readonly doc: DomainWriterIndexDoc;
       }[];
       readonly runnableIndex?: RunnableIndexDoc;
-      readonly minPrevTxSeq?: number;
     },
     onAfterMarker?: (txId: string) => void | Promise<void>,
   ): Promise<void> {
     localTxCounter += 1;
     const ledger = await this.readTxLedgerLocked();
     const prevIssued = lastIssuedTxSeqByRoot.get(this.canonicalRootKey) ?? 0;
-    let maxPayloadPrevTxSeq = payload.minPrevTxSeq ?? 0;
+    let maxPayloadPrevTxSeq = 0;
     for (const u of payload.runUpdates) {
       if ((u.doc.lastAppliedTxSeq ?? 0) > maxPayloadPrevTxSeq) {
         maxPayloadPrevTxSeq = u.doc.lastAppliedTxSeq!;
@@ -980,7 +1223,7 @@ export class FileTransactionalJournal implements JournalPort {
     const markerPath = path.join(this.txDir, `${txId}.commit.json`);
     const stampedRunUpdates = payload.runUpdates.map((u) => ({
       runFileName: u.runFileName,
-      doc: { ...u.doc, lastAppliedTxSeq: txSeq },
+      doc: stageRun(u.doc, txSeq, u.permit),
     }));
     const stampedDomainUpdates = payload.domainUpdates.map((d) => ({
       domainFileName: d.domainFileName,
@@ -990,14 +1233,14 @@ export class FileTransactionalJournal implements JournalPort {
       ? { ...payload.runnableIndex, lastAppliedTxSeq: txSeq }
       : undefined;
     const markerDoc: WriteAheadCommitMarkerDoc = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       txId,
       txSeq,
       runUpdates: stampedRunUpdates,
       domainUpdates: stampedDomainUpdates,
       ...(stampedRunnableIndex ? { runnableIndex: stampedRunnableIndex } : {}),
     };
-    await atomicWriteJson(markerPath, markerDoc);
+    await atomicWriteJson(markerPath, { ...markerDoc, checksum: hashKey(JSON.stringify(markerDoc)) });
 
     if (onAfterMarker) {
       await onAfterMarker(txId);
@@ -1042,12 +1285,11 @@ export class FileTransactionalJournal implements JournalPort {
 
     for (const txFile of txFiles) {
       const markerPath = path.join(this.txDir, txFile);
-      const marker = await readListedJsonStrict<WriteAheadCommitMarkerDoc>(markerPath);
+      const { checksum, ...marker } = await readListedJsonStrict<WriteAheadCommitMarkerDoc>(markerPath);
       if (
-        !marker ||
-        marker.schemaVersion !== 1 ||
-        typeof marker.txSeq !== "number" ||
-        !Number.isFinite(marker.txSeq)
+        (marker.schemaVersion !== 1 &&
+          (marker.schemaVersion !== 2 || checksum !== hashKey(JSON.stringify(marker)))) ||
+        !Number.isSafeInteger(marker.txSeq) || txFile !== marker.txId + ".commit.json"
       ) {
         throw new Error(`Invalid or unreadable write-ahead commit marker "${markerPath}".`);
       }
@@ -1087,7 +1329,11 @@ export class FileTransactionalJournal implements JournalPort {
 
     for (const upd of marker.runUpdates) {
       const targetPath = path.join(this.runsDir, upd.runFileName);
-      const existing = await readJsonIfExists<PersistedRunDoc>(targetPath);
+      if (upd.doc.schemaVersion === 2) {
+        await applyRunDelta(targetPath, upd.doc);
+        continue;
+      }
+      const existing = await readJsonIfExists(targetPath, decodeRun);
       if (
         existing &&
         ((existing.lastAppliedTxSeq ?? 0) >= markerTxSeq ||
@@ -1099,10 +1345,15 @@ export class FileTransactionalJournal implements JournalPort {
       ) {
         continue;
       }
-      await atomicWriteJson(targetPath, { ...upd.doc, lastAppliedTxSeq: markerTxSeq });
+      const doc = { ...upd.doc, lastAppliedTxSeq: markerTxSeq };
+      // A pending v1 marker may address an old shared namespace. Upgrade on its next addressed write.
+      await atomicWriteText(targetPath, marker.schemaVersion === 1 ? JSON.stringify(doc) : encodeCheckpoint(doc));
     }
     for (const dom of marker.domainUpdates) {
-      const domPath = path.join(this.domainsDir, dom.domainFileName);
+      const name = dom.domainFileName;
+      if (name !== fileKeyHash(dom.doc.conflictDomain) + ".json" &&
+          name !== hashKey(dom.doc.conflictDomain) + ".json") throw new Error("Invalid domain redo address.");
+      const domPath = path.join(this.domainsDir, name);
       const existingDom = await readJsonIfExists<DomainWriterIndexDoc>(domPath);
       if (existingDom && (existingDom.lastAppliedTxSeq ?? 0) >= markerTxSeq) {
         continue;
@@ -1143,10 +1394,10 @@ export class FileTransactionalJournal implements JournalPort {
     }
   }
 
-  private runFileName(key: JournalAddress): string {
+  private runFileName(key: JournalAddress, legacyHash?: string): string {
     const id = journalAddressId(key);
     const prefix = typeof key !== "string" ? "coord-" : isInternalCoordinationStreamId(id) ? "user-" : "";
-    return prefix + hashKey(id) + ".json";
+    return prefix + (legacyHash ?? fileKeyHash(id)) + ".json";
   }
 
   private runFilePath(key: JournalAddress): string {
@@ -1154,35 +1405,115 @@ export class FileTransactionalJournal implements JournalPort {
   }
 
   private domainFilePath(conflictDomain: string): string {
-    return path.join(this.domainsDir, `${hashKey(conflictDomain)}.json`);
+    return path.join(this.domainsDir, `${fileKeyHash(conflictDomain)}.json`);
+  }
+
+  // Read one published cut. Writers publish the redo marker before touching a run
+  // and retire it only after all participants are durable. A concurrent writer,
+  // missing opening, incomplete redo, or stale retirement needs the exclusive path.
+  private async readCommittedRun(key: JournalAddress): Promise<PersistedRunDoc | undefined> {
+    const idle = async (): Promise<boolean> => {
+      const locked = await fs.lstat(this.lockFilePath).then(
+        () => true, (err: NodeJS.ErrnoException) => err.code !== "ENOENT",
+      );
+      if (locked) return false;
+      try {
+        const names = await fs.readdir(this.txDir);
+        if (names.some(name => name.endsWith(".commit.json"))) return false;
+        const ledger = await readJsonIfExists<TxLedgerDoc>(this.txLedgerPath);
+        return !ledger?.retiredTxIds.length;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+        throw error;
+      }
+    };
+    if (await idle()) {
+      try {
+        const doc = await this.readRunDoc(key);
+        if ((!doc || doc.coordination || isRunReady(doc)) && await idle()) return doc;
+      } catch {
+        // An append can finish after the last short read but before the next
+        // idle check. A locked reread distinguishes that race from real damage.
+      }
+    }
+    try {
+      return await this.withExclusiveTx(() => this.readRunDoc(key), true);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const missing = (file: string) => fs.lstat(file).then(() => false, (err: NodeJS.ErrnoException) => err.code === "ENOENT");
+        if (await missing(this.runsDir) && await missing(this.txDir) && await missing(this.txLedgerPath)) return undefined;
+      }
+      throw error;
+    }
   }
 
   private async readRunDoc(key: JournalAddress): Promise<PersistedRunDoc | undefined> {
     const id = journalAddressId(key);
-    let doc = await readJsonIfExists<PersistedRunDoc>(this.runFilePath(key));
+    let doc = await readJsonIfExists(this.runFilePath(key), decodeRun);
+    const legacy = !doc && legacyFileKeyHash(id);
+    if (legacy) {
+      const prior = await readJsonIfExists(path.join(this.runsDir, this.runFileName(key, legacy)), raw => decodeRun(raw, false));
+      if (prior?.runId === id && !!prior.coordination === (typeof key === "object")) doc = prior;
+    }
     if (!doc && isInternalCoordinationStreamId(id)) {
       // Earlier versions hashed both namespaces to the same path. The internal open
       // identity, unlike the string prefix, distinguishes an actual coordination row.
-      const old = await readJsonIfExists<PersistedRunDoc>(path.join(this.runsDir, hashKey(id) + ".json"));
-      if (old) {
+      const old = await readJsonIfExists(path.join(this.runsDir, hashKey(id) + ".json"), raw => decodeRun(raw, false));
+      if (old?.runId === id) {
         const internal = old.openInputId === "coord-open:" + id && old.openPayloadDigest === "coord-v1";
         if (internal === (typeof key === "object")) doc = internal ? {...old,coordination:true} : old;
       }
     }
-    if (doc) {
-      for (const k of ["activeWriters","bufferedNotifications","consumedNotifications","notificationSlotByCommandId",
-        "commandReceipts","consumedPermits","intentStates","budgetIntents"] as const) {
-        Object.setPrototypeOf(doc[k] ??= Object.create(null), null);
-      }
-    }
+    if (doc && doc.runId !== id) throw new Error("Unexpected journal run identity.");
     return doc;
   }
 
+  /** The old UTF-8 address could merge several logical domains. Only
+   * surviving legacy buckets require a pass over authoritative run heads,
+   * including closed runs. The retained bucket makes interruption retryable. */
+  private async repairDomains(buckets: Set<string>): Promise<void> {
+    const rows = new Map<string, DomainWriterIndexDoc>();
+    const runs = new Set(await readRequiredDirStrict(this.runsDir));
+    for (const name of runs) {
+      if (!name.endsWith(".json") || name.startsWith("coord-") || name.includes(".tmp-")) continue;
+      const doc = decodeRun(await fs.readFile(path.join(this.runsDir, name), "utf8"));
+      if (doc.coordination) continue;
+      const current = this.runFileName(doc.runId);
+      if (current !== name && runs.has(current)) continue;
+      for (const writer of Object.values(doc.activeWriters)) {
+        const { conflictDomain, callKey } = writer;
+        const hash = legacyFileKeyHash(conflictDomain);
+        if (!hash || !buckets.has(hash + ".json")) continue;
+        let row = rows.get(conflictDomain);
+        if (!row) {
+          row = { schemaVersion: 1, conflictDomain, writers: dictionary() };
+          rows.set(conflictDomain, row);
+        }
+        row.writers[writerKey(doc.runId, callKey)] = writer;
+      }
+    }
+    // Replace stale exact copies as well, including those now empty.
+    for (const name of await readRequiredDirStrict(this.domainsDir)) {
+      if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
+      const prior = await readListedJsonStrict<DomainWriterIndexDoc>(path.join(this.domainsDir, name));
+      const key = prior.conflictDomain;
+      if (!buckets.has(legacyFileKeyHash(key) + ".json")) continue;
+      const row = rows.get(key) ?? { schemaVersion: 1 as const, conflictDomain: key, writers: dictionary<DurableActiveWriterEntry>() };
+      rows.set(key, { ...row, lastAppliedTxSeq: Math.max(row.lastAppliedTxSeq ?? 0, prior.lastAppliedTxSeq ?? 0) });
+    }
+    await this.commitMarkerLocked({ runUpdates: [], domainUpdates: [...rows.values()].map(doc =>
+      ({ doc, domainFileName: path.basename(this.domainFilePath(doc.conflictDomain)) })) });
+    for (const name of buckets) await fs.unlink(path.join(this.domainsDir, name));
+  }
+
   private async readDomainIndex(conflictDomain: string): Promise<DomainWriterIndexDoc> {
-    const existing = await readJsonIfExists<DomainWriterIndexDoc>(
-      this.domainFilePath(conflictDomain),
-    );
-    if (existing && existing.schemaVersion === 1) {
+    const legacy = legacyFileKeyHash(conflictDomain);
+    if (legacy && await readJsonIfExists(path.join(this.domainsDir, legacy + ".json")))
+      await this.repairDomains(new Set([legacy + ".json"]));
+    const existing = await readJsonIfExists<DomainWriterIndexDoc>(this.domainFilePath(conflictDomain));
+    if (existing) {
+      if (existing.schemaVersion !== 1 || existing.conflictDomain !== conflictDomain)
+        throw new Error("Ambiguous writer domain index.");
       return { ...existing, writers: dictionary(existing.writers) };
     }
     return {
@@ -1203,6 +1534,19 @@ export class FileTransactionalJournal implements JournalPort {
     };
   }
 
+  private async changedRunnableIndex(docs: readonly PersistedRunDoc[]): Promise<RunnableIndexDoc | undefined> {
+    let index: RunnableIndexDoc | undefined;
+    let changed = false;
+    for (const doc of docs) {
+      if (doc.coordination) continue;
+      index ??= await this.readRunnableIndex();
+      const prior = index.runs[doc.runId];
+      this.updateRunnableIndexEntry(index, doc);
+      changed ||= JSON.stringify(prior) !== JSON.stringify(index.runs[doc.runId]);
+    }
+    return changed ? index : undefined;
+  }
+
   private updateRunnableIndexEntry(index: RunnableIndexDoc, doc: PersistedRunDoc): void {
     if (doc.coordination) return;
     if (doc.closed || !isRunReady(doc)) {
@@ -1210,70 +1554,9 @@ export class FileTransactionalJournal implements JournalPort {
       return;
     }
 
-    const pendingRequestIds: string[] = [];
-    let earliestWakeMs = doc.runDeadlineAtMs;
-
-    if (doc.parked && doc.parkedState) {
-      for (const app of doc.parkedState.pendingApprovals) {
-        pendingRequestIds.push(
-          encodeNotificationSlotKey({ kind: "approval", requestId: app.ticket.requestId }),
-        );
-        if (Number.isFinite(app.ticket.deadlineMs) && app.ticket.deadlineMs > 0) {
-          earliestWakeMs =
-            earliestWakeMs === undefined
-              ? app.ticket.deadlineMs
-              : Math.min(earliestWakeMs, app.ticket.deadlineMs);
-        }
-      }
-      for (const job of doc.parkedState.pendingExternalJobs) {
-        pendingRequestIds.push(encodeNotificationSlotKey({ kind: "extjob_bare", jobId: job.jobId }));
-        pendingRequestIds.push(
-          encodeNotificationSlotKey({
-            kind: "extjob_keyed",
-            callKey: job.callKey,
-            jobId: job.jobId,
-          }),
-        );
-        if (Number.isFinite(job.deadlineMs) && job.deadlineMs > 0) {
-          earliestWakeMs =
-            earliestWakeMs === undefined
-              ? job.deadlineMs
-              : Math.min(earliestWakeMs, job.deadlineMs);
-        }
-      }
-    }
-
-    const historicalJobOwners = new Map<string, Set<string>>();
-    const noteJobOwner = (jobId: string, callKey: string): void => {
-      let set = historicalJobOwners.get(jobId);
-      if (!set) {
-        set = new Set();
-        historicalJobOwners.set(jobId, set);
-      }
-      set.add(callKey);
-    };
-    for (const st of Object.values(doc.intentStates)) {
-      if (st.priorWriter?.jobId) noteJobOwner(st.priorWriter.jobId, st.callKey);
-      if (st.jobId) noteJobOwner(st.jobId, st.callKey);
-    }
-    for (const j of doc.parkedState?.pendingExternalJobs ?? []) {
-      noteJobOwner(j.jobId, j.callKey);
-    }
-
-    const hasMatchedNotification = !!doc.parkedState && doc.parked && checkpointHasDecision(
-      doc.parkedState, key => doc.consumedNotifications[key] ? undefined : doc.bufferedNotifications[key],
-      jobId => historicalJobOwners.get(jobId)?.size ?? 0,
-    );
-
+    const waitingFor = doc.parked ? waitingChildren(doc.parkedState) : [];
     index.runs[doc.runId] = {
-      ready: true,
-      runId: doc.runId,
-      status: doc.parked ? "parked" : "active_unparked",
-      ...(earliestWakeMs !== undefined ? { wakeAtMs: earliestWakeMs } : {}),
-      pendingRequestIds,
-      hasMatchedNotification,
-      hasUnconsumedInput: doc.pendingInputCommandIds.length > 0,
-      cancelAccepted: doc.cancelAccepted,
+      runId: doc.runId, runnableAt: runnableAt(doc), ...(waitingFor.length ? { waitingFor } : {}),
     };
   }
 }
@@ -1302,16 +1585,18 @@ function applyRunWritersToDomainDoc(
   prevWriters: Readonly<Record<string, DurableActiveWriterEntry>>,
   nextWriters: Readonly<Record<string, DurableActiveWriterEntry>>,
 ): void {
-  const prefix = `${runId}::`;
   for (const callKey of Object.keys(prevWriters)) {
     const prev = prevWriters[callKey];
     if (prev?.conflictDomain === domainDoc.conflictDomain) {
-      delete domainDoc.writers[`${prefix}${callKey}`];
+      delete domainDoc.writers[writerKey(runId, callKey)];
+      const legacy = `${runId}::${callKey}`;
+      if (domainDoc.writers[legacy]?.runId === runId && domainDoc.writers[legacy]?.callKey === callKey)
+        delete domainDoc.writers[legacy];
     }
   }
   for (const [callKey, next] of Object.entries(nextWriters)) {
     if (next.conflictDomain === domainDoc.conflictDomain) {
-      domainDoc.writers[`${prefix}${callKey}`] = next;
+      domainDoc.writers[writerKey(runId, callKey)] = next;
     }
   }
 }
@@ -1358,12 +1643,12 @@ async function statRequiredDirStrict(dirPath: string): Promise<void> {
     : new Error(`Failed to stat required journal directory "${dirPath}": ${String(lastErr)}`);
 }
 
-async function readJsonIfExists<T>(filePath: string): Promise<T | undefined> {
+async function readJsonIfExists<T>(filePath: string, parse: (raw: string) => T = JSON.parse): Promise<T | undefined> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= STRICT_IO_RETRY_DELAYS_MS.length; attempt++) {
     try {
       const raw = await fs.readFile(filePath, "utf8");
-      return JSON.parse(raw) as T;
+      return parse(raw);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         await statRequiredDirStrict(path.dirname(filePath));
@@ -1409,9 +1694,12 @@ async function readListedJsonStrict<T>(filePath: string): Promise<T> {
     : new Error(`Failed to read authoritative file "${filePath}": ${String(lastErr)}`);
 }
 
-async function atomicWriteJson(targetPath: string, value: unknown): Promise<void> {
+function atomicWriteJson(targetPath: string, value: unknown): Promise<void> {
+  return atomicWriteText(targetPath, JSON.stringify(value));
+}
+
+async function atomicWriteText(targetPath: string, serialized: string): Promise<void> {
   const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomUUID()}`;
-  const serialized = JSON.stringify(value);
   const fh = await fs.open(tmpPath, "w");
   try {
     await fh.writeFile(serialized, "utf8");

@@ -15,6 +15,8 @@ export type {
   ThinkingBlock,
   ThinkingProtocolState,
   ToolResultBlock,
+  ToolOutputRef,
+  PublishedToolOutput,
   ToolResultDisposition,
   ToolUseBlock,
   WindowHeadKind,
@@ -40,6 +42,8 @@ export {
   replaceFirstText,
   stripV2OnlyInputIdentitiesForLegacyFullWindow,
   isToolResultDisposition,
+  isToolOutputRef,
+  publishedToolOutputs,
   toolResultDisposition,
   toolResultMessage,
   userMessage,
@@ -147,6 +151,7 @@ export type {
   TokenUsage,
 } from "./llm.js";
 export {
+  collectModelCompletion,
   copyProviderMetadata,
   emptyUsage,
   inspectUnfinishedToolRoundtrip,
@@ -201,3 +206,9 @@ export type {
 
 // ─── 已装配运行体事实 ───
 export type { RuntimeExecutionProfile } from "./runtime-execution-profile.js";
+export { COMMITMENT_SIGNAL } from "./run.js";
+export type { RunInputPort, AgentResult, AgentYield, RunResult } from "./run.js";
+export { stripPresentationFromAgentYield } from "./run-presentation.js";
+export { buildRunRecord, deriveToolCalls, finalAssistantMessageOf, userMessageOf, type BuildRunRecordInput } from "./run-record.js";
+export { extractJsonObject } from "../json.js";
+export type { TextAction, TextActionProgress, TextActionRequest, TextCompletion, TextActionOutcome, RunTextActions } from "./text-actions.js";
