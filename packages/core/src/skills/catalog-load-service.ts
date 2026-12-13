@@ -1,4 +1,5 @@
 import type { ArtifactRef } from "../contracts/index.js";
+import { waitForRead } from "../interrupt/stream-race.js";
 import { parseFrontmatter } from "../frontmatter.js";
 import {
   SKILL_PACKAGE_HEADER_PREFIX_BYTES,
@@ -29,6 +30,7 @@ import type { SkillCatalogEntry, SkillCatalogEntryV2 } from "./types.js";
 
 /** Skill-owned request for loading executable instructions within one tool operation. */
 export interface SkillCatalogLoadRequest {
+  readonly abortSignal?: AbortSignal;
   readonly id: string;
   readonly operationId?: string;
 }
@@ -41,6 +43,7 @@ export interface SkillCatalogLoadOutcome {
 }
 
 export interface SkillPackageReadRequest {
+  readonly abortSignal?: AbortSignal;
   readonly id: string;
   readonly resource?: string;
   readonly expectedVersion?: string;
@@ -53,6 +56,7 @@ export type SkillPackageReadOutcome =
   | SkillPackageVersionMismatchOutcome;
 
 export interface SkillMaterializeReadRequest {
+  readonly abortSignal?: AbortSignal;
   readonly id: string;
   readonly resource: string;
   readonly expectedVersion: string;
@@ -106,7 +110,7 @@ export type SkillCatalogLoadScope =
  * 12 KiB dual-offset pagination and usage identity.
  */
 export interface SkillCatalogLoadCorrectnessPort {
-  readScope(skillId: string): Promise<SkillCatalogLoadScope>;
+  readScope(skillId: string, signal?: AbortSignal): Promise<SkillCatalogLoadScope>;
   readContent(content: ArtifactRef): Promise<string>;
   readBytes?(ref: ArtifactRef): Promise<Uint8Array>;
   readByteRange?(ref: ArtifactRef, offset: number, length: number): Promise<Uint8Array>;
@@ -163,7 +167,7 @@ export class SkillCatalogLoadApplicationService
       return { id: builtin.id, name: builtin.name, body: builtin.body };
     }
 
-    const scope = await this.correctness.readScope(id);
+    const scope = await waitForRead(request.abortSignal, () => this.correctness.readScope(id, request.abortSignal));
     if (scope.kind === "builtin-only") {
       if (!builtin || parsedId.namespace === "user") {
         throw new Error("User skills require an active artifact-backed assignment");
@@ -187,11 +191,12 @@ export class SkillCatalogLoadApplicationService
       throw new SkillPackageReadError("skill-disabled", `Skill "${entry.id}" is disabled`);
     }
 
-    const document = await this.correctness.readContent(entry.contentRef);
+    const document = await waitForRead(request.abortSignal, () => this.correctness.readContent(entry.contentRef!));
     const parsed = parseFrontmatter(document);
     if (!request.operationId) {
       throw new Error("Skill mutation requires a durable tool operation id");
     }
+    request.abortSignal?.throwIfAborted();
     await this.correctness.stageUsage(`${request.operationId}:usage`, {
       kind: "skill-usage",
       record: {
@@ -216,7 +221,7 @@ export class SkillCatalogLoadApplicationService
       throw new SkillPackageReadError("invalid-cursor", "Cursor does not match requested skill id");
     }
 
-    const resolved = await this.#resolvePackageTarget(parsedId.namespace, parsedId.localId, rawId);
+    const resolved = await this.#resolvePackageTarget(parsedId.namespace, parsedId.localId, rawId, request.abortSignal);
     this.#rememberHeader(resolved.cacheKey, resolved.packageVersion, resolved.header);
 
     const requestedVersion = cursorData?.pv ?? request.expectedVersion;
@@ -249,7 +254,7 @@ export class SkillCatalogLoadApplicationService
         resolved.localId,
         requestedVersion,
         resolved.packageVersion,
-        resolved.header,
+        resolved.header, request.abortSignal,
       );
     }
 
@@ -262,7 +267,7 @@ export class SkillCatalogLoadApplicationService
       );
     }
 
-    const memberText = await resolved.readMemberText(memberMeta);
+    const memberText = await waitForRead(request.abortSignal, () => resolved.readMemberText(memberMeta));
     const textOffset = cursorData?.t ?? 0;
     const refOffset = cursorData?.rf ?? 0;
     const navOffset = cursorData?.n ?? 0;
@@ -331,6 +336,7 @@ export class SkillCatalogLoadApplicationService
       isRootOpening &&
       request.operationId
     ) {
+      request.abortSignal?.throwIfAborted();
       await this.correctness.stageUsage(`${request.operationId}:usage`, {
         kind: "skill-usage",
         record: {
@@ -376,7 +382,7 @@ export class SkillCatalogLoadApplicationService
     const resolved = await this.#resolvePackageTarget(
       parsedId.namespace,
       parsedId.localId,
-      rawId,
+      rawId, request.abortSignal,
     );
     this.#rememberHeader(resolved.cacheKey, resolved.packageVersion, resolved.header);
 
@@ -386,7 +392,7 @@ export class SkillCatalogLoadApplicationService
         resolved.localId,
         expectedVersion,
         resolved.packageVersion,
-        resolved.header,
+        resolved.header, request.abortSignal,
       );
     }
 
@@ -402,7 +408,7 @@ export class SkillCatalogLoadApplicationService
       id: resolved.qualifiedId,
       resource: targetPath,
       packageVersion: resolved.packageVersion,
-      content: await resolved.readMemberText(memberMeta),
+      content: await waitForRead(request.abortSignal, () => resolved.readMemberText(memberMeta)),
     };
   }
 
@@ -423,7 +429,7 @@ export class SkillCatalogLoadApplicationService
     this.#archiveHeaders.set(digest, entry);
   }
 
-  async #readArchiveHeaderViaRange(ref: ArtifactRef): Promise<{
+  async #readArchiveHeaderViaRange(ref: ArtifactRef, signal?: AbortSignal): Promise<{
     readonly header: SkillPackageArchiveHeader;
     readonly dataOffset: number;
     readonly packageVersion: string;
@@ -435,7 +441,7 @@ export class SkillCatalogLoadApplicationService
     }
     const readRange = this.correctness.readByteRange!;
     const initialLen = Math.min(ref.bytes, ARCHIVE_HEADER_INITIAL_SLICE_BYTES);
-    const firstSlice = await readRange(ref, 0, initialLen);
+    const firstSlice = await waitForRead(signal, () => readRange(ref, 0, initialLen));
     if (firstSlice.byteLength < SKILL_PACKAGE_HEADER_PREFIX_BYTES) {
       return parseSkillPackageHeaderSlice(firstSlice, ref.bytes);
     }
@@ -448,7 +454,7 @@ export class SkillCatalogLoadApplicationService
     const headerSlice =
       dataOffset <= firstSlice.byteLength || dataOffset > ref.bytes
         ? firstSlice
-        : await readRange(ref, 0, dataOffset);
+        : await waitForRead(signal, () => readRange(ref, 0, dataOffset));
     const parsed = parseSkillPackageHeaderSlice(headerSlice, ref.bytes);
     this.#rememberArchiveHeader(ref.digest, parsed);
     return parsed;
@@ -474,11 +480,11 @@ export class SkillCatalogLoadApplicationService
     localId: string,
     expectedVersion: string,
     currentPackageVersion: string,
-    currentHeader: SkillPackageArchiveHeader,
+    currentHeader: SkillPackageArchiveHeader, signal?: AbortSignal,
   ): Promise<SkillPackageVersionMismatchOutcome> {
     const cached =
       this.#knownHeaders.get(`${cacheKey}:${expectedVersion}`) ??
-      (await this.correctness.readPackageHeaderByVersion?.(localId, expectedVersion)) ??
+      (await waitForRead(signal, () => this.correctness.readPackageHeaderByVersion?.(localId, expectedVersion))) ??
       null;
     if (cached) {
       const changedResources = computeHeaderDiff(cached, currentHeader);
@@ -515,7 +521,7 @@ export class SkillCatalogLoadApplicationService
   async #resolvePackageTarget(
     namespace: "system" | "user" | undefined,
     localId: string,
-    rawId: string,
+    rawId: string, signal?: AbortSignal,
   ): Promise<ResolvedPackageTarget> {
     const builtin = getBuiltinSkill(localId);
     if (namespace === "system") {
@@ -532,7 +538,7 @@ export class SkillCatalogLoadApplicationService
       };
     }
 
-    const scope = await this.correctness.readScope(localId);
+    const scope = await waitForRead(signal, () => this.correctness.readScope(localId, signal));
     if (scope.kind === "builtin-only") {
       if (namespace === "user" || !builtin) {
         throw new SkillPackageReadError(
@@ -582,7 +588,7 @@ export class SkillCatalogLoadApplicationService
     if (entry.packageRef && this.correctness.readByteRange) {
       const pkgRef = entry.packageRef;
       const readRange = this.correctness.readByteRange;
-      const parsedHeader = await this.#readArchiveHeaderViaRange(pkgRef);
+      const parsedHeader = await this.#readArchiveHeaderViaRange(pkgRef, signal);
       pkgReader = {
         header: parsedHeader.header,
         packageVersion: parsedHeader.packageVersion,
@@ -592,14 +598,14 @@ export class SkillCatalogLoadApplicationService
         },
       };
     } else if (entry.packageRef && this.correctness.readBytes) {
-      const decoded = decodeSkillPackageArchive(await this.correctness.readBytes(entry.packageRef));
+      const decoded = decodeSkillPackageArchive(await waitForRead(signal, () => this.correctness.readBytes!(entry.packageRef!)));
       pkgReader = {
         header: decoded.header,
         packageVersion: decoded.packageVersion,
         readMemberText: async (meta) => decoded.byPath.get(meta.path)!.text,
       };
     } else {
-      const document = await this.correctness.readContent(entry.contentRef);
+      const document = await waitForRead(signal, () => this.correctness.readContent(entry.contentRef!));
       const encoded = encodeSkillPackageArchive([
         { path: SKILL_PACKAGE_ROOT_PATH, content: document, kind: "root" },
       ]);

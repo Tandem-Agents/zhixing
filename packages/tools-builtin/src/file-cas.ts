@@ -2,10 +2,13 @@ import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { ToolExecutionContext, ToolResult } from "@zhixing-ai/core";
+import { resolveFileIdentity } from "./file-identity.js";
 import {
   atomicRenameKeepSrcOnFail,
   atomicWriteTextFile,
-  normalizeFilesystemPathKey,
+  fileKeyHash, legacyFileKeyHash,
   withCrossProcessFileLock,
 } from "@zhixing-ai/agent-engine/file-lock";
 import type { ReconcileResult } from "@zhixing-ai/agent-engine/contracts";
@@ -127,6 +130,8 @@ export class FileSharingViolationError extends Error {
 }
 
 export interface WriteFileWithCasInput {
+  readonly abortSignal?: AbortSignal;
+  readonly targetResources?: readonly string[];
   readonly filePath: string;
   readonly content: string | Buffer;
   readonly expectedResourceVersion?: string;
@@ -224,62 +229,65 @@ export function canGuaranteeFileCasForTarget(input: {
   return { supported: true };
 }
 
-/**
- * Resolves the real underlying write target (penetrating existing/dangling symlinks so POSIX
- * atomic rename updates the symlink target identically to Win32 `CreateFileW`) and returns
- * deterministic sorted cross-process lock paths covering BOTH canonical path AND `(dev, ino)`
- * hardlink identity.
- */
+export function fileWriteOptions(context: ToolExecutionContext) {
+  return {
+    abortSignal: context.abortSignal,
+    targetResources: context.targetResources,
+    callKey: context.toolCallId,
+    effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId,
+    writerEpoch: context.writerEpoch,
+    dispatchPermit: context.dispatchPermit,
+    verifyDispatchFence: context.verifyDispatchFence,
+    durableReceiptDir: context.durableReceiptDir,
+    unmanagedWriterProtection: context.unmanagedWriterProtection,
+    supportsCasForTarget: context.supportsCasForTarget,
+    platformOverrideForTest: context.platformOverrideForTest,
+  };
+}
+
+export function cancelledFileWrite(target: string): ToolResult {
+  return {
+    content: "File write cancelled before commit.",
+    isError: true,
+    writeReceipt: { committed: false, target },
+    executionEvidence: {
+      effectNotStarted: true, writerStopped: true, effectFailedCleanly: true, noExternalJob: true,
+    },
+  };
+}
+
+function casLockPaths(keys: readonly string[]): string[] {
+  return keys.map(key => {
+    // Preserve the existing path and hard-link tokens for writers already in flight.
+    const digest = crypto.createHash("sha256").update(key.slice("fs:".length), "utf8").digest("hex").slice(0, 20);
+    return path.join(CAS_SHARED_LOCK_DIR, `.zhixing-cas-${digest}.lock`);
+  }).sort();
+}
+
 export async function resolveCasTargetAndLockPaths(filePath: string): Promise<{
   readonly requestedTarget: string;
   readonly realWriteTarget: string;
   readonly lockPaths: readonly string[];
 }> {
   const requestedTarget = path.resolve(filePath);
-  let realWriteTarget = requestedTarget;
-  const lstat = await fs.lstat(requestedTarget).catch(() => undefined);
-  if (lstat?.isSymbolicLink()) {
-    try {
-      realWriteTarget = await fs.realpath(requestedTarget);
-    } catch {
-      let cur = requestedTarget;
-      for (let hop = 0; hop < 16; hop++) {
-        const curStat = await fs.lstat(cur).catch(() => undefined);
-        if (!curStat?.isSymbolicLink()) break;
-        const linkRaw = await fs.readlink(cur);
-        cur = path.resolve(path.dirname(cur), linkRaw);
-      }
-      realWriteTarget = cur;
-    }
+  const { realWriteTarget, keys } = await resolveFileIdentity(requestedTarget);
+  return { requestedTarget, realWriteTarget, lockPaths: casLockPaths(keys) };
+}
+
+export function verifyTarget(target: string, expected: readonly string[], current: readonly string[]) {
+  if (expected.length !== current.length || !current.every(key => expected.includes(key))) {
+    throw new CasGuaranteeUnsupportedError(`The authorized file identity changed for "${target}".`);
   }
-
-  const keyTokens = new Set<string>();
-  keyTokens.add(`path:${normalizeFilesystemPathKey(realWriteTarget)}`);
-  try {
-    const st = await fs.stat(realWriteTarget, { bigint: true });
-    if (st.ino !== 0n) {
-      keyTokens.add(`id:${st.dev.toString()}:${st.ino.toString()}`);
-    }
-  } catch {
-    // Non-existent target: canonical real ancestor path key already serializes concurrent creators.
-  }
-
-  const lockPaths = [...keyTokens]
-    .map((tok) => {
-      const digest = crypto.createHash("sha256").update(tok, "utf8").digest("hex").slice(0, 20);
-      return path.join(CAS_SHARED_LOCK_DIR, `.zhixing-cas-${digest}.lock`);
-    })
-    .sort((a, b) => a.localeCompare(b, "en-US"));
-
-  return { requestedTarget, realWriteTarget, lockPaths };
 }
 
 async function withOrderedCasLocks<T>(
   lockPaths: readonly string[],
+  signal: AbortSignal | undefined,
   fn: (setCasLockAuxPid: (auxPid: number | undefined) => Promise<void>) => Promise<T>,
 ): Promise<T> {
   const handles: { readonly setAuxPid: (auxPid: number | undefined) => Promise<void> }[] = [];
   const runAt = async (idx: number): Promise<T> => {
+    signal?.throwIfAborted();
     if (idx >= lockPaths.length) {
       return await fn(async (auxPid) => {
         for (const h of handles) {
@@ -297,6 +305,7 @@ async function withOrderedCasLocks<T>(
         lockAcquireTimeoutMs: CAS_LOCK_TIMEOUT_MS,
         staleLockAgeMs: CAS_STALE_LOCK_MS,
         label: "FileCas",
+        signal,
       },
     );
   };
@@ -307,6 +316,23 @@ export async function writeFileWithCas(
   input: WriteFileWithCasInput,
 ): Promise<WriteFileWithCasResult> {
   const target = path.resolve(input.filePath);
+  const signal = input.abortSignal;
+  signal?.throwIfAborted();
+  const initial = await resolveFileIdentity(target).catch(err => {
+    if (err?.code === "EBUSY") throw new FileSharingViolationError(`Target "${target}" is locked.`, target);
+    throw err;
+  });
+  signal?.throwIfAborted();
+  if (input.targetResources) verifyTarget(target, input.targetResources, initial.keys);
+  const { realWriteTarget } = initial;
+  const lockPaths = casLockPaths(initial.keys);
+  const effectKey = input.effectIdempotencyKey ?? input.callKey;
+  if (input.durableReceiptDir && effectKey) {
+    for (const key of new Set([effectKey, input.callKey])) {
+      if (key) lockPaths.push(path.join(CAS_SHARED_LOCK_DIR, `.zhixing-receipt-${fileKeyHash(key)}.lock`));
+    }
+    lockPaths.sort();
+  }
   const effectivePlatform = input.platformOverrideForTest ?? process.platform;
   const requireStrongCas = input.requireStrongCasGuarantee ?? true;
 
@@ -323,22 +349,38 @@ export async function writeFileWithCas(
         cap.reason ?? `Target "${target}" cannot guarantee strong CAS precondition.`,
       );
     }
+    if (target !== realWriteTarget && input.supportsCasForTarget && !input.supportsCasForTarget(realWriteTarget)) {
+      throw new CasGuaranteeUnsupportedError(`Resolved target "${realWriteTarget}" is outside CAS-protected writer scope.`);
+    }
   }
 
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  const { realWriteTarget, lockPaths } = await resolveCasTargetAndLockPaths(target);
   const writeDir = path.dirname(realWriteTarget);
-  await fs.mkdir(writeDir, { recursive: true });
+  let lockedKeys = initial.keys;
+  const beforeCommit = async () => {
+    signal?.throwIfAborted();
+    const current = await resolveFileIdentity(target);
+    // wx owns the authoritative absent -> existing race and returns a CAS mismatch.
+    const keys = input.expectedResourceVersion === ABSENT_FILE_VERSION
+      ? current.keys.filter(key => !key.startsWith("fs:id:"))
+      : current.keys;
+    verifyTarget(target, lockedKeys, keys);
+    signal?.throwIfAborted();
+  };
 
-  return withOrderedCasLocks(lockPaths, async (setCasLockAuxPid) => {
-    const effectKey = input.effectIdempotencyKey ?? input.callKey;
-
+  return withOrderedCasLocks(lockPaths, signal, async (setCasLockAuxPid) => {
     if (input.durableReceiptDir && effectKey) {
       let existing: DurableFileWriteReceipt | undefined;
       let pending: PendingFileWriteReceipt | undefined;
       try {
         existing = await readReceiptEvidence(input.durableReceiptDir, effectKey, true);
         if (!existing) pending = await readReceiptEvidence(input.durableReceiptDir, effectKey, false);
+        if (input.callKey && input.callKey !== effectKey) {
+          const binding = await readReceiptEvidence(input.durableReceiptDir, input.callKey, true) ??
+            await readReceiptEvidence(input.durableReceiptDir, input.callKey, false);
+          if (binding && (binding.callKey !== input.callKey || binding.effectIdempotencyKey !== effectKey ||
+              binding.target !== target || (!existing && !pending)))
+            throw new Error("This call key already identifies a different or unresolved write.");
+        }
         const prior = existing ?? pending;
         if (prior && (prior.effectIdempotencyKey !== effectKey || path.resolve(prior.target) !== target)) {
           throw new Error("The durable receipt belongs to a different operation or target.");
@@ -367,6 +409,7 @@ export async function writeFileWithCas(
       }
     }
 
+    signal?.throwIfAborted();
     if (input.verifyDispatchFence) {
       await input.verifyDispatchFence({ consumePermit: false });
     }
@@ -376,6 +419,7 @@ export async function writeFileWithCas(
       const shareRetryDelaysMs = [15, 35, 75];
       let attempt = 0;
       while (true) {
+        signal?.throwIfAborted();
         try {
           actualVersion = await computeFileResourceVersion(realWriteTarget);
           break;
@@ -383,7 +427,7 @@ export async function writeFileWithCas(
           const code = (readErr as NodeJS.ErrnoException | undefined)?.code;
           if (code === "EBUSY") {
             if (attempt < shareRetryDelaysMs.length) {
-              await new Promise((r) => setTimeout(r, shareRetryDelaysMs[attempt]!));
+              await delay(shareRetryDelaysMs[attempt]!, undefined, { signal });
               attempt += 1;
               continue;
             }
@@ -409,6 +453,8 @@ export async function writeFileWithCas(
       };
     }
 
+    await beforeCommit();
+    signal?.throwIfAborted();
     const rawBytes = Buffer.isBuffer(input.content)
       ? input.content
       : Buffer.from(input.content, "utf8");
@@ -442,28 +488,6 @@ export async function writeFileWithCas(
     }
 
     let tmpPath: string | undefined;
-    const needsStagedTmp = input.expectedResourceVersion !== ABSENT_FILE_VERSION;
-    if (needsStagedTmp) {
-      tmpPath = path.join(writeDir, `.zhixing-tmp-${process.pid}-${crypto.randomUUID()}`);
-      const fh = await fs.open(tmpPath, "w");
-      try {
-        await fh.writeFile(rawBytes);
-        await fh.sync();
-      } catch (err) {
-        await fh.close().catch(() => undefined);
-        await fs.unlink(tmpPath).catch(() => undefined);
-        if (stagedPending && input.durableReceiptDir) {
-          await removePendingReceipt(input.durableReceiptDir, stagedPending).catch(() => undefined);
-        }
-        throw err;
-      }
-      await fh.close();
-    }
-
-    if (input.onBeforeFinalCommitForTest) {
-      await input.onBeforeFinalCommitForTest();
-    }
-
     const cleanupGuaranteedPreEffect = async (): Promise<void> => {
       if (tmpPath) {
         await fs.unlink(tmpPath).catch(() => undefined);
@@ -474,6 +498,18 @@ export async function writeFileWithCas(
       }
     };
 
+    const stageFile = async () => {
+      const staged = path.join(writeDir, `.zhixing-tmp-${process.pid}-${crypto.randomUUID()}`);
+      const fh = await fs.open(staged, "wx");
+      tmpPath = staged;
+      try {
+        await fh.writeFile(rawBytes, { signal });
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+    };
+
     const performMutationAndReceipt = async (fenceCtx?: {
       readonly setLockAuxPid?: (auxPid: number | undefined) => Promise<void>;
     }): Promise<WriteFileWithCasResult> => {
@@ -481,7 +517,21 @@ export async function writeFileWithCas(
       let targetMayBeMutated = false;
 
       try {
+        if (actualVersion === ABSENT_FILE_VERSION) {
+          // A missing path is not permission to create its ancestors. This
+          // point is reached only after version, receipt and permit checks.
+          await beforeCommit();
+          if (await fs.mkdir(writeDir, { recursive: true })) {
+            const stable = (keys: string[]) => keys.filter(k => !k.startsWith("fs:entry:"));
+            lockedKeys = (await resolveFileIdentity(target)).keys;
+            verifyTarget(target, stable(initial.keys), stable(lockedKeys));
+          }
+          signal?.throwIfAborted();
+          if (input.expectedResourceVersion === undefined) await stageFile();
+        }
         if (input.expectedResourceVersion === ABSENT_FILE_VERSION) {
+          await beforeCommit();
+          signal?.throwIfAborted();
           let wxHandle: fs.FileHandle;
           try {
             wxHandle = await fs.open(realWriteTarget, "wx");
@@ -512,10 +562,13 @@ export async function writeFileWithCas(
           effectivePlatform === "win32" &&
           input.expectedResourceVersion.startsWith("sha256:")
         ) {
+          signal?.throwIfAborted();
           const expectedHex = input.expectedResourceVersion.slice("sha256:".length);
           targetMayBeMutated = true;
           const winRes = await runWin32KernelCasWrite({
             targetPath: realWriteTarget,
+            signal,
+            beforeCommit,
             expectedSha256Hex: expectedHex,
             stagedContentPath: tmpPath!,
             onHelperReadyBeforeOpen: async (helperPid) => {
@@ -547,6 +600,10 @@ export async function writeFileWithCas(
             }
             targetMayBeMutated = false;
             await cleanupGuaranteedPreEffect();
+            if (winRes.reason === "aborted_before_open" || winRes.reason === "aborted_before_write") {
+              signal?.throwIfAborted();
+              throw new CasGuaranteeUnsupportedError(`Win32 CAS authorization failed for "${target}" before mutation.`);
+            }
             if (winRes.reason === "sharing_violation") {
               throw new FileSharingViolationError(
                 `Target "${target}" is currently locked by another process (Win32 error ${winRes.win32Error ?? 32}); refused before write without mutating target.`,
@@ -572,7 +629,11 @@ export async function writeFileWithCas(
               `Win32 kernel CAS write failed before mutation for "${target}": ${winRes.reason} (win32Error=${winRes.win32Error ?? "unknown"}).`,
             );
           }
-          targetMayBeMutated = true;
+          if (winRes.afterVersion !== newVersion) {
+            throw new PostCommitReceiptPersistenceError(
+              `Native CAS committed a different version for "${target}".`, target, winRes.afterVersion,
+            );
+          }
           committedBeforeVersion = winRes.beforeVersion;
         } else {
           if (input.expectedResourceVersion !== undefined) {
@@ -589,7 +650,7 @@ export async function writeFileWithCas(
             }
           }
           try {
-            await atomicRenameKeepSrcOnFail(tmpPath!, realWriteTarget);
+            await atomicRenameKeepSrcOnFail(tmpPath!, realWriteTarget, undefined, beforeCommit);
             tmpPath = undefined;
             targetMayBeMutated = true;
           } catch (renameErr) {
@@ -646,10 +707,9 @@ export async function writeFileWithCas(
             contentSummary: input.contentSummary ?? `Committed write to ${target}`,
             timestampMs: Date.now(),
           };
-          await persistDurableReceipt(input.durableReceiptDir, receipt);
-          if (stagedPending) {
-            await removePendingReceipt(input.durableReceiptDir, stagedPending).catch(() => undefined);
-          }
+          // The call-side preflight record remains a pointer, never a second verdict.
+          await atomicWriteTextFile(receiptPathForKey(input.durableReceiptDir, effectKey), JSON.stringify(receipt));
+          await fs.unlink(pendingReceiptPathForKey(input.durableReceiptDir, effectKey)).catch(() => {});
         }
       } catch (recErr) {
         if (recErr instanceof PostCommitReceiptPersistenceError) {
@@ -675,6 +735,10 @@ export async function writeFileWithCas(
 
     let enteredUnderFence = false;
     try {
+      signal?.throwIfAborted();
+      if (actualVersion !== ABSENT_FILE_VERSION) await stageFile();
+      await input.onBeforeFinalCommitForTest?.();
+      signal?.throwIfAborted();
       if (input.verifyDispatchFence) {
         return await input.verifyDispatchFence({
           consumePermit: true,
@@ -703,7 +767,17 @@ export async function reconcileDurableWriteReceipt(
   callKeyOrEffectKey: string,
 ): Promise<ReconcileResult> {
   try {
-    const receipt = await readReceiptEvidence(durableReceiptDir, callKeyOrEffectKey, true);
+    let receipt = await readReceiptEvidence(durableReceiptDir, callKeyOrEffectKey, true);
+    if (!receipt) {
+      const link = await readReceiptEvidence(durableReceiptDir, callKeyOrEffectKey, false);
+      if (link?.callKey === callKeyOrEffectKey && link.effectIdempotencyKey !== callKeyOrEffectKey) {
+        const completed = await readReceiptEvidence(durableReceiptDir, link.effectIdempotencyKey, true);
+        if (completed && completed.effectIdempotencyKey === link.effectIdempotencyKey &&
+            completed.callKey === link.callKey && completed.target === link.target &&
+            completed.writerEpoch === link.writerEpoch && completed.dispatchPermit === link.dispatchPermit &&
+            completed.resourceVersionAfter === link.expectedResourceVersionAfter) receipt = completed;
+      }
+    }
     if (receipt && receipt.committed) {
       return {
         state: "committed",
@@ -731,21 +805,26 @@ export async function reconcileDurableWriteReceipt(
 }
 
 function receiptPathForKey(dir: string, key: string): string {
-  const hash = crypto.createHash("sha256").update(key, "utf8").digest("hex");
-  return path.join(dir, `${hash}.receipt.json`);
+  return path.join(dir, fileKeyHash(key) + ".receipt.json");
 }
 
 function pendingReceiptPathForKey(dir: string, key: string): string {
-  const hash = crypto.createHash("sha256").update(key, "utf8").digest("hex");
-  return path.join(dir, `${hash}.pending.json`);
+  return path.join(dir, fileKeyHash(key) + ".pending.json");
 }
 
-async function claimLocalPermitFile(receiptDir: string, dispatchPermit: string): Promise<void> {
+export async function claimLocalPermitFile(receiptDir: string, dispatchPermit: string): Promise<void> {
+  if (!dispatchPermit?.trim()) throw new Error("Missing dispatchPermit for this invocation.");
   const permitsDir = path.join(receiptDir, "permits");
   await fs.mkdir(permitsDir, { recursive: true });
-  const hash = crypto.createHash("sha256").update(dispatchPermit, "utf8").digest("hex");
+  const hash = fileKeyHash(dispatchPermit);
+  const old = legacyFileKeyHash(dispatchPermit);
   const permitPath = path.join(permitsDir, `${hash}.permit.json`);
   try {
+    if (old) {
+      const prior = await optionalFile(path.join(permitsDir, old + ".permit.json"));
+      if (prior !== undefined && JSON.parse(prior).dispatchPermit === dispatchPermit)
+        throw Object.assign(new Error("Dispatch permit already consumed."), { code: "EEXIST" });
+    }
     const fh = await fs.open(permitPath, "wx");
     try {
       await fh.writeFile(
@@ -772,13 +851,10 @@ async function readReceiptEvidence(dir: string, key: string, committed: true): P
 async function readReceiptEvidence(dir: string, key: string, committed: false): Promise<PendingFileWriteReceipt | undefined>;
 async function readReceiptEvidence(dir: string, key: string, committed: boolean): Promise<DurableFileWriteReceipt | PendingFileWriteReceipt | undefined> {
   const entryPath = committed ? receiptPathForKey(dir, key) : pendingReceiptPathForKey(dir, key);
-  let raw: string;
-  try {
-    raw = await fs.readFile(entryPath, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw err;
-  }
+  let raw = await optionalFile(entryPath);
+  const legacy = raw === undefined && legacyFileKeyHash(key);
+  if (legacy) raw = await optionalFile(path.join(dir, legacy + (committed ? ".receipt.json" : ".pending.json")));
+  if (raw === undefined) return undefined;
   const row: unknown = JSON.parse(raw);
   if (!row || typeof row !== "object") throw new Error("Invalid durable file receipt.");
   const r = row as Record<string, unknown>;
@@ -814,15 +890,10 @@ async function removePendingReceipt(dir: string, pending: PendingFileWriteReceip
   }
 }
 
-async function persistDurableReceipt(
-  dir: string,
-  receipt: DurableFileWriteReceipt,
-): Promise<void> {
-  await fs.mkdir(dir, { recursive: true });
-  const keys = new Set<string>([receipt.effectIdempotencyKey]);
-  if (receipt.callKey) keys.add(receipt.callKey);
-  const serialized = JSON.stringify(receipt);
-  for (const key of keys) {
-    await atomicWriteTextFile(receiptPathForKey(dir, key), serialized);
+async function optionalFile(file: string): Promise<string | undefined> {
+  try { return await fs.readFile(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
   }
 }

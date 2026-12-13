@@ -9,20 +9,20 @@ export async function* listGrepCandidateFiles(
   searchRoot: string,
   globPattern: string | undefined,
   authorizeFileAccess?: ToolExecutionContext["authorizeFileAccess"],
+  stopped?: () => boolean,
+  signal?: AbortSignal,
 ): AsyncIterable<string> {
-  const pattern = globPattern ?? "**/*";
-  for await (const match of globIterate(pattern, {
-    cwd: searchRoot,
-    nodir: true,
-    dot: true,
-    ignore: GREP_DEFAULT_IGNORE_GLOBS,
-    absolute: true,
-  })) {
-    const resolved = path.resolve(String(match));
-    if (!(await canReadAuthorizedFile(resolved, authorizeFileAccess))) {
-      continue;
+  if (signal?.aborted || stopped?.()) return;
+  try {
+    for await (const match of globIterate(globPattern ?? "**/*", {
+      cwd: searchRoot, nodir: true, dot: true, ignore: GREP_DEFAULT_IGNORE_GLOBS, absolute: true, signal,
+    })) {
+      const resolved = path.resolve(String(match));
+      if (await canReadAuthorizedFile(resolved, authorizeFileAccess, stopped, signal)) yield resolved;
+      if (stopped?.()) return;
     }
-    yield resolved;
+  } catch (error) {
+    if (!signal?.aborted) throw error;
   }
 }
 

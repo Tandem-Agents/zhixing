@@ -181,29 +181,17 @@ async function fetchAndProcess(
   proxy: NetworkPolicy["proxy"],
 ): Promise<{ text: string } | { error: ToolResult }> {
   const key = cacheKey(parsed.url, parsed.format);
-  const cached = contentCache.get(key);
-  if (cached !== undefined) {
-    return { text: cached };
-  }
-
-  // 网络出口栈（含 undici）只在真正抓取时加载，不进入宿主启动的模块图。
-  const { safeFetch, sanitizeUntrustedText } = await import("@zhixing-ai/network");
-  const result = await safeFetch(
-    parsed.url,
-    { ...defaultWebFetchPolicy, proxy },
-    { abortSignal },
-  );
-  if ("kind" in result) {
-    return { error: formatFetchError(parsed.url, result) };
-  }
-
-  const processed = await processContent(result, parsed.format);
-  // distill 模式给 light 全量(100K)做摘要;raw 模式按用户 maxChars 截断
   const targetMax = parsed.prompt ? MAX_RAW_CHARS : parsed.maxChars;
-  const sanitized = sanitizeUntrustedText(processed, { maxChars: targetMax });
-
-  contentCache.set(key, sanitized);
-  return { text: sanitized };
+  const { safeFetch, sanitizeUntrustedText } = await import("@zhixing-ai/network");
+  let text = contentCache.get(key);
+  if (text === undefined) {
+    const result = await safeFetch(parsed.url, { ...defaultWebFetchPolicy, proxy }, { abortSignal });
+    if ("kind" in result) return { error: formatFetchError(parsed.url, result) };
+    const processed = await processContent(result, parsed.format);
+    text = sanitizeUntrustedText(processed, { maxChars: MAX_USER_MAX_CHARS });
+    contentCache.set(key, text);
+  }
+  return { text: text.length > targetMax ? sanitizeUntrustedText(text, { maxChars: targetMax }) : text };
 }
 
 // ─── distill 路径 ───
@@ -229,6 +217,7 @@ async function distill(
         thinking: context.roleThinking?.light,
         ...(context.abortSignal !== undefined && { abortSignal: context.abortSignal }),
       }),
+      MAX_RAW_CHARS, context.abortSignal,
     );
     const trimmed = summary.trim();
     if (trimmed.length === 0) {
@@ -237,6 +226,7 @@ async function distill(
     }
     return formatResult(parsed.url, trimmed);
   } catch (err) {
+    context.abortSignal?.throwIfAborted();
     // distill 失败 → 退到 raw,把错误原因放在 source 段提示 LLM
     return formatResult(
       parsed.url,

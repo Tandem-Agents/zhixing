@@ -15,7 +15,7 @@ import {
   type ProcessTreeExitProof,
 } from "@zhixing-ai/core/interrupt";
 import { type ToolDefinition, type ToolResult } from "@zhixing-ai/core";
-import type { ArtifactSpillPort } from "@zhixing-ai/agent-engine";
+import type { ArtifactSpillPort } from "@zhixing-ai/agent-engine/contracts";
 import { BoundedStreamCollector } from "./streaming-output.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -99,6 +99,7 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
         maxInlineBytes: effectiveInlineBytes,
       });
       const rawCombinedCollector = new BoundedStreamCollector({
+        maxTotalBytes: MAX_OUTPUT_BUFFER_BYTES,
         maxInlineBytes: effectiveInlineBytes,
         ...(context.spillPort ? { spillPort: context.spillPort as ArtifactSpillPort } : {}),
         ...(context.maxSpillCaptureBytes !== undefined
@@ -121,8 +122,7 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
             }
             stdoutBytes += chunk.length;
             stdoutCollector.push(chunk);
-            rawCombinedCollector.push(chunk);
-            return true;
+            return rawCombinedCollector.push(chunk);
           },
           onStderrChunk: (chunk) => {
             if (stdoutBytes + stderrBytes + chunk.length > MAX_OUTPUT_BUFFER_BYTES) {
@@ -130,33 +130,21 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
             }
             stderrBytes += chunk.length;
             stderrCollector.push(chunk);
-            rawCombinedCollector.push(chunk);
-            return true;
+            return rawCombinedCollector.push(chunk);
           },
         });
 
-        if (res.terminatedBy === "timeout") {
+        if (res.terminatedBy === "timeout" || res.terminatedBy === "abort") {
+          const clean = res.proof.effectNotStarted === true;
           return {
-            content: `Command timed out after ${timeout}ms: ${command}`,
+            content: res.terminatedBy === "abort"
+              ? "Command was aborted."
+              : `Command timed out after ${timeout}ms: ${command}`,
             isError: true,
             executionEvidence: {
               writerStopped: res.proof.writerStopped,
-              effectNotStarted: false,
-              effectFailedCleanly: false,
-              noExternalJob: true,
-              processProof: res.proof,
-            },
-          };
-        }
-
-        if (res.terminatedBy === "abort") {
-          return {
-            content: "Command was aborted.",
-            isError: true,
-            executionEvidence: {
-              writerStopped: res.proof.writerStopped,
-              effectNotStarted: false,
-              effectFailedCleanly: false,
+              effectNotStarted: clean,
+              effectFailedCleanly: clean,
               noExternalJob: true,
               processProof: res.proof,
             },

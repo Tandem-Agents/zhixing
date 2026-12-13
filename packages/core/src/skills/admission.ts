@@ -13,9 +13,11 @@
  */
 
 import { createHash } from "node:crypto";
+import { waitForRead } from "../interrupt/stream-race.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  SKILL_PACKAGE_MAX_MEMBERS,
   assertValidSkillPackageText,
   normalizeSkillPackagePath,
 } from "./archive.js";
@@ -41,7 +43,7 @@ export interface StagedLocalSkillPackage {
 }
 
 /** AI 研判对 LLM 的最小依赖 —— 一个 prompt 进、文本出(同 steward 形态,绑 `callText("main")`)。 */
-export type AdmissionLlm = (prompt: string) => Promise<string>;
+export type AdmissionLlm = (prompt: string, signal?: AbortSignal) => Promise<string>;
 
 /** 接入源(来源无关边界)。v1:本地路径;URL / 仓库按 kind 增量。 */
 export type SkillImportSource = { readonly kind: "local-path"; readonly path: string };
@@ -135,6 +137,7 @@ export async function assessSkillPackage(
 }
 
 export interface StageLocalSkillPackageOptions {
+  readonly abortSignal?: AbortSignal;
   readonly authorizeMemberRead?: (realPath: string) => Promise<void>;
 }
 
@@ -148,6 +151,7 @@ export async function stageLocalSkillPackage(
   srcPath: string,
   options: StageLocalSkillPackageOptions = {},
 ): Promise<StagedLocalSkillPackage> {
+  options.abortSignal?.throwIfAborted();
   const rootLstat = await fs.lstat(srcPath);
   if (rootLstat.isSymbolicLink()) {
     throw new Error(`拒绝接入符号链接/重解析点源: ${srcPath}`);
@@ -161,7 +165,7 @@ export async function stageLocalSkillPackage(
     }
     collected.push({ rel: SKILL_DOCUMENT_FILE, realPath: realRoot });
   } else if (rootLstat.isDirectory()) {
-    await collectSafeLocalMembers(realRoot, "", collected, options.authorizeMemberRead);
+    await collectSafeLocalMembers(realRoot, "", collected, options);
   } else {
     throw new Error(`接入源不是常规文件或目录: ${srcPath}`);
   }
@@ -181,9 +185,9 @@ export async function stageLocalSkillPackage(
   const agg = createHash("sha256");
 
   for (const item of collected) {
-    if (options.authorizeMemberRead) {
-      await options.authorizeMemberRead(item.realPath);
-    }
+    options.abortSignal?.throwIfAborted();
+    await waitForRead(options.abortSignal, () => options.authorizeMemberRead?.(item.realPath));
+    options.abortSignal?.throwIfAborted();
     const handle = await fs.open(item.realPath, "r");
     try {
       const stat = await handle.stat();
@@ -195,7 +199,8 @@ export async function stageLocalSkillPackage(
           `成员 ${item.rel} (${stat.size} B) 超过单文件准入上限 ${ADMISSION_MAX_MEMBER_BYTES} B`,
         );
       }
-      const buf = await handle.readFile();
+      if (totalBytes + stat.size > ADMISSION_MAX_TOTAL_BYTES) throw new Error("外部技能包可读文本超过准入上限");
+      const buf = await handle.readFile({ signal: options.abortSignal });
       if (buf.byteLength > ADMISSION_MAX_MEMBER_BYTES) {
         throw new Error(
           `成员 ${item.rel} (${buf.byteLength} B) 超过单文件准入上限 ${ADMISSION_MAX_MEMBER_BYTES} B`,
@@ -228,14 +233,14 @@ async function collectSafeLocalMembers(
   rootReal: string,
   rel: string,
   out: Array<{ readonly rel: string; readonly realPath: string }>,
-  authorizeMemberRead?: (realPath: string) => Promise<void>,
+  options: StageLocalSkillPackageOptions,
 ): Promise<void> {
   const dirPath = rel ? path.join(rootReal, rel) : rootReal;
-  if (authorizeMemberRead) {
-    await authorizeMemberRead(dirPath);
-  }
-  const entries = await fs.readdir(dirPath, { withFileTypes: true });
-  for (const entry of entries) {
+  options.abortSignal?.throwIfAborted();
+  await waitForRead(options.abortSignal, () => options.authorizeMemberRead?.(dirPath));
+  options.abortSignal?.throwIfAborted();
+  for await (const entry of await fs.opendir(dirPath)) {
+    options.abortSignal?.throwIfAborted();
     if (entry.name === ".git") {
       throw new Error("拒绝接入包含 .git 目录或文件的外部源");
     }
@@ -246,8 +251,9 @@ async function collectSafeLocalMembers(
       throw new Error(`拒绝接入包含符号链接/重解析点的成员: ${childRel}`);
     }
     if (lstat.isDirectory()) {
-      await collectSafeLocalMembers(rootReal, childRel, out, authorizeMemberRead);
+      await collectSafeLocalMembers(rootReal, childRel, out, options);
     } else if (lstat.isFile()) {
+      if (out.length >= SKILL_PACKAGE_MAX_MEMBERS) throw new Error(`技能包最多允许 ${SKILL_PACKAGE_MAX_MEMBERS} 个成员`);
       const normalizedRel = normalizeSkillPackagePath(childRel);
       const realChild = await fs.realpath(candidatePath);
       out.push({ rel: normalizedRel, realPath: realChild });
@@ -264,6 +270,7 @@ async function collectSafeLocalMembers(
 export async function writeVerifiedSkillPackageToDirectory(
   staged: StagedLocalSkillPackage,
   targetDir: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const realTargetRoot = await fs.realpath(targetDir);
   for (const member of staged.members) {
@@ -273,8 +280,9 @@ export async function writeVerifiedSkillPackageToDirectory(
     if (!relCheck || relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
       throw new Error(`Skill staging member path escapes target directory: ${member.path}`);
     }
+    signal?.throwIfAborted();
     await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
-    await fs.writeFile(dest, member.content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    await fs.writeFile(dest, member.content, { encoding: "utf8", flag: "wx", mode: 0o600, signal });
   }
 }
 

@@ -21,6 +21,49 @@ import {
 
 describe("grep search executors", () => {
   it.each([nodeGrepSearchExecutor, ripgrepSearchExecutor])(
+    "$name decodes real BOMs, mixed separators and final empty lines", async executor => {
+      if (executor.name === "ripgrep" && !(await isRipgrepAvailable())) return;
+      await withWorkspace(async workspace => {
+        const content = "a\r\nb\nc\rd\r\n";
+        const buffers = [
+          Buffer.from(content),
+          Buffer.from("\uFEFF" + content),
+          Buffer.from("\uFEFF" + content, "utf16le"),
+          Buffer.from("\uFEFF" + content, "utf16le").swap16(),
+        ];
+        for (const [i, data] of buffers.entries()) await writeFile(workspace, i + ".txt", data);
+        await writeFile(workspace, "end.txt", "a\n");
+        await writeFile(workspace, "blank.txt", "\n");
+        await writeFile(workspace, "empty.txt", "");
+        const result = await expectOk(await executeWithExecutor(executor, baseQuery(workspace, { pattern: ".*" })));
+        expect(result.files.map(f => [f.displayPath, f.matches.map(m => m.text.text)])).toEqual([
+          ...buffers.map((_, i) => [i + ".txt", ["a", "b", "c", "d"]]),
+          ["blank.txt", [""]], ["end.txt", ["a"]],
+        ]);
+      });
+    },
+  );
+  it.each([nodeGrepSearchExecutor, ripgrepSearchExecutor])(
+    "$name observes cancellation when all candidates are denied", async executor => {
+      await withWorkspace(async workspace => {
+        await writeFile(workspace, "a.txt", "foo");
+        await writeFile(workspace, "b.txt", "foo");
+        const controller = new AbortController();
+        let checked = 0;
+        const result = await executeWithExecutor(executor, baseQuery(workspace), {
+          abortSignal: controller.signal,
+          async authorizeFileAccess() {
+            checked++;
+            controller.abort();
+            throw new Error("closed");
+          },
+        });
+        expect(checked).toBe(1);
+        expect(result).toMatchObject({ ok: false, error: { code: "aborted" } });
+      });
+    },
+  );
+  it.each([nodeGrepSearchExecutor, ripgrepSearchExecutor])(
     "$name emits durable tool results for empty searches and explicit glob filters",
     async (executor) => {
       if (executor.name === "ripgrep" && !(await isRipgrepAvailable())) return;
@@ -400,3 +443,24 @@ async function writeFile(
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, content);
 }
+
+it("streams CRLF, Unicode and matches spanning blocks without keeping whole files", async () => {
+  await withWorkspace(async workspace => {
+    const head = "x".repeat(65535);
+    const long = "😀".repeat(2_100_000);
+    await writeFile(workspace, "a.txt", head + "\r\n" + long + "needle\nbottom");
+    await writeFile(workspace, "b.txt", "needle\n" + head + "\0");
+    const query = baseQuery(workspace, { pattern: "needle", contextLines: 1, maxLineChars: 4 });
+    const result = await expectOk(await executeWithNode(query));
+    expect(result.matchedLineCount).toBe(1);
+    expect(result.files[0]?.matches[0]).toMatchObject({
+      line: 2, text: { text: "😀😀😀😀", truncated: true, omittedScalars: 2_100_002 },
+      contextBefore: [{ line: 1, text: { text: "xxxx" } }],
+      contextAfter: [{ line: 3, text: { text: "bott" } }],
+    });
+    if (await isRipgrepAvailable()) {
+      const native = await expectOk(await executeWithRipgrep(query));
+      expect(projectResult(native)).toEqual(projectResult(result));
+    }
+  });
+});

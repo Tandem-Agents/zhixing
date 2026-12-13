@@ -12,7 +12,9 @@
 import * as fs from "node:fs/promises";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
 import {
+  cancelledFileWrite,
   CasGuaranteeUnsupportedError,
+  fileWriteOptions,
   FileSharingViolationError,
   PostCommitReceiptPersistenceError,
   PreCommitReceiptUnavailableError,
@@ -66,13 +68,14 @@ export function createWriteTool(): ToolDefinition {
 
     async call(input, context): Promise<ToolResult> {
       const filePath = resolveToolPath(input.path as string, context.workingDirectory);
+      if (context.abortSignal?.aborted) return cancelledFileWrite(filePath);
       const content = input.content as string;
 
       if (typeof content !== "string") {
         return { content: 'Parameter "content" must be a string.', isError: true };
       }
 
-      const existing = await readExistingText(filePath);
+      const existing = await readExistingText(filePath, context.abortSignal);
       const argExpected =
         typeof input.expectedResourceVersion === "string"
           ? input.expectedResourceVersion
@@ -107,25 +110,7 @@ export function createWriteTool(): ToolDefinition {
           filePath,
           content,
           ...(expectedVersion !== undefined ? { expectedResourceVersion: expectedVersion } : {}),
-          ...(context.toolCallId ? { callKey: context.toolCallId } : {}),
-          ...(context.effectIdempotencyKey ?? context.toolCallId
-            ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId }
-            : {}),
-          ...(context.writerEpoch !== undefined ? { writerEpoch: context.writerEpoch } : {}),
-          ...(context.dispatchPermit ? { dispatchPermit: context.dispatchPermit } : {}),
-          ...(context.verifyDispatchFence
-            ? { verifyDispatchFence: context.verifyDispatchFence }
-            : {}),
-          ...(context.durableReceiptDir ? { durableReceiptDir: context.durableReceiptDir } : {}),
-          ...(context.unmanagedWriterProtection
-            ? { unmanagedWriterProtection: context.unmanagedWriterProtection }
-            : {}),
-          ...(context.supportsCasForTarget
-            ? { supportsCasForTarget: context.supportsCasForTarget }
-            : {}),
-          ...(context.platformOverrideForTest
-            ? { platformOverrideForTest: context.platformOverrideForTest }
-            : {}),
+          ...fileWriteOptions(context),
           contentSummary: summaryText,
         });
 
@@ -186,6 +171,7 @@ export function createWriteTool(): ToolDefinition {
             },
           };
         }
+        if (context.abortSignal?.aborted) return cancelledFileWrite(filePath);
         if (
           err instanceof CasGuaranteeUnsupportedError ||
           err instanceof PreCommitReceiptUnavailableError ||
@@ -223,12 +209,12 @@ type ExistingText =
   | { readable: true; exists: boolean; content: string }
   | { readable: false };
 
-async function readExistingText(filePath: string): Promise<ExistingText> {
+async function readExistingText(filePath: string, signal?: AbortSignal): Promise<ExistingText> {
   try {
     return {
       readable: true,
       exists: true,
-      content: await fs.readFile(filePath, "utf-8"),
+      content: await fs.readFile(filePath, { encoding: "utf-8", signal }),
     };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {

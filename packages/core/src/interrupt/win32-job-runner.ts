@@ -1,3 +1,4 @@
+import { watchDeadline } from "./deadline.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import * as fsSync from "node:fs";
@@ -18,10 +19,10 @@ const execFileAsync = promisify(execFile);
  *      - Spawns child via `CreateProcessW(CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW)`;
  *      - Calls `AssignProcessToJobObject` BEFORE `ResumeThread`; if Job Object setup or assignment
  *        fails, NEVER calls `ResumeThread` (terminates suspended child immediately -> `effectNotStarted: true`);
- *      - Watches stdin for `"KILL"` or parent EOF -> `TerminateJobObject(hJob, 137)`;
+ *      - Requests parent GO while suspended. KILL or EOF terminates the job at any stage;
  *      - Verifies root exit AND `QueryInformationJobObject(ActiveProcesses == 0)` within grace.
  *   2. Detached background Job Object (`--detached-bg --state-dir --cwd --grace-ms --exe-b64 --args-b64`):
- *      - Creates dedicated Job Object (NO `KILL_ON_JOB_CLOSE` tied to parent stdio), spawns suspended,
+ *      - Creates a Job Object owned only by the detached watcher (independent of parent stdio), spawns suspended,
  *        binds BEFORE `ResumeThread` (failing closed if bind fails), writes `ready.json`, polls `kill.signal`
  *        and `ActiveProcesses`, calls `TerminateJobObject` on kill, and writes real `ActiveProcesses == 0` proof.
  *   3. NTFS kernel-mandatory CAS file write (`--cas-write --target --expected-sha256 --staged --result`):
@@ -57,7 +58,7 @@ internal static class ZhixingWin32JobRunner {
   private const uint OPEN_EXISTING = 3;
   private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
   private const uint INFINITE = 0xFFFFFFFF;
-  private const uint STILL_ACTIVE = 259;
+  private const uint WAIT_OBJECT_0 = 0;
   private const uint FILE_BEGIN = 0;
 
   [StructLayout(LayoutKind.Sequential)]
@@ -333,26 +334,28 @@ internal static class ZhixingWin32JobRunner {
     return sb.ToString();
   }
 
+  // Only the runner writes to stdout before the suspended command is resumed.
+  private static bool ParentAllows(char phase) {
+    try {
+      Stream output = Console.OpenStandardOutput();
+      output.WriteByte((byte)phase);
+      output.Flush();
+      return Console.In.ReadLine() == "GO";
+    } catch {
+      return false;
+    }
+  }
+
   private static int RunCasWrite(string[] args) {
     string targetPath = "";
     string expectedSha256 = "";
     string stagedPath = "";
     string resultPath = "";
-    bool waitStdinGo = false;
     for (int i = 0; i < args.Length; i++) {
       if (args[i] == "--target" && i + 1 < args.Length) targetPath = args[++i];
       else if (args[i] == "--expected-sha256" && i + 1 < args.Length) expectedSha256 = args[++i].ToLowerInvariant();
       else if (args[i] == "--staged" && i + 1 < args.Length) stagedPath = args[++i];
       else if (args[i] == "--result" && i + 1 < args.Length) resultPath = args[++i];
-      else if (args[i] == "--wait-stdin-go") waitStdinGo = true;
-    }
-
-    if (waitStdinGo) {
-      int goByte = Console.OpenStandardInput().ReadByte();
-      if (goByte != (int)'G') {
-        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"aborted_before_open\",\"mutated\":false,\"win32Error\":0}");
-        return 2;
-      }
     }
 
     byte[] newBytes = File.ReadAllBytes(stagedPath);
@@ -365,6 +368,10 @@ internal static class ZhixingWin32JobRunner {
     IntPtr hFile = IntPtr.Zero;
     int openErr = 0;
     for (int attempt = 0; attempt <= shareRetryDelaysMs.Length; attempt++) {
+      if (!ParentAllows('O')) {
+        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"aborted_before_open\",\"mutated\":false}");
+        return 2;
+      }
       hFile = CreateFileWDirect(
         targetPath,
         GENERIC_READ | GENERIC_WRITE,
@@ -395,7 +402,12 @@ internal static class ZhixingWin32JobRunner {
       using (var sha = SHA256.Create()) {
         byte[] buf = new byte[65536];
         uint read = 0;
-        while (ReadFile(hFile, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0) {
+        while (true) {
+          if (!ReadFile(hFile, buf, (uint)buf.Length, out read, IntPtr.Zero)) {
+            AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"io_error\",\"mutated\":false}");
+            return 4;
+          }
+          if (read == 0) break;
           sha.TransformBlock(buf, 0, (int)read, null, 0);
         }
         sha.TransformFinalBlock(new byte[0], 0, 0);
@@ -417,6 +429,10 @@ internal static class ZhixingWin32JobRunner {
         return 4;
       }
 
+      if (!ParentAllows('W')) {
+        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"aborted_before_write\",\"mutated\":false}");
+        return 2;
+      }
       int offset = 0;
       while (offset < newBytes.Length) {
         int chunkLen = Math.Min(65536, newBytes.Length - offset);
@@ -477,7 +493,7 @@ internal static class ZhixingWin32JobRunner {
     bool jobConfigured = false;
     if (hJob != IntPtr.Zero) {
       var limitInfo = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-      limitInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+      limitInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
       int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
       IntPtr ptr = Marshal.AllocHGlobal(size);
       try {
@@ -525,7 +541,15 @@ internal static class ZhixingWin32JobRunner {
       return 1;
     }
 
-    ResumeThread(pi.hThread);
+    if (File.Exists(killPath) || ResumeThread(pi.hThread) == uint.MaxValue) {
+      TerminateJobObject(hJob, 137);
+      WaitForSingleObject(pi.hProcess, 1000);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      CloseHandle(hJob);
+      AtomicWriteText(readyPath, "{\"ok\":false,\"error\":\"Background startup stopped\"}");
+      return 1;
+    }
     CloseHandle(pi.hThread);
     AtomicWriteText(readyPath, "{\"ok\":true,\"rootPid\":" + pi.dwProcessId + ",\"jobBound\":true}");
 
@@ -562,9 +586,11 @@ internal static class ZhixingWin32JobRunner {
       waited += 15;
     }
 
-    uint rawExit = 0;
-    bool gotExit = GetExitCodeProcess(pi.hProcess, out rawExit);
-    bool rootExited = gotExit && rawExit != STILL_ACTIVE;
+    // The job's active count can reach zero before its root handle is signalled.
+    // Spend only the unused part of the same shutdown grace waiting for the root.
+    bool rootExited = WaitForSingleObject(pi.hProcess, (uint)Math.Max(0, graceMs - waited)) == WAIT_OBJECT_0;
+    uint rawExit;
+    if (!GetExitCodeProcess(pi.hProcess, out rawExit)) rawExit = 1;
 
     WriteProof(
       proofPath,
@@ -696,10 +722,11 @@ internal static class ZhixingWin32JobRunner {
       return 1;
     }
 
-    ResumeThread(pi.hThread);
+    bool started = ParentAllows('R') && ResumeThread(pi.hThread) != uint.MaxValue;
     CloseHandle(pi.hThread);
+    if (!started) TerminateJobObject(hJob, 137);
 
-    int killFlag = 0;
+    int killFlag = started ? 0 : 1;
     int doneFlag = 0;
     var controlThread = new Thread(() => {
       try {
@@ -718,15 +745,14 @@ internal static class ZhixingWin32JobRunner {
       }
     });
     controlThread.IsBackground = true;
-    controlThread.Start();
+    if (started) controlThread.Start();
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    bool rootExited = WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0;
     Interlocked.Exchange(ref doneFlag, 1);
 
     bool killRequested = Interlocked.CompareExchange(ref killFlag, 0, 0) == 1;
     uint rawExit = 1;
-    bool gotExit = GetExitCodeProcess(pi.hProcess, out rawExit);
-    bool rootExited = gotExit && rawExit != STILL_ACTIVE;
+    if (!GetExitCodeProcess(pi.hProcess, out rawExit)) rawExit = 1;
 
     // Wait within bounded grace for ALL managed descendants in Job Object to finish exiting.
     uint activeProcs = 0;
@@ -777,7 +803,7 @@ internal static class ZhixingWin32JobRunner {
       proofPath,
       true,
       true,
-      false,
+      !started,
       pi.dwProcessId,
       unchecked((int)rawExit),
       rootExited,
@@ -821,6 +847,7 @@ export type Win32KernelCasWriteResult =
         | "sharing_violation"
         | "open_error"
         | "aborted_before_open"
+        | "aborted_before_write"
         | "seek_error"
         | "write_error"
         | "truncate_error"
@@ -925,6 +952,24 @@ export async function ensureWin32JobRunnerExe(): Promise<string> {
   return compiledExePromise;
 }
 
+/** A caller can stop waiting without cancelling another caller's shared compilation. */
+export async function prepareWin32Runner(signal?: AbortSignal, timeoutMs?: number): Promise<string | undefined> {
+  if (signal?.aborted) return undefined;
+  let clearDeadline: (() => void) | undefined;
+  let stop!: () => void;
+  const cancelled = new Promise<undefined>(resolve => {
+    stop = () => resolve(undefined);
+    signal?.addEventListener("abort", stop, { once: true });
+    if (timeoutMs !== undefined) clearDeadline = watchDeadline(Date.now() + timeoutMs, stop);
+  });
+  try {
+    return await Promise.race([ensureWin32JobRunnerExe(), cancelled]);
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    clearDeadline?.();
+  }
+}
+
 /** Synchronous variant used by `spawnDetachedBackgroundProcess` on Windows. */
 export function ensureWin32JobRunnerExeSync(): string {
   const cacheDir = path.join(os.tmpdir(), "zhixing-win32-job-runner");
@@ -979,7 +1024,7 @@ function isWin32HelperPidAlive(pid: number | undefined): boolean {
 /**
  * Executes a kernel-locked NTFS CAS overwrite on an existing file (`FILE_SHARE_READ` ONLY,
  * blocking all unmanaged external writers while verifying SHA-256 and writing + flushing).
- * Uses a `--wait-stdin-go` handshake so the caller can persist the native helper PID into lockfiles
+ * Uses parent acknowledgement for each open and final write so the caller can persist the native helper PID
  * BEFORE the helper opens `targetPath`, and NEVER downgrades a post-go unreadable result file into
  * a clean pre-effect error (`mutated: true`, `reason: "result_unreadable"`).
  */
@@ -987,10 +1032,14 @@ export async function runWin32KernelCasWrite(input: {
   readonly targetPath: string;
   readonly expectedSha256Hex: string;
   readonly stagedContentPath: string;
+  readonly signal?: AbortSignal;
+  readonly beforeCommit?: () => Promise<void>;
   readonly onHelperReadyBeforeOpen?: (helperPid: number) => Promise<void> | void;
   readonly readResultTextForTest?: (resultPath: string) => Promise<string>;
 }): Promise<Win32KernelCasWriteResult> {
-  const runnerExe = await ensureWin32JobRunnerExe();
+  const cancelled = { ok: false, reason: "aborted_before_open", mutated: false } as const;
+  const runnerExe = await prepareWin32Runner(input.signal);
+  if (!runnerExe || input.signal?.aborted) return cancelled;
   const resultPath = path.join(
     os.tmpdir(),
     `zhixing-cas-res-${process.pid}-${crypto.randomUUID()}.json`,
@@ -1010,74 +1059,54 @@ export async function runWin32KernelCasWrite(input: {
         input.stagedContentPath,
         "--result",
         resultPath,
-        "--wait-stdin-go",
       ],
       {
         windowsHide: true,
-        stdio: ["pipe", "ignore", "ignore"],
+        stdio: ["pipe", "pipe", "ignore"],
       },
     );
 
-    const exitPromise = new Promise<{
-      readonly exited: boolean;
-      readonly spawnError?: Error;
-    }>((resolve) => {
-      let settled = false;
-      const done = (res: { readonly exited: boolean; readonly spawnError?: Error }): void => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-      child.once("error", (err) => done({ exited: true, spawnError: err }));
-      child.once("close", () => done({ exited: true }));
+    child.stdin.on("error", () => { /* final evidence comes from the result file */ });
+    const exitPromise = new Promise<void>(resolve => {
+      child.once("error", () => resolve());
+      child.once("close", () => resolve());
     });
-
     helperPid = child.pid;
-    if (typeof helperPid !== "number" || helperPid <= 0) {
-      const waitSpawn = await exitPromise;
-      if (waitSpawn.spawnError) {
-        return { ok: false, reason: "open_error", mutated: false };
-      }
-      return { ok: false, reason: "open_error", mutated: false };
-    }
+    if (!helperPid) return { ok: false, reason: "open_error", mutated: false };
 
-    if (input.onHelperReadyBeforeOpen) {
-      try {
-        await input.onHelperReadyBeforeOpen(helperPid);
-      } catch {
-        // Close stdin WITHOUT sending 'G' so helper exits cleanly with 0 target mutation!
-        try {
-          child.stdin?.end();
-        } catch {
-          // ignore
-        }
-        await Promise.race([
-          exitPromise,
-          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-        ]);
-        return {
-          ok: false,
-          reason: "aborted_before_open",
-          mutated: false,
-          helperAlive: isWin32HelperPidAlive(helperPid),
-        };
-      }
-    }
-
-    // Signal native helper to open target & perform kernel-locked CAS write.
-    goSent = true;
     try {
-      child.stdin?.write("G");
-      child.stdin?.end();
+      await input.onHelperReadyBeforeOpen?.(helperPid);
+      input.signal?.throwIfAborted();
     } catch {
-      // Wait for exit below; treat any missing result as potentially mutated.
+      child.stdin.end();
     }
+    // O asks to open (also on sharing retries). W asks to mutate after
+    // the native hash check, while the mandatory lock is still held.
+    child.stdout.on("data", async (chunk: Buffer) => {
+      if (child.stdin.writableEnded) return;
+      try {
+        const phase = chunk.toString("ascii");
+        if (phase !== "O" && phase !== "W") throw new Error("Invalid CAS handshake.");
+        await input.beforeCommit?.();
+        input.signal?.throwIfAborted();
+        if (!child.stdin.writable || child.stdin.writableEnded) return;
+        if (phase === "W") {
+          goSent = true;
+          child.stdin.end("GO\n");
+        } else {
+          child.stdin.write("GO\n");
+        }
+      } catch {
+        child.stdin.end();
+      }
+    });
 
     const timedOut = await new Promise<boolean>((resolve) => {
       let finished = false;
       const timer = setTimeout(() => {
         if (finished) return;
         finished = true;
+        child.stdin.destroy();
         try {
           child.kill();
         } catch {
@@ -1095,17 +1124,12 @@ export async function runWin32KernelCasWrite(input: {
     });
 
     if (timedOut) {
-      // Wait briefly for killed helper to exit before checking liveness.
       await Promise.race([
         exitPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 250)),
+        new Promise<void>(resolve => setTimeout(resolve, 250).unref()),
       ]);
-      return {
-        ok: false,
-        reason: "result_unreadable",
-        mutated: true,
-        helperAlive: isWin32HelperPidAlive(helperPid),
-      };
+      child.unref();
+      child.stdout.destroy();
     }
 
     try {
@@ -1113,23 +1137,13 @@ export async function runWin32KernelCasWrite(input: {
         ? await input.readResultTextForTest(resultPath)
         : await fs.readFile(resultPath, "utf8");
       const parsed = JSON.parse(raw) as Win32KernelCasWriteResult;
-      if (!parsed || typeof parsed !== "object" || typeof parsed.ok !== "boolean") {
-        return {
-          ok: false,
-          reason: "result_unreadable",
-          mutated: true,
-          helperAlive: isWin32HelperPidAlive(helperPid),
-        };
-      }
-      return parsed;
+      if (parsed?.ok === true && goSent && parsed.beforeVersion === `sha256:${input.expectedSha256Hex}` &&
+          /^sha256:[0-9a-f]{64}$/u.test(parsed.afterVersion)) return parsed;
+      if (parsed?.ok === false && (!goSent || parsed.mutated === true)) return parsed;
     } catch {
-      return {
-        ok: false,
-        reason: "result_unreadable",
-        mutated: true,
-        helperAlive: isWin32HelperPidAlive(helperPid),
-      };
+      // Without the final GO no write is possible. After it, retain uncertain evidence.
     }
+    return { ok: false, reason: "result_unreadable", mutated: goSent, helperAlive: isWin32HelperPidAlive(helperPid) };
   } catch {
     if (goSent) {
       return {

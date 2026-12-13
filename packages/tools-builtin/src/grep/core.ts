@@ -10,10 +10,7 @@ export {
 } from "./candidate-files.js";
 export {
   countUnicodeScalars,
-  decodeGrepFileBytes,
-  splitLogicalLines,
   toGrepLineText,
-  type DecodedGrepText,
   type GrepTextEncoding,
 } from "./text.js";
 export {

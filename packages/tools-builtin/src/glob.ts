@@ -11,13 +11,14 @@
  * - isReadOnly + isParallelSafe：安全且可并行
  */
 
-import { glob } from "glob/raw";
+import { globIterate } from "glob/raw";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
 import { canReadAuthorizedFile, resolveToolPath } from "./utils.js";
 
 const MAX_RESULTS = 200;
+const STAT_BATCH = 16;
 const MAX_RESULT_CHARS = 30_000;
 const GLOB_SYSTEM_PROMPT_HINTS: readonly string[] = [
   "- Use `glob` to find files by name pattern, not bash find",
@@ -79,6 +80,7 @@ export function createGlobTool(): ToolDefinition {
       if (!pattern || typeof pattern !== "string") {
         return { content: 'Parameter "pattern" must be a non-empty string.', isError: true };
       }
+      if (context.abortSignal?.aborted) return { content: "Glob search cancelled.", isError: true };
 
       try {
         await fs.access(searchPath);
@@ -87,52 +89,40 @@ export function createGlobTool(): ToolDefinition {
       }
 
       try {
-        const matches = await glob(pattern, {
-          cwd: searchPath,
-          nodir: true,
-          dot: true,
-          ignore: DEFAULT_IGNORE,
-          absolute: false,
-        });
-
-        const allowedMatches: string[] = [];
-        for (const relativePath of matches) {
-          const fullPath = path.join(searchPath, relativePath);
-          if (await canReadAuthorizedFile(fullPath, context.authorizeFileAccess)) {
-            allowedMatches.push(relativePath);
-          }
+        const signal = context.abortSignal && AbortSignal.any([context.abortSignal]);
+        signal?.throwIfAborted();
+        const displayed: { path: string; size: number; mtime: number }[] = [];
+        const batch: string[] = [];
+        let total = 0;
+        const collect = async () => {
+          const files = await Promise.all(batch.map(async relative => {
+            const stat = await fs.stat(path.resolve(searchPath, relative)).catch(() => undefined);
+            return { path: relative.replace(/\\/gu, "/"), size: stat?.size ?? 0, mtime: stat?.mtimeMs ?? 0 };
+          }));
+          signal?.throwIfAborted();
+          total += files.length;
+          batch.length = 0;
+          // Stable sort keeps glob order for ties, including across batches.
+          displayed.push(...files);
+          displayed.sort((a, b) => b.mtime - a.mtime);
+          if (displayed.length > MAX_RESULTS) displayed.length = MAX_RESULTS;
+        };
+        for await (const relative of globIterate(pattern, {
+          cwd: searchPath, nodir: true, dot: true, ignore: DEFAULT_IGNORE, absolute: false, signal,
+        })) {
+          signal?.throwIfAborted();
+          const allowed = await canReadAuthorizedFile(path.resolve(searchPath, relative), context.authorizeFileAccess, undefined, signal);
+          signal?.throwIfAborted();
+          if (!allowed) continue;
+          batch.push(relative);
+          if (batch.length === STAT_BATCH) await collect();
         }
-
-        if (allowedMatches.length === 0) {
-          return {
-            content: `No files found matching pattern "${pattern}" in ${searchPath}`,
-          };
+        signal?.throwIfAborted();
+        if (batch.length) await collect();
+        if (!total) {
+          return { content: `No files found matching pattern "${pattern}" in ${searchPath}` };
         }
-
-        // 获取文件 stat 信息（修改时间 + 大小），用于排序和展示
-        const fileInfos = await Promise.all(
-          allowedMatches.map(async (relativePath) => {
-            const fullPath = path.join(searchPath, relativePath);
-            try {
-              const stat = await fs.stat(fullPath);
-              return {
-                path: relativePath.replace(/\\/g, "/"),
-                size: stat.size,
-                mtime: stat.mtimeMs,
-              };
-            } catch {
-              return { path: relativePath.replace(/\\/g, "/"), size: 0, mtime: 0 };
-            }
-          }),
-        );
-
-        // 按修改时间降序排序（最近修改的排在前面）
-        fileInfos.sort((a, b) => b.mtime - a.mtime);
-
-        const total = fileInfos.length;
         const truncated = total > MAX_RESULTS;
-        const displayed = truncated ? fileInfos.slice(0, MAX_RESULTS) : fileInfos;
-
         const lines = displayed.map((f) => `${f.path}  (${formatSize(f.size)})`);
 
         const header = truncated

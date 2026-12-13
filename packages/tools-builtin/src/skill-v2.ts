@@ -3,6 +3,7 @@
  * 与统一准入工具构建器。领域契约一律从 `@zhixing-ai/core/skills/catalog` 导入。
  */
 
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ContentThreat } from "@zhixing-ai/core/skills/admission";
 import { truncateUtf8ToBytes } from "@zhixing-ai/core/skills/archive";
@@ -21,18 +22,30 @@ import {
   type SkillVisibility,
 } from "@zhixing-ai/core/skills/catalog";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
-import { resolvePathArgResourceKeys } from "./file-identity.js";
+import { cancelledFileWrite } from "./file-cas.js";
+import { resolveCanonicalFileResourceKeys } from "./file-identity.js";
 import {
   SkillMaterializeBoundaryError,
   writeMaterializedSkillFile,
 } from "./skill-materialize-fs.js";
 
+function skillPath(input: Record<string, unknown>): string {
+  return typeof input.path === "string" ? input.path.trim() : "";
+}
+
 export interface CreateSkillReadToolOptions {
   readonly systemOnly?: boolean;
 }
 
+export function skillDenied(content: string): ToolResult {
+  return { content, isError: true, executionEvidence: {
+    permissionDenied: true, effectNotStarted: true, writerStopped: true, noExternalJob: true,
+  } };
+}
+
 function boundedErrorResult(code: string, message: string): ToolResult {
-  return { content: boundedErrorJson(code, message), isError: true };
+  const content = boundedErrorJson(code, message);
+  return code === "forbidden" || code === "workspace-required" ? skillDenied(content) : { content, isError: true };
 }
 
 function invalidDraftResult(message: string): { readonly errorResult: ToolResult } {
@@ -115,6 +128,7 @@ export function createSkillReadTool(
       try {
         const outcome = await application.readPackage({
           id,
+          abortSignal: context?.abortSignal,
           ...(resource !== undefined ? { resource } : {}),
           ...(expectedVersion !== undefined ? { expectedVersion } : {}),
           ...(cursor !== undefined ? { cursor } : {}),
@@ -192,6 +206,7 @@ export function createSkillSaveTool(
         const preview = await application.validateSaveBaseline?.(
           parsed.draft,
           context?.toolCallId,
+          context?.abortSignal,
         );
         return {
           displayInput: {
@@ -225,7 +240,7 @@ export function createSkillSaveTool(
       const parsed = parseSkillSaveInput(input, defaultMode);
       if ("errorResult" in parsed) return parsed.errorResult;
       try {
-        const result = await application.save(parsed.draft, context?.toolCallId);
+        const result = await application.save(parsed.draft, context?.toolCallId, context?.abortSignal);
         const action = result.outcome === "created" ? "新建" : "更新";
         const lines = [
           `已记录${action}技能「${result.name}」(id: user:${result.id}${result.packageVersion ? `, packageVersion: ${result.packageVersion}` : ""})；本轮成功完成后入库。`,
@@ -282,9 +297,19 @@ export function buildSkillAdmissionTool(
     isParallelSafe: false,
     needsPermission: false,
     effectClass: "stateful_local",
-    conflictDomain: "skill-catalog",
+    // Until path resolution both the skill catalog and the workspace can be involved.
+    conflictDomain: "*",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
+    async resolveResourceKeys(input, cwd) {
+      const src = skillPath(input);
+      const keys = ["domain:skill-catalog:*"];
+      if (!src) return keys;
+      keys.push(...await resolveCanonicalFileResourceKeys(src, cwd.trim()));
+      // The application discovers and authorizes members while reading a package.
+      const file = await fs.stat(path.resolve(cwd.trim(), src)).catch(() => undefined);
+      return file?.isFile() ? keys : [...keys, "domain:workspace:*"];
+    },
     boundaries: [
       { boundaryType: "filesystem", access: "read", dynamic: false },
       { boundaryType: "app-state", access: "write", dynamic: false },
@@ -292,7 +317,7 @@ export function buildSkillAdmissionTool(
 
     async call(input, context): Promise<ToolResult> {
       const token = typeof input.admissionToken === "string" ? input.admissionToken.trim() : "";
-      const rawSrcPath = typeof input.path === "string" ? input.path.trim() : "";
+      const rawSrcPath = skillPath(input);
       const workingDir = context?.workingDirectory?.trim();
       const srcPath =
         rawSrcPath && workingDir
@@ -307,6 +332,7 @@ export function buildSkillAdmissionTool(
           mode,
           toolName,
           operationId: context?.toolCallId,
+          abortSignal: context?.abortSignal,
           ...(authorizeFileAccess
             ? {
                 authorizeMemberRead: (realMemberPath: string) =>
@@ -317,6 +343,7 @@ export function buildSkillAdmissionTool(
         return renderAdmissionOutcome(outcome, toolName);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof Error && error.name === "SecurityBlockError") return skillDenied(message);
         return {
           content: token ? `接入失败:${message}(已丢弃,需重新审查)` : `接入失败:${message}`,
           isError: true,
@@ -364,10 +391,14 @@ export function createSkillMaterializeTool(
     isParallelSafe: false,
     needsPermission: true,
     effectClass: "stateful_local",
-    conflictDomain: "workspace",
+    conflictDomain: "*",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
-    resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),
+    async resolveResourceKeys(input, cwd) {
+      const target = skillPath(input);
+      const files = target ? await resolveCanonicalFileResourceKeys(target, cwd.trim()) : ["domain:workspace:*"];
+      return ["domain:skill-catalog:*", ...files];
+    },
     boundaries: [
       { boundaryType: "app-state", access: "read", dynamic: false },
       { boundaryType: "filesystem", access: "write", dynamic: false },
@@ -376,7 +407,7 @@ export function createSkillMaterializeTool(
     async call(input, context): Promise<ToolResult> {
       const id = typeof input.id === "string" ? input.id.trim() : "";
       const resource = typeof input.resource === "string" ? input.resource.trim() : "";
-      const rawPath = typeof input.path === "string" ? input.path.trim() : "";
+      const rawPath = skillPath(input);
       const expectedVersion = typeof input.expectedVersion === "string" ? input.expectedVersion.trim() : "";
       const overwrite = input.overwrite === true;
 
@@ -386,6 +417,8 @@ export function createSkillMaterializeTool(
       if (!id || !resource || !rawPath || !expectedVersion) {
         return boundedErrorResult("invalid-input", "skill_materialize 需要非空的 id / resource / path / expectedVersion。");
       }
+      const requested = path.resolve(context.workingDirectory.trim(), rawPath);
+      if (context.abortSignal?.aborted) return cancelledFileWrite(requested);
       if (!loadApplication.readMaterializeResource) {
         return boundedErrorResult("unsupported", "Skill load application 未提供 readMaterializeResource 实现");
       }
@@ -393,8 +426,9 @@ export function createSkillMaterializeTool(
       // 1. 写入前强制校验技能启用状态与精确 packageVersion，任何不符 0 字节落盘
       let loaded: Awaited<ReturnType<NonNullable<SkillCatalogLoadApplication["readMaterializeResource"]>>>;
       try {
-        loaded = await loadApplication.readMaterializeResource({ id, resource, expectedVersion });
+        loaded = await loadApplication.readMaterializeResource({ id, resource, expectedVersion, abortSignal: context.abortSignal });
       } catch (err) {
+        if (context.abortSignal?.aborted) return cancelledFileWrite(requested);
         if (err instanceof SkillPackageReadError) {
           return boundedErrorResult(err.code, err.message);
         }
@@ -408,11 +442,10 @@ export function createSkillMaterializeTool(
       // 2. 授权工作区实路径边界校验 + 重解析点逐级拒绝 + 写入鉴权 + 原子落盘
       try {
         const targetPath = await writeMaterializedSkillFile({
-          workingDirectory: context.workingDirectory,
+          context,
           rawPath,
           content: loaded.content,
           overwrite,
-          authorizeFileAccess: context.authorizeFileAccess,
         });
         const bytes = Buffer.byteLength(loaded.content, "utf8");
         return {
@@ -422,10 +455,11 @@ export function createSkillMaterializeTool(
             committed: true,
             target: targetPath,
             resourceVersionAfter: loaded.packageVersion,
-            ...(context.toolCallId ? { effectIdempotencyKey: context.toolCallId } : {}),
+            ...((context.effectIdempotencyKey ?? context.toolCallId) ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId } : {}),
           },
         };
       } catch (err) {
+        if (context.abortSignal?.aborted && err === context.abortSignal.reason) return cancelledFileWrite(requested);
         if (err instanceof SkillMaterializeBoundaryError) {
           return boundedErrorResult(err.code, err.message);
         }
@@ -526,6 +560,7 @@ function parseSkillSaveInput(
 
 function formatSkillSaveError(error: unknown): ToolResult {
   if (error instanceof SkillCatalogSaveError) {
+    if (error.code === "unattended-skill-mutation-forbidden") return skillDenied(boundedErrorJson(error.code, error.message));
     return {
       content: JSON.stringify({ error: error.code, message: error.message }),
       isError: true,
@@ -550,24 +585,19 @@ function renderAdmissionOutcome(
     case "missing-name":
       return { content: "接入失败:技能缺少 name(SKILL.md frontmatter)。", isError: true };
     case "forbidden":
-      return { content: `接入被拒绝(${outcome.code}):${outcome.reason}`, isError: true };
+      return skillDenied(`接入被拒绝(${outcome.code}):${outcome.reason}`);
     case "blocked-secret":
-      return {
-        content: `接入被本地凭据硬阻断(命中类别: ${outcome.categories.join(", ") || "secret"}):${outcome.reason}`,
-        isError: true,
-      };
+      return skillDenied(`接入被本地凭据硬阻断(命中类别: ${outcome.categories.join(", ") || "secret"}):${outcome.reason}`);
     case "review-declined":
-      return { content: `接入未送审已终止:${outcome.reason}`, isError: true };
+      return skillDenied(`接入未送审已终止:${outcome.reason}`);
     case "publish-not-authorized":
-      return { content: `未获本人发布入库批准(${outcome.verdict}):${outcome.reason}`, isError: true };
+      return skillDenied(`未获本人发布入库批准(${outcome.verdict}):${outcome.reason}`);
     case "escalated":
-      return {
-        content:
+      return skillDenied(
           outcome.threats.length > 0
             ? `接入被挡死(审查判定确凿恶意),不可绕过。\n裁判理由:${outcome.reason}\n${renderThreats(outcome.threats)}`
             : `接入被挡死(审查判定确凿恶意),不可绕过。\n状态说明:${outcome.reason}`,
-        isError: true,
-      };
+      );
     case "needs-confirm":
       return {
         content:

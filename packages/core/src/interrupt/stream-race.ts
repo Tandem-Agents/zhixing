@@ -30,7 +30,10 @@ export function wrapStreamWithAbortRace<T>(
     async *[Symbol.asyncIterator](): AsyncGenerator<T, void, undefined> {
       const iterator = stream[Symbol.asyncIterator]();
       while (true) {
-        const result = await raceIteratorWithAbort(iterator, controller.signal);
+        const result = await waitForRead(controller.signal, () => iterator.next()).catch(error => {
+          if (controller.signal.aborted) return { done: true } as const;
+          throw error;
+        });
         if (result.done) return;
         yield result.value;
       }
@@ -38,56 +41,18 @@ export function wrapStreamWithAbortRace<T>(
   };
 }
 
-/**
- * race `iterator.next()` 与 abort signal。`wrapStreamWithAbortRace` 的内部 helper,
- * 不对外导出——任何 race 实现优化(改用 AbortSignal.any、不用 Promise constructor 等)
- * 都不应成为 breaking change。外部需要 race 行为时通过 `wrapStreamWithAbortRace`
- * 拿到完整的"every next 自动 race"封装。
- *
- * 行为:
- * - 进入时若 signal 已 aborted → 立即返回 `{ done: true }`,不消费底层 iterator
- *   (避免 pre-aborted 场景仍读一个 chunk)
- * - 否则注册 once listener,任一方 settle 都立即清理 listener
- *
- * abort 后底层 iterator.next 仍在跑——本函数只让 caller 立即拿到 done,底层
- * iterator 的清理由其自身 abort 响应负责(SDK 通常 destroy 底层 fetch;mock
- * 通常永久 hang——但 hang 不影响 caller 已退出)。
- */
-async function raceIteratorWithAbort<T>(
-  iterator: AsyncIterator<T>,
-  signal: AbortSignal,
-): Promise<IteratorResult<T>> {
-  if (signal.aborted) return { done: true, value: undefined };
-
-  return new Promise<IteratorResult<T>>((resolve, reject) => {
-    let settled = false;
-
-    const cleanup = () => {
-      signal.removeEventListener("abort", onAbort);
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ done: true, value: undefined });
-    };
-
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    iterator.next().then(
-      (r) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(r);
-      },
-      (e) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(e);
-      },
-    );
-  });
+/** 仅用于可放弃的读取和询问。已经交付的写入必须等实际结果。 */
+export async function waitForRead<T>(signal: AbortSignal | undefined, read: () => T | Promise<T>): Promise<T> {
+  if (!signal) return read();
+  signal.throwIfAborted();
+  let abort!: () => void;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      Promise.resolve(read()).then(resolve, reject);
+    });
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }

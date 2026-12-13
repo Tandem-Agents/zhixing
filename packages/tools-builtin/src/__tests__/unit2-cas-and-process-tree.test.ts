@@ -15,7 +15,7 @@ import {
   type ModelStreamFrame,
   type ModelTargetDescriptor,
   type PolicyGate,
-} from "@zhixing-ai/agent-engine";
+} from "@zhixing-ai/agent-engine/durable";
 import { createBashTool } from "../bash.js";
 import { createEditTool } from "../edit.js";
 import {
@@ -100,6 +100,28 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
     expect(editRes.content).toContain("CAS version mismatch");
     expect(editRes.writeReceipt?.committed).toBe(false);
     expect(await fs.readFile(targetFile, "utf8")).toBe("v2-external-change");
+  });
+
+  it("consumes a local edit permit once and leaves no parent on refused version", async () => {
+    const [edit, write] = createBuiltinToolPort([createEditTool(), createWriteTool()], { workingDirectory: tmpDir });
+    const ctx = { runId: "r", writerEpoch: 1, abortSignal: new AbortController().signal,
+      callKey: "c", effectIdempotencyKey: "eff", dispatchPermit: "p" };
+    const file = path.join(tmpDir, "single.txt");
+    await fs.writeFile(file, "a");
+    const args = { path: "single.txt", old_string: "a", new_string: "aa", replace_all: true };
+    const derived = { ...ctx, abortSignal: AbortSignal.any([ctx.abortSignal]) };
+    const two = await Promise.allSettled([edit!.execute(args, ctx), edit!.execute(args, derived)]);
+    expect(two.map(r => r.status)).toEqual(["fulfilled", "rejected"]);
+    for (const abortSignal of [ctx.abortSignal, derived.abortSignal, new AbortController().signal]) {
+      await expect(edit!.execute(args, { ...ctx, abortSignal })).rejects.toThrow(/reused/);
+      await expect(write!.execute({ path: "single.txt", content: "wrong" },
+        { ...ctx, callKey: "different", abortSignal })).rejects.toThrow(/reused/);
+    }
+    expect(await fs.readFile(file, "utf8")).toBe("aa");
+    const refused = await write!.execute({ path: "missing/target", content: "never",
+      expectedResourceVersion: "sha256:" + "0".repeat(64) }, { ...ctx, dispatchPermit: "second" });
+    expect(refused).toMatchObject({ isError: true, writeReceipt: { committed: false } });
+    await expect(fs.access(path.join(tmpDir, "missing"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("persists durable write receipts for read-only reconcile & idempotent replay, and enforces writerEpoch + single-use dispatchPermit + non-CAS refusal at ToolPort", async () => {
@@ -504,7 +526,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
     expect(postRec.writerStopped).toBe(true);
 
     // 2. `createFenceVerifier` fails closed on missing run, missing `dispatch_intent`, and mismatched permit,
-    //    and executes `executeUnderFence` atomically under `journal.lock`!
+    //    and excludes writer changes until the submitted target commit drains.
     const fenceJournal = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "j-fence-strict") });
     const fence = fenceJournal.createFenceVerifier();
     await expect(
@@ -819,7 +841,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
     }
   }, 20_000);
 
-  it("R4 #3: keeps journal.lock protected while late-exiting auxPid lives and reclaims immediately after auxPid exits without restarting host", async () => {
+  it("R4 #3: keeps the final write protected while late-exiting auxPid lives and reclaims immediately after exit", async () => {
     const jDir = path.join(tmpDir, "j-r4-late-aux-exit");
     const jPrimary = new FileTransactionalJournal({ rootDir: jDir, lockAcquireTimeoutMs: 250 });
     await jPrimary.openRun({ runId: "r-late-aux", inputId: "i1", payloadDigest: "d1", writerEpoch: 1 });
@@ -864,7 +886,10 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
       });
 
-      // While `helper` is still alive, a concurrent reader MUST time out cleanly!
+      const locks = (await fs.readdir(path.join(jDir, "final"), { recursive: true })).filter(p => p.endsWith(".lock"));
+      expect(locks).toHaveLength(1);
+      const finalLock = path.join(jDir, "final", locks[0]!);
+      // While the helper is alive a snapshot of this run must time out.
       const jReader = new FileTransactionalJournal({ rootDir: jDir, lockAcquireTimeoutMs: 180 });
       await expect(jReader.snapshot("r-late-aux")).rejects.toThrow(/Timed out/);
 
@@ -875,7 +900,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
       // Immediately after `helper` exits, the SAME host process MUST acquire the lock & read cleanly!
       const snapAfterAuxExit = await jReader.snapshot("r-late-aux");
       expect(snapAfterAuxExit?.runId).toBe("r-late-aux");
-      // And `journal.lock` MUST be gone once released!
+      await expect(fs.access(finalLock)).rejects.toThrow();
       await expect(fs.access(path.join(jDir, "journal.lock"))).rejects.toThrow();
     } finally {
       if (helper.exitCode === null && helper.signalCode === null) {
@@ -887,7 +912,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
 
   // ─── 9. R5 #3 (P1): Unified `.reclaim` Mutex Prevents Background Reaper From Removing Successor's Lock ───
 
-  it("R5 #3: keeps successor journal.lock intact across background auxPid reaper ticks via unified .reclaim mutex", async () => {
+  it("R5 #3: keeps the successor target lock intact across background auxPid reaper ticks", async () => {
     const jDir = path.join(tmpDir, "journal-r5-reaper-race");
     const jPrimary = new FileTransactionalJournal({ rootDir: jDir, lockAcquireTimeoutMs: 2_000 });
     await jPrimary.openRun({
@@ -944,7 +969,9 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
       });
 
-      const lockPath = path.join(jDir, "journal.lock");
+      const locks = (await fs.readdir(path.join(jDir, "final"), { recursive: true })).filter(p => p.endsWith(".lock"));
+      expect(locks).toHaveLength(1);
+      const lockPath = path.join(jDir, "final", locks[0]!);
       const oldToken = (JSON.parse(await fs.readFile(lockPath, "utf8")) as { token: string }).token;
 
       // Kill helper so predecessor's 25ms background reaper races with successor's `.reclaim` acquisition!
@@ -953,7 +980,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
 
       const jSuccessor = new FileTransactionalJournal({ rootDir: jDir, lockAcquireTimeoutMs: 2_000 });
       const engineDistUrl = pathToFileURL(
-        path.resolve(__dirname, "../../../agent-engine/dist/index.js"),
+        path.resolve(__dirname, "../../../agent-engine/dist/durable.js"),
       ).href;
       const contenderScriptPath = path.join(tmpDir, "r5-third-contender.mjs");
       await fs.writeFile(
@@ -1004,7 +1031,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
       });
 
-      // After successor exits cleanly, `journal.lock` is removed cleanly.
+      // The same physical lock is gone after the successor exits.
       await expect(fs.access(lockPath)).rejects.toThrow();
     } finally {
       if (helper.exitCode === null && helper.signalCode === null) {

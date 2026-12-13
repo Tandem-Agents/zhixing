@@ -1,3 +1,4 @@
+import { waitForRead } from "../interrupt/stream-race.js";
 import type { ArtifactRef, Digest } from "../contracts/index.js";
 import { parseFrontmatter, stringifyFrontmatter } from "../frontmatter.js";
 import { scrubSecrets } from "../security/secret-scrubber.js";
@@ -77,10 +78,12 @@ export interface SkillCatalogSaveApplication {
   validateSaveBaseline?(
     draft: SkillCatalogSaveDraft,
     operationId?: string,
+    abortSignal?: AbortSignal,
   ): Promise<SkillCatalogSaveBaselinePreview>;
   save(
     draft: SkillCatalogSaveDraft,
     operationId?: string,
+    abortSignal?: AbortSignal,
   ): Promise<SkillCatalogSaveOutcome>;
 }
 
@@ -150,7 +153,7 @@ export type SkillCatalogSaveMutation = Exclude<
  */
 export interface SkillCatalogSaveCorrectnessPort {
   readCatalogEntry(skillId: string): Promise<SkillCatalogEntry | null>;
-  readCatalogEntryV2?(skillId: string): Promise<SkillCatalogEntryV2 | null>;
+  readCatalogEntryV2?(skillId: string, signal?: AbortSignal): Promise<SkillCatalogEntryV2 | null>;
   readOverlay(): Promise<readonly SkillCatalogSaveOverlayRecord[]>;
   requestIdentityFor(operationId: string): string;
   putContent(document: string): Promise<ArtifactRef>;
@@ -190,6 +193,7 @@ export class SkillCatalogSaveApplicationService
   async validateSaveBaseline(
     draft: SkillCatalogSaveDraft,
     operationId?: string,
+    abortSignal?: AbortSignal,
   ): Promise<SkillCatalogSaveBaselinePreview> {
     this.#assertMutationAllowed();
     const normalized = this.#normalizeAndScrubDraft(draft);
@@ -199,12 +203,13 @@ export class SkillCatalogSaveApplicationService
       stagedOperationId === undefined
         ? undefined
         : this.correctness.requestIdentityFor(stagedOperationId),
+      abortSignal,
     );
-    await this.#assertBaselineMatches(draft, currentState.entry);
+    await waitForRead(abortSignal, () => this.#assertBaselineMatches(draft, currentState.entry));
     const { effectiveVisibility, rootDocument, finalResources } =
-      await this.#resolveSaveRootAndResources(draft, normalized, currentState.entry);
+      await this.#resolveSaveRootAndResources(draft, normalized, currentState.entry, abortSignal);
     const baselineVersion = currentState.entry
-      ? ((await this.#resolvePackageVersion(currentState.entry)) ?? undefined)
+      ? ((await waitForRead(abortSignal, () => this.#resolvePackageVersion(currentState.entry!))) ?? undefined)
       : undefined;
     return {
       id: normalized.id,
@@ -225,7 +230,7 @@ export class SkillCatalogSaveApplicationService
   async #resolveSaveRootAndResources(
     draft: SkillCatalogSaveDraft,
     normalized: NormalizedSaveDraft,
-    existingEntry: SkillCatalogEntryV2 | null,
+    existingEntry: SkillCatalogEntryV2 | null, signal?: AbortSignal,
   ): Promise<{
     readonly effectiveVisibility: SkillVisibility;
     readonly rootDocument: string;
@@ -257,7 +262,7 @@ export class SkillCatalogSaveApplicationService
       existingEntry.packageRef &&
       this.correctness.readBytes
     ) {
-      const prevBytes = await this.correctness.readBytes(existingEntry.packageRef);
+      const prevBytes = await waitForRead(signal, () => this.correctness.readBytes!(existingEntry.packageRef!));
       const decodedPrev = decodeSkillPackageArchive(prevBytes);
       existingResources = decodedPrev.members
         .filter((m) => m.meta.path !== SKILL_PACKAGE_ROOT_PATH)
@@ -281,7 +286,9 @@ export class SkillCatalogSaveApplicationService
   async save(
     draft: SkillCatalogSaveDraft,
     operationId?: string,
+    abortSignal?: AbortSignal,
   ): Promise<SkillCatalogSaveOutcome> {
+    abortSignal?.throwIfAborted();
     this.#assertMutationAllowed();
     const normalized = this.#normalizeAndScrubDraft(draft);
     const { id, normalizedName, normalizedDescription, scrubbedCount } = normalized;
@@ -292,16 +299,18 @@ export class SkillCatalogSaveApplicationService
       stagedOperationId === undefined
         ? undefined
         : this.correctness.requestIdentityFor(stagedOperationId),
+      abortSignal,
     );
 
     const { effectiveVisibility, rootDocument, finalResources } =
-      await this.#resolveSaveRootAndResources(draft, normalized, currentState.entry);
+      await this.#resolveSaveRootAndResources(draft, normalized, currentState.entry, abortSignal);
 
     const encodedPackage = encodeSkillPackageArchive([
       { path: SKILL_PACKAGE_ROOT_PATH, content: rootDocument, kind: "root" },
       ...finalResources,
     ]);
 
+    abortSignal?.throwIfAborted();
     const content = await this.correctness.putContent(rootDocument);
     if (!operationId) {
       throw new Error("Skill mutation requires a durable tool operation id");
@@ -323,6 +332,7 @@ export class SkillCatalogSaveApplicationService
           "Multi-member skill package requires binary artifact storage",
         );
       }
+      abortSignal?.throwIfAborted();
       packageRef = await this.correctness.putBytes(encodedPackage.bytes);
     }
 
@@ -376,9 +386,10 @@ export class SkillCatalogSaveApplicationService
       sameSkillSaveDraft(replayMutation, candidate);
 
     if (!exactReplay) {
-      await this.#assertBaselineMatches(draft, currentState.entry);
+      await waitForRead(abortSignal, () => this.#assertBaselineMatches(draft, currentState.entry));
     }
 
+    abortSignal?.throwIfAborted();
     const mutation = exactReplay ? replayMutation : candidate;
     if (mutation.kind === "skill-create-v2" || mutation.kind === "skill-update-v2") {
       if (!this.correctness.stageV2) {
@@ -507,14 +518,14 @@ export class SkillCatalogSaveApplicationService
 
   async #readCurrent(
     skillId: string,
-    currentRequestIdentity?: string,
+    currentRequestIdentity?: string, signal?: AbortSignal,
   ): Promise<{ readonly entry: SkillCatalogEntryV2 | null; readonly replayRecord?: SkillCatalogSaveOverlayRecord }> {
-    const rawEntry = this.correctness.readCatalogEntryV2
-      ? await this.correctness.readCatalogEntryV2(skillId)
-      : await this.correctness.readCatalogEntry(skillId);
+    const rawEntry = await waitForRead(signal, () => this.correctness.readCatalogEntryV2
+      ? this.correctness.readCatalogEntryV2(skillId, signal)
+      : this.correctness.readCatalogEntry(skillId));
     let entry: SkillCatalogEntryV2 | null = rawEntry ? normalizeEntryToV2(rawEntry) : null;
 
-    const overlay = await this.correctness.readOverlay();
+    const overlay = await waitForRead(signal, () => this.correctness.readOverlay());
     const replayRecords = currentRequestIdentity === undefined
       ? []
       : overlay.filter((record) => record.requestIdentity === currentRequestIdentity);

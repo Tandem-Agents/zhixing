@@ -3,6 +3,7 @@
  */
 
 import * as path from "node:path";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
 
 /**
  * 将用户输入的路径解析为绝对路径。
@@ -66,13 +67,16 @@ export async function canReadAuthorizedFile(
     readonly path: string;
     readonly access: "read" | "write";
   }) => Promise<void>,
+  stopped?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (stopped?.()) return false;
   if (!authorizeFileAccess) return true;
   try {
-    await authorizeFileAccess({ path: filePath, access: "read" });
-    return true;
+    await waitForRead(signal, () => authorizeFileAccess({ path: filePath, access: "read" }));
+    return !stopped?.();
   } catch (error) {
-    if (error instanceof Error && error.name === "SecurityBlockError") {
+    if (stopped?.() || (error instanceof Error && error.name === "SecurityBlockError")) {
       return false;
     }
     throw error;

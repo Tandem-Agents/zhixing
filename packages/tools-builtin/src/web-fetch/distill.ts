@@ -26,23 +26,23 @@ export function buildDistillPrompt(url: string, content: string, prompt: string)
   return `${prompt}\n\n---\nSource URL: ${url}\n\nContent:\n${content}`;
 }
 
-/**
- * 累积 LLM 流式响应的 text_delta,返回完整文本。
- *
- * 忽略 thinking_delta / tool_call_* 等其他事件——distill 不期望工具调用,
- * 思考内容不应混入返回给主 agent 的 summary。
- *
- * 中止: 上游通过 chat() 时传入的 abortSignal 控制——signal abort 会让 generator
- * 的下一次 next() 抛错,本函数 for-await-of 自然中断,异常向上抛由 caller 处理。
- */
+/** Stop reading as soon as the summary exceeds the view, including for a slow model. */
 export async function collectStream(
   stream: AsyncGenerator<StreamEvent, void, undefined>,
+  maxChars = 100_000,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const chunks: string[] = [];
+  let summary = "";
   for await (const event of stream) {
-    if (event.type === "text_delta") {
-      chunks.push(event.text);
+    signal?.throwIfAborted();
+    if (event.type !== "text_delta") continue;
+    const remaining = maxChars - summary.length;
+    summary += event.text.slice(0, remaining);
+    if (event.text.length > remaining) {
+      const marker = "[... truncated]";
+      return summary.slice(0, Math.max(0, maxChars - marker.length)) + marker.slice(0, maxChars);
     }
   }
-  return chunks.join("");
+  signal?.throwIfAborted();
+  return summary;
 }

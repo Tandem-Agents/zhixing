@@ -5,24 +5,27 @@
  * and structured 3-axis writer-evidence / write-receipt propagation.
  */
 
+import { createHash } from "node:crypto";
+import { assertSupportedToolSchema } from "@zhixing-ai/agent-engine/schema";
 import {
-  assertSupportedToolSchema,
   type DispatchFenceVerifier,
+  ExecutionStartRefusedError,
   type EngineToolSpec,
   type JsonSchemaObject,
   type ThrownToolExecutionEvidence,
   type ToolCompletedOutcome,
   type ToolEffectClass,
-} from "@zhixing-ai/agent-engine";
+} from "@zhixing-ai/agent-engine/contracts";
 import type { ToolDefinition, ToolExecutionContext } from "@zhixing-ai/core";
 import {
   canGuaranteeFileCasForTarget,
+  claimLocalPermitFile,
   computeFileResourceVersion,
   reconcileDurableWriteReceipt,
   type UnmanagedWriterProtectionMode,
 } from "./file-cas.js";
 import { resolveCanonicalFileResourceKeys } from "./file-identity.js";
-import { BoundedStreamCollector, finalizeToolOutputWithReceipt } from "./streaming-output.js";
+import { BoundedStreamCollector, DEFAULT_MAX_SPILL_CAPTURE_BYTES, finalizeToolOutputWithReceipt } from "./streaming-output.js";
 import { resolveToolPath } from "./utils.js";
 
 export interface CreateBuiltinToolPortOptions {
@@ -46,6 +49,9 @@ export interface CreateBuiltinToolPortOptions {
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+// Local ports retain spent permits only for their lifetime. Evicting the
+// oldest key would silently turn an old dispatch into a new permission.
+const MAX_LOCAL_PERMITS = 65_536;
 const FILE_MUTATION_TOOL_NAMES = new Set(["write", "edit", "skill_materialize"]);
 const CAS_CAPABLE_FILE_TOOLS = new Set(["write", "edit"]);
 
@@ -73,7 +79,7 @@ class ToolPortEvidenceError extends Error implements ThrownToolExecutionEvidence
 export function adaptToolDefinitionToEngineSpec(
   tool: ToolDefinition,
   options: CreateBuiltinToolPortOptions,
-  sharedConsumedPermits?: Set<string>,
+  localClaims = new Set<string>(),
 ): EngineToolSpec {
   const schema = tool.inputSchema as unknown as JsonSchemaObject;
   assertSupportedToolSchema(schema);
@@ -85,7 +91,6 @@ export function adaptToolDefinitionToEngineSpec(
     tool.maxResultChars !== undefined
       ? Math.max(1024, tool.maxResultChars * 4)
       : (options.defaultMaxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
-  const consumedPermits = sharedConsumedPermits ?? new Set<string>();
   const unmanagedProtection: UnmanagedWriterProtectionMode =
     options.unmanagedWriterProtection ?? "os_mandatory_or_absent";
   const effectivePlatform = options.platformOverrideForTest ?? process.platform;
@@ -134,7 +139,7 @@ export function adaptToolDefinitionToEngineSpec(
           if (keySet.size === 0) {
             keySet.add(formatDomainWildcard(conflictDomain));
           }
-          return [...keySet].sort((a, b) => a.localeCompare(b, "en-US"));
+          return [...keySet].sort();
         }
       : undefined;
 
@@ -257,49 +262,34 @@ export function adaptToolDefinitionToEngineSpec(
           }
         }
 
-        // For non-CAS tools (which do not pass through `writeFileWithCas`), claim single-use permit here!
-        // For CAS file tools (`write`/`edit`), `writeFileWithCas` claims the permit atomically inside its exclusive critical section.
-        if (!isFileCasTool) {
-          if (ctx.dispatchPermit && consumedPermits.has(ctx.dispatchPermit)) {
-            throw new ToolPortEvidenceError(
-              `Duplicate or reused dispatchPermit "${ctx.dispatchPermit}" rejected before effect.`,
-              {
-                writerStopped: true,
-                effectNotStarted: true,
-                effectFailedCleanly: true,
-                finalCommitEpochFenced: true,
-                noExternalJob: true,
-              },
-            );
+        // Local admission is synchronous and shared across this port's tools.
+        // A durable verifier or receipt directory owns its own final claim.
+        try {
+          if (!ctx.dispatchPermit?.trim()) throw new Error("Missing dispatchPermit for this invocation.");
+          if (options.fenceVerifier) {
+            await verifyDispatchFence({ consumePermit: !isFileCasTool && tool.name !== "skill_materialize" });
+          } else if (options.durableReceiptDir) {
+            // File CAS checks an existing receipt first and claims here only
+            // at commitment. Every other mutation must use that same directory.
+            if (!isFileCasTool) await claimLocalPermitFile(options.durableReceiptDir, ctx.dispatchPermit);
+          } else {
+            const key = createHash("sha256").update(JSON.stringify([ctx.runId, ctx.dispatchPermit])).digest("base64");
+            if (localClaims.has(key)) {
+              throw new Error("Missing or reused dispatchPermit for this invocation.");
+            }
+            if (localClaims.size >= MAX_LOCAL_PERMITS) {
+              throw new Error("Local dispatch capacity exhausted. A long-lived port needs a dispatch fence verifier.");
+            }
+            localClaims.add(key);
           }
-          try {
-            await verifyDispatchFence({ consumePermit: true });
-          } catch (fenceErr) {
-            const msg = fenceErr instanceof Error ? fenceErr.message : String(fenceErr);
-            throw new ToolPortEvidenceError(msg, {
-              writerStopped: true,
-              effectNotStarted: true,
-              effectFailedCleanly: true,
-              finalCommitEpochFenced: true,
-              noExternalJob: true,
-            });
-          }
-          if (ctx.dispatchPermit) {
-            consumedPermits.add(ctx.dispatchPermit);
-          }
-        } else {
-          try {
-            await verifyDispatchFence({ consumePermit: false });
-          } catch (fenceErr) {
-            const msg = fenceErr instanceof Error ? fenceErr.message : String(fenceErr);
-            throw new ToolPortEvidenceError(msg, {
-              writerStopped: true,
-              effectNotStarted: true,
-              effectFailedCleanly: true,
-              finalCommitEpochFenced: true,
-              noExternalJob: true,
-            });
-          }
+        } catch (error) {
+          throw new ToolPortEvidenceError(error instanceof Error ? error.message : String(error), {
+            writerStopped: true,
+            effectNotStarted: true,
+            effectFailedCleanly: true,
+            finalCommitEpochFenced: true,
+            noExternalJob: true,
+          });
         }
       }
 
@@ -307,6 +297,7 @@ export function adaptToolDefinitionToEngineSpec(
         ...options.extraContext,
         workingDirectory: options.workingDirectory,
         abortSignal: ctx.abortSignal,
+        targetResources: ctx.targetResources,
         toolCallId: ctx.callKey,
         ...(ctx.spillPort ? { spillPort: ctx.spillPort } : {}),
         maxInlineOutputBytes: maxOutputBytes,
@@ -332,6 +323,8 @@ export function adaptToolDefinitionToEngineSpec(
 
       let result;
       try {
+        if (ctx.abortSignal.aborted) throw new ExecutionStartRefusedError(
+          "cancelled_before_dispatch", "cancelled", "Tool cancelled before entry.");
         result = await tool.call({ ...args }, execContext);
       } catch (err) {
         if ((err as { code?: unknown })?.code === "stale_writer_epoch") {
@@ -351,6 +344,8 @@ export function adaptToolDefinitionToEngineSpec(
       // `writerStopped === false` or post-mutation receipt persistence failure!) via 3-axis error contract!
       if (result.executionEvidence) {
         const ev = result.executionEvidence;
+        if (ev.permissionDenied && ev.effectNotStarted && ev.writerStopped && !result.writeReceipt?.committed)
+          throw new ExecutionStartRefusedError("permission_denied", "denied", result.content);
         if (ev.writerStopped === false || (!ev.casMismatch && ev.effectFailedCleanly === false)) {
           throw new ToolPortEvidenceError(result.content, {
             writerStopped: ev.writerStopped,
@@ -389,8 +384,29 @@ export function adaptToolDefinitionToEngineSpec(
         result.spillRef !== undefined ||
         result.spillStatus !== undefined;
 
+      // The engine first records the bounded result and releases execution
+      // resources. Do not make a confirmed effect wait for a second spill here.
+      const overCaptureLimit = ctx.spillPort && !ctx.spillPort.openSpillStream &&
+        Buffer.byteLength(result.content) > (options.maxSpillCaptureBytes ?? DEFAULT_MAX_SPILL_CAPTURE_BYTES);
+      const maxChars = tool.maxResultChars;
+      const limited = !result.isError && maxChars !== undefined && result.content.length > maxChars;
+      if (!limited && ctx.deferOutput && !overCaptureLimit && !toolOwnsSourceIdentityOrSpill && Buffer.byteLength(result.content) > maxOutputBytes) {
+        return finalizeToolOutputWithReceipt({
+          content: result.content, isError: result.isError === true,
+          ...(writeReceipt ? { writeReceipt } : {}),
+        });
+      }
+
+      // Retain a valid UTF-8 prefix, but hash and spill the original bytes even at a smaller character limit.
+      let inlineBytes = maxOutputBytes;
+      if (limited && maxChars < maxOutputBytes) {
+        const end = Math.max(0,Math.floor(maxChars));
+        const splitPair = end > 0 && /[\uD800-\uDBFF]/u.test(result.content.charAt(end-1));
+        inlineBytes = Math.min(inlineBytes,Buffer.byteLength(result.content.slice(0,splitPair ? end-1 : end)));
+      }
       const collector = new BoundedStreamCollector({
-        maxInlineBytes: maxOutputBytes,
+        maxInlineBytes: inlineBytes,
+        maxSpillCaptureBytes: options.maxSpillCaptureBytes,
         ...(toolOwnsSourceIdentityOrSpill ? {} : { spillPort: ctx.spillPort }),
       });
       await collector.pushAsync(result.content);
@@ -452,11 +468,13 @@ export function adaptToolDefinitionToEngineSpec(
 
 /**
  * Adapt a list of `@zhixing-ai/core` `ToolDefinition`s into `EngineToolSpec[]`.
+ * Without a durable authority the port retains up to 65,536 one-use permits,
+ * then refuses further mutations. Use fenceVerifier for persistent ownership.
  */
 export function createBuiltinToolPort(
   tools: readonly ToolDefinition[],
   options: CreateBuiltinToolPortOptions,
 ): readonly EngineToolSpec[] {
-  const sharedConsumedPermits = new Set<string>();
-  return tools.map((tool) => adaptToolDefinitionToEngineSpec(tool, options, sharedConsumedPermits));
+  const localClaims = new Set<string>();
+  return tools.map((tool) => adaptToolDefinitionToEngineSpec(tool, options, localClaims));
 }

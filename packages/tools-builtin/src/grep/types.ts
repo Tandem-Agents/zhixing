@@ -123,7 +123,7 @@ export interface GrepSearchOptions {
 
 export interface GrepSearchExecutor {
   name: GrepExecutorName;
-  qualify(plan: GrepSearchPlan): Promise<GrepExecutorQualification>;
+  qualify(plan: GrepSearchPlan, signal?: AbortSignal): Promise<GrepExecutorQualification>;
   search(
     plan: GrepSearchPlan,
     options?: GrepSearchOptions,

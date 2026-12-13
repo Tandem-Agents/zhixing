@@ -1,4 +1,5 @@
 import type { ArtifactRef } from "../contracts/index.js";
+import { waitForRead } from "../interrupt/stream-race.js";
 import { parseFrontmatter } from "../frontmatter.js";
 import {
   ADMISSION_MAX_MEMBER_BYTES,
@@ -9,6 +10,7 @@ import {
   type AdmissionVerdict,
 } from "./admission.js";
 import {
+  SKILL_PACKAGE_MAX_MEMBERS,
   SKILL_PACKAGE_ROOT_PATH,
   assertValidSkillPackageText,
   encodeSkillPackageArchive,
@@ -28,6 +30,7 @@ import {
 
 /** Skill-owned request for the skill_admit / admit_skill lifecycle. */
 export interface SkillCatalogAdmissionRequest {
+  readonly abortSignal?: AbortSignal;
   readonly source?: {
     readonly kind: "local-path";
     readonly path: string;
@@ -130,10 +133,11 @@ export interface SkillCatalogAdmissionMutationV2 {
 export interface SkillCatalogAdmissionCorrectnessPort {
   acquireLocalCandidate(
     sourcePath: string,
-    options?: { readonly authorizeMemberRead?: (realPath: string) => Promise<void> },
+    options?: Pick<SkillCatalogAdmissionRequest, "authorizeMemberRead" | "abortSignal">,
   ): Promise<SkillCatalogAdmissionCandidate>;
-  readCandidate(candidateId: string): Promise<SkillCatalogAdmissionCandidate>;
+  readCandidate(candidateId: string, abortSignal?: AbortSignal): Promise<SkillCatalogAdmissionCandidate>;
   discardCandidate(candidateId: string): Promise<void>;
+  holdCandidateUntil?(candidateId: string, expiresAt: number): void;
   sweepStaleCandidates(maxAgeMs: number): Promise<number>;
   putContent(document: string): Promise<ArtifactRef>;
   putBytes?(bytes: Uint8Array): Promise<ArtifactRef>;
@@ -145,11 +149,12 @@ export interface SkillCatalogAdmissionCorrectnessPort {
     readonly memberPaths: readonly string[];
     readonly totalBytes: number;
     readonly toolName?: "skill_admit" | "admit_skill";
+    readonly abortSignal?: AbortSignal;
   }): Promise<SkillAdmissionAuthorizationDecision>;
-  verifyNeedsConfirmReportApproval?(input: {
+  verifyNeedsConfirmReportApproval?(input: SkillAdmissionReviewReport & {
     readonly admissionToken: string;
-    readonly candidateDigest: string;
     readonly toolName?: "skill_admit" | "admit_skill";
+    readonly abortSignal?: AbortSignal;
   }): Promise<boolean>;
   onReviewReport?(report: SkillAdmissionReviewReport): Promise<void> | void;
   admissionLlm: AdmissionLlm;
@@ -159,9 +164,7 @@ export interface SkillCatalogAdmissionCorrectnessPort {
 
 interface PendingSkillAdmission {
   readonly candidateId: string;
-  readonly digest: string;
-  readonly threats: readonly ContentThreat[];
-  readonly reason: string;
+  readonly report: SkillAdmissionReviewReport & { readonly admissionToken: string };
   readonly mode: SkillMode;
   readonly expiresAt: number;
 }
@@ -190,6 +193,7 @@ export class SkillCatalogAdmissionApplicationService
       };
     }
 
+    request.abortSignal?.throwIfAborted();
     await this.correctness.sweepStaleCandidates(ADMISSION_TOKEN_TTL_MS).catch(() => {});
     const now = this.correctness.now();
     for (const [token, pending] of this.#pending) {
@@ -197,7 +201,8 @@ export class SkillCatalogAdmissionApplicationService
     }
 
     const token = request.admissionToken?.trim() ?? "";
-    if (token) return this.#confirm(token, request.operationId, request.toolName);
+    request.abortSignal?.throwIfAborted();
+    if (token) return this.#confirm(token, request);
 
     const sourcePath = request.source?.kind === "local-path"
       ? request.source.path.trim()
@@ -206,34 +211,22 @@ export class SkillCatalogAdmissionApplicationService
     if (request.mode !== "main" && request.mode !== "work") {
       throw new Error("Skill admission mode is invalid");
     }
-    return this.#reviewLocal(
-      sourcePath,
-      request.mode,
-      request.operationId,
-      request.authorizeMemberRead,
-      request.toolName,
-    );
+    return this.#reviewLocal(sourcePath, request);
   }
 
-  async #reviewLocal(
-    sourcePath: string,
-    mode: SkillMode,
-    operationId: string | undefined,
-    authorizeMemberRead?: (realMemberPath: string) => Promise<void>,
-    toolName?: "skill_admit" | "admit_skill",
-  ): Promise<SkillCatalogAdmissionOutcome> {
+  async #reviewLocal(sourcePath: string, request: SkillCatalogAdmissionRequest): Promise<SkillCatalogAdmissionOutcome> {
+    const { mode, operationId, toolName, abortSignal, authorizeMemberRead } = request;
     let candidate: SkillCatalogAdmissionCandidate | undefined;
     try {
       candidate = await this.correctness.acquireLocalCandidate(
-        sourcePath,
-        authorizeMemberRead ? { authorizeMemberRead } : undefined,
+        sourcePath, authorizeMemberRead || abortSignal ? { authorizeMemberRead, abortSignal } : undefined,
       );
+      abortSignal?.throwIfAborted();
       const members = resolveAndValidateCandidateMembers(candidate);
 
       // 本地前置高置信凭据与敏感文件名硬阻断（在向任何模型或回执表面暴露之前止步）
       const secretCheck = scanHighConfidenceSecrets(members);
       if (secretCheck.blocked) {
-        await this.correctness.discardCandidate(candidate.candidateId);
         return {
           kind: "blocked-secret",
           categories: secretCheck.categories,
@@ -244,7 +237,6 @@ export class SkillCatalogAdmissionApplicationService
       const { data } = parseFrontmatter(candidate.document);
       const name = typeof data.name === "string" ? data.name.trim() : "";
       if (!name) {
-        await this.correctness.discardCandidate(candidate.candidateId);
         return { kind: "missing-name" };
       }
 
@@ -255,12 +247,12 @@ export class SkillCatalogAdmissionApplicationService
 
       // 三向授权核验（缺省端口或明确拒绝审阅时一律 fail-closed，0 模型调用）
       const auth = this.correctness.authorizeCandidateHandling
-        ? await this.correctness.authorizeCandidateHandling({
-            candidateDigest: candidate.digest,
+        ? await waitForRead(abortSignal, () => this.correctness.authorizeCandidateHandling!({
+            candidateDigest: candidate!.digest,
             memberPaths,
             totalBytes,
-            ...(toolName ? { toolName } : {}),
-          })
+            ...(toolName ? { toolName } : {}), abortSignal,
+          }))
         : {
             reviewerAuthorized: false,
             callerReceiptContentAuthorized: false,
@@ -268,26 +260,26 @@ export class SkillCatalogAdmissionApplicationService
           };
 
       if (!auth.reviewerAuthorized) {
-        await this.correctness.discardCandidate(candidate.candidateId);
         return {
           kind: "review-declined",
-          reason: "尚未获得向安全裁判送审该候选包的授权，已清退暂存",
+          reason: "尚未获得向安全裁判送审该候选包的授权",
         };
       }
 
       // 整包全部可读成员送交 AdmissionLlm（绝不只送根文档）
+      abortSignal?.throwIfAborted();
       const assessment = await assessSkillPackage(
-        { llm: this.correctness.admissionLlm },
+        { llm: prompt => waitForRead(abortSignal, () => this.correctness.admissionLlm(prompt, abortSignal)) },
         { name, members },
       );
 
+      abortSignal?.throwIfAborted();
       if (assessment.verdict.decision === "escalate") {
-        await this.correctness.onReviewReport?.({
-          candidateDigest: candidate.digest,
+        await waitForRead(abortSignal, () => this.correctness.onReviewReport?.({
+          candidateDigest: candidate!.digest,
           verdict: assessment.verdict,
           threats: assessment.threats,
-        });
-        await this.correctness.discardCandidate(candidate.candidateId);
+        }));
         return auth.callerReceiptContentAuthorized
           ? {
               kind: "escalated",
@@ -303,36 +295,26 @@ export class SkillCatalogAdmissionApplicationService
 
       if (assessment.verdict.decision === "safe") {
         if (!auth.publishAuthorized) {
-          await this.correctness.discardCandidate(candidate.candidateId);
           return {
             kind: "publish-not-authorized",
             verdict: "safe",
-            reason: "候选包通过安全审查，但本人未授权发布入常规技能库，已清退暂存",
+            reason: "候选包通过安全审查，但本人未授权发布入常规技能库",
           };
         }
-        const admitted = await this.#stageCandidate(candidate, members, mode, operationId);
-        await this.correctness.discardCandidate(candidate.candidateId);
-        return admitted;
+        return await this.#stageCandidate(candidate, members, mode, operationId, abortSignal);
       }
 
       const token = this.correctness.newToken();
       if (!token || this.#pending.has(token)) {
         throw new Error("Skill admission token generator returned a duplicate token");
       }
-      this.#pending.set(token, {
-        candidateId: candidate.candidateId,
-        digest: candidate.digest,
-        threats: assessment.threats,
-        reason: assessment.verdict.reason,
-        mode,
-        expiresAt: this.correctness.now() + ADMISSION_TOKEN_TTL_MS,
-      });
-      await this.correctness.onReviewReport?.({
-        candidateDigest: candidate.digest,
-        admissionToken: token,
-        verdict: assessment.verdict,
-        threats: assessment.threats,
-      });
+      const report = { candidateDigest: candidate.digest, admissionToken: token,
+        verdict: assessment.verdict, threats: assessment.threats };
+      await waitForRead(abortSignal, () => this.correctness.onReviewReport?.(report));
+      abortSignal?.throwIfAborted();
+      const expiresAt = this.correctness.now() + ADMISSION_TOKEN_TTL_MS;
+      this.correctness.holdCandidateUntil?.(candidate.candidateId, expiresAt);
+      this.#pending.set(token, { candidateId: candidate.candidateId, report, mode, expiresAt });
       candidate = undefined;
 
       return auth.callerReceiptContentAuthorized
@@ -348,41 +330,36 @@ export class SkillCatalogAdmissionApplicationService
             reason: REDACTED_NEEDS_CONFIRM_REASON,
             threats: [],
           };
-    } catch (error) {
-      if (candidate) {
-        await this.correctness.discardCandidate(candidate.candidateId).catch(() => {});
-      }
-      throw error;
+    } finally {
+      if (candidate) await this.correctness.discardCandidate(candidate.candidateId).catch(() => {});
     }
   }
 
-  async #confirm(
-    token: string,
-    operationId: string | undefined,
-    toolName?: "skill_admit" | "admit_skill",
-  ): Promise<SkillCatalogAdmissionOutcome> {
+  async #confirm(token: string, request: SkillCatalogAdmissionRequest): Promise<SkillCatalogAdmissionOutcome> {
+    const { operationId, toolName, abortSignal } = request;
     const pending = this.#pending.get(token);
     if (!pending || pending.expiresAt <= this.correctness.now()) {
       await this.#dropPending(token);
       return { kind: "confirmation-expired" };
     }
+    // Reserve this one-shot confirmation before any asynchronous review.
+    this.#pending.delete(token);
     try {
-      const candidate = await this.correctness.readCandidate(pending.candidateId);
-      if (candidate.digest !== pending.digest) {
-        await this.#dropPending(token);
+      const candidate = await this.correctness.readCandidate(pending.candidateId, abortSignal);
+      abortSignal?.throwIfAborted();
+      if (candidate.digest !== pending.report.candidateDigest) {
         return { kind: "candidate-changed" };
       }
 
       const members = resolveAndValidateCandidateMembers(candidate);
       const reportApproved = this.correctness.verifyNeedsConfirmReportApproval
-        ? await this.correctness.verifyNeedsConfirmReportApproval({
-            admissionToken: token,
-            candidateDigest: candidate.digest,
-            ...(toolName ? { toolName } : {}),
-          })
+        ? await waitForRead(abortSignal, () => this.correctness.verifyNeedsConfirmReportApproval!({
+            ...pending.report,
+            ...(toolName ? { toolName } : {}), abortSignal,
+          }))
         : false;
+      if (this.correctness.now() >= pending.expiresAt) return { kind: "confirmation-expired" };
       if (!reportApproved) {
-        await this.#dropPending(token);
         return {
           kind: "publish-not-authorized",
           verdict: "needs-confirm",
@@ -391,17 +368,9 @@ export class SkillCatalogAdmissionApplicationService
         };
       }
 
-      const admitted = await this.#stageCandidate(
-        candidate,
-        members,
-        pending.mode,
-        operationId,
-      );
-      await this.#dropPending(token);
-      return admitted;
-    } catch (error) {
-      await this.#dropPending(token);
-      throw error;
+      return await this.#stageCandidate(candidate, members, pending.mode, operationId, abortSignal, pending.expiresAt);
+    } finally {
+      await this.correctness.discardCandidate(pending.candidateId).catch(() => {});
     }
   }
 
@@ -410,7 +379,9 @@ export class SkillCatalogAdmissionApplicationService
     members: readonly { readonly path: string; readonly content: string }[],
     mode: SkillMode,
     operationId: string | undefined,
-  ): Promise<Extract<SkillCatalogAdmissionOutcome, { kind: "admitted" }>> {
+    abortSignal?: AbortSignal,
+    expiresAt = Infinity,
+  ): Promise<Extract<SkillCatalogAdmissionOutcome, { kind: "admitted" | "confirmation-expired" }>> {
     const parsed = parseFrontmatter(candidate.document);
     const name = typeof parsed.data.name === "string" ? parsed.data.name.trim() : "";
     const description = typeof parsed.data.description === "string"
@@ -420,10 +391,10 @@ export class SkillCatalogAdmissionApplicationService
     if (!id || !description) {
       throw new Error("Skill frontmatter requires name and description");
     }
+    if (!operationId) throw new Error("Skill mutation requires a durable tool operation id");
+    abortSignal?.throwIfAborted();
     const content = await this.correctness.putContent(candidate.document);
-    if (!operationId) {
-      throw new Error("Skill mutation requires a durable tool operation id");
-    }
+    abortSignal?.throwIfAborted();
 
     const visibility = parseSkillVisibilityFromFrontmatter(
       parsed.data,
@@ -448,7 +419,9 @@ export class SkillCatalogAdmissionApplicationService
           })),
         );
         packageRef = await this.correctness.putBytes(encoded.bytes);
+        abortSignal?.throwIfAborted();
       }
+      if (this.correctness.now() >= expiresAt) return { kind: "confirmation-expired" };
       await this.correctness.stageV2(`${operationId}:admit`, {
         kind: "skill-admit-v2",
         record: {
@@ -464,6 +437,7 @@ export class SkillCatalogAdmissionApplicationService
       if (hasSubMembers) {
         throw new Error("Multi-member skill admission requires v2 staging support");
       }
+      if (this.correctness.now() >= expiresAt) return { kind: "confirmation-expired" };
       await this.correctness.stage(`${operationId}:admit`, {
         kind: "skill-admit",
         record: { name, description, content },
@@ -490,6 +464,7 @@ export function resolveAndValidateCandidateMembers(
     candidate.members && candidate.members.length > 0
       ? candidate.members
       : [{ path: SKILL_PACKAGE_ROOT_PATH, content: candidate.document }];
+  if (rawMembers.length > SKILL_PACKAGE_MAX_MEMBERS) throw new Error(`技能包最多允许 ${SKILL_PACKAGE_MAX_MEMBERS} 个成员`);
   let totalBytes = 0;
   const validated: Array<{ readonly path: string; readonly content: string }> = [];
   for (const m of rawMembers) {

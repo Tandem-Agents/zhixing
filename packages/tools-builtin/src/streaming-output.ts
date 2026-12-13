@@ -10,7 +10,7 @@ import type {
   ArtifactSpillStreamWriter,
   ToolCompletedOutcome,
   ToolWriteReceipt,
-} from "@zhixing-ai/agent-engine";
+} from "@zhixing-ai/agent-engine/contracts";
 
 export interface BoundedStreamCollectorOptions {
   /** Maximum inline UTF-8 bytes retained in memory for model-facing text. */
@@ -40,7 +40,7 @@ export interface BoundedStreamCollectionResult {
   readonly exceededHardLimit: boolean;
 }
 
-const DEFAULT_MAX_SPILL_CAPTURE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_SPILL_CAPTURE_BYTES = 64 * 1024 * 1024;
 
 /**
  * Incrementally hashes every byte passing through while capping in-memory inline retention to `maxInlineBytes`.
@@ -70,6 +70,7 @@ export class BoundedStreamCollector {
   private spillStreamFinalized = false;
   private spillStreamError: Error | undefined;
   private spillWriteChain: Promise<void> = Promise.resolve();
+  private pendingWrite = false;
 
   constructor(options: BoundedStreamCollectorOptions) {
     this.maxInlineBytes = Math.max(0, Math.floor(options.maxInlineBytes));
@@ -96,11 +97,18 @@ export class BoundedStreamCollector {
 
   /**
    * Append a chunk synchronously (chaining streaming spill writes sequentially).
-   * Returns `false` if `maxTotalBytes` hard limit is exceeded.
+   * A synchronous producer must declare its total byte cap or allow a
+   * streaming write to drain before the next push. False rejects this chunk
+   * before accounting. Unbounded producers should await pushAsync.
    */
   push(chunk: Buffer | Uint8Array | string): boolean {
+    if (this.spillStreamFinalized || this.exceededHardLimit) return false;
+    if (!chunk.length) return true;
+    if (this.pendingWrite && this.maxTotalBytes === undefined) {
+      this.exceededHardLimit = true;
+      return false;
+    }
     const buf = toBuffer(chunk);
-    if (buf.length === 0) return !this.exceededHardLimit;
 
     if (this.maxTotalBytes !== undefined && this.totalBytes + buf.length > this.maxTotalBytes) {
       this.exceededHardLimit = true;
@@ -128,10 +136,7 @@ export class BoundedStreamCollector {
           this.spillChunks.push(new Uint8Array(Buffer.from(buf)));
           this.spillCapturedBytes += buf.length;
         } else {
-          // Refuse dishonest partial spill capture: release buffered spill chunks and mark incomplete!
-          this.spillCaptureTruncated = true;
-          this.spillChunks.length = 0;
-          this.spillCapturedBytes = 0;
+          this.stopCapture();
         }
       }
     }
@@ -144,6 +149,25 @@ export class BoundedStreamCollector {
    * awaits streaming spill writes per chunk so V8 heap stays O(1) flat.
    */
   async pushAsync(chunk: Buffer | Uint8Array | string): Promise<boolean> {
+    if (typeof chunk === "string" && chunk.length > 32_768) {
+      const bytes = Buffer.byteLength(chunk);
+      if (this.maxTotalBytes !== undefined && this.totalBytes + bytes > this.maxTotalBytes) {
+        this.exceededHardLimit = true;
+        return false;
+      }
+      // A complete string has a known size. Avoid retaining even a partial
+      // spill when it cannot fit, and never split a UTF-16 surrogate pair.
+      if (this.spillPort && !this.spillPort.openSpillStream && this.spillCapturedBytes + bytes > this.maxSpillCaptureBytes)
+        this.stopCapture();
+      for (let start = 0; start < chunk.length;) {
+        let end = Math.min(start + 32_768, chunk.length);
+        if (end < chunk.length && (chunk.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
+        if (!this.push(chunk.slice(start, end))) return false;
+        if (this.spillStreamStarted) await this.spillWriteChain;
+        start = end;
+      }
+      return true;
+    }
     const ok = this.push(chunk);
     if (this.spillStreamStarted) {
       await this.spillWriteChain;
@@ -162,49 +186,40 @@ export class BoundedStreamCollector {
     return true;
   }
 
+  private stopCapture(): void {
+    this.spillCaptureTruncated = true;
+    this.spillChunks.length = 0;
+    this.spillCapturedBytes = 0;
+  }
+
   private enqueueStreamingSpill(currentChunk: Buffer, prevTotalBytes: number): void {
     const openSpillStream = this.spillPort?.openSpillStream;
     if (!openSpillStream) return;
 
     // Copy current chunk so caller buffer reuse (e.g. fs.read reusable Buffer) cannot overwrite queued writes!
-    const chunkCopy = new Uint8Array(Buffer.from(currentChunk));
+    const chunkCopy = Buffer.from(currentChunk);
 
-    if (!this.spillStreamStarted) {
-      this.spillStreamStarted = true;
-      // Flush exact prefix [0, prevTotalBytes) captured in inlineChunks before writing currentChunk!
-      // Because totalBytes only just crossed maxInlineBytes, prevTotalBytes <= maxInlineBytes so inlineChunks
-      // holds ALL bytes from offset 0 through prevTotalBytes with zero loss.
-      const prefixChunks: Uint8Array[] = [];
-      let prefixRemaining = prevTotalBytes;
-      for (const ic of this.inlineChunks) {
-        if (prefixRemaining <= 0) break;
-        const take = Math.min(ic.length, prefixRemaining);
-        prefixChunks.push(new Uint8Array(ic.subarray(0, take)));
-        prefixRemaining -= take;
-      }
-
-      this.spillWriteChain = this.spillWriteChain.then(async () => {
-        try {
-          this.spillStreamWriter = await openSpillStream.call(this.spillPort);
-          for (const pre of prefixChunks) {
-            if (pre.length > 0) {
-              await this.spillStreamWriter.write(pre);
-            }
-          }
-          await this.spillStreamWriter.write(chunkCopy);
-        } catch (err) {
-          this.spillStreamError = err instanceof Error ? err : new Error(String(err));
-        }
-      });
-      return;
-    }
-
+    const first = !this.spillStreamStarted;
+    this.spillStreamStarted = true;
+    if (this.maxTotalBytes === undefined) this.pendingWrite = true;
     this.spillWriteChain = this.spillWriteChain.then(async () => {
-      if (this.spillStreamError || !this.spillStreamWriter) return;
       try {
-        await this.spillStreamWriter.write(chunkCopy);
+        if (this.spillStreamError) return;
+        if (first) {
+          this.spillStreamWriter = await openSpillStream.call(this.spillPort);
+          let remaining = prevTotalBytes;
+          for (const chunk of this.inlineChunks) {
+            if (!remaining) break;
+            const prefix = chunk.subarray(0, remaining);
+            await this.spillStreamWriter.write(prefix);
+            remaining -= prefix.length;
+          }
+        }
+        await this.spillStreamWriter!.write(chunkCopy);
       } catch (err) {
         this.spillStreamError = err instanceof Error ? err : new Error(String(err));
+      } finally {
+        this.pendingWrite = false;
       }
     });
   }

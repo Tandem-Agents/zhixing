@@ -1,12 +1,14 @@
-import * as fs from "node:fs/promises";
+import { canReadAuthorizedFile } from "../utils.js";
+import { TextDecoder } from "node:util";
+import { createReadStream } from "node:fs";
 import {
   GREP_DEFAULT_TIMEOUT_MS,
   GREP_MAX_DIAGNOSTIC_NOTES,
 } from "./constants.js";
 import { sortGrepFiles, toDisplayPath } from "./paths.js";
 import {
-  decodeGrepFileBytes,
-  splitLogicalLines,
+  countUnicodeScalars,
+  grepEncoding,
   toGrepLineText,
 } from "./text.js";
 import type {
@@ -17,6 +19,7 @@ import type {
   GrepLineText,
   GrepMatch,
   GrepSearchError,
+  GrepSearchExecution,
   GrepSearchOptions,
   GrepSearchPlan,
   GrepSearchResult,
@@ -65,10 +68,6 @@ export class GrepResultCollector {
   addNote(note: string): void {
     if (this.notes.length >= GREP_MAX_DIAGNOSTIC_NOTES) return;
     this.notes.push(note);
-  }
-
-  setScannedFileCount(scannedFileCount: number): void {
-    this.scannedFileCount = scannedFileCount;
   }
 
   addScannedFileCount(scannedFileCount: number): void {
@@ -123,31 +122,115 @@ export class GrepResultCollector {
     const stateError = this.checkExecutionState();
     if (stateError !== null) return stateError;
 
-    let bytes: Uint8Array;
+    const { contextLines, maxLineChars, pattern } = this.plan.query;
+    const window: GrepContextLine[] = [];
+    const hits: number[] = [];
+    let line = 0;
+    const flush = (through: number) => {
+      while (hits.length && hits[0]! <= through) {
+        const at = hits.shift()! - window[0]!.line;
+        if (!this.addMatch(absolutePath, {
+          ...window[at]!,
+          contextBefore: window.slice(Math.max(0, at - contextLines), at),
+          contextAfter: window.slice(at + 1, at + 1 + contextLines),
+        })) return;
+      }
+    };
+
+    // JS regular expressions need a whole logical line. Literal searches can
+    // also span arbitrarily long lines with a bounded overlap.
+    const literal = !/[.*+?^${}()|[\]\\]/u.test(pattern);
+    const limit = 4 * 1024 * 1024;
+    let pending = "", overflow = 0, matched = false;
+    const append = (part: string) => {
+      pending += part;
+      if (pending.length <= limit) return;
+      if (!literal || pattern.length > limit || maxLineChars * 2 > limit) {
+        this.addNote(`Line ${line + 1} exceeds the bounded regular expression buffer.`);
+        this.markTruncated();
+        return;
+      }
+      matched ||= this.plan.regexp.test(pending);
+      const retain = Math.max(pattern.length, maxLineChars * 2, 1);
+      if (!overflow) preview = toGrepLineText(pending, maxLineChars).text;
+      const cut = pending.length - retain;
+      const boundary = cut > 0 && /[\uDC00-\uDFFF]/u.test(pending[cut]!) ? cut - 1 : cut;
+      overflow += countUnicodeScalars(pending.slice(0, boundary));
+      pending = pending.slice(boundary);
+    };
+    let preview = "";
+    const endLine = () => {
+      line++;
+      if (matched || this.plan.regexp.test(pending)) hits.push(line);
+      const text = overflow
+        ? { text: preview, truncated: true, omittedScalars: overflow + countUnicodeScalars(pending) - maxLineChars }
+        : toGrepLineText(pending, maxLineChars);
+      window.push({ line, text });
+      if (window.length > contextLines * 2 + 1) window.shift();
+      flush(line - contextLines);
+      pending = "";
+      matched = false;
+      overflow = 0;
+    };
+
+    // A NUL in the last block still invalidates the whole file. Roll back
+    // only this candidate's bounded results, even if its output budget ran out.
+    const startChars = this.resultChars, startMatches = this.matchedLineCount;
+    const discard = () => {
+      this.files.delete(absolutePath);
+      this.resultChars = startChars;
+      this.matchedLineCount = startMatches;
+      this.truncated = false;
+    };
+    let decoder: TextDecoder | undefined;
+    let afterCR = false;
+    const consume = (block: string) => {
+      if (!block) return;
+      if (block.includes("\0")) { discard(); return true; }
+      if (this.truncated) return;
+      let start = afterCR && block[0] === "\n" ? 1 : 0;
+      afterCR = block.endsWith("\r");
+      for (let i = start; i < block.length; i++) {
+        if (block[i] !== "\n" && block[i] !== "\r") continue;
+        append(block.slice(start, i));
+        if (this.truncated) return;
+        endLine();
+        if (this.truncated) return;
+        if (block[i] === "\r" && block[i + 1] === "\n") i++;
+        start = i + 1;
+      }
+      append(block.slice(start));
+    };
+
     try {
-      bytes = await fs.readFile(absolutePath);
+      for await (const bytes of createReadStream(absolutePath, { signal: this.options.abortSignal })) {
+        const error = this.checkExecutionState();
+        if (error) return error;
+        decoder ??= new TextDecoder(grepEncoding(bytes).replace("-bom", ""));
+        if (consume(decoder.decode(bytes, { stream: true }))) return null;
+      }
     } catch {
+      discard();
+      const error = this.checkExecutionState();
+      if (error) return error;
       this.addNote(`Skipped unreadable file: ${toDisplayPath(absolutePath, this.plan.query.workingDirectory)}`);
       return null;
     }
+    if (consume(decoder?.decode() ?? "")) return null;
+    if (!this.truncated && (pending || overflow)) endLine();
+    if (!this.truncated) flush(line);
+    return this.checkExecutionState();
+  }
 
-    const decoded = decodeGrepFileBytes(bytes);
-    if (decoded.text.includes("\0")) return null;
+  readonly stopped = () => this.checkExecutionState() !== null;
 
-    const lines = splitLogicalLines(decoded.text);
+  canRead(file: string): Promise<boolean> {
+    return canReadAuthorizedFile(file, this.options.authorizeFileAccess, this.stopped, this.options.abortSignal);
+  }
 
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index]!;
-      if (!this.plan.regexp.test(line)) continue;
-
-      const keepGoing = this.addMatch(absolutePath, lines, index);
-      if (!keepGoing) break;
-
-      const nextStateError = this.checkExecutionState();
-      if (nextStateError !== null) return nextStateError;
-    }
-
-    return null;
+  result(): GrepSearchExecution {
+    const error = this.checkExecutionState();
+    return error ? { ok: false, error } : { ok: true, result: this.finish() };
   }
 
   finish(): GrepSearchResult {
@@ -173,19 +256,8 @@ export class GrepResultCollector {
     };
   }
 
-  private addMatch(
-    absolutePath: string,
-    lines: readonly string[],
-    lineIndex: number,
-  ): boolean {
+  private addMatch(absolutePath: string, match: GrepMatch): boolean {
     if (!this.canAddNewMatch(absolutePath)) return false;
-
-    const match = buildMatch(
-      lines,
-      lineIndex,
-      this.plan.query.contextLines,
-      this.plan.query.maxLineChars,
-    );
     const displayPath = toDisplayPath(
       absolutePath,
       this.plan.query.workingDirectory,
@@ -242,46 +314,6 @@ export class GrepResultCollector {
     this.files.set(absolutePath, file);
     return file;
   }
-}
-
-function buildMatch(
-  lines: readonly string[],
-  lineIndex: number,
-  contextLines: number,
-  maxLineChars: number,
-): GrepMatch {
-  return {
-    line: lineIndex + 1,
-    text: toGrepLineText(lines[lineIndex]!, maxLineChars),
-    contextBefore: buildContextLines(
-      lines,
-      Math.max(0, lineIndex - contextLines),
-      lineIndex,
-      maxLineChars,
-    ),
-    contextAfter: buildContextLines(
-      lines,
-      lineIndex + 1,
-      Math.min(lines.length, lineIndex + contextLines + 1),
-      maxLineChars,
-    ),
-  };
-}
-
-function buildContextLines(
-  lines: readonly string[],
-  startIndex: number,
-  endIndex: number,
-  maxLineChars: number,
-): GrepContextLine[] {
-  const context: GrepContextLine[] = [];
-  for (let index = startIndex; index < endIndex; index++) {
-    context.push({
-      line: index + 1,
-      text: toGrepLineText(lines[index]!, maxLineChars),
-    });
-  }
-  return context;
 }
 
 function estimateMatchChars(displayPath: string, match: GrepMatch): number {

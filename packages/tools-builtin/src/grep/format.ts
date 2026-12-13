@@ -25,6 +25,7 @@ export function formatGrepSearchError(error: GrepSearchError): ToolResult {
 }
 
 function formatNoMatches(result: GrepSearchResult): string {
+  if (result.truncated) return `No matches returned before the search was truncated. ${result.diagnostics.notes?.at(-1) ?? ""}`.trim();
   return `No matches found for pattern "${result.query.pattern}".`;
 }
 

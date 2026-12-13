@@ -1,5 +1,4 @@
 import * as fs from "node:fs/promises";
-import { canReadAuthorizedFile } from "../utils.js";
 import { listGrepCandidateFiles } from "./candidate-files.js";
 import { GrepResultCollector } from "./collector.js";
 import type {
@@ -26,23 +25,16 @@ export const nodeGrepSearchExecutor: GrepSearchExecutor = {
       options,
     );
 
+    const initial = collector.checkExecutionState();
+    if (initial) return { ok: false, error: initial };
     const stat = await fs.stat(plan.absoluteSearchPath);
-    if (stat.isFile()) {
-      if (
-        !(await canReadAuthorizedFile(
-          plan.absoluteSearchPath,
-          options.authorizeFileAccess,
-        ))
-      ) {
-        return { ok: true, result: collector.finish() };
-      }
-    }
+    if (stat.isFile() && !await collector.canRead(plan.absoluteSearchPath)) return collector.result();
     const files = stat.isFile()
       ? [plan.absoluteSearchPath]
       : listGrepCandidateFiles(
           plan.absoluteSearchPath,
           plan.query.glob,
-          options.authorizeFileAccess,
+          options.authorizeFileAccess, collector.stopped, options.abortSignal,
         );
 
     for await (const absolutePath of files) {
@@ -55,6 +47,6 @@ export const nodeGrepSearchExecutor: GrepSearchExecutor = {
       if (collector.hasTruncated) break;
     }
 
-    return { ok: true, result: collector.finish() };
+    return collector.result();
   },
 };

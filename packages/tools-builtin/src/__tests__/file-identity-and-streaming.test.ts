@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+  createAgentEngine,
+  MemoryJournal,
   ResourceLockCoordinator,
   resourceKeySetsOverlap,
   type ArtifactSpillPort,
@@ -26,6 +28,100 @@ describe("tools-builtin file identity, bounded streaming, spill/receipt orthogon
 
   beforeEach(async () => {
     tmpDir = await createTempDir("tools-builtin-v2");
+  });
+
+  it("consumes a local non-file permit before yielding and uses the verifier for fenced dispatch", async () => {
+    let starts = 0;
+    const task = {
+      name: "fixture", description: "record a start", inputSchema: { type: "object" as const, properties: {} },
+      effectClass: "stateful_local" as const,
+      async call() { starts++; return { content: "ok" }; },
+    };
+    const context = { runId: "r", writerEpoch: 1, callKey: "call", dispatchPermit: "permit",
+      effectIdempotencyKey: "key", abortSignal: new AbortController().signal };
+    const [local] = createBuiltinToolPort([task], { workingDirectory: tmpDir });
+    const first = local!.execute({}, context);
+    await expect(local!.execute({}, { ...context })).rejects.toMatchObject({ effectNotStarted: true });
+    await first;
+    expect(starts).toBe(1);
+    let checks = 0;
+    const [fenced] = createBuiltinToolPort([task], {
+      workingDirectory: tmpDir,
+      fenceVerifier: {
+        async verify<T>(request: { readonly consumePermit?: boolean }) {
+          expect(request.consumePermit).toBe(true);
+          if (++checks > 1) throw new Error("already consumed");
+          return undefined as T;
+        },
+      },
+    });
+    await fenced!.execute({}, context);
+    await expect(fenced!.execute({}, { ...context, abortSignal: new AbortController().signal }))
+      .rejects.toMatchObject({ effectNotStarted: true });
+    expect([starts, checks]).toEqual([2, 2]);
+  });
+
+  it.each(["writeSpill", "finish"])("keeps a committed receipt while %s is unresponsive", async mode => {
+    let release!: () => void, entered!: () => void, writes = 0;
+    const pending = new Promise<void>(r => { release = r; });
+    const spilling = new Promise<void>(r => { entered = r; });
+    const hang = async (): Promise<never> => {
+      entered();
+      await pending;
+      throw new Error("Storage ended after the run");
+    };
+    const spillPort: ArtifactSpillPort = {
+      writeSpill: hang,
+      ...(mode === "finish" ? { openSpillStream: () => ({ write() {}, finish: hang }) } : {}),
+      readPage: async () => new Uint8Array(),
+    };
+    const locks = new ResourceLockCoordinator();
+    const journal = new MemoryJournal();
+    const tools = createBuiltinToolPort([{
+      name: "store_report", description: "Write the report",
+      inputSchema: { type: "object" }, effectClass: "stateful_local", conflictDomain: "report",
+      async call() {
+        writes++;
+        return { content: writes === 1 ? "x".repeat(8192) : "next", writeReceipt: { committed: true, target: "report" } };
+      },
+    }], { workingDirectory: tmpDir, defaultMaxOutputBytes: 256 });
+    const seen = new Set<string>();
+    const e = createAgentEngine({ journal, lockCoordinator: locks, spillPort, modelPort: {
+      canContinue: () => false,
+      async *stream(req) {
+        if (seen.has(req.runId)) {
+          yield { type: "text_delta", text: "ok" };
+          yield { type: "turn_end", stopReason: "end_turn" };
+          return;
+        }
+        seen.add(req.runId);
+        const call = { sourceIndex: 0, providerCallId: "tool" };
+        yield { type: "tool_call_start", name: "store_report", ...call };
+        yield { type: "tool_call_delta", ...call, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...call };
+        yield { type: "turn_end", stopReason: "tool_use" };
+      },
+    } });
+    const spec = { tools, input: "write", target: {
+      provider: "local", endpoint: "fixture", authDomain: "test", protocol: "openai-responses", model: "m",
+    } };
+    const h = await e.open("first",spec,"input");
+    try {
+      await spilling;
+      const records = await journal.read("first", 0);
+      const saved = records.map(r => r.entry).find(entry =>
+        entry.kind === "writer_state_update" && entry.settledSnapshot?.writeReceipt?.committed);
+      expect(saved).toMatchObject({ writerLiveness: "terminated_verified",
+        settledSnapshot: { status: "ok", outputTruncated: true, writeReceipt: { committed: true } } });
+      expect(locks.activeHoldCount).toBe(0);
+      const peer = await (await e.open("next", spec, "input")).waitForTerminal();
+      expect(peer.status).toBe("completed");
+      expect((await e.submit(h,"stop",{ type:"cancel" })).status).toBe("consumed");
+      const result = await h.waitForTerminal();
+      expect(result.status).toBe("cancelled");
+      expect(result.settlements).toMatchObject([{ writeReceipt: { committed:true }, outputTruncated:true }]);
+      expect(writes).toBe(2);
+    } finally { release(); }
   });
 
   it("maps hardlinks and relative/absolute paths to overlapping canonical resource keys", async () => {

@@ -1,3 +1,4 @@
+import { watchDeadline } from "./deadline.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import * as fsSync from "node:fs";
@@ -8,6 +9,7 @@ import type { LogRecordPort } from "../logging/contracts.js";
 import {
   ensureWin32JobRunnerExe,
   ensureWin32JobRunnerExeSync,
+  prepareWin32Runner,
   type Win32JobRunnerProof,
 } from "./win32-job-runner.js";
 
@@ -20,6 +22,7 @@ export interface ProcessTreeExitProof {
   readonly writerStopped: boolean;
   readonly jobObjectBound?: boolean;
   readonly suspendedSpawn?: boolean;
+  readonly effectNotStarted?: true;
   readonly detachedBackground?: boolean;
   readonly activeProcessesRemaining?: number;
 }
@@ -106,18 +109,15 @@ export async function execManagedCommand(
   command: string,
   options: ExecManagedCommandOptions,
 ): Promise<ManagedCommandResult> {
-  if (options.signal?.aborted) {
-    return {
-      exitCode: 130,
-      terminatedBy: "abort",
-      proof: {
-        rootExited: true,
-        descendantsExited: true,
-        pipesClosed: true,
-        writerStopped: true,
-      },
-    };
-  }
+  const deadline = Date.now() + Math.max(1, options.timeoutMs);
+  const notStarted = (): ManagedCommandResult => ({
+    exitCode: options.signal?.aborted ? 130 : 124,
+    terminatedBy: options.signal?.aborted ? "abort" : "timeout",
+    proof: {
+      effectNotStarted: true, rootExited: true, descendantsExited: true, pipesClosed: true, writerStopped: true,
+    },
+  });
+  if (options.signal?.aborted) return notStarted();
 
   const killGraceMs = Math.max(50, Math.floor(options.killGraceMs ?? DEFAULT_KILL_GRACE_MS));
   const pipeDrainGraceMs = Math.max(
@@ -130,7 +130,8 @@ export async function execManagedCommand(
   let winProofPath: string | undefined;
 
   if (isWin) {
-    winRunnerExe = await ensureWin32JobRunnerExe();
+    winRunnerExe = await prepareWin32Runner(options.signal, deadline - Date.now());
+    if (!winRunnerExe || options.signal?.aborted || Date.now() >= deadline) return notStarted();
     winProofPath = path.join(
       os.tmpdir(),
       `zhixing-proc-proof-${process.pid}-${crypto.randomUUID()}.json`,
@@ -141,7 +142,7 @@ export async function execManagedCommand(
     let settled = false;
     let terminating = false;
     let onAbort: (() => void) | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let timeoutTimer: (() => void) | null = null;
     let stdoutClosed = false;
     let stderrClosed = false;
     let childExited = false;
@@ -159,6 +160,7 @@ export async function execManagedCommand(
       ...(options.simulateWin32BindFailureForTest ? ["--simulate-bind-failure"] : []),
     ];
 
+    if (options.signal?.aborted || Date.now() >= deadline) return resolve(notStarted());
     const child: ChildProcess = isWin
       ? spawn(winRunnerExe!, winArgs, {
           cwd: options.cwd,
@@ -168,9 +170,13 @@ export async function execManagedCommand(
       : spawn(command, {
           cwd: options.cwd,
           shell: true,
+          windowsHide: true,
           detached: true,
           stdio: ["ignore", "pipe", "pipe"],
         });
+
+    // A closed control pipe must still be resolved by real exit evidence.
+    child.stdin?.on("error", () => undefined);
 
     const pipeWaiters: (() => void)[] = [];
     const notifyPipeClosed = (): void => {
@@ -217,7 +223,7 @@ export async function execManagedCommand(
         onAbort = null;
       }
       if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
+        timeoutTimer();
         timeoutTimer = null;
       }
     };
@@ -275,7 +281,7 @@ export async function execManagedCommand(
           winProof?.rootExited === true &&
           (rootPid === undefined || !isPidAlive(rootPid));
         const descendantsExited =
-          winProof?.jobObjectBound === true &&
+          (winProof?.jobObjectBound === true || bindFailedBeforeStart) &&
           winProof?.descendantsExited === true &&
           winProof?.activeProcessesRemaining === 0;
         proof = {
@@ -284,6 +290,7 @@ export async function execManagedCommand(
           descendantsExited,
           pipesClosed,
           writerStopped: rootExited && descendantsExited && pipesClosed,
+          ...(winProof?.effectNotStarted ? { effectNotStarted: true } : {}),
           jobObjectBound: winProof?.jobObjectBound === true,
           suspendedSpawn: winProof?.suspendedSpawn === true,
           ...(winProof ? { activeProcessesRemaining: winProof.activeProcessesRemaining } : {}),
@@ -307,9 +314,52 @@ export async function execManagedCommand(
       return { proof, bindFailedBeforeStart, bindError };
     };
 
+    let outputLimitDuringDrain = false;
+    const finishAfterExit = async (reason: ProcessStopReason): Promise<void> => {
+      const { proof, bindFailedBeforeStart, bindError } = await buildVerifiedProof();
+      if (outputLimitDuringDrain) reason = "output_limit";
+      if (!proof.writerStopped) {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        options.records?.record({
+          event: "unverified_process_termination",
+          result: "failure",
+          data: {
+            rootExited: proof.rootExited, descendantsExited: proof.descendantsExited,
+            pipesClosed: proof.pipesClosed, writerStopped: false, stopReason: reason,
+          },
+        });
+        throw new UnverifiedProcessTerminationError(
+          `Managed process ${reason} failed 3-proof verification (rootExited=${proof.rootExited}, descendantsExited=${proof.descendantsExited}, pipesClosed=${proof.pipesClosed}).`,
+          proof, reason,
+        );
+      }
+      if (bindFailedBeforeStart || (reason === "natural_exit" && proof.effectNotStarted)) {
+        throw new Win32JobBindFailedError(
+          `Win32 Job Object command did not start: ${bindError ?? "resume failed"}`, proof,
+        );
+      }
+      if (reason !== "natural_exit") {
+        options.records?.record({
+          event: "stopped", result: "success", data: { pid: proof.rootPid, stopReason: reason },
+        });
+      }
+      finishSuccess({
+        exitCode: childExitCode ?? (reason === "natural_exit" ? 1 : 137),
+        ...(reason === "natural_exit" ? {} : { terminatedBy: reason }),
+        proof,
+      });
+    };
+
     const escalateAndTerminate = (reason: "abort" | "timeout" | "output_limit"): void => {
       if (settled || terminating) return;
       terminating = true;
+      if (childExited && reason === "output_limit") {
+        outputLimitDuringDrain = true;
+        return;
+      }
       cleanup();
 
       void (async () => {
@@ -362,60 +412,28 @@ export async function execManagedCommand(
             }
           }
 
-          const { proof, bindFailedBeforeStart, bindError } = await buildVerifiedProof();
-          if (bindFailedBeforeStart) {
-            finishError(
-              new Win32JobBindFailedError(
-                `Win32 Job Object binding failed before process resumed: ${bindError ?? "unknown error"}`,
-                proof,
-              ),
-            );
-            return;
-          }
-          if (!proof.writerStopped) {
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-            child.unref();
-            options.records?.record({
-              event: "unverified_process_termination",
-              result: "failure",
-              data: {
-                rootExited: proof.rootExited,
-                descendantsExited: proof.descendantsExited,
-                pipesClosed: proof.pipesClosed,
-                writerStopped: proof.writerStopped,
-                stopReason: reason,
-              },
-            });
-            finishError(
-              new UnverifiedProcessTerminationError(
-                `Managed process termination failed 3-proof verification (rootExited=${proof.rootExited}, descendantsExited=${proof.descendantsExited}, pipesClosed=${proof.pipesClosed}).`,
-                proof,
-                reason,
-              ),
-            );
-            return;
-          }
-
-          options.records?.record({
-            event: "stopped",
-            result: "success",
-            data: { pid: proof.rootPid, stopReason: reason },
-          });
-          finishSuccess({
-            exitCode: childExitCode ?? 137,
-            terminatedBy: reason,
-            proof,
-          });
+          await finishAfterExit(reason);
         } catch (err) {
           finishError(err);
         }
       })();
     };
 
+    let awaitingResume = isWin;
     child.stdout?.on("data", (chunk: Buffer | string) => {
       if (settled || terminating) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (awaitingResume) {
+        // The native runner is bound and suspended. It cannot emit command
+        // output until GO, so this one byte never enters the output stream.
+        if (buf.length !== 1 || buf[0] !== 0x52 || options.signal?.aborted) {
+          return escalateAndTerminate("abort");
+        }
+        if (Date.now() >= deadline) return escalateAndTerminate("timeout");
+        awaitingResume = false;
+        child.stdin!.write("GO\n");
+        return;
+      }
       const keepGoing = options.onStdoutChunk?.(buf);
       if (keepGoing === false) {
         escalateAndTerminate("output_limit");
@@ -452,6 +470,8 @@ export async function execManagedCommand(
       for (const wake of waiters) wake();
 
       if (terminating || settled) return;
+      // Exit and cancellation must never race to consume the same native proof.
+      cleanup();
 
       void (async () => {
         try {
@@ -462,54 +482,14 @@ export async function execManagedCommand(
               await sleepMs(15);
             }
           }
-          const { proof, bindFailedBeforeStart, bindError } = await buildVerifiedProof();
-          if (bindFailedBeforeStart) {
-            finishError(
-              new Win32JobBindFailedError(
-                `Win32 Job Object binding failed before process resumed: ${bindError ?? "unknown error"}`,
-                proof,
-              ),
-            );
-            return;
-          }
-          // Enforce all 3 exit proofs on natural exit too (never report clean success with live descendants or open pipes!).
-          if (!proof.writerStopped) {
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-            child.unref();
-            options.records?.record({
-              event: "unverified_process_termination",
-              result: "failure",
-              data: {
-                rootExited: proof.rootExited,
-                descendantsExited: proof.descendantsExited,
-                pipesClosed: proof.pipesClosed,
-                writerStopped: proof.writerStopped,
-                stopReason: "natural_exit",
-              },
-            });
-            finishError(
-              new UnverifiedProcessTerminationError(
-                `Managed process natural exit failed 3-proof verification (rootExited=${proof.rootExited}, descendantsExited=${proof.descendantsExited}, pipesClosed=${proof.pipesClosed}).`,
-                proof,
-                "natural_exit",
-              ),
-            );
-            return;
-          }
-          finishSuccess({
-            exitCode: childExitCode ?? 1,
-            proof,
-          });
+          await finishAfterExit("natural_exit");
         } catch (err) {
           finishError(err);
         }
       })();
     });
 
-    timeoutTimer = setTimeout(() => {
-      escalateAndTerminate("timeout");
-    }, Math.max(1, options.timeoutMs));
+    timeoutTimer = watchDeadline(deadline, () => escalateAndTerminate("timeout"));
 
     if (options.signal) {
       onAbort = () => {
@@ -591,9 +571,8 @@ function buildWin32DetachedHandle(input: {
 
   // Automatically clean up `%TEMP%\zhixing-bg-job-*` when the detached Job Object watcher exits naturally,
   // even if the caller never calls `isAlive()` or `terminateAndVerify()`.
-  watcher.once("exit", () => {
-    void tryAdoptAndCleanNaturalExit();
-  });
+  if (watcher.exitCode !== null || watcher.signalCode !== null) void tryAdoptAndCleanNaturalExit();
+  else watcher.once("exit", () => { void tryAdoptAndCleanNaturalExit(); });
 
   return {
     jobId,
@@ -707,170 +686,106 @@ function buildWin32DetachedHandle(input: {
   };
 }
 
-/**
- * Non-blocking async variant of `spawnDetachedBackgroundProcess` (compiles/loads Win32 Job Object
- * helper and awaits `ready.json` asynchronously without blocking the Node.js event loop).
- */
-export async function spawnDetachedBackgroundProcessAsync(input: {
+interface BackgroundRequest {
   readonly command: string;
   readonly args?: readonly string[];
   readonly cwd: string;
   readonly jobId?: string;
-}): Promise<DetachedBackgroundProcessHandle> {
-  const jobId = input.jobId ?? `bg-proc-${crypto.randomUUID()}`;
-  const startedAtMs = Date.now();
-
-  if (process.platform === "win32") {
-    const runnerExe = await ensureWin32JobRunnerExe();
-    const stateDir = path.join(
-      os.tmpdir(),
-      `zhixing-bg-job-${process.pid}-${crypto.randomUUID()}`,
-    );
-    await fs.mkdir(stateDir, { recursive: true });
-    const fullCmdLine = [input.command, ...(input.args ?? [])].map(quoteWin32Arg).join(" ");
-    const watcher = spawn(
-      runnerExe,
-      [
-        "--detached-bg",
-        "--state-dir",
-        stateDir,
-        "--cwd",
-        input.cwd,
-        "--grace-ms",
-        "1500",
-        "--cmdline-b64",
-        Buffer.from(fullCmdLine, "utf8").toString("base64"),
-      ],
-      {
-        cwd: input.cwd,
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-      },
-    );
-    watcher.unref();
-
-    const readyPath = path.join(stateDir, "ready.json");
-    let rootPid = watcher.pid ?? 0;
-    const readyDeadline = Date.now() + 3_000;
-    while (Date.now() < readyDeadline) {
-      try {
-        const raw = await fs.readFile(readyPath, "utf8");
-        const parsed = JSON.parse(raw) as {
-          ok?: boolean;
-          rootPid?: number;
-          error?: string;
-        };
-        if (parsed.ok === false) {
-          await fs.rm(stateDir, { recursive: true, force: true }).catch(() => undefined);
-          throw new Error(
-            `Failed to spawn detached Windows Job Object process for "${jobId}": ${parsed.error ?? "unknown error"}`,
-          );
-        }
-        if (typeof parsed.rootPid === "number" && parsed.rootPid > 0) {
-          rootPid = parsed.rootPid;
-        }
-        break;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith("Failed to spawn detached")) {
-          throw err;
-        }
-      }
-      await sleepMs(10);
-    }
-
-    return buildWin32DetachedHandle({
-      jobId,
-      startedAtMs,
-      stateDir,
-      watcher,
-      rootPid,
-    });
-  }
-
-  return spawnDetachedBackgroundProcess(input);
 }
 
-export function spawnDetachedBackgroundProcess(input: {
-  readonly command: string;
-  readonly args?: readonly string[];
-  readonly cwd: string;
-  readonly jobId?: string;
-}): DetachedBackgroundProcessHandle {
+function startWin32Watcher(input: BackgroundRequest, runner: string, stateDir: string) {
   const jobId = input.jobId ?? `bg-proc-${crypto.randomUUID()}`;
   const startedAtMs = Date.now();
+  const readyPath = path.join(stateDir, "ready.json");
+  const cmdLine = [input.command, ...(input.args ?? [])].map(quoteWin32Arg).join(" ");
+  const watcher = spawn(runner, [
+    "--detached-bg", "--state-dir", stateDir, "--cwd", input.cwd, "--grace-ms", "1500",
+    "--cmdline-b64", Buffer.from(cmdLine).toString("base64"),
+  ], { cwd: input.cwd, detached: true, windowsHide: true, stdio: "ignore" });
+  let failure: Error | undefined;
+  watcher.once("error", error => { failure = error; });
+  watcher.unref();
 
-  if (process.platform === "win32") {
-    const runnerExe = ensureWin32JobRunnerExeSync();
-    const stateDir = path.join(
-      os.tmpdir(),
-      `zhixing-bg-job-${process.pid}-${crypto.randomUUID()}`,
-    );
-    fsSync.mkdirSync(stateDir, { recursive: true });
-    const fullCmdLine = [input.command, ...(input.args ?? [])].map(quoteWin32Arg).join(" ");
-    const watcher = spawn(
-      runnerExe,
-      [
-        "--detached-bg",
-        "--state-dir",
-        stateDir,
-        "--cwd",
-        input.cwd,
-        "--grace-ms",
-        "1500",
-        "--cmdline-b64",
-        Buffer.from(fullCmdLine, "utf8").toString("base64"),
-      ],
-      {
-        cwd: input.cwd,
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-      },
-    );
-    watcher.unref();
-
-    const readyPath = path.join(stateDir, "ready.json");
-
-    // Wait briefly (sync spin, typically <50ms) for suspended-spawn ready.json so `pid` reflects the real target root PID.
-    let rootPid = watcher.pid ?? 0;
-    const readyDeadline = Date.now() + 3_000;
-    while (Date.now() < readyDeadline) {
-      if (fsSync.existsSync(readyPath)) {
-        try {
-          const parsed = JSON.parse(fsSync.readFileSync(readyPath, "utf8")) as {
-            ok?: boolean;
-            rootPid?: number;
-            error?: string;
-          };
-          if (parsed.ok === false) {
-            fsSync.rmSync(stateDir, { recursive: true, force: true });
-            throw new Error(
-              `Failed to spawn detached Windows Job Object process for "${jobId}": ${parsed.error ?? "unknown error"}`,
-            );
-          }
-          if (typeof parsed.rootPid === "number" && parsed.rootPid > 0) {
-            rootPid = parsed.rootPid;
-          }
-          break;
-        } catch (err) {
-          if (err instanceof Error && err.message.startsWith("Failed to spawn detached")) {
-            throw err;
-          }
-        }
+  function ready(raw?: string): DetachedBackgroundProcessHandle | undefined {
+    if (failure) throw failure;
+    if (raw !== undefined) {
+      const result = JSON.parse(raw) as { ok?: boolean; rootPid?: number; jobBound?: boolean; error?: string };
+      if (!result.ok || !result.jobBound || !Number.isSafeInteger(result.rootPid) || !(result.rootPid! > 0)) {
+        throw new Error(`Failed to spawn detached Windows Job Object process for "${jobId}": ${result.error ?? "missing root proof"}`);
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      return buildWin32DetachedHandle({ jobId, startedAtMs, stateDir, watcher, rootPid: result.rootPid! });
     }
-
-    return buildWin32DetachedHandle({
-      jobId,
-      startedAtMs,
-      stateDir,
-      watcher,
-      rootPid,
-    });
+    if (!watcher.pid || watcher.exitCode !== null || watcher.signalCode !== null || Date.now() - startedAtMs >= 3000) {
+      throw new Error(`No ready Windows Job Object root for "${jobId}".`);
+    }
+    return undefined;
   }
 
+  return { readyPath, ready, watcher };
+}
+
+function abortWin32Startup(stateDir: string, watcher?: ChildProcess) {
+  const clean = () => void fs.rm(stateDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  if (!watcher?.pid || watcher.exitCode !== null || watcher.signalCode !== null) return clean();
+  // Leave the stop request in place until the detached helper has exited.
+  const stop = setTimeout(() => watcher.kill(), 3000);
+  stop.unref();
+  watcher.once("exit", () => { clearTimeout(stop); clean(); });
+  try {
+    fsSync.writeFileSync(path.join(stateDir, "kill.signal"), "");
+  } catch {
+    watcher.kill();
+  }
+}
+
+function missingReady(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  return undefined;
+}
+
+export async function spawnDetachedBackgroundProcessAsync(input: BackgroundRequest): Promise<DetachedBackgroundProcessHandle> {
+  if (process.platform !== "win32") return spawnDetachedBackgroundProcess(input);
+  const runner = await ensureWin32JobRunnerExe();
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), `zhixing-bg-job-${process.pid}-`));
+  let attempt: ReturnType<typeof startWin32Watcher> | undefined;
+  try {
+    attempt = startWin32Watcher(input, runner, stateDir);
+    for (;;) {
+      const raw = await fs.readFile(attempt.readyPath, "utf8").catch(missingReady);
+      const handle = attempt.ready(raw);
+      if (handle) return handle;
+      await sleepMs(10);
+    }
+  } catch (error) {
+    abortWin32Startup(stateDir, attempt?.watcher);
+    throw error;
+  }
+}
+
+export function spawnDetachedBackgroundProcess(input: BackgroundRequest): DetachedBackgroundProcessHandle {
+  if (process.platform === "win32") {
+    const runner = ensureWin32JobRunnerExeSync();
+    const stateDir = fsSync.mkdtempSync(path.join(os.tmpdir(), `zhixing-bg-job-${process.pid}-`));
+    let attempt: ReturnType<typeof startWin32Watcher> | undefined;
+    try {
+      attempt = startWin32Watcher(input, runner, stateDir);
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      for (;;) {
+        let raw: string | undefined;
+        try { raw = fsSync.readFileSync(attempt.readyPath, "utf8"); }
+        catch (error) { missingReady(error); }
+        const handle = attempt.ready(raw);
+        if (handle) return handle;
+        Atomics.wait(wait, 0, 0, 10);
+      }
+    } catch (error) {
+      abortWin32Startup(stateDir, attempt?.watcher);
+      throw error;
+    }
+  }
+
+  const jobId = input.jobId ?? `bg-proc-${crypto.randomUUID()}`;
+  const startedAtMs = Date.now();
   // POSIX detached process group (`pgid === pid`) tracking BOTH root AND entire process group!
   const child = spawn(input.command, input.args ? [...input.args] : [], {
     cwd: input.cwd,
@@ -878,6 +793,7 @@ export function spawnDetachedBackgroundProcess(input: {
     windowsHide: true,
     stdio: "ignore",
   });
+  child.once("error", () => { /* A failed spawn below has no pid. */ });
   child.unref();
 
   if (child.pid === undefined) {

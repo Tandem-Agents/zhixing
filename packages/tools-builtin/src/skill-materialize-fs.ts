@@ -1,7 +1,11 @@
+import { ExecutionStartRefusedError } from "@zhixing-ai/agent-engine/contracts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
 import type { ToolExecutionContext } from "@zhixing-ai/core";
+import { verifyTarget } from "./file-cas.js";
+import { resolveFileIdentity } from "./file-identity.js";
 
 export class SkillMaterializeBoundaryError extends Error {
   constructor(
@@ -23,13 +27,15 @@ function escapesRoot(rootDir: string, targetPath: string): boolean {
  * 逐级重解析点/符号链接与 `authorizeFileAccess` 权限，并在落盘后按原子策略写入。
  */
 export async function writeMaterializedSkillFile(input: {
-  readonly workingDirectory: string;
+  readonly context: ToolExecutionContext;
   readonly rawPath: string;
   readonly content: string;
   readonly overwrite: boolean;
-  readonly authorizeFileAccess?: ToolExecutionContext["authorizeFileAccess"];
 }): Promise<string> {
-  const rawWs = input.workingDirectory.trim();
+  const { context } = input;
+  const { abortSignal, targetResources, verifyDispatchFence } = context;
+  abortSignal?.throwIfAborted();
+  const rawWs = context.workingDirectory.trim();
   if (!rawWs) {
     throw new SkillMaterializeBoundaryError(
       "workspace-required",
@@ -53,76 +59,86 @@ export async function writeMaterializedSkillFile(input: {
     );
   }
 
-  const relToWs = path.relative(workspaceRoot, candidateTarget);
-  const segments = relToWs.split(path.sep);
-  let walk = workspaceRoot;
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    walk = path.join(walk, segments[i]!);
+  const checkPath = async () => {
+    const relToWs = path.relative(workspaceRoot, candidateTarget);
+    const segments = relToWs.split(path.sep);
+    let walk = workspaceRoot;
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      walk = path.join(walk, segments[i]!);
+      try {
+        const st = await fs.lstat(walk);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new SkillMaterializeBoundaryError(
+            "workspace-escape",
+            "拒绝通过符号链接或重解析点目录写入文件。",
+          );
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
+        throw err;
+      }
+    }
+
     try {
-      const st = await fs.lstat(walk);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
+      const targetLstat = await fs.lstat(candidateTarget);
+      if (targetLstat.isSymbolicLink()) {
         throw new SkillMaterializeBoundaryError(
           "workspace-escape",
-          "拒绝通过符号链接或重解析点目录写入文件。",
+          "拒绝覆盖符号链接目标文件。",
         );
       }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
-      throw err;
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-  }
+    abortSignal?.throwIfAborted();
+  };
 
+  await checkPath();
   try {
-    const targetLstat = await fs.lstat(candidateTarget);
-    if (targetLstat.isSymbolicLink()) {
-      throw new SkillMaterializeBoundaryError(
-        "workspace-escape",
-        "拒绝覆盖符号链接目标文件。",
-      );
+    await waitForRead(abortSignal, () => context.authorizeFileAccess?.({ path: candidateTarget, access: "write" }));
+  } catch (error) {
+    abortSignal?.throwIfAborted();
+    throw new ExecutionStartRefusedError("permission_denied", "denied",
+      error instanceof Error ? error.message : "File authorization denied.");
+  }
+  const commit = async () => {
+    // Recheck after authorization. Creating missing directories changes entry
+    // keys, so bind the resulting parent again before publishing the file.
+    await checkPath();
+    const requested = path.resolve(rawWs, input.rawPath);
+    const current = await resolveFileIdentity(requested);
+    if (targetResources) verifyTarget(requested, targetResources.filter(key => key !== "domain:skill-catalog:*"), current.keys);
+    if (path.relative(candidateTarget, current.realWriteTarget) !== "") {
+      throw new SkillMaterializeBoundaryError("workspace-escape", "技能导出目标已变更。");
     }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-
-  await input.authorizeFileAccess?.({ path: candidateTarget, access: "write" });
-
-  await fs.mkdir(path.dirname(candidateTarget), { recursive: true });
-  const realParent = await fs.realpath(path.dirname(candidateTarget));
-  if (
-    realParent !== workspaceRoot &&
-    escapesRoot(workspaceRoot, realParent)
-  ) {
-    throw new SkillMaterializeBoundaryError(
-      "workspace-escape",
-      "skill_materialize 目标父目录在落盘前逃逸出工作区。",
-    );
-  }
-  const finalTarget = path.join(realParent, path.basename(candidateTarget));
-
-  if (!input.overwrite) {
-    await fs.writeFile(finalTarget, input.content, { encoding: "utf8", flag: "wx" });
-    return finalTarget;
-  }
-
-  try {
-    const st = await fs.lstat(finalTarget);
-    if (st.isSymbolicLink()) {
-      throw new SkillMaterializeBoundaryError(
-        "workspace-escape",
-        "拒绝原子替换符号链接目标文件。",
-      );
+    const parent = path.dirname(candidateTarget);
+    abortSignal?.throwIfAborted();
+    await fs.mkdir(parent, { recursive: true });
+    await checkPath();
+    const bound = await resolveFileIdentity(requested);
+    if (path.relative(candidateTarget, bound.realWriteTarget) !== "" ||
+        bound.keys.find(k => k.startsWith("fs:id:")) !== current.keys.find(k => k.startsWith("fs:id:"))) {
+      throw new SkillMaterializeBoundaryError("workspace-escape", "技能导出目标已变更。");
     }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-
-  const tmpPath = path.join(realParent, `.skill-materialize-${process.pid}-${randomUUID()}.tmp`);
-  try {
-    await fs.writeFile(tmpPath, input.content, { encoding: "utf8", flag: "wx" });
-    await fs.rename(tmpPath, finalTarget);
-  } catch (err) {
-    await fs.unlink(tmpPath).catch(() => {});
-    throw err;
-  }
-  return finalTarget;
+    abortSignal?.throwIfAborted();
+    if (!input.overwrite) {
+      await fs.writeFile(candidateTarget, input.content, { encoding: "utf8", flag: "wx" });
+    } else {
+      const tmp = path.join(parent, `.skill-materialize-${process.pid}-${randomUUID()}.tmp`);
+      try {
+        await fs.writeFile(tmp, input.content, { encoding: "utf8", flag: "wx" });
+        await checkPath();
+        verifyTarget(requested, bound.keys, (await resolveFileIdentity(requested)).keys);
+        abortSignal?.throwIfAborted();
+        await fs.rename(tmp, candidateTarget);
+      } catch (err) {
+        await fs.unlink(tmp).catch(() => {});
+        throw err;
+      }
+    }
+    return candidateTarget;
+  };
+  return verifyDispatchFence
+    ? verifyDispatchFence({ consumePermit: true, executeUnderFence: commit })
+    : commit();
 }

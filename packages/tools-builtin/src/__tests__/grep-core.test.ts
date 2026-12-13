@@ -1,4 +1,3 @@
-import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,11 +7,9 @@ import {
   comparePosixPathByCodePoint,
   compileLineRegexp,
   countUnicodeScalars,
-  decodeGrepFileBytes,
   listGrepCandidateFiles,
   relativePathWithin,
   sortGrepFiles,
-  splitLogicalLines,
   toGrepCandidateRelativePath,
   toDisplayPath,
   toGrepLineText,
@@ -85,21 +82,6 @@ describe("grep core semantics", () => {
   });
 
   describe("line model", () => {
-    it("normalizes CRLF, LF, and CR without keeping terminators", () => {
-      expect(splitLogicalLines("a\r\nb\nc\rd\r\n")).toEqual([
-        "a",
-        "b",
-        "c",
-        "d",
-      ]);
-    });
-
-    it("does not create a synthetic empty line for a final terminator", () => {
-      expect(splitLogicalLines("a\n")).toEqual(["a"]);
-      expect(splitLogicalLines("\n")).toEqual([""]);
-      expect(splitLogicalLines("")).toEqual([]);
-    });
-
     it("truncates line text by Unicode scalar count", () => {
       expect(countUnicodeScalars("a😀bc")).toBe(4);
       expect(toGrepLineText("a😀bc", 2)).toEqual({
@@ -110,45 +92,6 @@ describe("grep core semantics", () => {
       expect(toGrepLineText("a😀", 2)).toEqual({
         text: "a😀",
         truncated: false,
-      });
-    });
-  });
-
-  describe("encoding", () => {
-    it("decodes UTF-8 with and without BOM", () => {
-      expect(decodeGrepFileBytes(Buffer.from("hello", "utf-8"))).toEqual({
-        text: "hello",
-        encoding: "utf-8",
-      });
-      expect(
-        decodeGrepFileBytes(Buffer.concat([
-          Buffer.from([0xef, 0xbb, 0xbf]),
-          Buffer.from("hello", "utf-8"),
-        ])),
-      ).toEqual({
-        text: "hello",
-        encoding: "utf-8-bom",
-      });
-    });
-
-    it("decodes UTF-16 files with BOM", () => {
-      expect(
-        decodeGrepFileBytes(Buffer.concat([
-          Buffer.from([0xff, 0xfe]),
-          Buffer.from("hello", "utf16le"),
-        ])),
-      ).toEqual({
-        text: "hello",
-        encoding: "utf-16le-bom",
-      });
-      expect(
-        decodeGrepFileBytes(Buffer.concat([
-          Buffer.from([0xfe, 0xff]),
-          utf16be("hello"),
-        ])),
-      ).toEqual({
-        text: "hello",
-        encoding: "utf-16be-bom",
       });
     });
   });
@@ -202,16 +145,6 @@ describe("grep core semantics", () => {
     });
   });
 });
-
-function utf16be(text: string): Buffer {
-  const littleEndian = Buffer.from(text, "utf16le");
-  const bigEndian = Buffer.alloc(littleEndian.length);
-  for (let i = 0; i < littleEndian.length; i += 2) {
-    bigEndian[i] = littleEndian[i + 1]!;
-    bigEndian[i + 1] = littleEndian[i]!;
-  }
-  return bigEndian;
-}
 
 async function writeCoreFixture(
   searchRoot: string,

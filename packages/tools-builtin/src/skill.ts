@@ -15,6 +15,7 @@ import type {
 } from "@zhixing-ai/core/skills/catalog";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
 import {
+  skillDenied,
   buildSkillAdmissionTool,
   createSkillAdmitTool,
   createSkillMaterializeTool,
@@ -70,6 +71,8 @@ export function createLoadSkillTool(
     },
 
     isReadOnly: false,
+    effectClass: "stateful_local",
+    conflictDomain: "skill-catalog",
     isParallelSafe: true,
     needsPermission: false,
     boundaries: [{ boundaryType: "app-state", access: "write", dynamic: false }],
@@ -82,6 +85,7 @@ export function createLoadSkillTool(
       try {
         const { name, body } = await application.load({
           id,
+          abortSignal: context?.abortSignal,
           operationId: context?.toolCallId,
         });
         return { content: `# ${name}\n\n${body}`, isError: false };
@@ -137,6 +141,8 @@ export function createSaveSkillTool(
     },
 
     isReadOnly: false,
+    effectClass: "stateful_local",
+    conflictDomain: "skill-catalog",
     isParallelSafe: false,
     needsPermission: false,
 
@@ -157,6 +163,7 @@ export function createSaveSkillTool(
         const result = await application.save(
           { name, description, body, mode },
           context?.toolCallId,
+          context?.abortSignal,
         );
         const action = result.outcome === "created" ? "新建" : "更新";
         const lines = [
@@ -169,6 +176,7 @@ export function createSaveSkillTool(
         }
         return { content: lines.join("\n"), isError: false };
       } catch (e) {
+        if (e instanceof Error && "code" in e && e.code === "unattended-skill-mutation-forbidden") return skillDenied(e.message);
         return {
           content: `保存技能失败:${e instanceof Error ? e.message : String(e)}`,
           isError: true,

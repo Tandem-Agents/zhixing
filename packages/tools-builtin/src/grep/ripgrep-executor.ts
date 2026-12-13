@@ -1,12 +1,11 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import * as readline from "node:readline";
-import { canReadAuthorizedFile } from "../utils.js";
 import {
   listGrepCandidateFiles,
   toGrepCandidateRelativePath,
 } from "./candidate-files.js";
+import { GREP_DEFAULT_TIMEOUT_MS } from "./constants.js";
 import { GrepResultCollector } from "./collector.js";
 import type {
   GrepSearchError,
@@ -16,15 +15,8 @@ import type {
   GrepSearchPlan,
 } from "./types.js";
 
-interface RipgrepJsonEvent {
-  type?: string;
-  data?: {
-    path?: { text?: string };
-    stats?: { searches?: number };
-  };
-}
-
 interface RipgrepCommand {
+  pathCount: number;
   args: string[];
   cwd: string;
 }
@@ -41,8 +33,8 @@ class GrepSearchThrownError extends Error {
 export const ripgrepSearchExecutor: GrepSearchExecutor = {
   name: "ripgrep",
 
-  async qualify() {
-    if (!(await isRipgrepAvailable())) {
+  async qualify(_plan, signal) {
+    if (!(await isRipgrepAvailable(signal))) {
       return {
         executable: false,
         reason: "unavailable",
@@ -67,6 +59,8 @@ export const ripgrepSearchExecutor: GrepSearchExecutor = {
       options,
     );
 
+    const initial = collector.checkExecutionState();
+    if (initial) return { ok: false, error: initial };
     try {
       for await (const absolutePath of discoverRipgrepCandidateFiles(
         plan,
@@ -87,16 +81,41 @@ export const ripgrepSearchExecutor: GrepSearchExecutor = {
       throw err;
     }
 
-    return { ok: true, result: collector.finish() };
+    return collector.result();
   },
 };
 
-export async function isRipgrepAvailable(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const child = spawn("rg", ["--version"], { windowsHide: true });
+async function stopProcess(child: ChildProcess, closed: Promise<unknown>) {
+  if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([closed, new Promise<void>(resolve => {
+      timer = setTimeout(() => { child.unref(); resolve(); }, 500);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function isRipgrepAvailable(signal = AbortSignal.timeout(GREP_DEFAULT_TIMEOUT_MS)): Promise<boolean> {
+  if (signal.aborted) return false;
+  const child = spawn("rg", ["--version"], { windowsHide: true, stdio: "ignore" });
+  const closed = new Promise<boolean>(resolve => {
     child.once("error", () => resolve(false));
-    child.once("exit", (code) => resolve(code === 0));
+    child.once("close", code => resolve(code === 0));
   });
+  let abort!: () => void;
+  const cancelled = new Promise<false>(resolve => { abort = () => resolve(false); });
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return signal.aborted ? false : await Promise.race([closed, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+    await stopProcess(child, closed);
+  }
 }
 
 async function* discoverRipgrepCandidateFiles(
@@ -107,14 +126,7 @@ async function* discoverRipgrepCandidateFiles(
   const stat = await fs.stat(plan.absoluteSearchPath);
   const seen = new Set<string>();
   if (stat.isFile()) {
-    if (
-      !(await canReadAuthorizedFile(
-        plan.absoluteSearchPath,
-        options.authorizeFileAccess,
-      ))
-    ) {
-      return;
-    }
+    if (!await collector.canRead(plan.absoluteSearchPath)) return;
     yield* runRipgrepCommand(
       buildRipgrepCommand(plan, path.dirname(plan.absoluteSearchPath), [
         path.basename(plan.absoluteSearchPath),
@@ -129,7 +141,7 @@ async function* discoverRipgrepCandidateFiles(
   for await (const paths of listRipgrepPathBatches(
     plan,
     collector,
-    options.authorizeFileAccess,
+    options,
   )) {
     yield* runRipgrepCommand(
       buildRipgrepCommand(plan, plan.absoluteSearchPath, paths),
@@ -154,10 +166,6 @@ async function* runRipgrepCommand(
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
 
-  const lines = readline.createInterface({
-    input: child.stdout,
-    crlfDelay: Infinity,
-  });
   let stderr = "";
   let processError: GrepSearchError | null = null;
 
@@ -178,11 +186,11 @@ async function* runRipgrepCommand(
   }, timeoutMs);
 
   const exit = new Promise<number | null>((resolve) => {
-    child.once("exit", (code) => resolve(code));
+    child.once("close", (code) => resolve(code));
   });
 
   child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
+    if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
   });
   child.once("error", () => {
     fail({
@@ -195,22 +203,18 @@ async function* runRipgrepCommand(
   options.abortSignal?.addEventListener("abort", abort, { once: true });
 
   try {
-    for await (const line of lines) {
+    // One NUL-delimited path per supplied candidate, never the matching line.
+    let pending = "";
+    for await (const chunk of child.stdout) {
       if (processError !== null) throw new GrepSearchThrownError(processError);
-      const event = parseRipgrepJsonLine(line);
-      if (event === null) continue;
-
-      if (event.type === "summary") {
-        const searches = event.data?.stats?.searches;
-        if (searches !== undefined) collector.addScannedFileCount(searches);
-        continue;
+      const names = (pending + chunk).split("\0");
+      pending = names.pop()!;
+      for (const name of names) {
+        const candidate = path.resolve(command.cwd, name);
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        yield candidate;
       }
-
-      const candidateFile = getCandidateFile(event, command.cwd);
-      if (candidateFile === null || seen.has(candidateFile)) continue;
-
-      seen.add(candidateFile);
-      yield candidateFile;
     }
 
     const exitCode = await exit;
@@ -221,18 +225,18 @@ async function* runRipgrepCommand(
         message: stderr.trim() || `ripgrep exited with code ${exitCode}.`,
       });
     }
+    collector.addScannedFileCount(command.pathCount);
   } finally {
     clearTimeout(timeout);
     options.abortSignal?.removeEventListener("abort", abort);
-    lines.close();
-    child.kill();
+    await stopProcess(child, exit);
   }
 }
 
 async function* listRipgrepPathBatches(
   plan: GrepSearchPlan,
   collector: GrepResultCollector,
-  authorizeFileAccess?: GrepSearchOptions["authorizeFileAccess"],
+  options: GrepSearchOptions,
 ): AsyncIterable<string[]> {
   let paths: string[] = [];
   let pathArgChars = 0;
@@ -240,7 +244,7 @@ async function* listRipgrepPathBatches(
   for await (const absolutePath of listGrepCandidateFiles(
     plan.absoluteSearchPath,
     plan.query.glob,
-    authorizeFileAccess,
+    options.authorizeFileAccess, collector.stopped, options.abortSignal,
   )) {
     const stateError = collector.checkExecutionState();
     if (stateError !== null) throw new GrepSearchThrownError(stateError);
@@ -265,7 +269,7 @@ async function* listRipgrepPathBatches(
     pathArgChars += relativePath.length + 1;
   }
 
-  if (paths.length > 0) yield paths;
+  if (paths.length > 0 && !collector.checkExecutionState()) yield paths;
 }
 
 function buildRipgrepCommand(
@@ -274,8 +278,8 @@ function buildRipgrepCommand(
   paths: readonly string[],
 ): RipgrepCommand {
   const args = [
-    "--json",
-    "--line-number",
+    "--files-with-matches",
+    "--null",
     "--color=never",
     "--no-messages",
     "--hidden",
@@ -286,30 +290,5 @@ function buildRipgrepCommand(
   ];
 
   args.push("--", plan.regexp.ripgrepSource, ...paths);
-  return { args, cwd };
-}
-
-function parseRipgrepJsonLine(line: string): RipgrepJsonEvent | null {
-  const trimmed = line.trim();
-  if (trimmed.length === 0) return null;
-
-  try {
-    return JSON.parse(trimmed) as RipgrepJsonEvent;
-  } catch {
-    return null;
-  }
-}
-
-function getCandidateFile(
-  event: RipgrepJsonEvent,
-  cwd: string,
-): string | null {
-  if (event.type !== "match") return null;
-
-  const rawFilePath = event.data?.path?.text;
-  if (rawFilePath === undefined) return null;
-
-  return path.isAbsolute(rawFilePath)
-    ? path.normalize(rawFilePath)
-    : path.resolve(cwd, rawFilePath);
+  return { args, cwd, pathCount: paths.length };
 }

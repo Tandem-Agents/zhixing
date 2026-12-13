@@ -19,7 +19,9 @@ import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
 import {
+  cancelledFileWrite,
   CasGuaranteeUnsupportedError,
+  fileWriteOptions,
   FileSharingViolationError,
   PostCommitReceiptPersistenceError,
   PreCommitReceiptUnavailableError,
@@ -91,6 +93,7 @@ export function createEditTool(): ToolDefinition {
 
     async call(input, context): Promise<ToolResult> {
       const filePath = resolveToolPath(input.path as string, context.workingDirectory);
+      if (context.abortSignal?.aborted) return cancelledFileWrite(filePath);
       const oldString = input.old_string as string;
       const newString = input.new_string as string;
       const replaceAll = input.replace_all === true;
@@ -112,10 +115,11 @@ export function createEditTool(): ToolDefinition {
       let content: string;
       let readSnapshotVersion: string;
       try {
-        rawBytes = await fs.readFile(filePath);
+        rawBytes = await fs.readFile(filePath, { signal: context.abortSignal });
         readSnapshotVersion = `sha256:${crypto.createHash("sha256").update(rawBytes).digest("hex")}`;
         content = rawBytes.toString("utf-8");
       } catch (err) {
+        if (context.abortSignal?.aborted) return cancelledFileWrite(filePath);
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
           return { content: `File not found: ${filePath}`, isError: true };
         }
@@ -173,10 +177,10 @@ export function createEditTool(): ToolDefinition {
         };
       }
 
-      const matchPositions = findAllMatches(content, oldString);
+      const { count: matchCount, lines } = countMatches(content, oldString);
 
       // ── 零匹配 ──
-      if (matchPositions.length === 0) {
+      if (matchCount === 0) {
         return {
           content: buildNoMatchError(filePath, content, oldString),
           isError: true,
@@ -184,20 +188,16 @@ export function createEditTool(): ToolDefinition {
       }
 
       // ── 多重匹配 + replace_all=false ──
-      if (matchPositions.length > 1 && !replaceAll) {
-        const lineNumbers = matchPositions.map((pos) => getLineNumber(content, pos));
+      if (matchCount > 1 && !replaceAll) {
         return {
-          content: buildMultipleMatchError(filePath, matchPositions.length, lineNumbers, oldString),
+          content: buildMultipleMatchError(filePath, matchCount, lines, oldString),
           isError: true,
         };
       }
 
       // ── 执行替换 ──
-      const matchCount = matchPositions.length;
-      const newContent = replaceAll
-        ? content.split(oldString).join(newString)
-        : content.slice(0, matchPositions[0]!) + newString + content.slice(matchPositions[0]! + oldString.length);
-
+      // Callback replacement treats dollars in file content literally.
+      const newContent = content.replaceAll(oldString, () => newString);
       const verb = newString === "" ? "Deleted" : "Replaced";
       const countInfo = matchCount > 1 ? ` (${matchCount} occurrences)` : "";
       const summaryText = `${verb} text in ${filePath}${countInfo}`;
@@ -208,25 +208,7 @@ export function createEditTool(): ToolDefinition {
           content: newContent,
           expectedResourceVersion: expectedVersion,
           requireStrongCasGuarantee: explicitExpectedVersion !== undefined,
-          ...(context.toolCallId ? { callKey: context.toolCallId } : {}),
-          ...(context.effectIdempotencyKey ?? context.toolCallId
-            ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId }
-            : {}),
-          ...(context.writerEpoch !== undefined ? { writerEpoch: context.writerEpoch } : {}),
-          ...(context.dispatchPermit ? { dispatchPermit: context.dispatchPermit } : {}),
-          ...(context.verifyDispatchFence
-            ? { verifyDispatchFence: context.verifyDispatchFence }
-            : {}),
-          ...(context.durableReceiptDir ? { durableReceiptDir: context.durableReceiptDir } : {}),
-          ...(context.unmanagedWriterProtection
-            ? { unmanagedWriterProtection: context.unmanagedWriterProtection }
-            : {}),
-          ...(context.supportsCasForTarget
-            ? { supportsCasForTarget: context.supportsCasForTarget }
-            : {}),
-          ...(context.platformOverrideForTest
-            ? { platformOverrideForTest: context.platformOverrideForTest }
-            : {}),
+          ...fileWriteOptions(context),
           contentSummary: summaryText,
         });
 
@@ -283,6 +265,7 @@ export function createEditTool(): ToolDefinition {
             },
           };
         }
+        if (context.abortSignal?.aborted) return cancelledFileWrite(filePath);
         if (
           err instanceof CasGuaranteeUnsupportedError ||
           err instanceof PreCommitReceiptUnavailableError ||
@@ -317,31 +300,17 @@ export function createEditTool(): ToolDefinition {
 
 // ─── 内部辅助 ───
 
-/**
- * 找到所有匹配的起始位置。
- * 不用正则，直接字符串搜索——避免特殊字符转义问题。
- */
-function findAllMatches(content: string, searchStr: string): number[] {
-  const positions: number[] = [];
-  let startIndex = 0;
-
-  while (true) {
-    const index = content.indexOf(searchStr, startIndex);
-    if (index === -1) break;
-    positions.push(index);
-    startIndex = index + searchStr.length;
+function countMatches(content: string, search: string) {
+  const lines: number[] = [];
+  let count = 0, line = 1, cursor = 0;
+  for (let at = content.indexOf(search); at !== -1; at = content.indexOf(search, at + search.length)) {
+    count++;
+    if (count <= 10) {
+      while (cursor < at) if (content[cursor++] === "\n") line++;
+      lines.push(line);
+    }
   }
-
-  return positions;
-}
-
-/** 根据字符偏移量计算行号（1-based） */
-function getLineNumber(content: string, charOffset: number): number {
-  let line = 1;
-  for (let i = 0; i < charOffset && i < content.length; i++) {
-    if (content[i] === "\n") line++;
-  }
-  return line;
+  return { count, lines };
 }
 
 /**
@@ -349,8 +318,18 @@ function getLineNumber(content: string, charOffset: number): number {
  * 显示文件前几行，引导 LLM 先用 read 工具查看文件。
  */
 function buildNoMatchError(filePath: string, content: string, oldString: string): string {
-  const totalLines = content.split("\n").length;
-  const previewLines = content.split("\n").slice(0, 5);
+  let totalLines = 0;
+  const previewLines: string[] = [];
+  for (let start = 0; ; ) {
+    totalLines++;
+    const end = content.indexOf("\n", start);
+    if (totalLines <= 5) {
+      const length = (end < 0 ? content.length : end) - start;
+      previewLines.push(content.slice(start, start + Math.min(length, 240)) + (length > 240 ? "..." : ""));
+    }
+    if (end < 0) break;
+    start = end + 1;
+  }
   const preview = previewLines
     .map((line, i) => `  ${i + 1}|${line}`)
     .join("\n");
@@ -382,8 +361,8 @@ function buildMultipleMatchError(
   lineNumbers: number[],
   oldString: string,
 ): string {
-  const displayLines = lineNumbers.length > 10
-    ? `${lineNumbers.slice(0, 10).join(", ")}... and ${lineNumbers.length - 10} more`
+  const displayLines = matchCount > lineNumbers.length
+    ? `${lineNumbers.join(", ")}... and ${matchCount - lineNumbers.length} more`
     : lineNumbers.join(", ");
 
   const snippetPreview = oldString.length > 60

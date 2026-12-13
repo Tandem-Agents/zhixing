@@ -456,6 +456,17 @@ describe("Wave 5.2 · skill_read / skill_save / skill_admit / skill_materialize"
     expect(JSON.parse(mismatchRes.content)).toMatchObject({ error: "version-mismatch" });
     await expect(fs.access(path.dirname(outFile))).rejects.toThrow();
 
+    const args = { id: "user:m", resource: "scripts/run.sh", path: " never-created/run.sh ", expectedVersion: archive.packageVersion };
+    const keys = await tool.resolveResourceKeys!(args, dir);
+    expect(keys).toEqual(await tool.resolveResourceKeys!({ ...args, path: outFile }, dir));
+    const abort = new AbortController();
+    const cancelled = await tool.call(args, {
+      workingDirectory: dir, abortSignal: abort.signal, targetResources: keys,
+      authorizeFileAccess: async () => abort.abort(),
+    });
+    expect(cancelled.writeReceipt?.committed).toBe(false);
+    await expect(fs.access(path.dirname(outFile))).rejects.toThrow();
+
     // 3. 精确版本 -> 成功写入，再次默认 wx 拒覆盖，overwrite: true 原子替换
     const okRes = await tool.call(
       { id: "user:m", resource: "scripts/run.sh", path: outFile, expectedVersion: archive.packageVersion },

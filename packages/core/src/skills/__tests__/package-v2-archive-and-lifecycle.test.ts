@@ -562,6 +562,27 @@ describe("Unified Skill Package v2 Archive, Read/Save, Three-Way Admission & v3 
     };
 
     const admission = new SkillCatalogAdmissionApplicationService(correctness);
+    const controller = new AbortController();
+    const discarded: string[] = [];
+    const confirmed: string[] = [];
+    const interrupted = new SkillCatalogAdmissionApplicationService({
+      ...correctness,
+      allowGlobalSkillMutation: () => true,
+      authorizeCandidateHandling: async () => ({
+        reviewerAuthorized: true, publishAuthorized: true, callerReceiptContentAuthorized: true,
+      }),
+      admissionLlm: async () => {
+        controller.abort();
+        return JSON.stringify({ decision: "safe", reason: "safe" });
+      },
+      discardCandidate: async id => { discarded.push(id); },
+      stage: async id => { confirmed.push(id); },
+      stageV2: async id => { confirmed.push(id); },
+    });
+    await expect(interrupted.admit({ source: { kind: "local-path", path: "/pkg" }, mode: "main",
+      operationId: "stop", abortSignal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(discarded).toEqual(["cand-1"]);
+    expect(confirmed).toEqual([]);
 
     // 1. Ephemeral 无值守直接硬拒，0 模型调用
     allowMutation = false;
