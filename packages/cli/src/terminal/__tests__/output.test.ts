@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TerminalOutputProjection, type TerminalOutputBody } from '../output.js';
 import { processArtifactText, processArtifactLines, processArtifactSpans } from '../process-presentation.js';
 import type { ConversationOutputSource } from '../../runtime/conversation-output.js';
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import { bodyPageSegments, decodeBodyPage, encodeBodyPage, type BodySegment } from '@zhixing-ai/terminal-ui/body-model';
 const source = { conversationId: 'synthetic', turnId: 'turn', kind: 'delta' } as ConversationOutputSource;
 const body: TerminalOutputBody = { last: 0, work: action => action(), amend: async () => {}, seal: async () => {} };

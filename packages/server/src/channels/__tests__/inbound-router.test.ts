@@ -38,7 +38,7 @@ import {
 import type {
   AgentYield,
   RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import type { DurableConversationTurnExecutor } from "@zhixing-ai/owner-kernel/run-turn";
 import type { SessionRuntime, RuntimeFactory } from "@zhixing-ai/owner-kernel/types";
 

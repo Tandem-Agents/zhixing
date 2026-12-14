@@ -1,4 +1,4 @@
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import type { SessionPresentationArtifact } from '@zhixing-ai/rpc/session-wire';
 import { PROCESS_TOOL_INPUT_KEYS, processText } from '@zhixing-ai/rpc/session-wire';
 import { displayToolName, formatBatchDetailLine, formatBatchSummary, formatToolHeader, formatToolResult, formatToolDuration,

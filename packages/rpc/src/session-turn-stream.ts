@@ -9,7 +9,7 @@
 import {
   stripPresentationFromAgentYield,
   type RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import {
   type UserTurnInput,
   userTurnInputFromText,

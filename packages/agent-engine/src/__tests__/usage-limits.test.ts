@@ -1,0 +1,322 @@
+import { expect, it, vi } from "vitest";
+import { createTempDir } from "@zhixing-ai/test-utils";
+import {
+  createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, MemoryJournal,
+  type BudgetLease, type EngineToolSpec, type ForegroundResult, type ModelPort, type ModelStreamFrame,
+} from "../durable.js";
+
+const target = { provider: "test", model: "m", endpoint: "local", protocol: "openai-responses", authDomain: "a" };
+const base = { version: "1", schema: { type: "object" }, conflictDomain: "local" } as const;
+const limits = { softMaxInputTokensPerAttempt: 8000, softMaxTotalTokens: 50000 };
+const usage = (totalInputTokens: number) => ({
+  totalInputTokens, uncachedInputTokens: 200, cacheReadTokens: totalInputTokens - 300, cacheWriteTokens: 100,
+  outputTokens: 2, authoritative: true,
+});
+function* call(name: string, sourceIndex = 0, release?: "after_turn"): Generator<ModelStreamFrame> {
+  const key = { sourceIndex, providerCallId: "call-" + sourceIndex };
+  yield { type: "tool_call_start", ...key, name };
+  yield { type: "tool_call_delta", ...key, argsFragment: "{}" };
+  yield { type: "tool_call_end", ...key, release };
+}
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { release, wait };
+}
+
+it.each([
+  [8000, 8002, undefined], [8001, 50000, "context_overflow"],
+  [8000, 8001, "budget_exceeded"], [8001, 8002, "budget_exceeded"], [8000, 0, "budget_exceeded"],
+] as const)("checks reported %i + 2 against %i after the first response", async (tokens, total, expected) => {
+  const sent = vi.fn(), repaired = vi.fn();
+  const engine = createAgentEngine({ modelPort: {
+    canContinue: () => false, countInputTokensUpperBound: () => 100000,
+    async *stream() {
+      sent();
+      yield { type: "text_delta", text: "answer" };
+      yield { type: "turn_end", stopReason: "end_turn", usage: usage(tokens) };
+    },
+  } });
+  const result = await engine.run({
+    target, input: "test", limits: { ...limits, softMaxTotalTokens: total },
+    contextTransform: { id: "repair", afterTextOnlyTurn: async () => { repaired(); return undefined; } },
+  });
+  expect(sent).toHaveBeenCalledOnce();
+  expect(repaired).toHaveBeenCalledTimes(expected ? 0 : 1);
+  expect(result.status).toBe(expected ? "limit_exceeded" : "completed");
+  expect(result.error?.code).toBe(expected);
+  expect(result.usage).toMatchObject(usage(tokens));
+  expect(result.finalOutputText).toBe("answer");
+});
+
+it.each(["paid", "refused"])("keeps the received usage, earlier read and exact pairs when payment is %s", async mode => {
+  const journal = new MemoryJournal(), started = gate(), finish = gate();
+  const write = vi.fn(async () => "written"), charges: string[] = [];
+  const budgetLease: BudgetLease = {
+    authorityId: "account", reserve: () => ({ granted: true, reservedTokens: 9000 }),
+    async settle({ attemptId }) {
+      charges.push(attemptId);
+      finish.release();
+      if (mode === "refused" && charges.length === 1) throw Error("not paid");
+    },
+    releaseUndelivered() {},
+    snapshot: () => ({ hardBudget: false, consumedTokens: 0, consumedCostMicros: 0,
+      reservedPendingTokens: 0, reservedPendingCostMicros: 0 }),
+  };
+  const tools: EngineToolSpec[] = [
+    { ...base, name: "read", effectClass: "pure_read", resolveResources: () => ["read"],
+      async execute() { started.release(); await finish.wait; return "read evidence"; } },
+    { ...base, name: "write", effectClass: "external", resolveResources: () => ["write"], execute: write },
+  ];
+  const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+    yield* call("read");
+    await started.wait;
+    yield* call("write", 1);
+    yield { type: "turn_end", stopReason: "tool_use", usage: usage(8001) };
+  } };
+  const governance = { budgetLease };
+  const run = await createAgentEngine({ journal, modelPort }).open("r", { target, input: "test", limits, tools, governance }, "i");
+  const result = await run.waitForTerminal();
+  expect(result.status).toBe(mode === "paid" ? "limit_exceeded" : "failed");
+  expect(result.usage).toMatchObject(usage(8001));
+  expect(result.settlements).toMatchObject([
+    { status: "ok", executionStarted: true, content: [{ type: "text", text: "read evidence" }] },
+    { status: "cancelled", notStartedReason: mode === "paid" ? "context_overflow" : "dispatch_failed" },
+  ]);
+  expect(write).not.toHaveBeenCalled();
+  const head = await journal.snapshot("r");
+  expect(head?.items.filter(i => i.kind === "assistant_turn")).toHaveLength(1);
+  expect(head?.items.filter(i => i.kind === "tool_settlement")).toHaveLength(2);
+  expect(charges).toHaveLength(1);
+  if (mode === "refused") {
+    expect(head?.budgetIntents?.[charges[0]!]).toMatchObject({ paymentPending: true, actualTokens: 8003 });
+    const fresh = createAgentEngine({ journal, modelPort });
+    expect(await (await fresh.resume("r", { governance })).waitForTerminal()).toEqual(result);
+    expect(charges).toEqual([charges[0], charges[0]]);
+  }
+});
+
+it("keeps an over-limit response closed before a payment takeover and pays only its original key", async () => {
+  const journal = new MemoryJournal(), started = gate(), release = gate();
+  const charged = new Set<string>(), calls: string[] = [], write = vi.fn(async () => "written");
+  const tools: EngineToolSpec[] = [{ ...base, name: "write", effectClass: "external", execute: write }];
+  const modelPort: ModelPort = { canContinue: () => false, async *stream(input) {
+    calls.push(input.attemptId);
+    yield* call("write");
+    yield { type: "turn_end", stopReason: "tool_use", usage: usage(8001) };
+  } };
+  const budgetLease: BudgetLease = {
+    authorityId: "payer", reserve: () => ({ granted: true, reservedTokens: 9000 }),
+    async settle(req) {
+      charged.add(req.attemptId);
+      started.release();
+      await release.wait;
+    },
+    releaseUndelivered() {},
+    snapshot: () => ({ hardBudget: false, consumedTokens: 0, consumedCostMicros: 0,
+      reservedPendingTokens: 0, reservedPendingCostMicros: 0 }),
+  };
+  const governance = { budgetLease };
+  const first = await createAgentEngine({ modelPort, journal }).open("r", { target, input: "go", tools, limits, governance }, "i");
+  try {
+    await started.wait;
+    const head = await journal.snapshot("r");
+    expect(head?.inFlightTurn).toMatchObject({ mutationsUnlocked: false, budgetSettled: false, usage: usage(8001) });
+    expect(write).not.toHaveBeenCalled();
+    const other = await createAgentEngine({ modelPort, journal }).resume("r", { tools, governance });
+    release.release();
+    const terminal = await other.waitForTerminal();
+    expect(await first.waitForTerminal()).toEqual(terminal);
+    expect(terminal.error?.code).toBe("context_overflow");
+    expect(terminal.usage).toMatchObject(usage(8001));
+    expect(terminal.settlements).toMatchObject([{ status: "cancelled", notStartedReason: "context_overflow" }]);
+    expect(write).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect([...charged]).toEqual(calls);
+    expect((await journal.snapshot("r"))?.budgetIntents?.[calls[0]!]?.paymentPending).toBeUndefined();
+  } finally { release.release(); }
+});
+
+it.each(["terminal", "deferred", "exact", "total", "inherited", "auth", "rate", "idle"] as const)(
+  "projects the foreground child's actual evidence (%s)", async mode => {
+    let parent = 0, child = 0;
+    const projected: ForegroundResult[] = [], read = vi.fn(async () => "ok");
+    const tools: EngineToolSpec[] = [
+      { ...base, name: "delegate", executionMode: "foreground", effectClass: "pure_read",
+        execute: async () => ({ kind: "delegate", input: "review", allowedTools: ["read"], limits: {
+          ...limits, softMaxInputTokensPerAttempt: mode === "inherited" ? 9000 : 8000, maxModelRetriesPerStep: 0,
+          softMaxTotalTokens: mode === "total" ? 16003 : 50000, modelIdleTimeoutMs: mode === "idle" ? 60 : 5000,
+        } }),
+        projectForegroundResult(result) { projected.push(result); return result.error?.code ?? result.finalOutputText; },
+      },
+      { ...base, name: "read", effectClass: "pure_read", execute: read },
+    ];
+    const engine = createAgentEngine({ modelPort: {
+      canContinue: () => false, async *stream(req) {
+        if (req.runId === "p") {
+          if (++parent === 1) yield* call("delegate");
+          yield { type: "turn_end", stopReason: parent === 1 ? "tool_use" : "end_turn", usage: usage(400) };
+          return;
+        }
+        child++;
+        if (mode === "auth" || mode === "rate") {
+          yield { type: "stream_error", error: Error("denied"), category: mode === "rate" ? "rate_limit" : "auth",
+            status: mode === "rate" ? 429 : 401, retryable: mode === "rate" };
+          return;
+        }
+        if (mode === "idle") {
+          yield { type: "turn_start" };
+          await new Promise<void>(resolve => req.abortSignal.addEventListener("abort", () => resolve(), { once: true }));
+          return;
+        }
+        const first = child === 1 && mode !== "terminal";
+        if (first) yield* call("read", 0, "after_turn");
+        else yield { type: "text_delta", text: "child answer" };
+        yield { type: "turn_end", stopReason: first ? "tool_use" : "end_turn",
+          usage: usage(mode === "exact" || mode === "total" ? 8000 : 8001) };
+      },
+    } });
+    const run = await engine.open("p", { target, input: "review", tools, limits: { ...limits, maxConcurrentTools: 1 } }, "i");
+    const result = await run.waitForTerminal();
+    expect(result.status).toBe("completed");
+    expect(parent).toBe(2);
+    const ran = mode === "exact" || mode === "total";
+    expect(child, JSON.stringify(result.settlements)).toBe(ran ? 2 : 1);
+    expect(projected).toHaveLength(1);
+    const evidence = projected[0]!;
+    expect(evidence.toolUses).toBe(ran ? 1 : 0);
+    expect(read).toHaveBeenCalledTimes(evidence.toolUses);
+    expect(evidence.status).toBe(mode === "exact" ? "completed" : mode === "auth" || mode === "rate" ? "failed" : "limit_exceeded");
+    if (mode === "rate") expect(evidence.error?.details).toEqual({ category: "rate_limit", status: 429 });
+    else if (mode === "auth") expect(evidence.error?.details).toEqual({ category: "auth", status: 401 });
+    else if (mode === "idle") expect(evidence.error?.details).toMatchObject({
+      kind: "model_idle_timeout", timeoutMs: 60, framesReceived: 1, idleMs: expect.any(Number),
+    });
+    else {
+      expect(evidence.error?.code).toBe(mode === "exact" ? undefined : mode === "total" ? "budget_exceeded" : "context_overflow");
+      expect(evidence.usage.totalInputTokens).toBe(ran ? 16000 : 8001);
+      expect(evidence.finalOutputText).toBe(ran || mode === "terminal" ? "child answer" : "");
+    }
+    expect(result.settlements[0]).toMatchObject({ isError: mode !== "exact", content: [{
+      type: "text", text: evidence.error?.code ?? evidence.finalOutputText,
+    }] });
+  });
+
+it.each(["accept", "reject", "draft", "failed"] as const)(
+  "keeps the child terminal and lets the formatter only reject an unusable result (%s)", async mode => {
+    let parentCalls = 0, childCalls = 0;
+    const evidence: ForegroundResult[] = [];
+    const journal = new MemoryJournal();
+    const modelPort: ModelPort = { canContinue: () => false, async *stream({ runId }) {
+      const parent = runId === "p";
+      if (!parent && mode === "failed") {
+        yield { type: "stream_error", error: Error("failure"), retryable: false };
+        return;
+      }
+      const tool = parent ? ++parentCalls === 1 : ++childCalls === 1 && mode === "draft";
+      if (tool) {
+        if (!parent) yield { type: "text_delta", text: "preamble" };
+        yield* call(parent ? "delegate" : "read");
+      }
+      yield { type: "turn_end", stopReason: tool ? "tool_use" : "end_turn", usage: usage(400) };
+    } };
+    const tools: EngineToolSpec[] = [
+      { ...base, name: "delegate", executionMode: "foreground", effectClass: "pure_read",
+        execute: async () => ({ kind: "delegate", input: "go", allowedTools: ["read"] }),
+        projectForegroundResult(result) {
+          evidence.push(result);
+          if (mode === "accept") return "received";
+          if (mode === "failed") return "pretend success";
+          return result.finalOutputText || { isError: true, text: "empty answer" };
+        } },
+      { ...base, name: "read", effectClass: "pure_read", execute: async () => "read" },
+    ];
+    const parent = await createAgentEngine({ journal, modelPort }).open("p", { target, input: "go", tools }, "i");
+    const result = await parent.waitForTerminal();
+    expect(result.status).toBe("completed");
+    expect(evidence).toHaveLength(1);
+    const child = evidence[0]!;
+    const status = mode === "failed" ? "failed" : "completed";
+    expect(child).toMatchObject({ status, finalOutputText: "", toolUses: mode === "draft" ? 1 : 0 });
+    const terminal = (await journal.snapshot(child.runId))!.terminal!;
+    expect(terminal).toMatchObject({ status, usage: child.usage });
+    expect(result.settlements).toMatchObject([{
+      status: mode === "accept" ? "ok" : "error", isError: mode !== "accept",
+      content: [{ type: "text", text: mode === "accept" ? "received" : mode === "failed" ? "pretend success" : "empty answer" }],
+    }]);
+  });
+
+it.each(["before write", "paired", "text", "approval", "unanswered", "job", "total", "both"] as const)(
+  "applies narrowed limits to the same billed attempt on compacted takeover (%s)", async mode => {
+    const rootDir = await createTempDir("usage-cut");
+    const journal = new FileTransactionalJournal({ rootDir }), next = new FileTransactionalJournal({ rootDir });
+    const atCut = gate(), release = gate(), append = journal.append.bind(journal);
+    const text = mode === "text" || mode === "both", total = mode === "total" || mode === "both";
+    const afterPair = mode === "paired" || text, parked = mode === "approval" || mode === "unanswered" || mode === "job";
+    let blocked = false, calls = 0, starts = 0;
+    journal.append = async (id, version, epoch, entries) => {
+      const result = await append(id, version, epoch, entries);
+      if (!blocked && !parked && entries.some(e => afterPair
+        ? e.kind === "canonical" && e.item.kind === "assistant_turn"
+        : e.kind === "in_flight_turn" && e.state?.mutationsUnlocked && e.state.budgetSettled)) {
+        blocked = true;
+        atCut.release();
+        await release.wait;
+      }
+      return result;
+    };
+    const tools: EngineToolSpec[] = [{
+      ...base, name: "work", effectClass: mode === "paired" ? "pure_read" : "external",
+      ...(mode === "job" && { executionMode: "background_job" }),
+      resolveResources: () => ["res:work"],
+      async execute(_, ctx) {
+        starts++;
+        if (mode === "job") return { kind: "accepted", ownerEpoch: ctx.writerEpoch, jobId: "j",
+          targetResources: ["res:work"], deadlineMs: Date.now() + 30000, finalCommitEpochFenced: true };
+        return "finished";
+      },
+    }];
+    const governance = { policyGate: new DefaultPolicyGate({
+      allowedTools: ["work"], approvalRequiredTools: mode === "approval" || mode === "unanswered" ? ["work"] : [],
+    }) };
+    const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+      const tool = ++calls === 1 && !text;
+      if (tool) yield* call("work");
+      else yield { type: "text_delta", text: "answer" };
+      yield { type: "turn_end", stopReason: tool ? "tool_use" : "end_turn", usage: usage(8001) };
+    } };
+    const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+    const first = await owner.open("r", { target, input: "start", tools, governance,
+      limits: { softMaxInputTokensPerAttempt: mode === "both" ? 8000 : 9000, softMaxTotalTokens: 50000 } }, "input");
+    try {
+      if (parked) {
+        for await (const { event } of owner.observe(first, 0)) if (event.type === "run_parked") break;
+        await vi.waitFor(() => expect(owner.getActiveDriverCount!()).toBe(0));
+        const state = (await journal.getParkedState("r"))!;
+        if (mode !== "unanswered") await owner.submit("r", "done", mode === "job" ? {
+          type: "external_job_result", jobId: "j", callKey: state.pendingExternalJobs[0]!.callKey,
+          outcome: { kind: "completed", content: "known", isError: false }, writerStopped: true,
+        } : { type: "approval_decision", requestId: state.pendingApprovals[0]!.ticket.requestId, approved: true });
+      } else await Promise.race([atCut.wait, first.waitForTerminal().then(() => { throw Error("missed claim cut"); })]);
+      await journal.compactRun("r");
+      const fresh = createAgentEngine({ modelPort, journal: next });
+      if (mode === "both") expect((await next.snapshot("r"))?.pendingTerminalAfterTurn?.reason).toBe("context_overflow");
+      const run = await fresh.resume("r", { governance, tools, limits: total
+        ? { softMaxTotalTokens: 8002, softMaxInputTokensPerAttempt: 10000 } : limits });
+      release.release();
+      const terminal = await run.waitForTerminal();
+      expect(terminal.status).toBe("limit_exceeded");
+      expect(terminal.error?.code).toBe(total ? "budget_exceeded" : "context_overflow");
+      expect(calls).toBe(1);
+      expect(starts).toBe(mode === "paired" || mode === "job" ? 1 : 0);
+      expect(terminal.usage).toMatchObject(usage(8001));
+      expect(terminal.settlements).toHaveLength(text ? 0 : 1);
+      if (starts) expect(terminal.settlements[0]?.status).toBe("ok");
+      else if (!text) expect(terminal.settlements[0]?.notStartedReason).toBe(terminal.error?.code);
+      if (text) expect(terminal.finalOutputText).toBe("answer");
+      const head = (await next.snapshot("r"))!;
+      expect(head.persistedSpec?.limits?.softMaxInputTokensPerAttempt).toBe(mode === "total" ? 9000 : 8000);
+      expect(head.items.filter(i => i.kind === "assistant_turn")).toHaveLength(1);
+      expect(await first.waitForTerminal()).toEqual(terminal);
+    } finally { release.release(); }
+  }, 15000);

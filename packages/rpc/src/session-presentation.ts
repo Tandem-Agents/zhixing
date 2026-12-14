@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import { stripPresentationFromAgentYield, type AgentYield } from '@zhixing-ai/core/loop';
+import { stripPresentationFromAgentYield, type AgentYield } from '@zhixing-ai/core/types';
 import type {
   FileDiffPresentationArtifact,
   Message,

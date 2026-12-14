@@ -37,6 +37,8 @@ export interface TurnContextProvider {
   readonly id: string;
   shouldInject(): boolean;
   render(): TurnContextSection;
+  /** A step-scoped read. An empty result suppresses the section for this step. */
+  capture?(): Promise<TurnContextSection | undefined>;
 }
 
 // ─── TimeProvider ───
@@ -221,6 +223,10 @@ function formatTime(isoString: string): string {
 const TURN_CONTEXT_TAG = "<turn-context>";
 const TURN_CONTEXT_TAG_END = "</turn-context>";
 
+function renderSection(provider: TurnContextProvider) {
+  return provider.shouldInject() ? provider.render() : undefined;
+}
+
 export class TurnContextInjector {
   private readonly providers: TurnContextProvider[] = [];
 
@@ -234,13 +240,16 @@ export class TurnContextInjector {
    * 无活跃 provider 时返回 null（不注入空标签）。
    */
   build(): string | null {
-    const sections: TurnContextSection[] = [];
-    for (const p of this.providers) {
-      if (p.shouldInject()) {
-        sections.push(p.render());
-      }
-    }
-    if (sections.length === 0) return null;
+    return this.format(this.providers.map(renderSection));
+  }
+
+  async capture(): Promise<string | null> {
+    return this.format(await Promise.all(this.providers.map(p => p.capture ? p.capture() : renderSection(p))));
+  }
+
+  private format(input: (TurnContextSection | undefined)[]): string | null {
+    const sections = input.filter(section => section !== undefined);
+    if (!sections.length) return null;
 
     const body = sections.map((s) => `[${s.title}] ${s.body}`).join("\n");
     return `${TURN_CONTEXT_TAG}\n${body}\n${TURN_CONTEXT_TAG_END}`;
@@ -256,21 +265,15 @@ export class TurnContextInjector {
    * （不剥离旧 turn-context 块、不注入新块），保 prefix cache 在两轮请求间
    * 继续命中。
    *
-   * **当前消费者**：agent-loop 在 `streamLLMCall` 之前调用 `inject`，
-   * `skipTurnContext` 默认 false。段切换压缩 LLM 走的是独立 stream factory
-   * （orchestrator 包装 resilientCallLLM + watchdog 后构造），**完全绕过本
-   * injector**，自然满足"不注入"语义。本参数作为接口契约保留，给未来可能
-   * 通过 injector 路径的"缓存安全分叉"消费者使用（如果未来段切换实现重构
-   * 为走 streamLLMCall 主路径，调用方传 `skipTurnContext: true` 即可保 cache
-   * prefix 不变）。
+   * 同一步的估算、缓存锚点和发送共享一次获取的 block。显式 null 表示本步无内容。
    */
   inject(
     messages: readonly Message[],
-    opts?: { skipTurnContext?: boolean },
+    opts?: { skipTurnContext?: boolean; block?: string | null },
   ): Message[] {
     if (opts?.skipTurnContext) return [...messages];
 
-    const block = this.build();
+    const block = opts?.block === undefined ? this.build() : opts.block;
     if (!block) return [...messages];
 
     const result = [...messages];

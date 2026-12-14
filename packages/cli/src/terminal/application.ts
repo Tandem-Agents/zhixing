@@ -58,7 +58,7 @@ import { RpcWorksceneFacade } from '../runtime/rpc-workscene-facade.js';
 import { RpcManagementFacade } from '../runtime/rpc-management-facade.js';
 import { ReplLocalView } from '../runtime/repl-local-view.js';
 import { createRuntimeConfigurationProvider } from '../runtime/runtime-configuration-provider.js';
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import type { ConversationOutputSource } from '../runtime/conversation-output.js';
 import { TerminalAssetClient } from './asset-client.js';
 import { TerminalDisplayStore, type InitialHistoryDisplaySegment } from './display-store.js';

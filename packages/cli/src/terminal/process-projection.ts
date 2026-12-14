@@ -1,4 +1,4 @@
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import { getTotalInputTokens, type SessionEventProjection } from '@zhixing-ai/core/types';
 import { validateSessionEventProjection } from '@zhixing-ai/core/protocol/stream';
 import { boundedProcessValue, processText, projectSessionArtifact, validateSessionProcessProjection, type SessionProcessProjection, type SessionProcessSource } from '@zhixing-ai/rpc/session-wire';

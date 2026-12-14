@@ -1,4 +1,4 @@
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import type { TerminalDisplaySegment } from '@zhixing-ai/terminal-ui/protocol';
 import type { ConversationOutputSource } from '../runtime/conversation-output.js';
 import { textFragments } from './history-segments.js';

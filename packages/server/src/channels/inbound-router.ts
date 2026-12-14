@@ -18,7 +18,7 @@ import {
 } from "@zhixing-ai/core/confirmation";
 import type {
   AgentResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import type { ConfirmationHub } from "@zhixing-ai/owner-kernel/confirmation-hub";
 import type {
   ConversationAbortedResult,

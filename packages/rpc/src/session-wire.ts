@@ -18,7 +18,7 @@
 import type {
   AgentResult,
   AgentYield,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import { stripOpaqueProtocolStateFromMessage } from "./session-presentation.js";
 export * from "./session-presentation.js";
 import type {

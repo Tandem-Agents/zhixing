@@ -88,4 +88,5 @@ export {
   createAttentionWindow,
   snapshotAttentionWindowV1,
 } from "./window/index.js";
-
+export { AppendOnlyTurnContextState, createAppendOnlyTurnContextState } from "./prefix-projection.js";
+export { createModelWindow, type ModelWindowOptions } from "./model-window.js";

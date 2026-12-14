@@ -37,7 +37,11 @@ function validateLabel(api: string, label: string): void {
 
 async function safeCleanup(dir: string): Promise<void> {
   try {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, {
+      recursive: true, force: true,
+      // A closed file can briefly keep its empty parent busy on Windows.
+      ...(process.platform === "win32" ? { maxRetries: 3, retryDelay: 30 } : {}),
+    });
   } catch (err) {
     // cleanup 失败让开发者看到（系统性问题 vs 偶发失败），但不破坏测试通过状态
     // eslint-disable-next-line no-console

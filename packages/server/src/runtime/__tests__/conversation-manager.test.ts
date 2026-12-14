@@ -6,7 +6,7 @@ import {
 import type {
   AgentYield,
   RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import type {
   Message,
 } from "@zhixing-ai/core/types";

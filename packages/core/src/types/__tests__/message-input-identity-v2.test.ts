@@ -4,7 +4,7 @@ import {
   buildStartupBootstrapPair,
   SYSTEM_META_PROMPT_SECTION,
 } from "../../context/system-meta.js";
-import { createAppendOnlyTurnContextState } from "../../loop/prefix-projection.js";
+import { createAppendOnlyTurnContextState } from "../../context/prefix-projection.js";
 import { validateMessageInputIdentity } from "../../protocol/values.js";
 import {
   isV2OnlyMessageInputSource,

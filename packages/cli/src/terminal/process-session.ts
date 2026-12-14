@@ -2,7 +2,7 @@ import { PERSPECTIVES_CONVERGENCE_NODE_ID, PERSPECTIVES_DELIBERATION_DEFINITION_
 import { validateSessionEventProjection } from '@zhixing-ai/core/protocol/stream';
 import type { SessionEventProjection } from '@zhixing-ai/core/types';
 import { boundedProcessValue, processText } from '@zhixing-ai/rpc/session-wire';
-import type { AgentYield } from '@zhixing-ai/core/loop';
+import type { AgentYield } from '@zhixing-ai/core/types';
 import type { SessionProcessProjection } from '@zhixing-ai/rpc/session-wire';
 import type { SessionEventEnvelope } from '@zhixing-ai/rpc/session-events';
 import type { TerminalProcessStatus } from '@zhixing-ai/terminal-ui/protocol';
