@@ -16,6 +16,7 @@ import type {
 import {
   assertProtocolIdentifier as assertIdentifier,
   canonicalize,
+  hasCurrentRuntime,
   createSignedAssignmentInteractionMirrorBatch,
   type ProtocolSignatureVerifier,
   type ProtocolSigner,
@@ -185,8 +186,12 @@ export class LedgerReceiptRecovery {
       : this.reconcileSupersededReceipts());
     const phases = new Set<LedgerSnapshot["phase"]>(["received", "sealed"]);
     return this.#store.conversationAssignmentsMatching(
-      (facts) => phases.has(facts.phase) && !facts.hasAborts,
-      (candidate) => phases.has(candidate.phase) && candidate.aborts === 0,
+      facts => !facts.hasAborts && (
+        facts.phase === "sealed" ||
+        (facts.phase === "started" && !!facts.started?.engine) ||
+        (facts.phase === "received" && !!facts.received && hasCurrentRuntime(facts.received))
+      ),
+      candidate => (phases.has(candidate.phase) || candidate.phase === "started") && candidate.aborts === 0,
     );
   }
 
@@ -270,7 +275,11 @@ export class LedgerReceiptRecovery {
             "Job recovery index references a missing envelope",
           );
         }
-        entries.push({ envelope, ...obligation });
+        if (value.phase === "received" && !hasCurrentRuntime(envelope)) {
+          if (obligation.cancellation || obligation.interaction) entries.push({ envelope, ...obligation, execution: false });
+        } else {
+          entries.push({ envelope, ...obligation });
+        }
       }
       const last = page.entries.at(-1);
       return {

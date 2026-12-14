@@ -1,3 +1,4 @@
+import { dispatchEnvelopeDigest } from "@zhixing-ai/core/protocol";
 // 丢失执行的资源退休：宿主中断或执行以待确认结束后，已开始、没有终局、本进程没有执行作用域、
 // 执行端资源租约已明确到期的分配根，在一笔账本协调事务里退休；退休之后执行端不再给它写终局。
 // 经真实账本、真实执行端治理与真实日志；时钟由注入控制，只证明时序合同，不代表真实等过默认租约。
@@ -49,6 +50,35 @@ function assignmentRecords(commits: Awaited<ReturnType<Harness["log"]["readAll"]
 }
 
 describe("丢失执行的资源退休", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () => {
+  it("separates a live opening from loss and binds each output page to its original caller", async () => {
+    const read = vi.fn(async () => Uint8Array.of(13));
+    const h = await createFormalReceiptHarness({
+      lostExecutionRetirement:true,
+      engineAuthority: {id:"test", async inspect(){return "missing";}, readToolOutput:read},
+    });
+    const id = h.envelope.assignmentId;
+    await h.ledger.dispatch(h.envelope,h.activation,ownerContext(id,"executor.dispatch"));
+    const scope = h.ledger.openExecutionScope(id);
+    const binding = { v:1 as const,runId:"engine",authorityId:"test",inputDigest:dispatchEnvelopeDigest(h.envelope),
+      deviceDigest:"sha256:"+"0".repeat(64), providerIds:[] };
+    expect((await h.ledger.start(id,binding)).started).toBe(true);
+    const query = ownerContext(id,"executor.queryLedger");
+    expect(await h.ledger.queryLedger(id,query)).toMatchObject({ execution: {status:"active",inputDigest:binding.inputDigest} });
+    scope.close();
+    const cold = h.reopen().ledger;
+    expect(await cold.queryLedger(id,query)).toMatchObject({ execution: {status:"missing",inputDigest:binding.inputDigest} });
+    const page = {runId:h.envelope.work.runId,activation:h.activation,capability:h.envelope.capabilities[0]!,
+      ref:{callKey:"original",sha256:"f".repeat(64),totalBytes:10,inlineBytes:0},offset:0,limit:1};
+    const control = ownerContext(id,"executor.readToolOutput",{requestId:"read-page",body:page});
+    await expect(cold.readToolOutput(id,page,query)).rejects.toThrow();
+    await expect(cold.readToolOutput(id,{...page,runId:"another"},control)).rejects.toThrow();
+    await expect(cold.readToolOutput(id,{...page,capability:{...page.capability,capId:"another"}},control)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    // No sealed result exists. Even the original assignment is insufficient.
+    await expect(cold.readToolOutput(id,page,control)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+  }, DURABLE_IO_TEST_TIMEOUT_MS);
+
   it("宿主模式下没有执行作用域不能开始；作用域可重复关闭；非宿主模式行为不变", async () => {
     const h = await hostHarness();
     await h.ledger.dispatch(h.envelope, h.activation, ownerContext(ASSIGNMENT_ID, "executor.dispatch"));

@@ -192,6 +192,7 @@ export interface ExecutorAssignmentResourceCoordinator {
   openExecutionScope(assignmentId: string): ExecutorExecutionScope;
   /** 开启时，分配开始执行前本进程必须已为它打开执行作用域。 */
   assertExecutionScope(assignmentId: string): void;
+  hasExecutionScope(assignmentId: string): boolean;
   lostExecutionRetirementDue(
     leases: readonly AssignmentResourceLease[],
   ): Promise<LostExecutionRetirementDue>;
@@ -379,8 +380,12 @@ export class ExecutorResourceGovernor
     });
   }
 
+  hasExecutionScope(assignmentId: string): boolean {
+    return this.#executionScopes.has(assignmentId);
+  }
+
   assertExecutionScope(assignmentId: string): void {
-    if (!this.#lostExecutionRetirement || this.#executionScopes.has(assignmentId)) return;
+    if (!this.#lostExecutionRetirement || this.hasExecutionScope(assignmentId)) return;
     throw new TypeError("Executor assignment start requires an open execution scope in this process");
   }
 

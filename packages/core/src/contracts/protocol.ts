@@ -367,6 +367,8 @@ type DispatchWork<E extends ExecutionKind> = E extends "conversation"
   : JobDispatch;
 
 type DispatchEnvelopeFor<E extends ExecutionKind> = {
+  /** Absent on dispatches signed before the engine cutover. Never inferred at receipt. */
+  readonly runtimeContract?: "agent-engine/v1";
   v: E extends 'conversation' ? 1 | 2 : 1;
   anchorEpoch?: E extends 'conversation' ? number : never;
   execution: E;
@@ -419,7 +421,11 @@ export interface JobCommitBundle {
   jobRunId: string;
   taskId: string;
   fence: JobCommitFence;
-  outcome: { status: "completed" | "failed"; summary: string };
+  outcome: {
+    status: "completed" | "failed";
+    summary: string;
+    toolOutputs?: readonly import("../types/messages.js").PublishedToolOutput[];
+  };
   contentAssets: ContentAssetRef[];
   mutationBatch?: { ref: ArtifactRef; sessionCount: 0; globalCount: number };
 }

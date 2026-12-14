@@ -558,6 +558,33 @@ describe("conversation assignment protocol", { timeout: DURABLE_IO_TEST_TIMEOUT_
     expect(await harness.log.readStream(`assignment:${ASSIGNMENT_ID}`)).toHaveLength(2);
   });
 
+  it("recovers verified edited arguments without widening the owner mirror", async () => {
+    const harness = await createHarness();
+    const { ledger,journal,dispatch }=harness;
+    await ledger.dispatch(dispatch.envelope,dispatch.activation,ownerContext(ASSIGNMENT_ID,"executor.dispatch"));
+    await journal.acknowledgeDispatch(ASSIGNMENT_ID);
+    const adapter = new InProcessAssignmentSubmission({ledger,owner:journal});
+    const context = submissionContext(harness.unsigned);
+    await adapter.startAndReport(ASSIGNMENT_ID,context);
+    const id="edit-title";
+    await ledger.requestInteraction(ASSIGNMENT_ID, {
+      requestId:id,toolName:"write", display:{title:"write",lines:["draft"]},issuedAt:NOW,
+      ttlMs:60000,expiresAt:"2026-07-13T09:01:00.000Z",
+    });
+    const decision={kind:"edit-then-allow" as const,modifiedInput:{path:"revised"},note:"only here"};
+    const finished=await adapter.finishAndMirror(ASSIGNMENT_ID,id,{
+      t:"answered",authority:{via:"surface-ticket",ticketId:"ticket-edit"},
+      decision:{allowed:true,reason:decision.note},decisionDigest:confirmationDecisionDigest(id,decision),by:"surface:user-1",
+    },context,decision);
+    expect(JSON.stringify(finished)).not.toContain("revised");
+    const cold=new ConversationAssignmentLedger({
+      log:harness.log,artifacts:harness.artifacts,executorId:EXECUTOR_ID,
+      signer:harness.identity,verifier:harness.identity,ownerControl,snapshotFor:matchingSnapshotFor,
+      permissionSnapshotFor:digest=>matchingPermissionSnapshotFor(harness.identity,digest),clock:()=>NOW,
+    });
+    expect(await cold.approvalDecision(ASSIGNMENT_ID,id)).toEqual({ approved:true,reason:"only here",editedArgs:{path:"revised"} });
+  });
+
   it("recovers interaction truth, mirrors terminal outcomes, and preserves the ledger chain", async () => {
     const harness = await createHarness();
     await harness.ledger.dispatch(
@@ -627,6 +654,10 @@ describe("conversation assignment protocol", { timeout: DURABLE_IO_TEST_TIMEOUT_
       t: "answered",
       decisionDigest: allowOnceDecisionDigest("interaction-1"),
     });
+    await expect(harness.journal.interactionOutcome("interaction-1", ASSIGNMENT_ID))
+      .resolves.toEqual({ t: "answered", decisionDigest: allowOnceDecisionDigest("interaction-1") });
+    await expect(harness.journal.interactionOutcome("interaction-1", "other-assignment"))
+      .resolves.toBeUndefined();
     await expect(
       harness.journal.interactionOutcome("interaction-never-finished"),
     ).resolves.toBeUndefined();

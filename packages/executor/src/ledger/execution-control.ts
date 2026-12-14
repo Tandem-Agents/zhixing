@@ -14,7 +14,6 @@ import type {
   AuthorityError,
   CancelProofBody,
   DispatchConflictProof,
-  DispatchRejectionProof,
   DispatchResult,
   ExecutionAbortRequest,
   ExecutionManifest,
@@ -34,6 +33,7 @@ import {
   dataPlaneTicketDigest,
   dispatchEnvelopeArtifact,
   dispatchEnvelopeDigest,
+  hasCurrentRuntime,
   matchManifest,
   MAX_CONTROL_LEASE_TTL_MS,
   MAX_PERMISSION_LEASE_TTL_MS,
@@ -101,6 +101,7 @@ import { assertEnvelopeArtifactsPresent } from "./state-replay.js";
 const NO_EXECUTION_SCOPE: ExecutorExecutionScope = Object.freeze({ close() {} });
 
 export interface LedgerExecutionControlOptions {
+  readonly engineAuthority?: AssignmentLedgerOptions["engineAuthority"];
   readonly store: LedgerProjectionHistoryStore;
   readonly artifacts: ArtifactStore;
   readonly executorId: string;
@@ -123,6 +124,7 @@ export interface LedgerExecutionControlOptions {
 export class LedgerExecutionControl {
   readonly #store: LedgerProjectionHistoryStore;
   readonly #artifacts: ArtifactStore;
+  readonly #engine:AssignmentLedgerOptions["engineAuthority"];
   readonly #executorId: string;
   readonly #signer: ProtocolSigner;
   readonly #verifier: ProtocolSignatureVerifier;
@@ -144,6 +146,7 @@ export class LedgerExecutionControl {
   constructor(options: LedgerExecutionControlOptions) {
     this.#store = options.store;
     this.#artifacts = options.artifacts;
+    this.#engine=options.engineAuthority;
     this.#executorId = options.executorId;
     this.#signer = options.signer;
     this.#verifier = options.verifier;
@@ -301,16 +304,7 @@ export class LedgerExecutionControl {
           );
         }
         if (facts.rejection) {
-          return {
-            kind: "return",
-            value: {
-              kind: "rejected",
-              dispatchDigest: facts.rejection.body.dispatchDigest,
-              error: facts.rejection.body.reason,
-              recordSeq: facts.rejection.recordSeq,
-              ledgerDigest: facts.rejection.ledgerDigest,
-            },
-          };
+          return { kind: "return", value: { kind: "rejected", fact: facts.rejection } };
         }
         if (facts.received) {
           const acceptedPayload = withoutSignature(facts.received.body.activation);
@@ -322,8 +316,12 @@ export class LedgerExecutionControl {
               };
         }
         const target = this.#snapshotFor(this.#executorId);
-        const compatibility =
-          target === undefined
+        const compatibility = !hasCurrentRuntime(envelope)
+          ? { ok: false as const, error: {
+              code: "capability-gap" as const, message: "Assignment requires a new dispatch after the runtime upgrade",
+              retryable: false,
+            } }
+          : target === undefined
             ? {
                 ok: false as const,
                 error: {
@@ -337,46 +335,8 @@ export class LedgerExecutionControl {
                 target.descriptor,
                 target.inventory,
               );
-        if (!compatibility.ok) {
-          const entry = nextEntryFromSeq(facts.lastSeq, {
-            v: 1,
-            t: "dispatch-rejected",
-            dispatchDigest,
-            reason: compatibility.error,
-          });
-          const ledgerDigest = advanceAssignmentLedger(facts.chainDigest, entry);
-          return {
-            kind: "append",
-            entries: [assignmentRecord(assignmentId, entry)],
-            value: {
-              kind: "rejected",
-              dispatchDigest,
-              error: compatibility.error,
-              recordSeq: entry.recordSeq,
-              ledgerDigest,
-            },
-          };
-        }
-        if (runtimeBindingError !== undefined) {
-          const entry = nextEntryFromSeq(facts.lastSeq, {
-            v: 1,
-            t: "dispatch-rejected",
-            dispatchDigest,
-            reason: runtimeBindingError,
-          });
-          const ledgerDigest = advanceAssignmentLedger(facts.chainDigest, entry);
-          return {
-            kind: "append",
-            entries: [assignmentRecord(assignmentId, entry)],
-            value: {
-              kind: "rejected",
-              dispatchDigest,
-              error: runtimeBindingError,
-              recordSeq: entry.recordSeq,
-              ledgerDigest,
-            },
-          };
-        }
+        if (!compatibility.ok) return rejectDispatch(facts, dispatchDigest, compatibility.error);
+        if (runtimeBindingError) return rejectDispatch(facts, dispatchDigest, runtimeBindingError);
         const effectiveAcceptedAt = new Date(
           this.#effectiveLeaseNow(facts),
         ).toISOString();
@@ -430,26 +390,7 @@ export class LedgerExecutionControl {
             };
           }
         }
-        if (permissionError !== undefined) {
-          const entry = nextEntryFromSeq(facts.lastSeq, {
-            v: 1,
-            t: "dispatch-rejected",
-            dispatchDigest,
-            reason: permissionError,
-          });
-          const ledgerDigest = advanceAssignmentLedger(facts.chainDigest, entry);
-          return {
-            kind: "append",
-            entries: [assignmentRecord(assignmentId, entry)],
-            value: {
-              kind: "rejected",
-              dispatchDigest,
-              error: permissionError,
-              recordSeq: entry.recordSeq,
-              ledgerDigest,
-            },
-          };
-        }
+        if (permissionError) return rejectDispatch(facts, dispatchDigest, permissionError);
         const entry = nextEntryFromSeq(facts.lastSeq, {
           v: 3,
           effectiveAcceptedAt,
@@ -465,26 +406,7 @@ export class LedgerExecutionControl {
               message: "Executor resource governance is unavailable",
               retryable: true,
             };
-            const rejected = nextEntryFromSeq(facts.lastSeq, {
-              v: 1,
-              t: "dispatch-rejected",
-              dispatchDigest,
-              reason: error,
-            });
-            return {
-              kind: "append",
-              entries: [assignmentRecord(assignmentId, rejected)],
-              value: {
-                kind: "rejected",
-                dispatchDigest,
-                error,
-                recordSeq: rejected.recordSeq,
-                ledgerDigest: advanceAssignmentLedger(
-                  facts.chainDigest,
-                  rejected,
-                ),
-              },
-            };
+            return rejectDispatch(facts, dispatchDigest, error);
           }
           try {
             resourceRecords = this.#resources.prepareReceipt(
@@ -500,26 +422,7 @@ export class LedgerExecutionControl {
                   : "Executor resource admission failed",
               retryable: true,
             };
-            const rejected = nextEntryFromSeq(facts.lastSeq, {
-              v: 1,
-              t: "dispatch-rejected",
-              dispatchDigest,
-              reason: error,
-            });
-            return {
-              kind: "append",
-              entries: [assignmentRecord(assignmentId, rejected)],
-              value: {
-                kind: "rejected",
-                dispatchDigest,
-                error,
-                recordSeq: rejected.recordSeq,
-                ledgerDigest: advanceAssignmentLedger(
-                  facts.chainDigest,
-                  rejected,
-                ),
-              },
-            };
+            return rejectDispatch(facts, dispatchDigest, error);
           }
         }
         return {
@@ -547,13 +450,7 @@ export class LedgerExecutionControl {
       return { v: 1, accepted: true };
     }
     if (transaction.value.kind === "rejected") {
-      return this.#rejectionResult(
-        assignmentId,
-        transaction.value.dispatchDigest,
-        transaction.value.error,
-        transaction.value.recordSeq,
-        transaction.value.ledgerDigest,
-      );
+      return this.#store.dispatchRejection(assignmentId, transaction.value.fact);
     }
     return this.#conflictResult(
       assignmentId,
@@ -672,7 +569,7 @@ export class LedgerExecutionControl {
             throw new TypeError("Owner control lease sequence was reused");
           }
           const resourceReclaimed = this.#executionResourceReclaimed(facts);
-          if (resourceReclaimed && request.method === "executor.queryLedger") {
+          if (resourceReclaimed && (request.method === "executor.queryLedger" || request.method === "executor.verifyWriterStop" || request.method === "executor.readToolOutput")) {
             return { kind: "return", value: true };
           }
           if (authorized.controlLease.renewalSeq === current.lease.renewalSeq) {
@@ -1007,6 +904,10 @@ export class LedgerExecutionControl {
     return this.#resources?.openExecutionScope(assignmentId) ?? NO_EXECUTION_SCOPE;
   }
 
+  hasExecutionScope(assignmentId: string) {
+    return this.#resources?.hasExecutionScope(assignmentId);
+  }
+
   async executionResourceRetired(assignmentId: string): Promise<boolean> {
     const lease = await this.#store.selectExecutionControl(
       assignmentId,
@@ -1022,7 +923,26 @@ export class LedgerExecutionControl {
     );
   }
 
-  async start(assignmentId: string): Promise<{ readonly started: boolean }> {
+  /** Read the verified receipt before either opening a new run or attaching to an existing one. */
+  async executionForHandoff(envelope: import("@zhixing-ai/core/contracts").DispatchEnvelope) {
+    const { assignmentId } = envelope;
+    const { ref } = dispatchEnvelopeArtifact(envelope);
+    const inputDigest = dispatchEnvelopeDigest(envelope);
+    return this.#store.selectExecutionControl(assignmentId, facts => {
+      if (facts.hasAborts || facts.supersedeFence || facts.halted || !facts.received ||
+          facts.received.body.activation.executorId !== this.#executorId ||
+          canonicalize(facts.received.body.envelope.ref) !== canonicalize(ref)) return;
+      if (facts.phase === "received") return hasCurrentRuntime(facts.received) ? { kind: "received" as const } : undefined;
+      const binding = facts.started?.engine;
+      if (facts.phase !== "started" || !binding || binding.v !== 1 || binding.inputDigest !== inputDigest) return;
+      return { kind: "started" as const, binding };
+    });
+  }
+
+  async start(
+    assignmentId: string,
+    engine?: import("@zhixing-ai/core/contracts").AssignmentEngineBinding,
+  ): Promise<{ readonly started: boolean }> {
     this.#resources?.assertExecutionScope(assignmentId);
     const current = await this.prepareExecutionAuthority(assignmentId, true);
     const transaction = await this.#store.transactExecutionControl<{
@@ -1038,12 +958,17 @@ export class LedgerExecutionControl {
           throw new Error("Assignment is fenced and cannot start");
         }
         if (facts.phase === "received") {
+          // Check the original signed admission in the same transaction as the start.
+          // A delayed or repeated delivery cannot upgrade a legacy receipt.
+          if (!facts.received || !hasCurrentRuntime(facts.received)) {
+            return { kind: "return", value: { started: false } };
+          }
           return {
             kind: "append",
             entries: [
               assignmentRecord(
                 assignmentId,
-                nextEntryFromSeq(facts.lastSeq, { v: 1, t: "started" }),
+                nextEntryFromSeq(facts.lastSeq, { v: 1, t: "started", ...(engine ? { engine } : {}) }),
               ),
             ],
             value: { started: true },
@@ -1345,13 +1270,13 @@ export class LedgerExecutionControl {
     assignmentId: string,
     cause: AbortCause,
   ): Promise<CancelProofBody | undefined> {
-    const governed = await this.#store.selectExecutionControl(
-      assignmentId,
-      (facts) => {
-        const lease = facts.received?.resourceLease;
-        return lease !== undefined && requiresFormalResourceCoordination(lease);
-      },
-    );
+    const {governed,binding}=await this.#store.selectExecutionControl(assignmentId,facts=>{
+      const lease=facts.received?.resourceLease;
+      return {governed:lease!==undefined && requiresFormalResourceCoordination(lease),binding:facts.started?.engine};
+    });
+    // The abort fence is already committed. Do not attest termination while the original
+    // execution is still active, unreachable or has an unresolved effect.
+    if (binding && !await this.#engine?.cancelAndCheck?.(binding)) return;
     if (
       governed &&
       (await (this.#runExecutionResourceRetired
@@ -1455,56 +1380,11 @@ export class LedgerExecutionControl {
     dispatchDigest: string,
     error: AuthorityError,
   ): Promise<DispatchResult> {
-    const transaction = await this.#store.transactExecutionControl<DispatchDecision>(
+    const { value } = await this.#store.transactExecutionControl(
       assignmentId,
-      (facts) => {
-        if (facts.received) {
-          throw new Error(
-            "Invalid redelivery cannot change an accepted assignment ledger",
-          );
-        }
-        if (facts.rejection) {
-          return {
-            kind: "return",
-            value: {
-              kind: "rejected",
-              dispatchDigest: facts.rejection.body.dispatchDigest,
-              error: facts.rejection.body.reason,
-              recordSeq: facts.rejection.recordSeq,
-              ledgerDigest: facts.rejection.ledgerDigest,
-            },
-          };
-        }
-        const entry = nextEntryFromSeq(facts.lastSeq, {
-          v: 1,
-          t: "dispatch-rejected",
-          dispatchDigest,
-          reason: error,
-        });
-        const ledgerDigest = advanceAssignmentLedger(facts.chainDigest, entry);
-        return {
-          kind: "append",
-          entries: [assignmentRecord(assignmentId, entry)],
-          value: {
-            kind: "rejected",
-            dispatchDigest,
-            error,
-            recordSeq: entry.recordSeq,
-            ledgerDigest,
-          },
-        };
-      },
+      (facts) => rejectDispatch(facts, dispatchDigest, error),
     );
-    if (transaction.value.kind !== "rejected") {
-      throw new Error("Dispatch rejection did not produce a rejection result");
-    }
-    return this.#rejectionResult(
-      assignmentId,
-      transaction.value.dispatchDigest,
-      transaction.value.error,
-      transaction.value.recordSeq,
-      transaction.value.ledgerDigest,
-    );
+    return this.#store.dispatchRejection(assignmentId, value.fact);
   }
 
   #effectiveLeaseNow(facts: ExecutionControlFacts): number {
@@ -1543,38 +1423,6 @@ export class LedgerExecutionControl {
         leaseClockRecord(this.#executorId, this.#effectiveLeaseNow(facts)),
       ],
       value,
-    };
-  }
-
-  #rejectionResult(
-    assignmentId: string,
-    dispatchDigest: string,
-    error: AuthorityError,
-    recordSeq: number,
-    ledgerDigest: string,
-  ): DispatchResult {
-    const payload = {
-      v: 1 as const,
-      assignmentId,
-      executorId: this.#executorId,
-      dispatchDigest,
-      error,
-      lastRecordSeq: recordSeq,
-      ledgerDigest,
-    };
-    const proof: DispatchRejectionProof = snapshot(
-      {
-        ...payload,
-        signature: this.#signer.sign("DispatchRejectionProof", 1, payload),
-      },
-      "Dispatch rejection proof",
-    );
-    return {
-      v: 1,
-      accepted: false,
-      outcome: "rejected-before-received",
-      error: snapshot(error, "Dispatch rejection error"),
-      proof,
     };
   }
 
@@ -1622,6 +1470,27 @@ export class LedgerExecutionControl {
       proof,
     };
   }
+}
+
+function rejectDispatch(
+  facts: ExecutionControlFacts,
+  dispatchDigest: string,
+  error: AuthorityError,
+): ProjectionTransactionDecision<unknown, Extract<DispatchDecision, { kind: "rejected" }>> {
+  if (facts.rejection) return { kind: "return", value: { kind: "rejected", fact: facts.rejection } };
+  if (facts.received || facts.supersedeFence || facts.hasAborts || facts.halted) {
+    throw new Error("Invalid redelivery cannot change an accepted assignment ledger or a fenced assignment");
+  }
+  const body = { v: 1, t: "dispatch-rejected", dispatchDigest, reason: error } as const;
+  const entry = nextEntryFromSeq(facts.lastSeq, body);
+  return {
+    kind: "append",
+    entries: [assignmentRecord(facts.assignmentId, entry)],
+    value: {
+      kind: "rejected",
+      fact: { body, recordSeq: entry.recordSeq, ledgerDigest: advanceAssignmentLedger(facts.chainDigest, entry) },
+    },
+  };
 }
 
 export function zeroAssignmentUsageFinal(assignmentId: string): {

@@ -23,6 +23,7 @@ import {
   channelInteractionConfirmationDecision,
   channelResponderPrincipal,
   confirmationDecisionDigest,
+  surfaceTicketInteractionOutcome,
   createSignedInteractionSettlementStreamProof,
   interactionMirrorSeed,
   prepareInteractionDisplay,
@@ -40,7 +41,6 @@ import {
   verifyProtocolStep,
   type AssignmentInteractionOutcome,
   type ConversationInteractionOutcome,
-  type FirstPartyInteractionDecision,
   type ProtocolSignatureVerifier,
   type ProtocolSigner,
 } from "@zhixing-ai/core/protocol";
@@ -324,15 +324,33 @@ export class LedgerInteractionEffect {
     return transaction.value;
   }
 
+  /** Only a new manual-job answer needs live ticket authority. Historical
+   * idempotency uses the exact proof from the committed assignment. */
+  async #jobAnswerTicket(assignmentId: string, requestId: string, outcome: InteractionOutcome) {
+    if (!this.#dataPlaneTickets || outcome.t !== "answered" || outcome.authority.via !== "surface-ticket") return;
+    const source = await this.#store.selectInteractionEffect(
+      assignmentId,
+      facts => ({ref:facts.received?.body.activation.ref, prior:facts.finishedById(requestId)?.body}),
+      () => ({requests:[requestId]}),
+    );
+    if (source.ref?.execution !== "job" || source.prior) return source.prior?.jobTicket;
+    const authorization = await this.#dataPlaneTickets.authorize(outcome.authority.ticketId, "interact", {
+      assignmentId, ref:source.ref, executorId:this.#executorId, surfacePrincipal:outcome.by,
+    });
+    return authorization.ticket;
+  }
+
   async finishInteraction(
     assignmentId: string,
     requestId: string,
     outcome: InteractionOutcome,
+    approval?: Extract<AssignmentRecord, { t: "interaction-finished" }>["approval"],
   ): Promise<InteractionMirrorEntry> {
     assertIdentifier(requestId, "Interaction requestId");
     const validatedOutcome = await verifyProtocolStep(() =>
       validateAssignmentInteractionOutcome(outcome, this.#verifier),
     );
+    const jobTicket = await this.#jobAnswerTicket(assignmentId, requestId, validatedOutcome);
     const body = snapshot(
       {
         v: 1 as const,
@@ -340,6 +358,8 @@ export class LedgerInteractionEffect {
         requestId,
         kind: "allow-once" as const,
         outcome: validatedOutcome,
+        ...(jobTicket && { jobTicket }),
+        ...(approval && { approval }),
       },
       "Interaction result",
     );
@@ -510,22 +530,18 @@ export class LedgerInteractionEffect {
     );
   }
 
-  async conversationInteractionOutcome(
+  async conversationInteraction(
     assignmentId: string,
     requestId: string,
-  ): Promise<ConversationInteractionOutcome | undefined> {
+  ): Promise<ConversationInteractionOutcome | null | undefined> {
     assertIdentifier(requestId, "Interaction requestId");
     return this.#store.selectInteractionEffect(
       assignmentId,
       (facts) => {
-        if (
-          facts.received?.body.activation.ref.execution !== "conversation" ||
-          !facts.hasRequested(requestId)
-        ) {
-          throw new Error(
-            "Conversation interaction outcome has no durable conversation request",
-          );
+        if (facts.received?.body.activation.ref.execution !== "conversation") {
+          throw new Error("Conversation interaction has no durable conversation assignment");
         }
+        if (!facts.hasRequested(requestId)) return null;
         const finished = facts.finishedById(requestId);
         return finished
           ? snapshot(
@@ -566,12 +582,9 @@ export class LedgerInteractionEffect {
     readonly decision: Parameters<typeof validateFirstPartyInteractionDecision>[0];
   }): Promise<SurfaceInteractionAnswerPreparation> {
     const decision = validateFirstPartyInteractionDecision(input.decision);
-    const expectedOutcome = surfaceTicketInteractionOutcome({
-      requestId: input.requestId,
-      ticketId: input.ticketId,
-      surfacePrincipal: input.surfacePrincipal,
-      decision,
-    });
+    const expectedOutcome = validateConversationInteractionOutcome(
+      surfaceTicketInteractionOutcome({ ...input, decision }),
+    );
     const existing = await this.#store.selectInteractionEffect(
       input.assignmentId,
       (facts) => facts.finishedById(input.requestId),
@@ -860,6 +873,7 @@ export class LedgerInteractionEffect {
   async interactionSettlementRequest(
     assignmentId: string,
   ): Promise<
+    | undefined
     | { readonly settlementVersion: 1 }
     | {
         readonly settlementVersion: 2;
@@ -868,11 +882,14 @@ export class LedgerInteractionEffect {
   > {
     const shape = await this.#store.selectInteractionEffect(
       assignmentId,
-      (facts) => ({
-        enabled: facts.streamProjectionEnabledAfter !== undefined,
-        needsProof: facts.needsStreamProof,
-      }),
+      (facts) => facts.hasOpenSideEffects && facts.finishedCount > 0
+        ? {
+            enabled: facts.streamProjectionEnabledAfter !== undefined,
+            needsProof: facts.needsStreamProof,
+          }
+        : undefined,
     );
+    if (!shape) return;
     if (!shape.enabled) return { settlementVersion: 1 };
     if (!shape.needsProof) return { settlementVersion: 2 };
     return {
@@ -1256,26 +1273,6 @@ function validateInteractionRequest(
   }
   validateInteractionDisplay(body.display);
   assertInteractionRecordSize(body, "Interaction request");
-}
-
-function surfaceTicketInteractionOutcome(input: {
-  readonly requestId: string;
-  readonly ticketId: string;
-  readonly surfacePrincipal: string;
-  readonly decision: FirstPartyInteractionDecision;
-}): ConversationInteractionOutcome {
-  const allowed = input.decision.kind === "allow-once";
-  const reason =
-    input.decision.kind === "deny"
-      ? input.decision.reason
-      : input.decision.note;
-  return validateConversationInteractionOutcome({
-    t: "answered",
-    authority: { via: "surface-ticket", ticketId: input.ticketId },
-    decision: { allowed, ...(reason ? { reason } : {}) },
-    decisionDigest: confirmationDecisionDigest(input.requestId, input.decision),
-    by: input.surfacePrincipal,
-  });
 }
 
 function assertInteractionRecordSize(value: unknown, label: string): void {

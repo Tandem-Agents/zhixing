@@ -10,6 +10,7 @@ export {
 } from "./canonical.js";
 export type { ByteDigestAccumulator } from "./canonical.js";
 export { assertOwnerTenureVersion, assertCurrentAnchorTenure } from './owner-tenure.js';
+export { executorIdForDevice } from "./executor-identity.js";
 export { assignmentMutationRequestId } from "./assignment-mutation.js";
 export {
   createSignedEnvironmentControlGrant,
@@ -238,6 +239,7 @@ export {
   buildJobActivationPayloadFromBinding,
   createAssignmentLedgerValidationState,
   confirmationDecisionDigest,
+  surfaceTicketInteractionOutcome,
   controlLeaseBindsDispatchEnvelope,
   createSignedConversationInteractionMirrorBatch,
   createSignedAssignmentInteractionMirrorBatch,
@@ -246,6 +248,7 @@ export {
   createSignedJobEnvelope,
   dispatchEnvelopeArtifact,
   dispatchEnvelopeDigest,
+  hasCurrentRuntime,
   interactionMirrorBatchDigest,
   interactionMirrorSeed,
   permissionSnapshotLeaseDigest,

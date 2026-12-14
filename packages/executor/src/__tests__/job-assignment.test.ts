@@ -1,3 +1,5 @@
+import { createEventBus } from "@zhixing-ai/core";
+import { AnchorScheduler } from "@zhixing-ai/owner-kernel/scheduler-authority";
 import path from "node:path";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
@@ -43,6 +45,7 @@ import {
   createSignedJobEnvelope,
   channelResponderPrincipal,
   confirmationDecisionDigest,
+  surfaceTicketInteractionOutcome,
   createSignedTrustRuleSnapshot,
   createSignedInteractionSettlementStreamProof,
   dataPlaneTicketDigest,
@@ -104,6 +107,7 @@ import {
 } from "../assignment-ledger.js";
 import { ExecutorResourceGovernor } from "../resource-governor.js";
 import { projectAssignmentInteractionStream } from "../assignment-interaction-stream.js";
+import { DataPlaneTicketRegistry } from "../data-plane-ticket-registry.js";
 import {
   AssignmentStreamSpool,
   AssignmentStreamWriter,
@@ -460,7 +464,9 @@ async function createUserHarness(
     ownerSnapshotFor?: (executorId: string) => ExecutorCapabilitySnapshot | undefined;
     executorSnapshotFor?: (executorId: string) => ExecutorCapabilitySnapshot | undefined;
     runtimeBindingGuard?: AssignmentLedgerOptions["runtimeBindingGuard"];
+    engineAuthority?: AssignmentLedgerOptions["engineAuthority"];
     assignmentRecordV2Writes?: boolean;
+    dataPlaneTickets?: AssignmentLedgerOptions["dataPlaneTickets"];
     clock?: () => string;
     monotonicClock?: () => number;
     legacyPolicy?: {
@@ -536,7 +542,9 @@ async function createUserHarness(
   const executorResources = options.governed ? new ExecutorResourceGovernor({log:executorLog, signer:executorIdentity, verifier:identity,
     guard:{assert(){}}, executorId:EXECUTOR_ID, localDomainId:"test-local",localGovernorEpoch:1,clock}) : undefined;
   const ledger = new ConversationAssignmentLedger({
+    dataPlaneTickets: options.dataPlaneTickets,
     resources: executorResources,
+    engineAuthority:options.engineAuthority,
     log: executorLog,
     artifacts,
     executorId: EXECUTOR_ID,
@@ -605,6 +613,36 @@ async function createUserHarness(
     dispatch,
     trackLog,
   };
+}
+
+async function assignManualJob(dataPlaneTickets?: AssignmentLedgerOptions["dataPlaneTickets"]) {
+  const manual = await createUserHarness({ assign: false, dataPlaneTickets });
+  await manual.journal.expireQueued(JOB_RUN_ID);
+  const source = jobRunSource(NOW, "manual-ticket-ingress");
+  const outcome = await manual.journal.applyControl({
+    admission: new ControlAdmissionJournal(manual.log, manual.artifacts),
+    envelope: createJobControlEnvelope({
+      requestId: "manual-ticket-run",
+      source,
+      at: NOW,
+      body: { t: "job-run", taskId: TASK_ID, anchorEpoch: 3 },
+    }),
+    source,
+  });
+  const jobRunId =
+    outcome.kind === "applied" && outcome.result.status === "ok"
+      ? outcome.result.body.jobRunId
+      : undefined;
+  if (!jobRunId) throw new Error("manual job-run result is missing");
+  const unsigned = createUnsignedJob(manual.identity, { jobRunId });
+  const dispatch = await manual.journal.assign(assignmentPlan(unsigned));
+  await manual.ledger.dispatch(
+    dispatch.envelope,
+    dispatch.activation,
+    ownerContext(ASSIGNMENT_ID, "executor.dispatch"),
+  );
+  await manual.journal.acknowledgeDispatch(ASSIGNMENT_ID);
+  return { manual, source, unsigned, jobRunId };
 }
 
 async function receive(harness: Awaited<ReturnType<typeof createUserHarness>>) {
@@ -887,6 +925,57 @@ describe("user job durable protocol", {
     expect(live).toEqual([history[2]]);
   });
 
+  it("mirrors a manual job decision only with its own accepted interactive ticket", async () => {
+    let tickets!: DataPlaneTicketRegistry;
+    const { manual, source, unsigned } = await assignManualJob({
+      authorize: (...args) => tickets.authorize(...args),
+    });
+    const { ledger, journal, log, identity, artifacts, root } = manual;
+    const clock = () => NOW;
+    tickets = new DataPlaneTicketRegistry({
+      log, clock, verifier: identity, executorId: EXECUTOR_ID, assignments: ledger,
+      spool: new AssignmentStreamSpool(path.join(root, "answer-stream"), artifacts, { clock }),
+    });
+    const assignmentId = ASSIGNMENT_ID;
+    const surfacePrincipal = source.ingress.surfacePrincipal;
+    const ticket = await journal.issueDataPlaneTicket({
+      assignmentId, surfacePrincipal, ticketId: "manual-answer", kind: "run-interact", ttlMs: 60_000,
+    });
+    const submission = new InProcessAssignmentSubmission({ ledger, owner: journal });
+    await submission.startAndReport(assignmentId, submissionContext(unsigned));
+    const requestId = "manual-request";
+    const request = {
+      requestId, toolName: "write", display: { title: "Approve?", lines: ["report"] },
+      issuedAt: NOW, ttlMs: 60_000, expiresAt: new Date(Date.parse(NOW) + 60_000).toISOString(),
+    };
+    await ledger.requestInteraction(assignmentId, request);
+    const reply = { assignmentId, requestId, ticketId: ticket.ticketId, surfacePrincipal,
+      decision: { kind: "deny" as const, reason: "unchanged" } };
+    const outcome = surfaceTicketInteractionOutcome(reply);
+    await expect(ledger.finishInteraction(assignmentId, requestId, outcome)).rejects.toThrow();
+    await tickets.accept(ticket);
+    await tickets.flushQualifications();
+    await expect(ledger.finishInteraction(assignmentId, requestId, {
+      ...outcome, by: "surface:observer-1",
+    })).rejects.toThrow();
+    await expect(ledger.prepareInteractionAnswerFromSurface(reply)).resolves.toMatchObject({ kind: "authorized" });
+    await ledger.finishInteraction(assignmentId, requestId, outcome);
+    const before = (await log.readAll()).length;
+    await expect(ledger.prepareInteractionAnswerFromSurface(reply)).resolves.toMatchObject({ kind: "replayed" });
+    await ledger.finishInteraction(assignmentId, requestId, outcome);
+    expect((await log.readAll()).length).toBe(before);
+    expect(await ledger.pendingInteractionMirrors(assignmentId)).toHaveLength(1);
+    await submission.flushInteractionMirrors(assignmentId, submissionContext(unsigned));
+    expect(await ledger.pendingInteractionMirrors(assignmentId)).toHaveLength(0);
+    expect(await ledger.jobInteractionOutcome(assignmentId, requestId)).toEqual(outcome);
+
+    const scheduled = await createUserHarness();
+    await start(scheduled);
+    await scheduled.ledger.requestInteraction(assignmentId, request);
+    await expect(scheduled.ledger.finishInteraction(assignmentId, requestId, outcome)).rejects.toThrow();
+    expect(await scheduled.ledger.jobInteractionOutcome(assignmentId, requestId)).toBeUndefined();
+  }, 30_000);
+
   it("issues data-plane tickets only for a manual job's original surface", async () => {
     const scheduled = await createUserHarness();
     await receive(scheduled);
@@ -904,32 +993,7 @@ describe("user job durable protocol", {
       }),
     ).rejects.toThrow("Scheduled jobs cannot receive data-plane tickets");
 
-    const manual = await createUserHarness({ assign: false });
-    await manual.journal.expireQueued(JOB_RUN_ID);
-    const source = jobRunSource(NOW, "manual-ticket-ingress");
-    const outcome = await manual.journal.applyControl({
-      admission: new ControlAdmissionJournal(manual.log, manual.artifacts),
-      envelope: createJobControlEnvelope({
-        requestId: "manual-ticket-run",
-        source,
-        at: NOW,
-        body: { t: "job-run", taskId: TASK_ID, anchorEpoch: 3 },
-      }),
-      source,
-    });
-    const jobRunId =
-      outcome.kind === "applied" && outcome.result.status === "ok"
-        ? outcome.result.body.jobRunId
-        : undefined;
-    if (!jobRunId) throw new Error("manual job-run result is missing");
-    const unsigned = createUnsignedJob(manual.identity, { jobRunId });
-    const dispatch = await manual.journal.assign(assignmentPlan(unsigned));
-    await manual.ledger.dispatch(
-      dispatch.envelope,
-      dispatch.activation,
-      ownerContext(ASSIGNMENT_ID, "executor.dispatch"),
-    );
-    await manual.journal.acknowledgeDispatch(ASSIGNMENT_ID);
+    const { manual, source, unsigned, jobRunId } = await assignManualJob();
     await expect(
       manual.journal.interactionRoute(ASSIGNMENT_ID),
     ).resolves.toMatchObject({
@@ -3045,6 +3109,49 @@ describe("user job durable protocol", {
       submissionContext(harness.unsigned),
     );
     expect(await harness.journal.currentState(JOB_RUN_ID)).toBe("uncertain");
+  });
+
+  it("delivers a verified stop to the original job writer and keeps the unresolved history", async () => {
+    const verify = vi.fn(async () => undefined);
+    const h = await createUserHarness({ engineAuthority:{
+      id:"local-journal", inspect:async()=>({status:"uncertain",terminalSeq:3}), verifyWriterStop:verify,
+    } });
+    await receive(h);
+    const binding = { v:1 as const, runId:"engine", deviceDigest:SHA256_ZERO, providerIds:[],
+      authorityId:"local-journal", inputDigest:dispatchEnvelopeDigest(h.dispatch!.envelope) };
+    expect((await h.ledger.start(ASSIGNMENT_ID,binding)).started).toBe(true);
+    await h.journal.reportStarted(ASSIGNMENT_ID,submissionContext(h.unsigned));
+    const open = await h.journal.markUncertain(ASSIGNMENT_ID,"ledger-unknown");
+    const proof = {runId:JOB_RUN_ID, openFactDigest:open.openFactDigest};
+    const method = "executor.verifyWriterStop";
+    await expect(h.ledger.verifyWriterStop(ASSIGNMENT_ID,{...proof,runId:"another"},
+      ownerContext(ASSIGNMENT_ID,method))).rejects.toThrow();
+    await expect(h.ledger.verifyWriterStop(ASSIGNMENT_ID,proof,ownerContext(ASSIGNMENT_ID,method,
+      {requestId:"old",body:proof},{execution:"job",taskId:TASK_ID,anchorEpoch:2}))).rejects.toThrow();
+    const scheduler = new AnchorScheduler({
+      anchorEpoch:3,deviceId:"device-1",eventBus:createEventBus(),
+      admission:new ControlAdmissionJournal(h.log,h.artifacts),
+      now:()=>new Date(NOW),listTaskIds:async()=>[],findTaskForRun:async()=>TASK_ID,
+      journalFor:()=>h.journal,activateUserJob:async()=>{throw Error("unexpected activation");},
+      verifyWriterStop: async input => {
+        expect(input).toMatchObject({assignmentId:ASSIGNMENT_ID,executorId:EXECUTOR_ID,taskId:TASK_ID,proof});
+        await h.ledger.verifyWriterStop(input.assignmentId,input.proof,
+          ownerContext(input.assignmentId,method,{requestId:input.requestId,body:input.proof}));
+      },
+    });
+    const source = {ingress:jobRunSource().ingress, connectionId:"connection-1"};
+    await scheduler.start();
+    try {
+      await expect(scheduler.verifyWriterStop(JOB_RUN_ID,SHA256_ZERO,"stale",source)).rejects.toThrow();
+      expect(verify).not.toHaveBeenCalled();
+      await scheduler.verifyWriterStop(JOB_RUN_ID,open.openFactDigest,"stop",source);
+      expect(verify).toHaveBeenCalledWith(binding,open.openFactDigest);
+      expect(await reopenUserJournal(h).currentResolution(JOB_RUN_ID)).toEqual(open);
+      expect(await h.journal.currentState(JOB_RUN_ID)).toBe("uncertain");
+      await resolve(h,"user-abandoned");
+      await expect(scheduler.verifyWriterStop(JOB_RUN_ID,open.openFactDigest,"stop",source)).rejects.toThrow();
+      expect(verify).toHaveBeenCalledOnce();
+    } finally { await scheduler.stop(); }
   });
 
   it("settles all three uncertain user decisions through durable control", async () => {
@@ -6167,6 +6274,8 @@ function ownerContext(
     | "executor.dispatch"
     | "executor.cancel"
     | "executor.supersede"
+    | "executor.verifyWriterStop"
+    | "executor.readToolOutput"
     | "executor.queryLedger",
   request: { readonly requestId: string; readonly body: unknown } = {
     requestId: `request-${method}-${assignmentId}`,
@@ -8134,6 +8243,7 @@ describe("job trust sediments through the abort-ticket settlement", {
     journal: JobJournal = harness.journal,
   ) {
     const request = await harness.ledger.interactionSettlementRequest(ASSIGNMENT_ID);
+    if (!request) throw new Error("Finished interaction has no settlement request");
     await journal.completeInteractionSettlement(
       ASSIGNMENT_ID,
       request.settlementVersion === 2 ? request.streamProof : undefined,
@@ -8165,6 +8275,47 @@ describe("job trust sediments through the abort-ticket settlement", {
     expect((await allJobRecoveryObligations(ledger)).filter((obligation) =>
       obligation.envelope.assignmentId === ASSIGNMENT_ID && (obligation.cancellation || obligation.interaction))).toEqual([]);
   }
+
+  it.each([false, true])("retains the cancellation target when the mirror arrives before reconciliation (v2 %s)", async versioned => {
+    const h = await createUserHarness({ assignmentRecordV2Writes: versioned });
+    await start(h);
+    await h.ledger.startSideEffect(ASSIGNMENT_ID, {
+      kind: "external-call", toolName: "notify", summary: "unknown outcome", target: "external-service",
+    });
+    await h.ledger.requestInteraction(ASSIGNMENT_ID, {
+      requestId: "pending-at-cancel", toolName: "notify",
+      display: { title: "Notify?", lines: ["external effect"] },
+      issuedAt: NOW, ttlMs: 60_000, expiresAt: "2026-07-15T09:01:00.000Z",
+    });
+    await h.ledger.abortFromSurface(ASSIGNMENT_ID, surfaceAbortInput());
+    const { receipt } = await projectAndMirror(h);
+    await h.ledger.markInteractionsMirrored(ASSIGNMENT_ID, receipt);
+    expect(await h.ledger.pendingInteractionMirrors(ASSIGNMENT_ID)).toEqual([]);
+    await reconcileOpenAbort(h);
+    const [fence] = await h.journal.pendingInteractionSettlements();
+    expect(fence).toMatchObject({ targetUpTo: receipt.mirroredUpTo, targetOrdinal: receipt.ordinal });
+    const request = await h.ledger.interactionSettlementRequest(ASSIGNMENT_ID);
+    expect(request?.settlementVersion).toBe(versioned ? 2 : 1);
+    await h.journal.completeInteractionSettlement(ASSIGNMENT_ID,
+      request?.settlementVersion === 2 ? request.streamProof : undefined, submissionContext(h.unsigned));
+    const reopened = reopenUserJournal(h);
+    expect(await reopened.pendingInteractionSettlements()).toEqual([]);
+    expect(await reopened.currentState(JOB_RUN_ID)).toBe("uncertain");
+    expect(await h.ledger.hasOpenSideEffects(ASSIGNMENT_ID)).toBe(true);
+  });
+
+  it("does not issue an empty interaction settlement for an unresolved effect", async () => {
+    const h = await createUserHarness();
+    await start(h);
+    await h.ledger.startSideEffect(ASSIGNMENT_ID, {
+      kind: "external-call", toolName: "notify", summary: "unknown outcome", target: "external-service",
+    });
+    await h.ledger.abortFromSurface(ASSIGNMENT_ID, surfaceAbortInput());
+    await reconcileOpenAbort(h);
+    expect(await h.ledger.interactionSettlementRequest(ASSIGNMENT_ID)).toBeUndefined();
+    expect(await h.journal.pendingInteractionSettlements()).toEqual([]);
+    expect(await h.journal.currentState(JOB_RUN_ID)).toBe("uncertain");
+  });
 
   it("mirrors a trailing sediment while the stream proof targets the last interaction", async () => {
     const { port, calls, answered } = recordingPort();

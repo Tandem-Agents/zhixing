@@ -26,6 +26,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   assertProtocolIdentifier as assertIdentifier,
+  canonicalize, confirmationDecisionDigest, dispatchEnvelopeDigest,
   type ConversationInteractionOutcome,
   type DataPlaneTicketUse,
   type validateConversationSealedBundle,
@@ -99,7 +100,9 @@ export class ConversationAssignmentLedger
   readonly #sealingEvidence: LedgerSealingEvidence;
   readonly #receiptRecovery: LedgerReceiptRecovery;
 
+  readonly #engine: AssignmentLedgerOptions["engineAuthority"];
   constructor(options: AssignmentLedgerOptions) {
+    this.#engine=options.engineAuthority;
     assertIdentifier(options.executorId, "Executor id");
     const clock = options.clock ?? (() => new Date().toISOString());
     const leaseTime = new AssignmentLeaseClock(
@@ -165,6 +168,7 @@ export class ConversationAssignmentLedger
     });
 
     this.#executionControl = new LedgerExecutionControl({
+      engineAuthority:options.engineAuthority,
       store: this.#store,
       artifacts: options.artifacts,
       executorId: options.executorId,
@@ -262,8 +266,69 @@ export class ConversationAssignmentLedger
     ctx: AuthorityCallContext,
     range?: { fromSeq: number; limit: number },
   ): Promise<LedgerSnapshot | LedgerEvidencePage> {
-    return this.#sealingEvidence.queryLedger(assignmentId, ctx, range);
+    const result=await this.#sealingEvidence.queryLedger(assignmentId,ctx,range);
+    if (!this.#engine || !("phase" in result) || result.phase!=="started") return result;
+    const binding=await this.#store.selectExecutionControl(assignmentId,facts=>facts.phase==="started" ? facts.started?.engine : undefined);
+    if(!binding) return result;
+    if (binding.authorityId !== this.#engine.id) throw Error("原执行权威与运行绑定不一致");
+    // Sample the opening scope first: it can retire immediately after engine.open.
+    const active = this.#executionControl.hasExecutionScope(assignmentId);
+    const state = await this.#engine.inspect(binding);
+    const inputDigest = binding.inputDigest;
+    if (state === "missing") {
+      if (active === undefined) return result;
+      return { ...result, execution: { status: active ? "active" : "missing", inputDigest } };
+    }
+    return { ...result, execution: typeof state === "object" ? { ...state, inputDigest } : { status: state, inputDigest } };
   }
+
+  /** A stop attestation only applies to the writer set of the original received envelope. */
+  async verifyWriterStop(assignmentId: string,
+    proof: Parameters<NonNullable<RunExecutorPort["verifyWriterStop"]>>[1], context: AuthorityCallContext) {
+    if (!this.#engine?.verifyWriterStop) throw Error("执行端不支持此项证停");
+    const binding = await this.#boundControl(assignmentId, context, "executor.verifyWriterStop", proof);
+    await this.#engine.verifyWriterStop(binding, proof.openFactDigest);
+  }
+
+  async readToolOutput(assignmentId: string,
+    page: Parameters<NonNullable<RunExecutorPort["readToolOutput"]>>[1], context: AuthorityCallContext) {
+    if (!this.#engine?.readToolOutput) throw Error("执行端无原件存储");
+    const binding = await this.#boundControl(assignmentId, context, "executor.readToolOutput", page);
+    return this.#engine.readToolOutput(binding, page);
+  }
+
+  async #boundControl(assignmentId: string, context: AuthorityCallContext,
+    method: "executor.verifyWriterStop" | "executor.readToolOutput",
+    proof: Parameters<NonNullable<RunExecutorPort["verifyWriterStop"] | RunExecutorPort["readToolOutput"]>>[1]) {
+    if (context.principal.kind !== "owner-control") throw Error("需要原所有者授权");
+    await this.#executionControl.acceptOwnerControl(context, {
+      method, assignmentId, requestId: context.requestId, body: proof,
+    });
+    const { scope } = context.principal.grant;
+    const envelope = scope.execution === "conversation"
+      ? await this.conversationAssignmentForRecovery(assignmentId)
+      : await this.jobAssignmentForRecovery(assignmentId);
+    if (!envelope || envelope.assignmentId !== assignmentId ||
+      canonicalize(scope) !== canonicalize(envelope.controlLease.authority) ||
+      (envelope.execution === "conversation"
+        ? envelope.work.runId !== proof.runId || scope.execution !== "conversation" || scope.conversationId !== envelope.work.conversationId
+        : envelope.work.jobRunId !== proof.runId || scope.execution !== "job" || scope.taskId !== envelope.work.taskId))
+      throw Error("指派与核实的运行或代际不一致");
+    return this.#store.selectExecutionControl(assignmentId, facts => {
+      const binding = facts.started?.engine;
+      if (!binding || binding.authorityId !== this.#engine?.id || binding.inputDigest !== dispatchEnvelopeDigest(envelope))
+        throw Error("缺少原指派的可信运行绑定");
+      // A cancelled writer may still owe a proof. It no longer grants access to output.
+      if (method === "executor.readToolOutput" &&
+        (!("activation" in proof) || (facts.phase !== "sealed" && facts.phase !== "acked") ||
+         facts.hasAborts || facts.halted || facts.supersedeFence ||
+         !facts.received || canonicalize(facts.received.body.activation) !== canonicalize(proof.activation) ||
+         !envelope.capabilities.some(c => canonicalize(c) === canonicalize(proof.capability))))
+        throw Error("原指派读取授权无效");
+      return binding;
+    });
+  }
+
 
   async cancel(
     assignmentId: string,
@@ -327,8 +392,15 @@ export class ConversationAssignmentLedger
     return this.#executionControl.executionResourceRetired(assignmentId);
   }
 
-  async start(assignmentId: string): Promise<{ readonly started: boolean }> {
-    return this.#executionControl.start(assignmentId);
+  executionForHandoff(envelope: import("@zhixing-ai/core/contracts").DispatchEnvelope) {
+    return this.#executionControl.executionForHandoff(envelope);
+  }
+
+  async start(
+    assignmentId: string,
+    engine?: import("@zhixing-ai/core/contracts").AssignmentEngineBinding,
+  ): Promise<{ readonly started: boolean }> {
+    return this.#executionControl.start(assignmentId, engine);
   }
 
   async startSideEffect(
@@ -364,12 +436,9 @@ export class ConversationAssignmentLedger
     assignmentId: string,
     requestId: string,
     outcome: InteractionOutcome,
+    approval?: Extract<AssignmentRecord, { t: "interaction-finished" }>["approval"],
   ): Promise<InteractionMirrorEntry> {
-    return this.#interactionEffect.finishInteraction(
-      assignmentId,
-      requestId,
-      outcome,
-    );
+    return this.#interactionEffect.finishInteraction(assignmentId, requestId, outcome, approval);
   }
 
   async recordTrustSediment(
@@ -400,10 +469,28 @@ export class ConversationAssignmentLedger
     assignmentId: string,
     requestId: string,
   ): Promise<ConversationInteractionOutcome | undefined> {
-    return this.#interactionEffect.conversationInteractionOutcome(
-      assignmentId,
-      requestId,
-    );
+    const outcome = await this.#interactionEffect.conversationInteraction(assignmentId, requestId);
+    if (outcome === null) throw new Error("Conversation interaction outcome has no durable conversation request");
+    return outcome;
+  }
+
+  /** An engine can park before the UI request is recorded. Only an accepted decision is reusable. */
+  async approvalDecision(assignmentId: string, requestId: string) {
+    const record = await this.#store.selectInteractionEffect(assignmentId,
+      facts => facts.finishedById(requestId)?.body, () => ({ requests: [requestId] }));
+    if (!record) return;
+    const { outcome, approval } = record;
+    if (outcome.t !== "answered")
+      return { approved: false, reason: outcome.t === "auto-resolved" ? outcome.reason : outcome.t };
+    const { allowed, reason } = outcome.decision;
+    if (!allowed) return { approved: false, reason };
+    const evidence = approval ?? { kind: "allow-once" as const, ...(reason !== undefined ? { note: reason } : {}) };
+    if (outcome.decisionDigest !== confirmationDecisionDigest(requestId, evidence))
+      return { approved: false, reason: "缺少可核验的原始审批内容" };
+    return {
+      approved: true, reason,
+      ...(evidence.kind === "edit-then-allow" && { editedArgs: structuredClone(evidence.modifiedInput) }),
+    };
   }
 
   async pendingInteractionRequests(
@@ -518,15 +605,7 @@ export class ConversationAssignmentLedger
     );
   }
 
-  async interactionSettlementRequest(
-    assignmentId: string,
-  ): Promise<
-    | { readonly settlementVersion: 1 }
-    | {
-        readonly settlementVersion: 2;
-        readonly streamProof?: InteractionSettlementStreamProof;
-      }
-  > {
+  interactionSettlementRequest(assignmentId: string) {
     return this.#interactionEffect.interactionSettlementRequest(assignmentId);
   }
 
@@ -738,8 +817,10 @@ export class InProcessAssignmentSubmission {
   async startAndReport(
     assignmentId: string,
     ctx: AuthorityCallContext,
+    engine?: import("@zhixing-ai/core/contracts").AssignmentEngineBinding,
   ): Promise<{ readonly started: boolean }> {
-    const started = await this.#ledger.start(assignmentId);
+    const started = await this.#ledger.start(assignmentId, engine);
+    if (!started.started) throw new Error("Assignment did not start and requires recovery");
     await this.#owner.reportStarted(assignmentId, ctx);
     return started;
   }
@@ -749,12 +830,9 @@ export class InProcessAssignmentSubmission {
     requestId: string,
     outcome: InteractionOutcome,
     ctx: AuthorityCallContext,
+    approval?: Extract<AssignmentRecord, { t: "interaction-finished" }>["approval"],
   ): Promise<InteractionMirrorEntry> {
-    const finished = await this.#ledger.finishInteraction(
-      assignmentId,
-      requestId,
-      outcome,
-    );
+    const finished = await this.#ledger.finishInteraction(assignmentId, requestId, outcome, approval);
     await this.flushInteractionMirrors(assignmentId, ctx);
     return finished;
   }

@@ -399,7 +399,7 @@ export interface ExecutionAssetSnapshot
 
 /** Cross-device v2 asset snapshot carrying orthogonal skill visibility and optional package archives. */
 export interface ExecutionAssetSnapshotV2
-  extends WireSchemaIdentity<"ExecutionAssetSnapshot"> {
+  extends WireSchemaIdentity<"ExecutionAssetSnapshotV2"> {
   readonly v: 2;
   snapshotRevision: number;
   skillCatalogRevision: number;

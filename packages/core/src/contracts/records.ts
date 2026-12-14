@@ -18,6 +18,7 @@ import type {
   AssignmentActivationProof,
   AuthorityEpochRef,
   ControlLease,
+  DataPlaneTicket,
   InteractionAnswerAuthority,
   ReservableResourceLease,
   RootResourceWorkload,
@@ -311,6 +312,53 @@ export interface InteractionSettlementStreamProof {
   readonly signature: Signature;
 }
 
+/** Local execution address. The signed dispatch and live leases still authorize all work. */
+export interface AssignmentEngineBinding {
+  readonly v: 1;
+  readonly runId: string;
+  readonly inputDigest: Digest;
+  readonly authorityId: string;
+  readonly deviceDigest: Digest;
+  readonly providerIds: readonly string[];
+}
+
+export interface AssignmentEngineRun {
+  readonly authorize?: () => Promise<void>;
+  readonly binding: AssignmentEngineBinding;
+  readonly mode: "open" | "resume" | "deliver";
+  readonly readApproval: (requestId: string) => Promise<{
+    readonly approved: boolean;
+    readonly reason?: string;
+    readonly editedArgs?: Record<string, unknown>;
+  } | undefined>;
+}
+
+export interface ToolOutputRequest {
+  readonly run: import("./authorization.js").ExecutionRef;
+  readonly index: number;
+  /** Omit the page to inspect the selected published reference. */
+  readonly page?: ToolOutputPage;
+}
+
+export type ToolOutputView = import("../types/messages.js").PublishedToolOutput & {
+  readonly count: number;
+  readonly bytes?: Uint8Array;
+}
+
+export interface ToolOutputPage {
+  readonly ref: import("../types/messages.js").ToolOutputRef;
+  readonly offset: number;
+  readonly limit: number;
+}
+
+export interface AssignmentEngineAuthority {
+  readToolOutput?(binding: AssignmentEngineBinding, page: ToolOutputPage): Promise<Uint8Array>;
+  readonly id: string;
+  cancelAndCheck?(binding: AssignmentEngineBinding):Promise<boolean>;
+  verifyWriterStop?(binding: AssignmentEngineBinding, openFactDigest: string): Promise<void>;
+  inspect(binding: AssignmentEngineBinding): Promise<"missing" | "active" | "recoverable" | "terminal" | {readonly status:"uncertain"; readonly terminalSeq:number}>;
+}
+
 type AssignmentRecordV1Body =
   (
     | {
@@ -325,7 +373,7 @@ type AssignmentRecordV1Body =
       }
     | { t: "control-lease-renewed"; lease: ControlLease }
     | { t: "supersede-fenced"; fenceSeq: number; requestId: string }
-    | { t: "started" }
+    | { t: "started"; engine?: AssignmentEngineBinding }
     | {
         t: "interaction-requested";
         requestId: string;
@@ -339,6 +387,11 @@ type AssignmentRecordV1Body =
     | {
         t: "interaction-finished";
         requestId: string;
+        /** A manual job needs its signed admission proof on local replay, even after ticket retirement. */
+        jobTicket?: DataPlaneTicket;
+        /** Local data bound to decisionDigest. Keep edits out of the public mirror. */
+        approval?: Exclude<import("../confirmation/types.js").ConfirmationDecision,
+          { kind: "allow-once" | "deny" | "expired" | "cancelled" }>;
         kind: "allow-once";
         outcome:
           | {

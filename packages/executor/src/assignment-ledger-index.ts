@@ -101,7 +101,7 @@ async function reduceAssignmentLedgerIndex(
     mutations.push(...history);
     // 小的阶段行：不必解码整份校验状态就能判断一个分派是否已开始、是否已接收（例如资源回执核对先据此排除）
     mutations.push({ kind: "put", key: phaseKey(assignmentId), value: after.kind === "valid"
-      ? { phase: after.state.phase, started: after.state.started, received: after.state.received } : { corrupt: true } });
+      ? { phase: after.state.phase, started: !!after.state.started, received: after.state.received } : { corrupt: true } });
     const isCandidate = isRecoveryCandidate(after);
     // 候选行随每次提交更新分类与派发信封引用：启动恢复的列表据此排除确定不属于本类的候选，命中的直接按引用
     // 读取信封，不必为它们读整份状态或重放。引用来自本提交里已通过校验的 received 记录，之后的提交沿用上一行
@@ -196,7 +196,7 @@ function isRecoveryCandidate(indexed: IndexedAssignment): boolean {
   switch (state.phase) {
     case "sealed": return true;
     case "received": return state.aborts.size === 0 || ticketAbort;
-    case "started":
+    case "started": return ticketAbort || (typeof state.started === "object" && state.aborts.size === 0);
     case "halted": return ticketAbort;
     default: return false;
   }

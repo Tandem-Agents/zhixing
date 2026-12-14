@@ -891,10 +891,8 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
           this.#interactionRecoveryRetryMs.delete(assignmentId);
           return;
         }
-        if (await this.options.ledger.hasOpenSideEffects(assignmentId)) {
-          // 版本与是否带流证明都由账本前缀事实推导，owner 按同一事实核对
-          const settlement =
-            await this.options.ledger.interactionSettlementRequest(assignmentId);
+        const settlement = await this.options.ledger.interactionSettlementRequest(assignmentId);
+        if (settlement) {
           const streamProof =
             settlement.settlementVersion === 2 ? settlement.streamProof : undefined;
           try {

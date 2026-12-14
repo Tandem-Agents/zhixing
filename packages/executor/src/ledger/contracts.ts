@@ -102,6 +102,8 @@ export interface OwnerControlRequest {
   readonly method:
     | "executor.dispatch"
     | "executor.cancel"
+    | "executor.readToolOutput"
+    | "executor.verifyWriterStop"
     | "executor.supersede"
     | "executor.queryLedger";
   readonly assignmentId: string;
@@ -143,6 +145,7 @@ export interface SurfaceAbortInput {
 }
 
 export interface AssignmentLedgerOptions {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   readonly log: AuthorityCommitLog;
   readonly artifacts: ArtifactStore;
   readonly executorId: string;
@@ -251,7 +254,7 @@ export interface ConversationSealInput {
 
 export interface JobSealInput {
   readonly fence: JobCommitFence;
-  readonly outcome: { readonly status: "completed" | "failed"; readonly summary: string };
+  readonly outcome: import("@zhixing-ai/core/contracts").JobCommitBundle["outcome"];
   readonly contentAssets: readonly ContentAssetRef[];
   readonly streamFinal: { readonly finalSeq: number; readonly streamDigest: string };
   readonly usage: {
@@ -397,6 +400,7 @@ export interface LedgerControlState {
 }
 
 export interface LedgerReceivedState {
+  runtimeContract?: DispatchEnvelope["runtimeContract"];
   readonly body: Extract<AssignmentRecord, { t: "received" }>;
   readonly recordSeq: number;
   readonly ledgerDigest: string;
@@ -421,6 +425,7 @@ export interface LedgerSupersedeFenceState {
 }
 
 export interface LedgerStartedState {
+  readonly engine?: import("@zhixing-ai/core/contracts").AssignmentEngineBinding;
   readonly recordSeq: number;
   readonly ledgerDigest: string;
 }
@@ -512,13 +517,7 @@ export interface ValidationTicketAbortFact {
 
 export type DispatchDecision =
   | { readonly kind: "accepted" }
-  | {
-      readonly kind: "rejected";
-      readonly dispatchDigest: string;
-      readonly error: AuthorityError;
-      readonly recordSeq: number;
-      readonly ledgerDigest: string;
-    }
+  | { readonly kind: "rejected"; readonly fact: DeepReadonly<LedgerRejectionState> }
   | {
       readonly kind: "conflict";
       readonly received: ReadonlyLedgerReceivedState;
@@ -668,6 +667,7 @@ export type PreparedExecutionAuthorityCheck = (
 ) => Promise<void>;
 
 export interface JobRecoveryIndexValue {
+  readonly engineRunId?: string;
   readonly v: 5;
   readonly assignmentId: string;
   readonly envelopeRef: ArtifactRef;

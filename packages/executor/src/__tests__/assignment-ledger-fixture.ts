@@ -559,6 +559,7 @@ export async function createHarness(
 }
 
 export async function createFormalReceiptHarness(options: {
+  engineAuthority?: AssignmentLedgerOptions["engineAuthority"];
   clock?: () => string; monotonicClock?: () => number; shortPermission?: boolean; startupProofs?: boolean;
   /** 宿主模式：治理开启执行作用域与丢失执行的退休。 */
   lostExecutionRetirement?: boolean;
@@ -587,6 +588,7 @@ export async function createFormalReceiptHarness(options: {
       executorId: EXECUTOR_ID, localDomainId: "local:device-1", localGovernorEpoch: 1, maxActiveRoots: 1, clock, monotonicClock: options.monotonicClock,
       lostExecutionRetirement: overrides.lostExecutionRetirement ?? options.lostExecutionRetirement ?? false });
     const ledger = new ConversationAssignmentLedger({ log, artifacts: h.artifacts, executorId: EXECUTOR_ID,
+      engineAuthority: options.engineAuthority,
       signer: h.identity, verifier: h.identity, ownerControl, snapshotFor: matchingSnapshotFor,
       permissionSnapshotFor: digest => matchingPermissionSnapshotFor(h.identity, digest), resources: governor, clock, monotonicClock: options.monotonicClock });
     return { governor, ledger };
@@ -763,6 +765,8 @@ export function ownerContext(
   method:
     | "executor.dispatch"
     | "executor.queryLedger"
+    | "executor.readToolOutput"
+    | "executor.verifyWriterStop"
     | "executor.cancel"
     | "executor.supersede",
   conversationIdOrRequest:

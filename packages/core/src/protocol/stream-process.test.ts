@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { FileArtifactStore } from '../authority/artifact-store.js';
 import { projectSessionEvent, type SessionEventProjection } from '../types/agent-events.js';
 import { prepareStreamDataPayload, readStreamDisplayPayload, validateSessionEventProjection } from './stream.js';
-import { stripPresentationFromAgentYield } from '../loop/presentation.js';
+import { stripPresentationFromAgentYield } from '../types/run-presentation.js';
 import { errorCauseSummary } from '../resilience/classify.js';
 import { createTempDir } from '@zhixing-ai/test-utils';
 async function store() { const root = await createTempDir('process'); return new FileArtifactStore(root); }

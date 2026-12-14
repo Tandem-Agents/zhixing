@@ -57,6 +57,8 @@ export const AUTHORITY_PORT_METHODS = [
   "governor.submitUsageReport",
   "executor.dispatch",
   "executor.cancel",
+  "executor.readToolOutput",
+  "executor.verifyWriterStop",
   "executor.supersede",
   "executor.queryLedger",
 ] as const satisfies readonly AuthorityPortMethodId[];
@@ -138,6 +140,8 @@ export const PRINCIPAL_METHODS = {
   "owner-control": [
     "executor.dispatch",
     "executor.cancel",
+    "executor.readToolOutput",
+    "executor.verifyWriterStop",
     "executor.supersede",
     "executor.queryLedger",
   ],

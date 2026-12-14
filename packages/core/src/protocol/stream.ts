@@ -14,7 +14,7 @@ import {
   isProjectedPassthroughEvent,
   type SessionEventProjection,
 } from "../types/agent-events.js";
-import type { AgentYield } from "../loop/types.js";
+import type { AgentYield } from "../types/run.js";
 import type { TokenUsage } from "../types/llm.js";
 import type { Digest } from "../types/distributed.js";
 import { byteDigest, canonicalize, protocolDigest } from "./canonical.js";

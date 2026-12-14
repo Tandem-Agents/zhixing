@@ -496,7 +496,8 @@ export interface ControlCompletionPort {
         ok: true;
         text: string;
         toolCall?: { name: string; input: object };
-        usage: { inputTokens: number; outputTokens: number };
+        /** Omitted when the provider has not confirmed usage. */
+        usage?: { inputTokens: number; outputTokens: number };
       }
     | { ok: false; error: AuthorityError }
   >;
@@ -516,6 +517,10 @@ export interface AdvancementReviewerPort {
 }
 
 export interface LedgerSnapshot extends WireSchemaV1<"LedgerSnapshot"> {
+  /** Read from the engine of the bound started assignment. No outcome is inferred from a missing receipt. */
+  execution?:
+    | {readonly inputDigest: Digest; readonly status:"active"|"recoverable"|"terminal"|"missing"}
+    | {readonly inputDigest: Digest; readonly status:"uncertain"; readonly terminalSeq:number};
   assignmentId: string;
   lastSeq: number;
   phase:
@@ -530,6 +535,7 @@ export interface LedgerSnapshot extends WireSchemaV1<"LedgerSnapshot"> {
     | "acked";
   sealedBundleRef?: import("./foundation.js").ArtifactRef;
   acknowledgedCommitRevision?: number;
+  rejection?: Extract<DispatchResult, { outcome: "rejected-before-received" }>;
   cancelProof?: CancelProofBody;
   failure?: {
     reason: string;
@@ -577,6 +583,21 @@ export type RunDispatchArguments = {
 }[ExecutionKind];
 
 export interface RunExecutorPort {
+  readToolOutput?(
+    assignmentId: string,
+    page: import("./records.js").ToolOutputPage & {
+      readonly runId: string;
+      readonly activation: AssignmentActivationProof<"conversation"> | AssignmentActivationProof<"job">;
+      readonly capability: AuthorityCapability;
+    },
+    context: AuthorityCallContext,
+  ): Promise<Uint8Array>;
+  /** Verify the writer scope of the existing assignment without issuing new work. */
+  verifyWriterStop?(
+    assignmentId: string,
+    proof: {readonly runId: string; readonly openFactDigest: string},
+    context: AuthorityCallContext,
+  ): Promise<void>;
   dispatch(...args: RunDispatchArguments): Promise<DispatchResult>;
   cancel(
     assignmentId: string,
@@ -654,6 +675,7 @@ export interface ModelCallBudgetSnapshot {
 
 export interface LeaseBudgetTracker {
   snapshot(): ModelCallBudgetSnapshot;
+  pendingReservations(): Iterable<readonly [string, number]>;
   recordReserved(usageId: string, tokenUpperBound: number): void;
   recordConsumed(usageId: string, tokens: number): void;
 }
@@ -689,6 +711,7 @@ export function createLeaseBudgetTracker(
   let consumedCalls = 0;
 
   return {
+    pendingReservations: () => pendingTokensByUsageId.entries(),
     snapshot(): ModelCallBudgetSnapshot {
       let pendingTokens = 0;
       for (const tokens of pendingTokensByUsageId.values()) {
@@ -722,15 +745,52 @@ export function createLeaseBudgetTracker(
   };
 }
 
-/** Per-run bridge that durably reserves and settles every real provider call. */
+function usageKey(scope: string, attemptId: string | number): string {
+  return `usage:${scope}:${attemptId}`;
+}
+
+export function modelAttemptUsageId(assignmentId: string, attemptId: string): string {
+  return usageKey(assignmentId + ":model", attemptId);
+}
+
+/** Recovered attempts keep their identity even when a new provider client is bound. */
 export interface ModelCallResourceMeter {
   readonly budgetSnapshot?: () => ModelCallBudgetSnapshot;
-  reserve(input: {
-    readonly callIndex: number;
-    readonly tokenUpperBound: number;
-  }): Promise<{ readonly usageId: string }>;
+  reserve(input: { readonly tokenUpperBound: number } & (
+    | { readonly callIndex: number; readonly attemptId?: never }
+    | { readonly callIndex?: never; readonly attemptId: string }
+  )): Promise<{ readonly usageId: string }>;
   consume(input: {
     readonly usageId: string;
     readonly tokens: number;
   }): Promise<void>;
+}
+
+/** A confirmed reservation and its bill share one key. Only the lease authority acknowledges a charge. */
+export function bindLeaseMeter(
+  lease: ResourceLease,
+  scope: string,
+  post: (
+    method: "reserveUsage" | "consume",
+    usage: { usageId: string; tokens?: number; calls: number },
+  ) => Promise<void>,
+  tracker = createLeaseBudgetTracker(lease.budget),
+): { meter: ModelCallResourceMeter; nextCallIndex: () => number } {
+  let index = 0;
+  return {
+    nextCallIndex: () => ++index,
+    meter: {
+      budgetSnapshot: () => tracker.snapshot(),
+      async reserve(input) {
+        const usageId = usageKey(scope, input.attemptId ?? input.callIndex);
+        await post("reserveUsage", { usageId, tokens: input.tokenUpperBound, calls: 1 });
+        tracker.recordReserved(usageId, input.tokenUpperBound);
+        return { usageId };
+      },
+      async consume({ usageId, tokens }) {
+        await post("consume", { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 });
+        tracker.recordConsumed(usageId, tokens);
+      },
+    },
+  };
 }

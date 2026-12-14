@@ -184,6 +184,8 @@ export type AuthorityPortMethodId =
   | "governor.submitUsageReport"
   | "executor.dispatch"
   | "executor.cancel"
+  | "executor.readToolOutput"
+  | "executor.verifyWriterStop"
   | "executor.supersede"
   | "executor.queryLedger";
 
@@ -234,6 +236,8 @@ export type OwnerControlMethodId = Extract<
   AuthorityPortMethodId,
   | "executor.dispatch"
   | "executor.cancel"
+  | "executor.readToolOutput"
+  | "executor.verifyWriterStop"
   | "executor.supersede"
   | "executor.queryLedger"
 >;

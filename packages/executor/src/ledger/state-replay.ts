@@ -182,7 +182,7 @@ export function applyEntry(
       state.supersedeFence = { body, recordSeq: entry.recordSeq, ledgerDigest };
       return;
     case "started":
-      state.started = { recordSeq: entry.recordSeq, ledgerDigest };
+      state.started = { recordSeq: entry.recordSeq, ledgerDigest, ...(body.engine ? { engine: body.engine } : {}) };
       return;
     case "interaction-stream-projection-enabled":
       state.streamProjectionEnabledAfter = body.legacyUpToRecordSeq;
@@ -477,6 +477,7 @@ export async function reduceAssignmentRecord(
     if (!state.received) {
       throw corruptLedger("received projection was not materialized");
     }
+    if (receivedEnvelope.runtimeContract !== undefined) state.received.runtimeContract = receivedEnvelope.runtimeContract;
     state.received.permission = {
       controlLeaseId: receivedEnvelope.permissionLease.controlLeaseId,
       validForMs: acceptedRemoteIntervalRemainingMs({
@@ -747,7 +748,7 @@ export async function reduceJobRecoveryIndex(
         next = { ...next, phase: "supersede-fenced" };
         break;
       case "started":
-        next = { ...next, phase: "started" };
+        next = { ...next, phase: "started", ...(body.engine && {engineRunId: body.engine.runId}) };
         break;
       case "interaction-requested":
         next = {
@@ -862,6 +863,7 @@ export function validateJobRecoveryIndexValue(
     "assignmentId",
     "cancelProofOwnerAccepted",
     "envelopeRef",
+    ...(Object.hasOwn(value, "engineRunId") ? ["engineRunId"] : []),
     "hasAbort",
     "hasAbortTicket",
     "hasInteractionFacts",
@@ -885,6 +887,7 @@ export function validateJobRecoveryIndexValue(
   const ref = value.envelopeRef;
   if (
     value.v !== 5 ||
+    (value.engineRunId !== undefined && (typeof value.engineRunId !== "string" || !value.engineRunId)) ||
     typeof value.assignmentId !== "string" ||
     !ref ||
     typeof ref !== "object" ||
@@ -941,7 +944,7 @@ export function classifyJobRecoveryObligation(
   return {
     execution:
       !value.hasAbort &&
-      (value.phase === "received" || value.phase === "sealed"),
+      (value.phase === "received" || (value.phase === "started" && !!value.engineRunId) || value.phase === "sealed"),
     cancellation:
       value.hasAbortTicket &&
       !value.cancelProofOwnerAccepted &&

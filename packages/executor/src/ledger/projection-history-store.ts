@@ -352,12 +352,43 @@ export class LedgerProjectionHistoryStore {
     );
   }
 
+  // Return the proof from the same committed prefix for a lost delivery
+  // response and for subsequent owner queries. Neither lookup re-dispatches.
+  dispatchRejection(
+    assignmentId: string,
+    { body, recordSeq, ledgerDigest }: DeepReadonly<LedgerRejectionState>,
+  ): NonNullable<LedgerSnapshot["rejection"]> {
+    const payload = {
+      v: 1 as const,
+      assignmentId,
+      executorId: this.#executorId,
+      dispatchDigest: body.dispatchDigest,
+      error: snapshot(body.reason, "Dispatch rejection error"),
+      lastRecordSeq: recordSeq,
+      ledgerDigest,
+    };
+    return {
+      v: 1,
+      accepted: false,
+      outcome: "rejected-before-received",
+      error: snapshot(payload.error, "Dispatch rejection error"),
+      proof: {
+        ...payload,
+        signature: this.#signer.sign("DispatchRejectionProof", 1, payload),
+      },
+    };
+  }
+
   async queryEvidenceOrSnapshot(
     assignmentId: string,
     range?: { fromSeq: number; limit: number },
   ): Promise<LedgerSnapshot | LedgerEvidencePage> {
     const selected = await this.#select(assignmentId, (state) => {
-      if (!range) return snapshot(ledgerSnapshot(state), "Ledger snapshot");
+      if (!range) {
+        const result = ledgerSnapshot(state);
+        if (state.rejection) result.rejection = this.dispatchRejection(assignmentId, state.rejection);
+        return snapshot(result, "Ledger snapshot");
+      }
       if ((state.historyBase ?? 0) > 0 && range.fromSeq <= state.historyBase!) {
         return undefined;
       }

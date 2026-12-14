@@ -1,3 +1,4 @@
+import { assertDataPlaneTicketBinding, assertDataPlaneTicketUse, validateDataPlaneTicket } from "./data-plane-ticket.js";
 import { assertOwnerTenureVersion } from "./owner-tenure.js";
 import { Buffer } from "node:buffer";
 import type {
@@ -47,6 +48,7 @@ import {
 } from "../contracts/protocol.js";
 import { validateAuthorityError as validateAuthorityErrorContract } from "./contract-validation.js";
 import { byteDigest, canonicalize, protocolDigest } from "./canonical.js";
+import { assertExecutorSigner } from "./executor-identity.js";
 import { validateStagedMutationRecord } from "./commit.js";
 import { validateJobCommitFence } from "./job.js";
 import { validateInteractionDisplay } from "./interaction-display.js";
@@ -185,6 +187,26 @@ export function confirmationDecisionDigest(
   return protocolDigest("ConfirmationDecision", 1, { requestId, decision });
 }
 
+/** Canonical first-party decision for executor replay and owner handoff. */
+export function surfaceTicketInteractionOutcome(input: {
+  readonly requestId: string;
+  readonly ticketId: string;
+  readonly surfacePrincipal: string;
+  readonly decision: ConfirmationDecision;
+}): Extract<ConversationInteractionOutcome, { t: "answered" }> {
+  const { decision } = input;
+  const allowed = decision.kind === "allow-once" || decision.kind === "allow-session" ||
+    decision.kind === "allow-context" || decision.kind === "allow-global" || decision.kind === "edit-then-allow";
+  const reason = decision.kind === "deny" ? decision.reason : "note" in decision ? decision.note : undefined;
+  return {
+    t: "answered",
+    authority: { via: "surface-ticket", ticketId: input.ticketId },
+    decision: { allowed, ...(reason !== undefined ? { reason } : {}) },
+    decisionDigest: confirmationDecisionDigest(input.requestId, decision),
+    by: input.surfacePrincipal,
+  };
+}
+
 export interface DispatchEnvelopeArtifact {
   readonly bytes: Uint8Array;
   readonly ref: ArtifactRef;
@@ -198,7 +220,8 @@ export interface AssignmentLedgerValidationState {
   phase: LedgerSnapshot["phase"];
   ref?: ExecutionRef;
   received: boolean;
-  started: boolean;
+  /** Old records prove only that execution began. A bound start also identifies its recoverable run. */
+  started: boolean | { readonly runId: string };
   control?: {
     readonly authority: AuthorityEpochRef;
     readonly ownerDeviceId: string;
@@ -296,12 +319,24 @@ export function createAssignmentLedgerValidationState(
   };
 }
 
+const RUNTIME_CONTRACT = "agent-engine/v1" as const;
+
+export function hasCurrentRuntime(input: Pick<DispatchEnvelope, "runtimeContract">): boolean {
+  return input.runtimeContract === RUNTIME_CONTRACT;
+}
+
+function runtimeFields(envelope: Pick<DispatchEnvelope, "runtimeContract">): string[] {
+  if (!Object.hasOwn(envelope, "runtimeContract")) return [];
+  if (!hasCurrentRuntime(envelope)) throw new TypeError("Unsupported dispatch runtime contract");
+  return ["runtimeContract"];
+}
+
 export function createSignedConversationEnvelope(
   input: UnsignedConversationEnvelope,
   signer: ProtocolSigner,
   verifier: ProtocolSignatureVerifier,
 ): ConversationEnvelope {
-  const unsigned = snapshot(input, "Dispatch envelope");
+  const unsigned = { runtimeContract: RUNTIME_CONTRACT, ...snapshot(input, "Dispatch envelope") };
   assertConversationEnvelope(unsigned, verifier, false);
   const envelope = snapshot(
     {
@@ -328,7 +363,7 @@ export function createSignedJobEnvelope(
   signer: ProtocolSigner,
   verifier: ProtocolSignatureVerifier,
 ): JobEnvelope {
-  const unsigned = snapshot(input, "Dispatch envelope");
+  const unsigned = { runtimeContract: RUNTIME_CONTRACT, ...snapshot(input, "Dispatch envelope") };
   assertJobEnvelope(unsigned, verifier, false);
   const envelope = snapshot(
     {
@@ -1082,11 +1117,7 @@ export function createSignedInteractionSettlementStreamProof(
     signature,
     "Interaction settlement stream proof signature",
   );
-  if (signature.keyId !== payload.executorId) {
-    throw new TypeError(
-      "Interaction settlement stream proof signer is not its executor",
-    );
-  }
+  assertExecutorSigner(payload.executorId, signature.keyId);
   return snapshot(
     { ...payload, signature },
     "Interaction settlement stream proof",
@@ -1134,11 +1165,7 @@ export function validateInteractionSettlementStreamProof(
     payload,
     proof.signature,
   );
-  if (proof.signature.keyId !== payload.executorId) {
-    throw new TypeError(
-      "Interaction settlement stream proof signer is not its executor",
-    );
-  }
+  assertExecutorSigner(payload.executorId, proof.signature.keyId);
   return { ...payload, signature: proof.signature };
 }
 
@@ -1335,7 +1362,7 @@ export function applyValidatedAssignmentEntry(
         throw new TypeError("started has no unfenced received prefix");
       }
       state.phase = "started";
-      state.started = true;
+      state.started = body.engine ? { runId: body.engine.runId } : true;
       break;
     case "interaction-stream-projection-enabled":
       if (
@@ -1379,12 +1406,16 @@ export function applyValidatedAssignmentEntry(
             "Channel interaction grant does not bind the durable job assignment",
           );
         }
-      } else if (
-        state.ref?.execution === "job" &&
-        body.outcome.t === "answered"
-      ) {
-        throw new TypeError("Job interaction answer requires a channel grant");
+      } else if (state.ref?.execution === "job" && body.outcome.t === "answered") {
+        const ticket = body.jobTicket;
+        if (!ticket || !state.executorId || ticket.signature.keyId !== state.control?.ownerDeviceId)
+          throw new TypeError("Job interaction answer requires the original owner's authorization");
+        assertDataPlaneTicketBinding(ticket, {
+          assignmentId:state.assignmentId, ref:state.ref, executorId:state.executorId, surfacePrincipal:body.outcome.by,
+        });
       }
+      if (body.jobTicket && state.ref?.execution !== "job")
+        throw new TypeError("Job ticket cannot be used on a conversation");
       state.finishedInteractionCount += 1;
       state.lastFinishedInteractionRecordSeq = entry.recordSeq;
       state.interactionMirrorDigest = advanceAssignmentInteractionMirrorDigest(
@@ -1920,7 +1951,9 @@ export function validateLedgerSnapshot(
         ? []
         : ["acknowledgedCommitRevision"]),
       ...(value.cancelProof === undefined ? [] : ["cancelProof"]),
+      ...(value.rejection === undefined ? [] : ["rejection"]),
       ...(value.failure === undefined ? [] : ["failure"]),
+      ...(value.execution===undefined?[]:["execution"]),
       "lastSeq",
       "phase",
       ...(value.sealedBundleRef === undefined ? [] : ["sealedBundleRef"]),
@@ -1928,7 +1961,17 @@ export function validateLedgerSnapshot(
     ],
     "Ledger snapshot",
   );
-  assertVersion(value.v, "Ledger snapshot");
+  if (value.execution!==undefined) {
+    if (value.phase!=="started") throw TypeError("Execution report requires a started assignment");
+    const execution=value.execution;
+    assertObject(execution,"Bound execution");
+    const uncertain=execution.status==="uncertain";
+    assertExactKeys(execution,["inputDigest","status",...(uncertain?["terminalSeq"]:[])],"Bound execution");
+    assertDigest(execution.inputDigest,"Bound dispatch");
+    if (uncertain) assertPositiveInteger(execution.terminalSeq,"Unconfirmed terminal sequence");
+    else if (!["active","recoverable","terminal","missing"].includes(execution.status)) throw TypeError("Invalid execution state");
+  }
+  assertVersion(value.v,"Ledger snapshot");
   assertIdentifier(value.assignmentId, "Ledger snapshot assignmentId");
   assertNonNegativeInteger(value.lastSeq, "Ledger snapshot lastSeq");
   const phases: ReadonlySet<LedgerSnapshot["phase"]> = new Set([
@@ -1947,6 +1990,18 @@ export function validateLedgerSnapshot(
   }
   if (value.lastSeq === 0 && value.phase !== "unknown") {
     throw new TypeError("Ledger snapshot phase and record sequence are inconsistent");
+  }
+  if ((value.phase === "dispatch-rejected") !== (value.rejection !== undefined)) {
+    throw new TypeError("Ledger snapshot rejection phase does not match its proof");
+  }
+  if (value.rejection !== undefined) {
+    const result = validateDispatchResult(value.rejection, verifier);
+    if (
+      result.accepted || result.outcome !== "rejected-before-received" ||
+      result.proof.assignmentId !== value.assignmentId || result.proof.lastRecordSeq > value.lastSeq
+    ) {
+      throw new TypeError("Dispatch rejection proof does not bind this assignment prefix");
+    }
   }
   const isSealed = value.phase === "sealed" || value.phase === "acked";
   if (isSealed !== (value.sealedBundleRef !== undefined)) {
@@ -2266,6 +2321,7 @@ export function validateTrustSedimentFact(input: unknown): TrustSedimentFact {
     throw new TypeError("Trust sediment operation tool is invalid");
   }
   assertObject(operation.arguments, "Trust sediment operation arguments");
+  canonicalize(operation.arguments);
   const contributors = input.contributors;
   if (!Array.isArray(contributors) || contributors.length === 0 ||
     contributors.length > MAX_TRUST_SEDIMENT_CONTRIBUTORS) {
@@ -2569,7 +2625,21 @@ function assertAssignmentRecord(
       assertIdentifier(value.requestId, "supersede requestId");
       return;
     case "started":
-      assertExactKeys(value, ["t", "v"], "started record");
+      if (value.engine === undefined) {
+        assertExactKeys(value, ["t", "v"], "started record");
+      } else {
+        assertExactKeys(value, ["engine", "t", "v"], "started record");
+        const engine = value.engine;
+        assertObject(engine, "Started engine binding");
+        assertExactKeys(engine, ["authorityId", "deviceDigest", "inputDigest", "providerIds", "runId", "v"], "Started engine binding");
+        assertVersion(engine.v, "Started engine binding");
+        assertIdentifier(engine.runId, "Engine run id");
+        assertIdentifier(engine.authorityId, "Engine execution authority");
+        assertDigest(engine.inputDigest as string, "Engine dispatch input digest");
+        assertDigest(engine.deviceDigest as string, "Engine device generation");
+        if (!Array.isArray(engine.providerIds)) throw new TypeError("Invalid engine provider ids");
+        assertUniqueIdentifiers(engine.providerIds, "Engine provider ids");
+      }
       return;
     case "interaction-requested":
       assertExactKeys(
@@ -2590,12 +2660,42 @@ function assertAssignmentRecord(
         throw new TypeError("Interaction request timing or display is invalid");
       }
       return;
-    case "interaction-finished":
-      assertExactKeys(value, ["kind", "outcome", "requestId", "t", "v"], "interaction-finished record");
+    case "interaction-finished": {
+      assertExactKeys(value, ["kind", "outcome", "requestId", "t", "v",
+        ...(value.approval === undefined ? [] : ["approval"]),
+        ...(value.jobTicket === undefined ? [] : ["jobTicket"])], "interaction-finished record");
       assertIdentifier(value.requestId, "finished interaction requestId");
       if (value.kind !== "allow-once") throw new TypeError("Finished interaction kind is invalid");
-      validateAssignmentInteractionOutcome(value.outcome, verifier);
+      const outcome = validateAssignmentInteractionOutcome(value.outcome, verifier);
+      if (value.jobTicket !== undefined) {
+        const ticket = validateDataPlaneTicket(value.jobTicket, verifier);
+        assertDataPlaneTicketUse(ticket, "interact");
+        if (ticket.ref.execution !== "job" || outcome.t !== "answered" ||
+            outcome.authority.via !== "surface-ticket" || ticket.ticketId !== outcome.authority.ticketId ||
+            value.approval !== undefined)
+          throw new TypeError("Manual job ticket does not match the one-time interaction");
+        const { allowed, reason } = outcome.decision;
+        const response: ConfirmationDecision = allowed
+          ? {kind:"allow-once", ...(reason !== undefined && {note:reason})}
+          : {kind:"deny", ...(reason !== undefined && {reason})};
+        if (confirmationDecisionDigest(value.requestId as string, response) !== outcome.decisionDigest)
+          throw new TypeError("Manual job answer differs from the recorded decision");
+      }
+      const approval = value.approval;
+      if (approval !== undefined) {
+        assertObject(approval, "Recorded approval");
+        if (outcome.t !== "answered" || outcome.authority.via !== "surface-ticket" || !outcome.decision.allowed ||
+            !["allow-session", "allow-context", "allow-global", "edit-then-allow"].includes(String(approval.kind)) ||
+            approval.note !== outcome.decision.reason ||
+            protocolDigest("ConfirmationDecision", 1, { requestId: value.requestId, decision: approval }) !== outcome.decisionDigest) {
+          throw new TypeError("Approval does not match the recorded decision");
+        }
+        const field = approval.kind === "edit-then-allow" ? "modifiedInput" : "pattern";
+        assertExactKeys(approval, ["kind", field, ...(approval.note === undefined ? [] : ["note"])], "Recorded approval");
+        assertObject(approval.kind === "edit-then-allow" ? approval.modifiedInput : approval.pattern, "Recorded approval data");
+      }
       return;
+    }
     case "trust-sediment":
       assertExactKeys(value, ["requestId", "sediment", "t", "v"], "trust-sediment record");
       assertIdentifier(value.requestId, "trust sediment identity");
@@ -2748,6 +2848,7 @@ function assertConversationEnvelope(
   assertExactKeys(
     envelope,
     [
+      ...runtimeFields(envelope),
       "assignmentId",
       ...(envelope.v === 2 ? ["anchorEpoch"] : []),
       "capabilities",
@@ -2851,6 +2952,7 @@ function assertJobEnvelope(
   assertExactKeys(
     envelope,
     [
+      ...runtimeFields(envelope),
       "assignmentId",
       "capabilities",
       "controlLease",

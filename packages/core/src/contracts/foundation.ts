@@ -23,7 +23,7 @@ export type {
   ThinkingConfig,
 } from "../types/llm.js";
 export type { UserTurnInput } from "../types/user-input.js";
-export type { AgentYield } from "../loop/types.js";
+export type { AgentYield } from "../types/run.js";
 export type { TurnOrigin } from "../types/tools.js";
 
 /** Canonical durable representation shared by interaction journals and stream frames. */
