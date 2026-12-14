@@ -1,6 +1,6 @@
 // 拆分自 conversation-protocol-runtime.test.ts（按主题分文件以便并行执行）：lifecycle。
 import { userMessageFromTurnInput, type Message } from "@zhixing-ai/core";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { protocolDigest } from "@zhixing-ai/core/protocol";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { ConversationRunJournal } from "@zhixing-ai/owner-kernel/conversation-assignment";

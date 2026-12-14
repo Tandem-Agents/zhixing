@@ -1,32 +1,13 @@
-/**
- * 安全执行包装器
- *
- * 把 SecurityPipeline 接到 agent loop 的 executeTool 注入点。每次工具调用先
- * 走 `pipeline.evaluate()`,根据结果决定:
- *
- *   1. block → 通知 onBlocked,抛 SecurityBlockError
- *   2. requiresConfirmation → 走 broker:构造 ConfirmationRequest →
- *      broker.requestConfirmation → 翻译 decision
- *   3. allow → 调用原始 executeTool(应用 pipeline 计算的执行约束)
- *
- * UI 渲染通过可选回调注入(onBlocked / onUserDenied)——主 agent 路径(cli)
- * 注入终端渲染器;子 agent 路径不传,自动静默(子 agent 输出对用户不可见,
- * 失败信息由 tool_result 回流给父 LLM 处理)。
- */
-
 import {
   SecurityAuditor,
-  truncateOutput,
-  wrapWithConstraints,
   type DurableToolExecutionAuthorizer,
-  type ExecutionConstraints,
   type SecurityMiddlewareResult,
   type SecurityPipeline,
   type SessionType,
   type RiskLevel,
 } from "@zhixing-ai/core/security";
 import type { AgentIdentity } from "@zhixing-ai/core/identity";
-import { buildConfirmationRequest } from "@zhixing-ai/core/confirmation";
+import { buildConfirmationRequest, requestConfirmationWithAbort } from "@zhixing-ai/core/confirmation";
 import {
   type AgentEventMap,
   type ToolDefinition,
@@ -46,17 +27,8 @@ import type { StewardOperation, StewardVerdict } from "./ai-steward.js";
 import { runContextStorage } from "../runtime/run-context.js";
 import { withLogRefs } from "@zhixing-ai/core/logging";
 
-// ─── 错误类型 ───
 
-/**
- * 安全拦截错误 —— 用户拒绝、策略阻止、确认超时等场景都抛这个。
- *
- * 实现 `UserFacingError` 契约:`userFacing = true` 告知 core 的 tool-executor
- * 本错误的 `message` 已经是 user/model-friendly 的文本,不要再加
- * `"Tool execution failed: "` 前缀 —— 让用户的拒绝反馈原样回流到模型。
- *
- * 拒绝不是终点,是一次纠错。
- */
+/** Display policy denials verbatim to the caller and the model. */
 export class SecurityBlockError extends Error {
   readonly userFacing = true as const;
 
@@ -69,7 +41,6 @@ export class SecurityBlockError extends Error {
     this.name = "SecurityBlockError";
   }
 }
-// ─── Executor type ───
 
 type ExecuteToolFn = (
   tool: ToolDefinition,
@@ -77,84 +48,53 @@ type ExecuteToolFn = (
   context: ToolExecutionContext,
 ) => Promise<ToolResult>;
 
-// ─── UI 通知回调(渲染层注入,runtime 层不知 UI) ───
-
-/**
- * 工具被 SecurityPipeline 阻止时的通知钩子。
- * cli 路径注入终端渲染器;子 agent 路径不传,静默处理。
- */
 export type OnBlockedFn = (
   toolName: string,
   input: Record<string, unknown>,
   result: SecurityMiddlewareResult,
 ) => void;
 
-/**
- * 用户在 confirmation 面板选择拒绝时的通知钩子。
- * cli 路径注入终端渲染器(显示"用户拒绝");子 agent 路径不传。
- */
 export type OnUserDeniedFn = (
   toolName: string,
   input: Record<string, unknown>,
   reason: string | undefined,
 ) => void;
 
-// ─── 构造器 ───
 
-export interface SecureExecuteToolOptions {
+export interface ToolSecurityOptions {
   readonly agentIdentity?: AgentIdentity;
   pipeline: SecurityPipeline;
-  /** Finite Security approval effect; product Trust remains outside the Kernel. */
   securityApproval: KernelSecurityApprovalPort;
-  /** 原始 executeTool 实现(通常是 (tool, input, ctx) => tool.call(input, ctx)) */
   originalExecute: ExecuteToolFn;
-  /**
-   * Confirmation broker —— 必填。
-   * 由 createAgentRuntime 构造并持久化于整个会话;主路径渲染器在 REPL 侧 attach,
-   * 子 agent 路径用独立 broker(默认 failToDenyResolver,无 listener 自动 deny)。
-   */
   broker: IConfirmationBroker;
-  /**
-   * 会话类型 —— 传入 ConfirmationRequest.sessionType。
-   * 默认根据 stdin.isTTY 推断(ci / interactive)。
-   */
   sessionType?: SessionType;
-  /**
-   * 确认请求超时后的降级策略。
-   * - `deny`(默认):按拒绝处理
-   * - `auto-approve-safe`:observe / internal 放行,external / critical 拒绝
-   */
   confirmationFallback?: ConfirmationFallbackStrategy;
-  /**
-   * 当前 turn 的上下文 —— 由调用方从 KernelRunEnvelope.identity.turnContext 透传。
-   *
-   * 包装函数入口会把其中的 `turnId` / `emissionTarget` / `commitToUser` /
-   * `turnOrigin` 一次性展开到 ToolExecutionContext,保证:
-   *   1. `pipeline.evaluate` 能感知 turn 层元信息
-   *   2. `handleBrokerPath` 把 `turnOrigin` 填入 ConfirmationRequest
-   *      (远程确认的回程地址由此打通)
-   *   3. `tool.call` 也能读到这些字段(commitToUser 等)
-   *
-   * REPL / 一次性命令下为 undefined —— 所有字段退化为 undefined。
-   */
   turnContext?: TurnContext;
-  /** 工具被策略阻止时的 UI 通知;不传则静默 */
   onBlocked?: OnBlockedFn;
-  /** 用户在 confirmation 面板选择拒绝时的 UI 通知;不传则静默 */
   onUserDenied?: OnUserDeniedFn;
-  /**
-   * Per-run 事件总线 —— 启用安全审计事件发射。
-   * 传入则 secure-executor 构造 SecurityAuditor，将 pipeline 决策评估与管家
-   * 三态裁决发射成统一的 security:* 事件流；不传则不发射（向后兼容）。
-   */
   eventBus?: IEventBus<AgentEventMap>;
-  /** Durable execution authority; failure prevents policy evaluation and tool effects. */
   authorizeToolExecution?: DurableToolExecutionAuthorizer;
 }
 
-export function createSecureExecuteTool(
-  opts: SecureExecuteToolOptions,
-): ExecuteToolFn {
+export interface PromptIdentity {
+  readonly requestId: string;
+  readonly requestedAtMs: number;
+  readonly deadlineMs: number;
+}
+
+export interface ToolInspection {
+  readonly needsConfirmation: boolean;
+  /** The authority of an approval covers this policy and these arguments only. */
+  readonly scope: string;
+  confirm(ticket: PromptIdentity): Promise<ConfirmationDecision | "steward">;
+  execute(context: ToolExecutionContext): Promise<ToolResult>;
+}
+
+export type ToolSecurity = ReturnType<typeof createToolSecurity>;
+
+/** Inspect at admission and again when the engine reacquires the effect boundary.
+ * Only the approval handler may wait for a person. Only execute spends capacity. */
+export function createToolSecurity(opts: ToolSecurityOptions) {
   const {
     pipeline,
     securityApproval,
@@ -172,16 +112,15 @@ export function createSecureExecuteTool(
     opts.sessionType ?? (process.stdin.isTTY ? "interactive" : "ci");
   const fallbackStrategy: ConfirmationFallbackStrategy =
     opts.confirmationFallback ?? "deny";
-
-  return async (tool, input, context) => {
+  const guard = pipeline.getExecutionGuard();
+  const inspect = async (tool: ToolDefinition, input: Record<string, unknown>, context: ToolExecutionContext,
+    audit = true): Promise<ToolInspection> => {
     const observation = runContextStorage.getStore();
     const refs = [
       ...(context.toolCallId ? [{ kind: "toolCall", id: context.toolCallId }] : []),
       ...(observation?.childTaskId ? [{ kind: "task", id: observation.childTaskId }] : []),
     ];
     const records = withLogRefs(observation?.logPorts?.kernel, refs);
-    let confirmation: string | undefined;
-    try {
     const assertCapability = () => {
       const ceiling = runContextStorage.getStore()?.toolExecutionCeiling;
       if (ceiling && !ceiling.permits(tool)) throw new SecurityBlockError("此受限运行只能使用获准的日志查询能力", tool.name, "运行能力上限不允许此工具");
@@ -191,20 +130,6 @@ export function createSecureExecuteTool(
       toolName: tool.name,
       toolInput: input,
     });
-    // ── 入口就把 turn-level 字段展开到 context ──
-    //
-    // 为什么在这里展开而不是在 originalExecute 里:
-    //   handleBrokerPath 在 originalExecute 之前触发;pipeline.evaluate 也早于它。
-    //   如果只在 originalExecute 里展开,`context.turnOrigin` 在 handleBrokerPath
-    //   看来是 undefined → ConfirmationRequest.turnOrigin 缺失 → 远程确认消息
-    //   找不到 target。
-    // 统一在入口展开后,pipeline.evaluate / handleBrokerPath / 工具调用 三者
-    // 共享同一增强 context,turnOrigin 透传路径贯通。
-    //
-    // 设计意图(forward-compat):`...context` spread 是有意的"包装器透传" ——
-    // 把所有上游字段(含未来可能新增的 ctx.llm / ctx.tools 等)原样保留下去,
-    // 仅显式覆盖 turn-level 字段。如果改成显式列字段,每加一个新 ToolExecutionContext
-    // 字段都需要在此处补一行透传,极易遗漏导致工具收到的 ctx 字段悄悄丢失。
     const augmentedContext: ToolExecutionContext = {
       ...context,
       processRecords: withLogRefs(observation?.logPorts?.process, refs),
@@ -243,8 +168,9 @@ export function createSecureExecuteTool(
       tool.name,
       input,
       augmentedContext.workingDirectory,
-      permissionRules === undefined ? {} : { permissionRules },
+      { preview: true, permissionRules },
     );
+    if (audit) {
     if (auditor) {
       await auditor.auditEvaluation({
         toolName: tool.name,
@@ -266,8 +192,7 @@ export function createSecureExecuteTool(
           error: error instanceof Error ? error.message : "规则匹配未记录" } }));
       });
     }
-
-    // 1. block → 通知 UI 并抛错
+    }
     if (!result.allowed) {
       onBlocked?.(tool.name, input, result);
       throw new SecurityBlockError(
@@ -281,9 +206,13 @@ export function createSecureExecuteTool(
       tool.requiresExplicitConfirmation === true;
     const needsConfirmation =
       result.requiresConfirmation === true || requiresExplicitConfirmation;
-
-    // 2. 需要确认 —— 灰色 external 可先经 AI 安全管家研判;逐次拍板工具必须直达 broker
-    if (needsConfirmation) {
+    const scope = JSON.stringify([securityApproval.contextId, result.operationClass, result.decision?.riskLevel,
+      result.decision?.matchedRules.map(r => [r.id, r.bypassImmune]), result.matchedPermissionRule?.id,
+      result.resolvedPaths, requiresExplicitConfirmation]);
+    return {
+      needsConfirmation, scope,
+      async confirm(ticket) {
+        if (!needsConfirmation) throw new Error("A prompt requires a policy challenge");
       let confirmationDisplayInput = input;
       if (tool.prepareConfirmation) {
         const prep = await tool.prepareConfirmation(input, augmentedContext);
@@ -293,7 +222,7 @@ export function createSecureExecuteTool(
             result: "refused",
             data: { tool: tool.name, phase: "prepare-confirmation-early-return" },
           }));
-          return prep.earlyReturn;
+          throw new SecurityBlockError(prep.earlyReturn.content, tool.name, "preflight");
         }
         if (prep.displayInput) {
           confirmationDisplayInput = prep.displayInput;
@@ -302,6 +231,7 @@ export function createSecureExecuteTool(
       const verdict = requiresExplicitConfirmation
         ? undefined
         : await consultSteward({
+          deadlineMs: ticket.deadlineMs,
             result,
             context: augmentedContext,
             turnContext,
@@ -325,10 +255,9 @@ export function createSecureExecuteTool(
           verdict.reason,
         );
       }
-      if (verdict?.decision !== "safe") {
-        // needs-confirm / 未触发管家 → broker（非交互由其 fail-to-deny 兜底）
-        await handleBrokerPath({
-          observeDecision: (kind) => { confirmation = kind; },
+        if (verdict?.decision !== "safe") {
+          return handleBrokerPath({
+            ticket, records,
           agentIdentity: opts.agentIdentity,
           broker,
           securityApproval,
@@ -345,8 +274,7 @@ export function createSecureExecuteTool(
           requiresExplicitConfirmation,
           confirmationDisplayContext: tool.confirmationDisplayContext,
         });
-      } else {
-        // 管家放行 → 喂信任沉淀（累计达阈值后免管家），跳过 broker、落到下方执行
+        }
         await recordTrustApproval({
           securityApproval,
           operation: { tool: tool.name, arguments: input },
@@ -357,39 +285,22 @@ export function createSecureExecuteTool(
           toolInput: input,
           auditor,
         });
-      }
-    }
-
-    // 3. 执行实际工具 —— 应用 pipeline 计算的执行约束
-    // Policy evaluation or user confirmation may outlive the lease; fence again
-    // at the actual side-effect boundary instead of trusting the earlier snapshot load.
-    await authorizeToolExecution?.({
-      toolName: tool.name,
-      toolInput: input,
-    });
-    assertCapability();
-    records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted", decision: confirmation ?? "policy" } }));
-    return runWithConstraints({
-      tool,
-      input,
-      context: augmentedContext,
-      constraints: result.executionConstraints,
-      originalExecute,
-    });
-    } catch (error) {
-      records?.record(() => ({ event: "permission", result: confirmation === "cancelled" || context.abortSignal?.aborted ? "cancelled" : "refused", data: { tool: tool.name, phase: "not-admitted", decision: confirmation, error: error instanceof Error ? error.message : "权限准入未完成" } }));
-      throw error;
-    }
+        return "steward";
+      },
+      async execute(live) {
+        live.abortSignal?.throwIfAborted();
+        assertCapability();
+        guard.consume(tool.name);
+        records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted" } }));
+        return originalExecute(tool, input, { ...augmentedContext, ...live, authorizeFileAccess: augmentedContext.authorizeFileAccess });
+      },
+    };
   };
+  return { inspect, limits: (tool: string) => guard.profile(tool) };
 }
 
-// ─── AI 安全管家路径 ───
-
-/**
- * 灰色 external 操作交 AI 安全管家研判。仅 "external + 无用户规则 + 无 bypassImmune
- * 命中 + 有 LLM" 才触发；critical / bypassImmune / 无 LLM 返回 undefined → 走 broker。
- */
 async function consultSteward(params: {
+  deadlineMs: number;
   result: SecurityMiddlewareResult;
   context: ToolExecutionContext;
   turnContext: TurnContext | undefined;
@@ -411,17 +322,27 @@ async function consultSteward(params: {
   if (typeof command === "string") operation.command = command;
 
   const steward = new AISecuritySteward(main);
-  return steward.review({
+  const remaining = params.deadlineMs - Date.now();
+  if (remaining <= 0) throw new SecurityBlockError("审批已到期", toolName, "expired");
+  const deadline = AbortSignal.timeout(Math.min(remaining, 2_147_483_647));
+  const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, deadline]) : deadline;
+  try {
+    return await steward.review({
     userIntent: turnContext?.userIntent,
     operation,
     trustLevel: result.trustLevel ?? "global",
-  });
+    }, signal);
+  } catch (error) {
+    context.abortSignal?.throwIfAborted();
+    if (deadline.aborted) throw new SecurityBlockError("审批已到期", toolName, "expired");
+    throw error;
+  }
 }
 
-// ─── Broker 路径 ───
 
 async function handleBrokerPath(params: {
-  readonly observeDecision?: (kind: string) => void;
+  readonly records: ReturnType<typeof withLogRefs>;
+  readonly ticket: PromptIdentity;
   readonly agentIdentity?: AgentIdentity;
   broker: IConfirmationBroker;
   securityApproval: KernelSecurityApprovalPort;
@@ -440,7 +361,7 @@ async function handleBrokerPath(params: {
   requiresExplicitConfirmation?: boolean;
   /** 工具定义时已知的同步展示上下文。 */
   confirmationDisplayContext?: ToolDefinition["confirmationDisplayContext"];
-}): Promise<void> {
+}): Promise<ConfirmationDecision> {
   const {
     broker,
     securityApproval,
@@ -458,6 +379,9 @@ async function handleBrokerPath(params: {
   } = params;
 
   const request = buildConfirmationRequest({
+    id: params.ticket.requestId,
+    now: params.ticket.requestedAtMs,
+    timeoutMs: params.ticket.deadlineMs - params.ticket.requestedAtMs,
     agentIdentity: params.agentIdentity,
     toolName,
     input,
@@ -479,8 +403,12 @@ async function handleBrokerPath(params: {
     request,
     context.abortSignal,
   );
-  params.observeDecision?.(decision.kind);
-
+  const expired = Date.now() >= params.ticket.deadlineMs;
+  if (expired || decision.kind === "deny" || decision.kind === "cancelled" || decision.kind === "expired") {
+    params.records?.record(() => ({ event: "permission", result: decision.kind === "cancelled" ? "cancelled" : "refused",
+      data:{ tool:toolName, phase:"confirmation" } }));
+  }
+  if (expired) throw new SecurityBlockError("审批已过期", toolName, "expired");
   switch (decision.kind) {
     case "deny": {
       // `reason` 可选：
@@ -519,7 +447,7 @@ async function handleBrokerPath(params: {
       if (!requiresExplicitConfirmation && fallbackStrategy === "auto-approve-safe") {
         const opClass = result.operationClass;
         if (opClass === "observe" || opClass === "internal") {
-          return; // 放行，调用方继续执行工具
+          return { kind: "allow-once" };
         }
       }
       throw new SecurityBlockError(
@@ -533,7 +461,7 @@ async function handleBrokerPath(params: {
     case "allow-context":
     case "allow-global":
       if (requiresExplicitConfirmation) {
-        return;
+        return decision;
       }
       await applyBrokerDecision({
         decision,
@@ -546,38 +474,10 @@ async function handleBrokerPath(params: {
           result.decision?.matchedRules.some((r) => r.bypassImmune) ?? false,
         auditor,
       });
-      return;
+      return decision;
 
     case "edit-then-allow":
-      throw new SecurityBlockError(
-        `edit-then-allow 尚未实现`,
-        toolName,
-        "not-implemented",
-      );
-  }
-}
-
-async function requestConfirmationWithAbort(
-  broker: IConfirmationBroker,
-  request: ReturnType<typeof buildConfirmationRequest>,
-  signal: AbortSignal | undefined,
-): Promise<ConfirmationDecision> {
-  const pending = broker.requestConfirmation(request);
-  if (!signal) return pending;
-
-  if (signal.aborted) {
-    broker.cancel(request.id, "aborted");
-    return { kind: "cancelled", cause: "aborted" };
-  }
-
-  const onAbort = () => {
-    broker.cancel(request.id, "aborted");
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    return await pending;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
+      return decision;
   }
 }
 
@@ -598,96 +498,7 @@ function cancelLabel(cause: string): string {
   }
 }
 
-// ─── 应用执行约束 ───
 
-interface RunWithConstraintsParams {
-  tool: ToolDefinition;
-  input: Record<string, unknown>;
-  context: ToolExecutionContext;
-  constraints?: ExecutionConstraints;
-  originalExecute: ExecuteToolFn;
-}
-
-async function runWithConstraints(
-  params: RunWithConstraintsParams,
-): Promise<ToolResult> {
-  const { tool, input, context, constraints, originalExecute } = params;
-
-  if (!constraints) {
-    return originalExecute(tool, input, context);
-  }
-
-  // 用 wrapWithConstraints 应用 timeout(即使工具不配合 abort 也能强制超时)
-  // 同时合并 pipeline 的 abort signal 与调用方已有的 signal
-  const rawResult = await wrapWithConstraints(async (pipelineSignal) => {
-    const combinedSignal = combineSignals(pipelineSignal, context.abortSignal);
-    return originalExecute(tool, input, {
-      ...context,
-      abortSignal: combinedSignal,
-    });
-  }, constraints);
-
-  // 输出超出限制时截断 + 追加提示
-  if (typeof rawResult.content === "string") {
-    const truncated = truncateOutput(rawResult.content, constraints.maxOutputBytes);
-    if (truncated.truncated) {
-      return {
-        ...rawResult,
-        content:
-          truncated.content +
-          `\n\n[输出被截断: 原始 ${formatBytes(truncated.originalBytes)}, 截断到 ${formatBytes(constraints.maxOutputBytes)}]`,
-      };
-    }
-  }
-
-  return rawResult;
-}
-
-/**
- * 合并多个 AbortSignal —— 任一触发则结果信号触发。
- * Node 20.3+ 有原生 AbortSignal.any,此处兼容旧 Node。
- */
-function combineSignals(
-  ...signals: (AbortSignal | undefined)[]
-): AbortSignal {
-  const valid = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (valid.length === 0) return new AbortController().signal;
-  if (valid.length === 1) return valid[0]!;
-
-  // 优先使用原生实现
-  const native = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
-  if (typeof native === "function") return native(valid);
-
-  // fallback:手动转发
-  const controller = new AbortController();
-  for (const sig of valid) {
-    if (sig.aborted) {
-      controller.abort();
-      return controller.signal;
-    }
-    sig.addEventListener("abort", () => controller.abort(), { once: true });
-  }
-  return controller.signal;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
-}
-
-// ─── 信任沉淀 ───
-
-/**
- * 把一次放行喂给信任机制：累计达阈值则自动沉淀为持久 allow 规则（contributors 完整
- * 时间线 + scope=context 绑当前上下文，可在 /trust 面板撤销）。
- *
- * bypassImmune 永不沉淀（禁区底线）；critical 由领域阈值 -1 自动排除。
- *
- * 沉淀产出规则的 contextId 由 pipeline 当前上下文决定（PermissionContextId
- * discriminated union），永远非空。global 规则**不**由自动沉淀产出 —— 仅在用户
- * confirm 弹窗显式选 allow-global 时建立。
- */
 async function recordTrustApproval(params: {
   securityApproval: KernelSecurityApprovalPort;
   operation: { readonly tool: string; readonly arguments: Readonly<Record<string, unknown>> };
@@ -735,7 +546,6 @@ async function recordTrustApproval(params: {
   }
 }
 
-// ─── Broker decision 的副作用 ───
 
 async function applyBrokerDecision(params: {
   decision: Extract<

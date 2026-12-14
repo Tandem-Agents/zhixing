@@ -1,6 +1,6 @@
 import { recordingFixture } from "../../../core/src/logging/__tests__/recording.js";
 import { describe, expect, it, vi } from "vitest";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { type Message } from "@zhixing-ai/core";
 import {
   CONVERSATION_DIRECTORY_PRODUCT_API_EXACT_SET,

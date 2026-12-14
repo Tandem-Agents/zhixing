@@ -5,11 +5,13 @@ import { createConfirmationBridge } from "@zhixing-ai/rpc";
 import { createMcpManagementTools } from "../mcp-tools.js";
 import { createServerConfirmationBinding, createServerConversationBinding } from "../server-product-bindings.js";
 import { buildConfirmationListMethod, buildConfirmationResolveMethod } from "../../../../server/src/rpc/methods/confirmation.js";
-import { type Message } from "@zhixing-ai/core";
-import { runAgentLoop, MockLLMProvider, type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
+import type { ToolDefinition, RunInputPort } from "@zhixing-ai/core/types";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
+import { bindHostExecution } from "../../runtime/engine-adapters.js";
 import { ConversationCommunicationApplicationService, ConversationDirectoryApplicationService, type ConversationMessageExecutionRequest } from "@zhixing-ai/core/conversation/application";
 import { createConversationAgentTurnAdmissionPort } from "@zhixing-ai/owner-kernel/conversation-agent-turn-admission";
-import { trackMessages } from "../../../../orchestrator/src/runtime/track-messages.js";
+
 import { createEventBus } from "@zhixing-ai/core/events";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
 import { createConversationTool } from "../conversation-tools.js";
@@ -22,9 +24,8 @@ import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manag
 import { type RuntimeFactory, type SessionRuntime } from "@zhixing-ai/owner-kernel/types";
 import { projectSessionTurn } from "@zhixing-ai/rpc";
 import { createTempDir } from "@zhixing-ai/test-utils";
-import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ConversationProtocolRuntime, DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
+import { DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
 import { TEST_DURABLE_IO_TIMEOUT_MS, TEST_RUNTIME_AUTHORITY_FACTS, setupAuthorityRuntime, createProtocol, getOrCreateActiveConversation, expectSettled, MemorySecretStore, worksceneContinuationHarness } from "./conversation-protocol-runtime-fixture.js";
 
 describe("ConversationProtocolRuntime", () => {
@@ -58,24 +59,22 @@ describe("ConversationProtocolRuntime", () => {
       ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: id,
       async *run(messages, options): AsyncGenerator<AgentYield, RunResult> {
         if (id === ids[1]) { bStarted(); await whenAFinishes; }
-        const captured: Message[] = [];
-        const pending: import("@zhixing-ai/core").ToolResultBlock[] = [];
+
         const communication = createConversationTool({ invoke: async (source, request) => {
           const response = await binding.invoke(source, request);
           if (source === ids[0] && request.action === "send" && request.input === "请核实后回信") await whenBStarts;
           return response;
         } });
-        const load = BUILTIN_TOOL_FACTORIES.load_skill({ skillCatalogLoad: new SkillCatalogLoadApplicationService({ readScope: async () => ({ kind: "builtin-only" }), readContent: async () => { throw new Error("unexpected user skill"); }, stageUsage: async () => {} }) } as never);
-        const generator = runAgentLoop({ provider: providers[ids.indexOf(id)]!, model: "mock-model", messages: [...messages], tools: [load, communication],
-          deps: { executeTool: (tool, input, context) => tool.call(input, { ...context, turnId: options?.turnContext?.turnId }) },
-          inputPort: { receive: async boundary => { const values = await options!.inputPort!.receive(boundary); captured.push(...values); return values; }, close: () => options!.inputPort!.close() },
-        });
-        while (true) {
-          const step = await runContextStorage.run({ bus: createEventBus(), lineage: "main", conversationId: id }, () => generator.next());
-          if (step.done) { executionDiagnostics.push({ id, result: step.value }); return { agentResult: step.value, runRecord: { timestamp: new Date().toISOString(), messages: [messages.at(-1)!, ...captured], usage: step.value.usage }, newMessages: captured, durationMs: 1 }; }
-          if (step.value.type === "tool_end" && step.value.result.isError) executionDiagnostics.push(step.value.result);
-          trackMessages(step.value, captured, pending); yield step.value;
-        }
+        const load = BUILTIN_TOOL_FACTORIES.load_skill!({ skillCatalogLoad: new SkillCatalogLoadApplicationService({ readScope: async () => ({ kind: "builtin-only" }), readContent: async () => { throw new Error("unexpected user skill"); }, stageUsage: async () => {} }) } as never);
+        return runContextStorage.run({ bus: createEventBus(), lineage: "main", conversationId: id }, () =>
+          bindHostExecution().run({
+            provider: providers[ids.indexOf(id)]!, model:"mock-model", messages, tools:[load,communication],
+            systemPrompt: () => "", toolContext:{workingDirectory:process.cwd(),turnId: options?.turnContext?.turnId},
+            envelope:{ modelInput:{messages},identity:{turnIndex:0,conversationId:id}, control:{},
+              correctness:{inputPort:options?.inputPort},observation:{
+                onEvent: event => { if(event.type==="tool_end" && event.result.isError) executionDiagnostics.push(event.result); },
+              }},
+          }));
       }, abort: () => false, dispose: async () => {},
     }) };
     const protocol = createProtocol({ authority, manager: () => manager, interactions: new DurableConversationInteractionObserver() });
@@ -113,7 +112,7 @@ describe("ConversationProtocolRuntime", () => {
       expect(b.runs[0]!.record.messages.filter(message => message.inputIdentity).map(message => message.inputIdentity?.source)).toEqual([{ kind: "conversation", conversationId: ids[0] }, { kind: "conversation", conversationId: ids[0] }]);
       expect(a.runs[0]!.record.messages[0]?.inputIdentity?.source).toEqual({ kind: "conversation", conversationId: ids[1] });
       expect(providers[0]!.callCount).toBe(7); expect(providers[1]!.callCount).toBe(4);
-      expect(providers[1]!.calls[1]?.messages.at(-1)?.content).toEqual([{ type: "text", text: "补充检查边界" }]);
+      expect(providers[1]!.calls[1]?.messages.at(-1)?.content).toEqual([{ type: "text", text: '<input-source kind="conversation" id="dialog-a" />\n补充检查边界' }]);
       expect(providers[0]!.calls[1]?.messages.at(-1)?.content[0]).toMatchObject({ type: "tool_result", isError: false });
       const outputs = a.runs.flatMap(run => run.record.messages).flatMap(message => message.content).filter(block => block.type === "tool_result");
       expect(outputs.every(block => !block.isError)).toBe(true);
@@ -139,6 +138,7 @@ describe("ConversationProtocolRuntime", () => {
     let busyReceipt!: Awaited<ReturnType<ConversationCommunicationApplicationService["send"]>>;
     let closingReceipt!: typeof busyReceipt;
     let closingSent = false;
+    let peer!: ConversationCommunicationApplicationService;
     const outcomes: unknown[] = [];
     const provider = new MockLLMProvider([
       { toolCalls: [{ id: "read-1", name: "work", input: {} }] },
@@ -150,12 +150,11 @@ describe("ConversationProtocolRuntime", () => {
       ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: conversationId,
       async *run(messages, options): AsyncGenerator<AgentYield, RunResult> {
         executions++;
-        const received: Message[] = [];
-        const pending: import("@zhixing-ai/core").ToolResultBlock[] = [];
+
         const port = options!.inputPort!;
         expect(port).toBeDefined();
-        const iterator = runAgentLoop({ provider, model: "mock-model", messages: [...messages],
-          tools: [{ name: "work", description: "fixture", inputSchema: { type: "object" }, isReadOnly: true, isParallelSafe: true, needsPermission: false,
+        const tools: ToolDefinition[] = [
+          { name: "work", description: "fixture", inputSchema: { type: "object" }, isReadOnly: true, isParallelSafe: true, needsPermission: false,
             call: async () => {
               const request = { conversationId, operationId: "from-a", input: "请补充分析" };
               busyReceipt = await application.send(request);
@@ -163,19 +162,20 @@ describe("ConversationProtocolRuntime", () => {
               expect((await application.observe({ conversationId, messageId: busyReceipt.messageId }))?.consumed).toBe(false);
               expect((await application.read({ conversationId })).inputsOutsideHistory.find((entry) => entry.message.inputIdentity?.id === busyReceipt.messageId)?.message.inputIdentity?.source).toEqual({ kind: "conversation", conversationId: "source-a" });
               await expect(application.send({ ...request, input: "different" })).rejects.toThrow();
-              await userApplication.send({ conversationId, operationId: "from-user", input: "用户补充" });
+              const secondPeer = await peer.send({ conversationId, operationId: "from-b", input: "第二条来信" });
+              expect(secondPeer.runId).toBe(busyReceipt.runId);
               // 丢弃可重建投影后，来信仍然存在；活动端口与新 journal 共用权威顺序。
               protocol.releaseConversation(conversationId);
               expect((await application.observe({ conversationId, messageId: busyReceipt.messageId }))?.runId).toBe(busyReceipt.runId);
               return { content: "tool done", isError: false };
             },
-          }],
-          inputPort: {
+          }];
+        const inputPort: RunInputPort = {
             receive: async (boundary) => {
               const input = await port.receive(boundary);
               if (input.length > 0) {
                 expect(await port.receive(boundary)).toEqual(input);
-                received.push(...structuredClone(input));
+
               }
               if (boundary.closing && input.length === 0 && !closingSent) {
                 closingSent = true;
@@ -184,14 +184,10 @@ describe("ConversationProtocolRuntime", () => {
               return input;
             },
             close: () => port.close(),
-          },
-        });
-        while (true) {
-          const step = await iterator.next();
-          if (step.done) return { agentResult: step.value, runRecord: { timestamp: new Date().toISOString(), messages: [messages.at(-1)!, ...received], usage: step.value.usage }, newMessages: received, durationMs: 1 };
-          trackMessages(step.value, received, pending);
-          yield step.value;
-        }
+        };
+        return bindHostExecution().run({ provider, model:"mock-model",messages,tools,systemPrompt:()=>"",
+          toolContext:{workingDirectory:process.cwd()},envelope:{modelInput:{messages},identity:{turnIndex:0,conversationId},
+            control:{},observation:{},correctness:{inputPort}}});
       },
       abort: () => false, async dispose() {},
     };
@@ -224,6 +220,7 @@ describe("ConversationProtocolRuntime", () => {
     }, execution };
     application = new ConversationCommunicationApplicationService({ ...shared, source: { kind: "conversation", conversationId: "source-a" } });
     userApplication = new ConversationCommunicationApplicationService({ ...shared, source: { kind: "user" } });
+    peer = new ConversationCommunicationApplicationService({ ...shared, source: { kind: "conversation", conversationId: "source-b" } });
     try {
       await expect(application.send({ conversationId: "missing", operationId: "bad", input: "no" })).rejects.toThrow("not found");
       expect(executions).toBe(0);
@@ -236,8 +233,12 @@ describe("ConversationProtocolRuntime", () => {
       expect(executions).toBe(2);
       expect(provider.callCount).toBe(3);
       expect(manager.getObserverConnectionIds(conversationId).has(caller.connectionId)).toBe(false);
-      expect(provider.calls[1]!.messages.slice(-3).map(m => m.content[0]?.type)).toEqual(["tool_result", "text", "text"]);
-      expect(provider.calls[1]!.messages.slice(-2).map(m => m.inputIdentity?.source.kind)).toEqual(["conversation", "user"]);
+      const tail = provider.calls[1]!.messages.flatMap(m => m.content).slice(-3);
+      expect(tail.map(block => block.type)).toEqual(["tool_result", "text", "text"]);
+      expect(tail.slice(1)).toEqual([
+        {type: "text", text: '<input-source kind="conversation" id="source-a" />\n请补充分析'},
+        {type: "text", text: '<input-source kind="conversation" id="source-b" />\n第二条来信'},
+      ]);
       const history = await application.read({ conversationId });
       expect(history.runs).toHaveLength(2);
       expect(history.inputsOutsideHistory).toEqual([]);
@@ -313,27 +314,21 @@ describe("ConversationProtocolRuntime", () => {
       ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: conversationId,
       async *run(messages, options): AsyncGenerator<AgentYield, RunResult> {
         executions++;
-        const received: Message[] = [];
-        const pending: import("@zhixing-ai/core").ToolResultBlock[] = [];
+
         const port = options!.inputPort!;
-        const iterator = runAgentLoop({ provider, model: "mock-model", maxTurns: ending.endsWith("limit") ? 1 : 3,
-          messages: [...messages], abortSignal: controller.signal,
+        return bindHostExecution().run({provider, model:"mock-model", messages, systemPrompt:()=>"", maxRetries: 0,
+          maxTurns: ending.endsWith("limit") ? 1 : 3, toolContext:{workingDirectory:process.cwd()},
           tools: [{ name: "work", description: "fixture", inputSchema: { type: "object" }, isReadOnly: true, isParallelSafe: true, needsPermission: false,
             call: async () => { await admitIncoming(); return { content: "done", isError: false }; } }],
-          inputPort: {
-            receive: async (boundary) => { const input = await port.receive(boundary); received.push(...input); return input; },
+          envelope:{modelInput:{messages},identity:{turnIndex:0,conversationId},control:{abortSignal:controller.signal},
+            observation:{},correctness:{inputPort:{
+            receive: boundary => port.receive(boundary),
             close: async () => {
               await port.close();
               expect(await application.observe({ conversationId, messageId: receipt.messageId })).toMatchObject({ consumed: false, disposition: "stopped" });
             },
-          },
+          }}},
         });
-        while (true) {
-          const step = await iterator.next();
-          if (step.done) return { agentResult: step.value, runRecord: { timestamp: new Date().toISOString(), messages: [messages.at(-1)!, ...received], usage: step.value.usage }, newMessages: received, durationMs: 1 };
-          trackMessages(step.value, received, pending);
-          yield step.value;
-        }
       },
       abort: reason => { const fresh = !controller.signal.aborted; controller.abort(reason); return fresh; }, async dispose() {},
     };

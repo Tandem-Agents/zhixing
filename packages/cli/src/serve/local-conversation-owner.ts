@@ -1,3 +1,5 @@
+import { governManualCompact } from "./governed-control-llm.js";
+import { captureTurnContext } from "./owner-turn-context.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { buildStartupBootstrapPair } from "@zhixing-ai/core/context";
@@ -176,6 +178,7 @@ export interface LocalConversationOwnerPort {
   listDeferredIntents(conversationId: string): Promise<readonly DeferredGlobalIntent[]>;
   discardDeferredIntent(intentId: string): Promise<void>;
   readonly sessionState: LocalConversationSessionReadPort;
+  readonly readToolOutput: ConversationProtocolRuntime["readToolOutput"];
   readonly statusHistory: ConversationProtocolRuntime["statusHistory"];
   readonly recoveryPage: ConversationProtocolRuntime['recoveryPage'];
   readonly finalHistory: ConversationProtocolRuntime["finalHistory"];
@@ -819,6 +822,7 @@ export class LocalConversationOwnerAssembly {
           );
         }),
       sessionState: sessionReadPort,
+      readToolOutput: request => this.readToolOutput(request),
       statusHistory: async (requests) => {
         for (const request of requests) {
           await this.#assertConversationCurrent(request.conversationId);
@@ -880,13 +884,17 @@ export class LocalConversationOwnerAssembly {
 
     let protocol!: ConversationProtocolRuntime;
     // 推进应用在协议运行时之后建成；推进执行材料在指派时才裁决，按那时已建成的控制器精确取会话
-    let advancementExecutionSessions: Pick<AdvancementController, "loadExactSession"> | undefined;
+    let advancementExecutionSessions: Pick<AdvancementController, "loadExactSession" | "loadActiveSession"> | undefined;
     protocol = new ConversationProtocolRuntime({
       owner,
       manager: managerAssembly.resolve,
       recoverAuxiliary: auxiliaryRecoveryAssembly.resolve,
       ...(options.foreground ? { foreground: options.foreground } : {}),
       ...(options.phaseRecords ? { phaseRecords: options.phaseRecords } : {}),
+      captureTurnContext: captureTurnContext({
+        advancement: () => advancementExecutionSessions,
+        tasks: id => protocol.sessionState.readTaskList(id, hostRequestContext("local-conversation-task-list", "task-list:" + id)),
+      }),
       advancementExecution: {
         prepare: async ({ conversationId, turnId, binding }) => {
           if (!advancementExecutionSessions) throw new Error("推进应用尚未就绪，推进执行材料留待恢复时裁决");
@@ -965,6 +973,7 @@ export class LocalConversationOwnerAssembly {
     });
 
     manager = new ConversationManager(options.runtimeFactory, undefined, {
+      governCompact: governManualCompact(owner.resources),
       onRelease: (conversationId) => protocol.releaseConversation(conversationId),
       ...(options.beforeTurnAdmission ? { beforeTurnAdmission: options.beforeTurnAdmission } : {}),
       loadHistory: async (conversationId) => {
@@ -1635,6 +1644,15 @@ export class LocalConversationOwnerAssembly {
         `Host stop ${owner} accepted work is not settled`,
       );
     }
+  }
+
+  async readToolOutput(request: import("@zhixing-ai/core/contracts").ToolOutputRequest) {
+    if (request.run.execution !== "conversation") throw Error("Expected a conversation");
+    const { conversationId } = request.run;
+    await this.#assertConversationCurrent(conversationId);
+    const result = await this.#protocol.readToolOutput(request);
+    await this.#assertConversationCurrent(conversationId);
+    return result;
   }
 
   async ownsConversation(conversationId: string): Promise<boolean> {

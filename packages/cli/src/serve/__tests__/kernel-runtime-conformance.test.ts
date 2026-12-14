@@ -1,8 +1,8 @@
 import { userMessage, type ToolSideEffectObserver } from "@zhixing-ai/core";
 import { type AbortReason } from "@zhixing-ai/core/interrupt";
-import { type AgentYield } from "@zhixing-ai/core/loop";
+import { type AgentYield } from "@zhixing-ai/core/types";
 import { type IConfirmationBroker } from "@zhixing-ai/core/confirmation";
-import { createExecutorRole, createInProcessAssignmentRuntimeFactory } from "@zhixing-ai/executor";
+import { createExecutorRole, createInProcessRuntimeFactory, createInProcessAssignmentRuntimeFactory } from "@zhixing-ai/executor";
 import type {
   AgentRuntime,
   KernelRunCompletion,
@@ -14,7 +14,6 @@ import type { SessionRuntime } from "@zhixing-ai/owner-kernel/types";
 import { createOwnerRuntimeAdapter } from "@zhixing-ai/runtime-host/session-adapter";
 import { describe, expect, it, vi } from "vitest";
 import { createAgentJobRuntimePort } from "../agent-job-runtime.js";
-import { runEphemeralTurn } from "../ephemeral-executor.js";
 
 const EVENTS: readonly KernelRunEvent[] = [
   { type: "text_delta", text: "first" },
@@ -210,50 +209,13 @@ const CASES: readonly ConformanceCase[] = [
     expectedDisposeReason: "session-dispose",
   },
   {
-    name: "scheduled ephemeral",
+    name: "in-process Executor session",
     async create(probe, identity) {
-      let active: AbortController | undefined;
-      return {
-        confirmationBroker: probe.confirmationBroker,
-        async run(prompt) {
-          const events: AgentYield[] = [];
-          active = new AbortController();
-          const result = await runEphemeralTurn({
-            runtime: probe.runtime,
-            prompt,
-            abortSignal: active.signal,
-            turnContext: {
-              turnId: identity,
-              turnOrigin: { channel: "scheduler", triggeredBy: identity },
-            },
-            onYield: (event) => events.push(event),
-          });
-          const status: ConformanceStatus =
-            prompt === "fail"
-              ? "failed"
-              : prompt === "cancel"
-                ? "aborted"
-                : result.status === "ok"
-                  ? "completed"
-                  : "failed";
-          return { status, events };
-        },
-        cancel(reason) {
-          if (!active || active.signal.aborted) return false;
-          active.abort(reason);
-          return true;
-        },
-        dispose: () => probe.runtime.dispose("session-dispose"),
-      } satisfies KernelBinding;
+      const role = createExecutorRole({ createAgentRuntime: async () => probe.runtime });
+      return sessionBinding(await createInProcessRuntimeFactory(role).create(identity));
     },
     assertEnvelope(envelope, identity) {
-      expect(envelope.identity).toMatchObject({
-        turnIndex: 0,
-        turnContext: {
-          turnId: identity,
-          turnOrigin: { channel: "scheduler", triggeredBy: identity },
-        },
-      });
+      expect(envelope.identity).toMatchObject({conversationId: identity, turnIndex: 4, source: "interactive"});
     },
     expectedDisposeReason: "session-dispose",
   },

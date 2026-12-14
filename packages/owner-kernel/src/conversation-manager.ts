@@ -24,6 +24,7 @@ import type {
   AbortResult,
   ConversationBootstrap,
   RuntimeCompactOutcome,
+  SessionRuntimeModelCallMetering,
   RuntimeSecuritySnapshot,
   RuntimeSubAgentUsageEntry,
   SessionRuntime,
@@ -228,6 +229,9 @@ export interface ConversationManagerCallbacks {
   durableTurnExecutor?: DurableConversationTurnExecutor;
   /** 可选：每轮准入前检查本机配置/凭据修订差，按需触发模型窄生效与空闲投影失效。 */
   beforeTurnAdmission?: () => Promise<void>;
+  governCompact?: (
+    perform: (metering: SessionRuntimeModelCallMetering) => Promise<RuntimeCompactOutcome>,
+  ) => Promise<RuntimeCompactOutcome>;
 }
 
 /** onTurnCommitted 的入参——本次 turn 落定后的会话事实快照 */
@@ -443,6 +447,7 @@ export class ConversationManager implements ConversationCommitProjection {
   private readonly onTurnCommitted?: (info: TurnCommittedInfo) => void;
   private readonly durableTurnExecutorCb?: DurableConversationTurnExecutor;
   private readonly beforeTurnAdmissionCb?: () => Promise<void>;
+  private readonly governCompact?: ConversationManagerCallbacks["governCompact"];
   /** conversationId 集合——已 attach 到 hub 的会话，用于 dispose 前反查 + 防重 */
   private readonly attachedBrokers = new Set<string>();
   /**
@@ -484,6 +489,7 @@ export class ConversationManager implements ConversationCommitProjection {
       this.onTurnCommitted = callbacksOrOnRelease.onTurnCommitted;
       this.durableTurnExecutorCb = callbacksOrOnRelease.durableTurnExecutor;
       this.beforeTurnAdmissionCb = callbacksOrOnRelease.beforeTurnAdmission;
+      this.governCompact = callbacksOrOnRelease.governCompact;
     } else if (loadHistory) {
       this.loadHistory = loadHistory;
     }
@@ -2163,10 +2169,9 @@ export class ConversationManager implements ConversationCommitProjection {
   > {
     try {
       if (!acquired.runtime.forceCompact) return { status: "unsupported" };
-      const outcome = await acquired.runtime.forceCompact(
-        [...acquired.window.getRunInputMessages()],
-        acquired.turnCount,
-      );
+      const compact = (metering?: SessionRuntimeModelCallMetering) =>
+        acquired.runtime.forceCompact!([...acquired.window.getRunInputMessages()], acquired.turnCount, metering);
+      const outcome = this.governCompact ? await this.governCompact(compact) : await compact();
       if (outcome.windowCompact) {
         const foldOutcome = acquired.window.applyCompact(outcome.windowCompact);
         await this.maybeWriteSnapshot(

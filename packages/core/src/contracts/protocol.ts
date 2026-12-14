@@ -160,6 +160,7 @@ export type ControlRequest =
       ref: ExecutionRef;
       openFactDigest: Digest;
       decision:
+        | "user-verified-writer-stopped"
         | "user-verified-side-effects"
         | "user-abandoned"
         | "user-retry-acknowledged";

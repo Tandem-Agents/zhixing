@@ -19,6 +19,7 @@ import {
   canonicalize,
   channelInteractionConfirmationDecision,
   confirmationDecisionDigest,
+  surfaceTicketInteractionOutcome,
   type AssignmentInteractionOutcome,
   type StreamFrameAppender,
 } from "@zhixing-ai/core/protocol";
@@ -28,6 +29,7 @@ import type {
 } from "@zhixing-ai/executor";
 import {
   AssignmentInteractionProjector,
+  BoundConfirmation,
   finishAssignmentSideEffect,
   startAssignmentSideEffect,
 } from "./assignment-interaction-projection.js";
@@ -36,11 +38,9 @@ import {
   type ConversationInteractionAnswerPort,
 } from "./durable-conversation-interactions.js";
 
-/**
- * job 交互的耐久承载,独立于 conversation observer:job 只有渠道
- * grant 与无合法应答者两条答复路径,没有 surface ticket 语义。两域仅
- * 共享底层耐久 interaction、mirror 与 stream 投影原语。
- */
+type JobAnswer = Extract<AssignmentInteractionOutcome, { readonly t: "answered" }>;
+const unattendedDenial = { t:"auto-resolved",decision:"denied",reason:"no-interactive-surface" } as const;
+type WaitingJob = BoundConfirmation<DurableJobInteractionBinding>;
 
 export interface DurableJobInteractionBinding {
   readonly assignmentId: string;
@@ -93,29 +93,8 @@ export class DurableJobInteractionCoordinator
     JobInteractionAnswerPort
 {
   readonly #bindings = new AsyncLocalStorage<DurableJobInteractionBinding>();
-  readonly #requests = new Map<string, DurableJobInteractionBinding>();
+  readonly #requests = new Map<string, WaitingJob>();
   readonly #projector = new AssignmentInteractionProjector();
-  readonly #channelAnswers = new Map<
-    string,
-    {
-      readonly grant: ChannelInteractionGrant;
-      readonly outcome: Extract<
-        AssignmentInteractionOutcome,
-        { readonly t: "answered" }
-      >;
-    }
-  >();
-  readonly #surfaceAnswers = new Map<
-    string,
-    {
-      readonly ticketId: string;
-      readonly surfacePrincipal: string;
-      readonly decision: Extract<
-        ConfirmationDecision,
-        { readonly kind: "allow-once" | "deny" }
-      >;
-    }
-  >();
 
   constructor(
     private readonly ledger: ConversationAssignmentLedger,
@@ -175,7 +154,7 @@ export class DurableJobInteractionCoordinator
       this.wakeConvergence(active.assignmentId, active);
       return { accepted: false, decision };
     }
-    this.#requests.set(key, active);
+    this.#requests.set(key, new BoundConfirmation(active, request));
     this.wakeConvergence(active.assignmentId, active);
     return { accepted: true, ...(active.broker && requester?.brokerId === active.broker.id
       ? { delivery: "durable" as const } : {}) };
@@ -186,143 +165,119 @@ export class DurableJobInteractionCoordinator
     request: ConfirmationRequest,
     decision: ConfirmationDecision,
     source: ConfirmationResolutionSource,
-  ): Promise<void> {
+  ): ReturnType<ConfirmationLifecycleObserver["afterResolved"]> {
     const key = interactionKey(expected.assignmentId, request.id);
     const active = this.#requests.get(key);
-    if (active !== expected) {
+    if (active?.binding !== expected || active.request !== request) {
       throw new Error(`Job interaction ${request.id} has no durable binding`);
     }
-    await active.ledger.finishInteraction(
-      active.assignmentId,
+    const outcome = jobInteractionOutcome(
       request.id,
-      jobInteractionOutcome(
-        request.id,
-        decision,
-        source,
-        this.#channelAnswers.get(key),
-        this.#surfaceAnswers.get(key),
-      ),
+      decision,
+      source,
+      active.answer?.t === "answered" ? active.answer : undefined,
     );
-    this.wakeConvergence(active.assignmentId, active);
-    this.#requests.delete(key);
-    this.#channelAnswers.delete(key);
-    this.#surfaceAnswers.delete(key);
+    const result = await active.commit({
+      source,
+      outcome,
+      current: () => this.#requests.get(key) === active,
+      commit: () => expected.ledger.finishInteraction(expected.assignmentId, request.id, outcome),
+      read: () => expected.ledger.jobInteractionOutcome(expected.assignmentId, request.id),
+    });
+    if (this.#requests.get(key) === active) {
+      this.#requests.delete(key);
+      this.wakeConvergence(expected.assignmentId, expected);
+    }
+    return result;
+  }
+
+  #target(assignmentId: string, requestId: string) {
+    const key = interactionKey(assignmentId, requestId);
+    const slot = this.#requests.get(key);
+    return { assignmentId, requestId, slot, current: () => this.#requests.get(key) === slot };
+  }
+
+  /** All routes deliver to the same request. A durable receipt without a
+   * local waiter only needs to wake projection and mirror recovery. */
+  async #deliver(
+    target: { assignmentId: string; requestId: string; slot?: WaitingJob; current: () => boolean },
+    kind: "authorized" | "replayed",
+    outcome: AssignmentInteractionOutcome | undefined,
+    decision?: ConfirmationDecision,
+  ): Promise<boolean> {
+    const { assignmentId, requestId, slot, current } = target;
+    const broker = slot?.binding.broker;
+    const matching = decision
+      ? outcome?.t === "answered"
+      : outcome?.t === "auto-resolved" && outcome.reason === "no-interactive-surface";
+    if (!slot || !current() || !broker || !matching || !outcome) {
+      if (kind !== "replayed") return false;
+      this.wakeConvergence(assignmentId, current() ? slot?.binding : undefined);
+      return true;
+    }
+    const delivered = await slot.deliver(kind, outcome, () => {
+      if (!current()) return false;
+      return decision
+        ? (broker.resolveDurably?.(requestId, decision) ?? false)
+        : (broker.resolveNonInteractiveDurably?.(requestId) ?? false);
+    });
+    return delivered || (kind === "replayed" && !current());
   }
 
   async answerInteractionWithTicket(
-    input: Parameters<
-      ConversationInteractionAnswerPort["answerInteractionWithTicket"]
-    >[0],
+    input: Parameters<ConversationInteractionAnswerPort["answerInteractionWithTicket"]>[0],
   ): Promise<void> {
-    const prepared =
-      await this.ledger.prepareInteractionAnswerFromSurface(input);
-    if (prepared.kind === "replayed") {
-      this.#wakeKnownBinding(input);
-      return;
-    }
-    const key = interactionKey(input.assignmentId, input.requestId);
-    const binding = this.#runtimeBinding(input);
-    const broker = binding.broker;
-    if (!broker?.resolveDurably) {
-      throw new ConversationInteractionRuntimeUnavailableError(
-        "Job interaction answer has no active durable executor runtime",
-      );
-    }
-    const answer = {
-      ticketId: prepared.ticketId,
-      surfacePrincipal: prepared.surfacePrincipal,
-      decision: prepared.decision,
-    };
-    const existing = this.#surfaceAnswers.get(key);
-    if (existing && canonicalize(existing) !== canonicalize(answer)) {
-      throw new Error("Job interaction already has a different surface answer");
-    }
-    this.#surfaceAnswers.set(key, answer);
-    const resolved = await broker.resolveDurably(
-      input.requestId,
-      prepared.decision,
+    const target = this.#target(input.assignmentId, input.requestId);
+    const prepared = await this.ledger.prepareInteractionAnswerFromSurface(input);
+    const outcome =
+      prepared.kind === "authorized"
+        ? surfaceTicketInteractionOutcome({ requestId: input.requestId, ...prepared })
+        : prepared.result.kind === "allow-once"
+          ? prepared.result.outcome
+          : undefined;
+    const delivered = await this.#deliver(
+      target,
+      prepared.kind,
+      outcome,
+      prepared.kind === "authorized" ? prepared.decision : input.decision,
     );
-    if (!resolved) {
-      this.#surfaceAnswers.delete(key);
+    if (!delivered)
       throw new ConversationInteractionRuntimeUnavailableError(
         "Job interaction request is not yet restored in the executor runtime",
       );
-    }
-    const replay = await this.ledger.prepareInteractionAnswerFromSurface(input);
-    if (replay.kind !== "replayed") {
-      throw new Error(
-        "Job surface answer did not reach a durable terminal result",
-      );
+    if (
+      prepared.kind !== "replayed" &&
+      (await this.ledger.prepareInteractionAnswerFromSurface(input)).kind !== "replayed"
+    ) {
+      throw new Error("Job surface answer did not reach a durable terminal result");
     }
   }
 
-  /**
-   * 渠道 grant 的 executor 消费:账本先鉴权并给出规范终态,broker 恢复
-   * 运行,再以回放复查确认终态已耐久。重复投递由账本回放吸收。
-   */
   async deliverGrant(grant: ChannelInteractionGrant): Promise<void> {
-    const prepared = await this.ledger.prepareInteractionAnswerFromChannel({
-      assignmentId: grant.assignmentId,
-      requestId: grant.interactionRequestId,
-      grant,
-    });
-    if (prepared.kind === "replayed") {
-      this.#wakeKnownBinding({
-        assignmentId: grant.assignmentId,
-        requestId: grant.interactionRequestId,
-      });
-      return;
-    }
-    const key = interactionKey(
-      grant.assignmentId,
-      grant.interactionRequestId,
+    const { assignmentId, interactionRequestId: requestId } = grant;
+    const input = { assignmentId, requestId, grant };
+    const target = this.#target(assignmentId, requestId);
+    const prepared = await this.ledger.prepareInteractionAnswerFromChannel(input);
+    const outcome =
+      prepared.kind === "authorized"
+        ? prepared.outcome
+        : prepared.result.kind === "allow-once"
+          ? prepared.result.outcome
+          : undefined;
+    const delivered = await this.#deliver(
+      target,
+      prepared.kind,
+      outcome,
+      outcome?.t === "answered" ? channelInteractionConfirmationDecision(grant.decision) : undefined,
     );
-    const binding = this.#runtimeBinding({
-      assignmentId: grant.assignmentId,
-      requestId: grant.interactionRequestId,
-    });
-    const broker = binding.broker;
-    if (!broker) {
-      throw new JobInteractionRuntimeUnavailableError(
-        "Job grant has no active executor confirmation runtime",
-      );
-    }
-    const existing = this.#channelAnswers.get(key);
-    if (existing) {
-      if (canonicalize(existing.grant) !== canonicalize(prepared.grant)) {
-        throw new Error("Job interaction already has a different channel grant");
-      }
-    } else {
-      this.#channelAnswers.set(key, {
-        grant: prepared.grant,
-        outcome: prepared.outcome,
-      });
-    }
-    if (!broker.resolveDurably) {
-      throw new Error("Job confirmation broker lacks durable resolution");
-    }
-    const resolved = await broker.resolveDurably(
-      grant.interactionRequestId,
-      channelInteractionConfirmationDecision(prepared.grant.decision),
-    );
-    if (!resolved) {
-      if (
-        this.#channelAnswers.get(key)?.grant ===
-        prepared.grant
-      ) {
-        this.#channelAnswers.delete(key);
-        this.#surfaceAnswers.delete(key);
-      }
+    if (!delivered)
       throw new JobInteractionRuntimeUnavailableError(
         "Job interaction request is not yet restored in the executor runtime",
       );
-    }
-    const replay = await this.ledger.prepareInteractionAnswerFromChannel({
-      assignmentId: grant.assignmentId,
-      requestId: grant.interactionRequestId,
-      grant,
-    });
-    if (replay.kind !== "replayed") {
+    if (
+      prepared.kind !== "replayed" &&
+      (await this.ledger.prepareInteractionAnswerFromChannel(input)).kind !== "replayed"
+    ) {
       throw new Error("Job grant did not reach a durable terminal result");
     }
   }
@@ -331,36 +286,17 @@ export class DurableJobInteractionCoordinator
     readonly assignmentId: string;
     readonly requestId: string;
   }): Promise<void> {
-    if (
-      (await this.ledger.jobInteractionOutcome(
-        input.assignmentId,
-        input.requestId,
-      )) !== undefined
-    ) {
-      this.#wakeKnownBinding(input);
+    const { assignmentId, requestId } = input;
+    const target = this.#target(assignmentId, requestId);
+    const recorded = await this.ledger.jobInteractionOutcome(assignmentId, requestId);
+    if (await this.#deliver(target, recorded ? "replayed" : "authorized", recorded ?? unattendedDenial))
       return;
-    }
-    const binding = this.#runtimeBinding(input);
-    const resolve = binding.broker?.resolveNonInteractiveDurably;
-    if (!resolve) {
-      throw new JobInteractionRuntimeUnavailableError(
-        "Job interaction has no active durable fail-closed runtime",
-      );
-    }
-    const resolved = await resolve.call(binding.broker, input.requestId);
-    if (!resolved) {
-      if (
-        (await this.ledger.jobInteractionOutcome(
-          input.assignmentId,
-          input.requestId,
-        )) !== undefined
-      ) {
-        return;
-      }
-      throw new JobInteractionRuntimeUnavailableError(
-        "Job interaction request is not yet restored in the executor runtime",
-      );
-    }
+    // A concurrent resolver can close the broker while the ledger read is in flight.
+    const settled = await this.ledger.jobInteractionOutcome(assignmentId, requestId);
+    if (settled && (await this.#deliver(target, "replayed", settled))) return;
+    throw new JobInteractionRuntimeUnavailableError(
+      "Job interaction request is not yet restored in the executor runtime",
+    );
   }
 
   /**
@@ -399,38 +335,12 @@ export class DurableJobInteractionCoordinator
   }
 
   releaseAssignment(assignmentId: string): void {
-    for (const [key, binding] of this.#requests) {
+    for (const [key, { binding }] of this.#requests) {
       if (binding.assignmentId === assignmentId) {
         this.#requests.delete(key);
-        this.#channelAnswers.delete(key);
       }
     }
     this.#projector.release(assignmentId);
-  }
-
-  #wakeKnownBinding(input: {
-    readonly assignmentId: string;
-    readonly requestId: string;
-  }): void {
-    const binding = this.#requests.get(
-      interactionKey(input.assignmentId, input.requestId),
-    );
-    this.wakeConvergence(input.assignmentId, binding);
-  }
-
-  #runtimeBinding(input: {
-    readonly assignmentId: string;
-    readonly requestId: string;
-  }): DurableJobInteractionBinding {
-    const binding = this.#requests.get(
-      interactionKey(input.assignmentId, input.requestId),
-    );
-    if (!binding) {
-      throw new JobInteractionRuntimeUnavailableError(
-        "Job interaction request is not yet restored in the executor runtime",
-      );
-    }
-    return binding;
   }
 
   async start(
@@ -464,21 +374,7 @@ function jobInteractionOutcome(
   requestId: string,
   decision: ConfirmationDecision,
   source: ConfirmationResolutionSource,
-  channelAnswer?: {
-    readonly grant: ChannelInteractionGrant;
-    readonly outcome: Extract<
-      AssignmentInteractionOutcome,
-      { readonly t: "answered" }
-    >;
-  },
-  surfaceAnswer?: {
-    readonly ticketId: string;
-    readonly surfacePrincipal: string;
-    readonly decision: Extract<
-      ConfirmationDecision,
-      { readonly kind: "allow-once" | "deny" }
-    >;
-  },
+  answer?: JobAnswer,
 ): AssignmentInteractionOutcome {
   if (source.kind === "expired" || decision.kind === "expired") {
     return { t: "expired" };
@@ -487,11 +383,7 @@ function jobInteractionOutcome(
     if (decision.kind !== "deny") {
       throw new Error("Non-interactive durable job confirmations must fail closed");
     }
-    return {
-      t: "auto-resolved",
-      decision: "denied",
-      reason: "no-interactive-surface",
-    };
+    return unattendedDenial;
   }
   if (source.kind === "backpressure" || source.kind === "cancel") {
     return {
@@ -502,39 +394,8 @@ function jobInteractionOutcome(
   if (source.kind !== "surface") {
     throw new Error("Job confirmation resolution source is invalid");
   }
-  if (surfaceAnswer) {
-    if (channelAnswer) {
-      throw new Error(
-        `Job interaction ${requestId} has two answer authorities`,
-      );
-    }
-    const allowed = surfaceAnswer.decision.kind === "allow-once";
-    const reason =
-      surfaceAnswer.decision.kind === "deny"
-        ? surfaceAnswer.decision.reason
-        : surfaceAnswer.decision.note;
-    return {
-      t: "answered",
-      authority: {
-        via: "surface-ticket",
-        ticketId: surfaceAnswer.ticketId,
-      },
-      decision: { allowed, ...(reason ? { reason } : {}) },
-      decisionDigest: confirmationDecisionDigest(
-        requestId,
-        surfaceAnswer.decision,
-      ),
-      by: surfaceAnswer.surfacePrincipal,
-    };
+  if (!answer || answer.decisionDigest !== confirmationDecisionDigest(requestId, decision)) {
+    throw new Error("Job interaction decision lacks a matching durable authority");
   }
-  if (!channelAnswer) {
-    throw new Error(
-      `Job interaction ${requestId} resolved without a durable answer authority`,
-    );
-  }
-  const allowed = decision.kind !== "deny" && decision.kind !== "cancelled";
-  if (channelAnswer.outcome.decision.allowed !== allowed) {
-    throw new Error("Job interaction decision does not match its channel grant");
-  }
-  return channelAnswer.outcome;
+  return answer;
 }

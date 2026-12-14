@@ -1,3 +1,4 @@
+import { invokeWithPolicy } from "../../../../orchestrator/src/security/__tests__/exercise-policy.js";
 import {
   ConfirmationBroker,
   type ConfirmationRequest,
@@ -21,7 +22,6 @@ import type {
 import type { McpHub, McpServerCatalog } from "@zhixing-ai/mcp";
 import {
   SecurityBlockError,
-  createSecureExecuteTool,
 } from "@zhixing-ai/orchestrator/security";
 import { describe, expect, it, vi } from "vitest";
 import { parseServerSpecs } from "../mcp-config.js";
@@ -189,7 +189,7 @@ describe("MCP per-server / per-tool explicit confirmation -> secure-executor pip
     const sedimentEvents: unknown[] = [];
     eventBus.on("security:rule_sedimented", (ev) => sedimentEvents.push(ev));
 
-    const execute = createSecureExecuteTool({
+    const execute = invokeWithPolicy({
       pipeline,
       originalExecute: (tool, input, execCtx) => tool.call(input, execCtx),
       broker,
@@ -285,7 +285,7 @@ describe("MCP per-server / per-tool explicit confirmation -> secure-executor pip
       queueMicrotask(() => broker.resolve(req.id, decision));
     });
 
-    const execute = createSecureExecuteTool({
+    const execute = invokeWithPolicy({
       pipeline,
       originalExecute: (tool, input, execCtx) => tool.call(input, execCtx),
       broker,

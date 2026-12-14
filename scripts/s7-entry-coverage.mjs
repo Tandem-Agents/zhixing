@@ -108,13 +108,13 @@ const coverageGroups = [
   ["conversation-manage", ["rpc:session.new", "rpc:session.list", "rpc:session.resume", "rpc:conversation.program.list", "rpc:conversation.program.new", "cli:zhixing conversation list", "cli:zhixing conversation new", "slash:new:repl", "slash:resume:repl"]],
   ["conversation-window", ["rpc:session.clear", "rpc:session.compact", "slash:clear:repl", "slash:compact:repl"]],
   ["conversation-metadata", ["rpc:session.rename", "rpc:session.setModelSelection", "rpc:session.delete", "slash:name:repl"]],
-  ["conversation-read", ["rpc:session.history", "rpc:session.inputReceipt", "rpc:session.statusHistory", "rpc:session.usage", "rpc:session.security", "rpc:session.contextBudget", "rpc:session.getModelSelection", "rpc:conversation.program.read", "rpc:conversation.program.result", "cli:zhixing conversation read", "cli:zhixing conversation result", "slash:usage:repl", "slash:context:repl", "slash:security:repl"]],
+  ["conversation-read", ["rpc:session.history", "rpc:session.inputReceipt", "rpc:session.statusHistory", "rpc:session.toolOutput", "rpc:session.usage", "rpc:session.security", "rpc:session.contextBudget", "rpc:session.getModelSelection", "rpc:conversation.program.read", "rpc:conversation.program.result", "cli:zhixing conversation read", "cli:zhixing conversation result", "slash:usage:repl", "slash:context:repl", "slash:security:repl"]],
   ["task-list", ["rpc:session.taskList", "rpc:session.taskListUpdate", "slash:task:repl", "slash:tasklist:repl", "tool:extra:task-list"]],
   ["advancement", ["rpc:session.advancementCancel", "rpc:session.advancementConfirm", "rpc:session.advancementDetail", "rpc:session.advancementRedraft", "rpc:session.advancementRevise", "slash:advancement:repl", "tool:extra:advancement:propose"]],
   ["workscene-manage", ["rpc:workscene.create", "rpc:workscene.delete", "rpc:workscene.rename", "rpc:workscene.setWorkdir", "tool:extra:workscene:change-approve", "tool:extra:workscene:rename-current", "tool:extra:workscene:set-workdir-current", "tool:extra:workscene:clear-workdir-current"]],
   ["workscene-switch", ["rpc:workscene.enter", "rpc:workscene.exit", "rpc:workscene.tasks", "rpc:workscene.stopTask", "slash:work:repl", "slash:exit:repl", "tool:extra:workscene:enter", "tool:extra:workscene:exit", "tool:extra:workscene:task-stop"]],
   ["schedule-manage", ["rpc:schedule.create", "rpc:schedule.update", "rpc:schedule.delete", "tool:extra:schedule:manage"]],
-  ["schedule-run", ["rpc:schedule.run", "rpc:schedule.abortRun", "tool:extra:schedule:run"]],
+  ["schedule-run", ["rpc:schedule.run", "rpc:schedule.abortRun", "rpc:schedule.verifyWriterStop", "tool:extra:schedule:run"]],
   ["skill-manage", ["rpc:skill.archive", "rpc:skill.setState", "rpc:skill.setVisibility", "slash:skills:repl", "tool:builtin:save_skill", "tool:builtin:skill_save", "tool:builtin:admit_skill", "tool:builtin:skill_admit"]],
   ["segment-transition", segmentLifecyclePhases.map((phase) => `lifecycle:segment:${phase}`)],
   ["workspace-binding", ["cli:zhixing workspace status", "cli:zhixing workspace list", "cli:zhixing workspace create", "cli:zhixing workspace create-scene", "cli:zhixing workspace rename", "cli:zhixing workspace repath", "cli:zhixing workspace remove", "cli:zhixing workspace reset"]],
@@ -126,7 +126,7 @@ const coverageGroups = [
     "cli:zhixing status",
     "slash:status:repl",
   ]],
-  ["light-inference", ["rpc:llm.complete"]],
+  ["light-inference", ["rpc:llm.complete", "rpc:llm.cancel"]],
   ["shutdown", [
     "rpc:server.shutdown",
     "rpc:server.uninstall.preflight",
@@ -3068,10 +3068,10 @@ export function inspectKernelRunEnvelopeOwnership(records) {
   const envelopePath = "packages/orchestrator/src/runtime/kernel-run-envelope.ts";
   const envelopeSource = required(envelopePath);
   const runtimeSource = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const sessionAdapter = required("packages/runtime-host/src/session-adapter.ts");
-  const ephemeral = required("packages/cli/src/serve/ephemeral-executor.ts");
+  if (byPath.has("packages/cli/src/serve/ephemeral-executor.ts")) failures.push("Retired execution path is still present");
   const durableJob = required("packages/cli/src/serve/agent-job-runtime.ts");
   const runtimeHost = required("packages/runtime-host/src/runtime-host.ts");
   const worksceneProjection = required(
@@ -3120,7 +3120,7 @@ export function inspectKernelRunEnvelopeOwnership(records) {
       "turnContext",
     ],
     // modelProviderPhases：运行拥有者给本次主循环模型调用的阶段回调（0b27b02c）
-    control: ["abortSignal", "watchdog", "modelCallResourceMeter", "modelProviderPhases"],
+    control: ["engineRun", "surfacePrincipal", "abortSignal", "watchdog", "modelCallResourceMeter", "modelProviderPhases"],
     correctness: [
       "inputPort",
       "toolSideEffectObserver",
@@ -3227,7 +3227,7 @@ export function inspectKernelRunEnvelopeOwnership(records) {
   }
 
   const runtimeFile = ts.createSourceFile(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     runtimeSource,
     ts.ScriptTarget.Latest,
     true,
@@ -3236,7 +3236,7 @@ export function inspectKernelRunEnvelopeOwnership(records) {
   const createFactory = runtimeFile.statements.find(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === "createAgentRuntime",
+      statement.name?.text === "assembleSession",
   );
   const captureDeclarations = [];
   const collectRunCaptures = (node) => {
@@ -3315,18 +3315,13 @@ export function inspectKernelRunEnvelopeOwnership(records) {
     "agentRuntime",
   );
   assertRunBinding(
-    "packages/cli/src/serve/ephemeral-executor.ts",
-    ephemeral,
-    "opts.runtime",
-  );
-  assertRunBinding(
     "packages/cli/src/serve/agent-job-runtime.ts",
     durableJob,
     "runtime!",
   );
 
   if (
-    runtimeHost.split("createAgentRuntime({").length - 1 !== 1 ||
+    runtimeHost.split("assembleSession({").length - 1 !== 1 ||
     runtimeHost.split("return this.assemble(").length - 1 < 3 ||
     !worksceneProjection.includes('primaryRole: "power"') ||
     !worksceneProjection.includes("input.projections.scene({ scene: current.scene")
@@ -3351,23 +3346,10 @@ export function inspectKernelRunEventOwnership(records) {
     "packages/orchestrator/src/runtime/kernel-run-envelope.ts",
   );
   const runtimeSource = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/runtime-host/src/host-execution.ts",
   );
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
-  const consumerSpecs = [
-    {
-      relative: "packages/runtime-host/src/session-adapter.ts",
-      projector: "projectKernelEventToConversationYield",
-    },
-    {
-      relative: "packages/cli/src/serve/ephemeral-executor.ts",
-      projector: "projectKernelEventToEphemeralYield",
-    },
-    {
-      relative: "packages/cli/src/serve/agent-job-runtime.ts",
-      projector: "projectKernelEventToDurableJobYield",
-    },
-  ];
+  const consumerPaths = ["packages/runtime-host/src/session-adapter.ts", "packages/cli/src/serve/agent-job-runtime.ts"];
   const expectedVariants = {
     text_delta: ["type", "text"],
     thinking_block_start: ["type"],
@@ -3467,7 +3449,7 @@ export function inspectKernelRunEventOwnership(records) {
   }
 
   const runtimeFile = ts.createSourceFile(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/runtime-host/src/host-execution.ts",
     runtimeSource,
     ts.ScriptTarget.Latest,
     true,
@@ -3524,51 +3506,39 @@ export function inspectKernelRunEventOwnership(records) {
     failures.push("Kernel Run Event and the out-of-band protocol projection share an owner");
   }
 
-  for (const spec of consumerSpecs) {
-    const source = required(spec.relative);
-    const file = ts.createSourceFile(
-      spec.relative,
-      source,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-    const projector = file.statements.find(
-      (statement) =>
-        ts.isFunctionDeclaration(statement) &&
-        statement.name?.text === spec.projector,
-    );
-    const projectorSource = projector?.getText(file) ?? "";
-    const cases = [];
-    if (projector) {
-      const visit = (node) => {
-        if (
-          ts.isCaseClause(node) &&
-          ts.isStringLiteral(node.expression)
-        ) {
-          cases.push(node.expression.text);
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(projector);
-    }
-    if (
-      !projector ||
-      JSON.stringify(cases) !== JSON.stringify(Object.keys(expectedVariants)) ||
-      !projectorSource.includes("assertKernelRunEvent(event);") ||
-      /return\s+event\s*;/u.test(projectorSource) ||
-      /\bas\s+(?:AgentYield|KernelRunEvent)\b/u.test(projectorSource) ||
-      !source.includes("onEvent: (event) =>") ||
-      !source.includes(`${spec.projector}(event)`) ||
-      source.includes("observation.onYield")
-    ) {
-      failures.push(`${spec.relative}: Kernel Event product projection is not explicit and exhaustive`);
-    }
+  // Both products transfer the same validated event. A second hand-written switch can drift.
+  const transfer = sourceFile.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === "toRunEvent");
+  const checks = transfer?.body?.statements ?? [];
+  const verified = checks.length === 2 &&
+    ts.isExpressionStatement(checks[0]) && ts.isCallExpression(checks[0].expression) &&
+    checks[0].expression.expression.getText(sourceFile) === "assertKernelRunEvent" &&
+    checks[0].expression.arguments[0]?.getText(sourceFile) === "event" &&
+    ts.isReturnStatement(checks[1]) && checks[1].expression?.getText(sourceFile) === "Object.isFrozen(event) ? event : structuredClone(event)";
+  for (const relative of consumerPaths) {
+    const source = required(relative);
+    const file = ts.createSourceFile(relative, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const projections = [];
+    const visit = node => {
+      if (ts.isPropertyAssignment(node) && propertyNameText(node.name) === "onEvent") {
+        const transferCalls = [];
+        const collect = child => {
+          if (ts.isCallExpression(child) && child.expression.getText(file) === "toRunEvent" &&
+              child.arguments.length === 1 && child.arguments[0].getText(file) === "event") transferCalls.push(child);
+          ts.forEachChild(child, collect);
+        };
+        collect(node.initializer);
+        projections.push(transferCalls.length);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    if (!verified || projections.length !== 1 || projections[0] !== 1 || source.includes("observation.onYield"))
+      failures.push(relative + ": Kernel Event product projection is not explicit and exhaustive");
   }
   return failures;
 }
 
-/** A4 Kernel runs have one finite Terminal owner and three explicit product projections. */
+/** Kernel terminals have one owner and separate conversation and job outcomes. */
 export function inspectKernelTerminalOwnership(records) {
   const failures = [];
   const byPath = new Map(records.map((record) => [record.relative, record.text]));
@@ -3580,7 +3550,7 @@ export function inspectKernelTerminalOwnership(records) {
   const terminalPath = "packages/orchestrator/src/runtime/kernel-terminal.ts";
   const terminalSource = required(terminalPath);
   const runtimeSource = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
   const consumerSpecs = [
@@ -3588,10 +3558,6 @@ export function inspectKernelTerminalOwnership(records) {
       relative: "packages/runtime-host/src/session-adapter.ts",
       projector: "projectKernelTerminalToConversationAgentResult",
       completionProjector: "projectKernelCompletionToConversationRunResult",
-    },
-    {
-      relative: "packages/cli/src/serve/ephemeral-executor.ts",
-      projector: "projectKernelTerminalToEphemeralResult",
     },
     {
       relative: "packages/cli/src/serve/agent-job-runtime.ts",
@@ -3679,7 +3645,8 @@ export function inspectKernelTerminalOwnership(records) {
     !artifacts ||
     JSON.stringify(artifacts.map((field) => field.name.getText(terminalFile))) !==
       JSON.stringify([
-        "runRecord",
+        "engineTerminal",
+      "runRecord",
         "windowCompact",
         "newMessages",
         "durationMs",
@@ -3731,7 +3698,7 @@ export function inspectKernelTerminalOwnership(records) {
   }
   if (
     !terminalSource.includes("projectAgentResultToKernelTerminal(") ||
-    !runtimeSource.includes("projectAgentResultToKernelTerminal(value)") ||
+    !runtimeSource.includes("projectAgentResultToKernelTerminal(result.agentResult)") ||
     !runtimeSource.includes("createKernelRunCompletion(") ||
     runtimeSource.includes("Promise<RunResult>") ||
     /return\s*\{\s*agentResult:/u.test(runtimeSource) ||
@@ -3838,11 +3805,10 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
     if (text === undefined) failures.push(`${relative}: Kernel Conformance source is missing`);
     return text ?? "";
   };
-  const runtimePath = "packages/orchestrator/src/runtime/create-agent-runtime.ts";
+  const runtimePath = "packages/orchestrator/src/runtime/session-services.ts";
   const runtimeSource = required(runtimePath);
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
   const sessionAdapter = required("packages/runtime-host/src/session-adapter.ts");
-  const ephemeral = required("packages/cli/src/serve/ephemeral-executor.ts");
   const durableJob = required("packages/cli/src/serve/agent-job-runtime.ts");
   const executorRole = required("packages/executor/src/runtime-role.ts");
   const executorComposition = required(
@@ -3855,6 +3821,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
   const command = required("packages/cli/src/serve/command.ts");
 
   const expectedMembers = [
+    "engineAuthority",
     "run",
     "withRunObservation",
     "estimateConversationRequestBudget",
@@ -3906,7 +3873,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
     declarations.length !== 1 ||
     declaration?.relative !== runtimePath ||
     memberNames.some((name) => !name) ||
-    declaration?.statement.members.some((member) => member.questionToken && propertyNameText(member.name) !== "withRunObservation") ||
+    declaration?.statement.members.some((member) => member.questionToken && !["withRunObservation", "engineAuthority"].includes(propertyNameText(member.name))) ||
     JSON.stringify([...memberNames].sort()) !==
       JSON.stringify([...expectedMembers].sort())
   ) {
@@ -3926,7 +3893,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
   const createFactory = runtimeFile.statements.find(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === "createAgentRuntime",
+      statement.name?.text === "assembleSession",
   );
   const returnedCandidates = [];
   if (createFactory?.body) {
@@ -3948,7 +3915,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
     JSON.stringify([...returnedCandidates[0]].sort()) !==
       JSON.stringify([...expectedMembers].sort())
   ) {
-    failures.push("createAgentRuntime return object does not match the public member exact-set");
+    failures.push("assembleSession return object does not match the public member exact-set");
   }
   if (
     /\b(?:registerConversationStateReset|resetConversationState|ResetConversationStateError)\b/u.test(
@@ -3968,7 +3935,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
   }
   if (
     !runtimeIndex.includes("type AgentRuntime,") ||
-    !runtimeIndex.includes("createAgentRuntime,") ||
+    !runtimeIndex.includes("assembleSession,") ||
     !runtimeIndex.includes("export type { KernelRunEnvelope }") ||
     !runtimeIndex.includes("type KernelRunEvent") ||
     !runtimeIndex.includes("type KernelRunCompletion") ||
@@ -3982,11 +3949,6 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
       "packages/runtime-host/src/session-adapter.ts",
       sessionAdapter,
       "agentRuntime.run({",
-    ],
-    [
-      "packages/cli/src/serve/ephemeral-executor.ts",
-      ephemeral,
-      "opts.runtime.run({",
     ],
     [
       "packages/cli/src/serve/agent-job-runtime.ts",
@@ -4058,7 +4020,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
   }
   const expectedCases = [
     "conversation",
-    "scheduled ephemeral",
+    "in-process Executor session",
     "local durable job",
     "remote Executor assignment",
   ];
@@ -4067,7 +4029,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
     !conformance.includes("describe.each(CASES)") ||
     (conformance.match(/\bit\(/gu) ?? []).length !== 4 ||
     !conformance.includes("createOwnerRuntimeAdapter(identity, probe.runtime)") ||
-    !conformance.includes("runEphemeralTurn({") ||
+    !conformance.includes("createInProcessRuntimeFactory(role)") ||
     !conformance.includes("createAgentJobRuntimePort({") ||
     !conformance.includes("createExecutorRole({") ||
     !conformance.includes("createInProcessAssignmentRuntimeFactory(role)") ||
@@ -4105,7 +4067,7 @@ export function inspectKernelConformanceAndAgentRuntimeBudget(records) {
 export function inspectAgentRuntimeSecurityEncapsulation(records) {
   const failures = [];
   const byPath = new Map(records.map((record) => [record.relative, record.text]));
-  const runtimePath = "packages/orchestrator/src/runtime/create-agent-runtime.ts";
+  const runtimePath = "packages/orchestrator/src/runtime/session-services.ts";
   const runtimeSource = byPath.get(runtimePath);
   if (runtimeSource === undefined) {
     return [`${runtimePath}: AgentRuntime security boundary source is missing`];
@@ -4162,14 +4124,14 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
   const factory = runtimeFile.statements.find(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === "createAgentRuntime",
+      statement.name?.text === "assembleSession",
   );
   if (
     !factory ||
     factory.type?.getText(runtimeFile) !== "Promise<AgentRuntime>" ||
     !factory.body
   ) {
-    failures.push("createAgentRuntime no longer returns the one AgentRuntime contract");
+    failures.push("assembleSession no longer returns the one AgentRuntime contract");
   } else {
     const candidates = [];
     const visit = (node) => {
@@ -4195,7 +4157,7 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
     visit(factory.body);
     const returnedRuntime = candidates[0];
     if (candidates.length !== 1 || !returnedRuntime) {
-      failures.push("createAgentRuntime return object is missing or duplicated");
+      failures.push("assembleSession return object is missing or duplicated");
     } else {
       const allowedInternalClosures = new Set([
         "run",
@@ -4214,7 +4176,7 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
             /\b(?:securityPipeline|persistentStore)\b/u.test(text))
         ) {
           failures.push(
-            "createAgentRuntime returns a security implementation field, getter or alias",
+            "assembleSession returns a security implementation field, getter or alias",
           );
         }
       }
@@ -4235,12 +4197,8 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
     ) ?? [];
   const securityBindings = new Map([
     [
-      "createSecureExecuteTool",
+      "createToolSecurity",
       { property: "pipeline", expected: "securityPipeline" },
-    ],
-    [
-      "createTaskTool",
-      { property: "securityPipeline", expected: "securityPipeline" },
     ],
     [
       "createAgentNodeExecutorV1",
@@ -4286,7 +4244,7 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
     trustApplicationConstructions.length !== 0 ||
     !runtimeSource.includes("const securityPipeline = new SecurityPipeline({") ||
     !runtimeSource.includes("permissionRuleSource: securityExecution.permissionRuleSource") ||
-    (runtimeSource.match(/securityApproval: securityExecution/gu) ?? []).length !== 3 ||
+    (runtimeSource.match(/securityApproval: securityExecution/gu) ?? []).length !== 2 ||
     /createPermissionStoreTrustAdministrationRepository|\bIPermissionStore\b|@zhixing-ai\/core\/trust-administration|TrustAdministration/u.test(
       runtimeSource,
     ) ||
@@ -4338,7 +4296,7 @@ export function inspectAgentRuntimeSecurityEncapsulation(records) {
 export function inspectAgentRuntimeWorkspaceEncapsulation(records) {
   const failures = [];
   const byPath = new Map(records.map((record) => [record.relative, record.text]));
-  const runtimePath = "packages/orchestrator/src/runtime/create-agent-runtime.ts";
+  const runtimePath = "packages/orchestrator/src/runtime/session-services.ts";
   const hostProjectionPath = "packages/cli/src/serve/host-default-workspace.ts";
   const commandPath = "packages/cli/src/serve/command.ts";
   const runtimeSource = byPath.get(runtimePath);
@@ -4398,10 +4356,10 @@ export function inspectAgentRuntimeWorkspaceEncapsulation(records) {
   const factory = runtimeFile.statements.find(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === "createAgentRuntime",
+      statement.name?.text === "assembleSession",
   );
   if (!factory?.body) {
-    failures.push("createAgentRuntime workspace return boundary is missing");
+    failures.push("assembleSession workspace return boundary is missing");
   } else {
     const candidates = [];
     const visit = (node) => {
@@ -4425,7 +4383,7 @@ export function inspectAgentRuntimeWorkspaceEncapsulation(records) {
     visit(factory.body);
     const returnedRuntime = candidates[0];
     if (candidates.length !== 1 || !returnedRuntime) {
-      failures.push("createAgentRuntime return object is missing or duplicated");
+      failures.push("assembleSession return object is missing or duplicated");
     } else if (
       returnedRuntime.properties.some((property) =>
         /workspace/iu.test(
@@ -4433,7 +4391,7 @@ export function inspectAgentRuntimeWorkspaceEncapsulation(records) {
         )
       )
     ) {
-      failures.push("createAgentRuntime returns workspace resolution or directory management");
+      failures.push("assembleSession returns workspace resolution or directory management");
     }
   }
 
@@ -4501,14 +4459,15 @@ export function inspectTurnContextProviderAssembly(records) {
     if (source === undefined) failures.push(`${relative}: turn-context assembly source is missing`);
     return source ?? "";
   };
-  const runtime = required("packages/orchestrator/src/runtime/create-agent-runtime.ts");
+  const runtime = required("packages/orchestrator/src/runtime/session-services.ts");
   const host = required("packages/runtime-host/src/runtime-host.ts");
   const providers = required("packages/cli/src/runtime/turn-context-providers.ts");
   const command = required("packages/cli/src/serve/command.ts");
   const executor = required("packages/cli/src/serve/executor-role-runtime.ts");
+  const assembly = required("packages/cli/src/serve/session-host.ts");
 
   const runtimeFile = ts.createSourceFile(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     runtime,
     ts.ScriptTarget.Latest,
     true,
@@ -4521,7 +4480,7 @@ export function inspectTurnContextProviderAssembly(records) {
   const createOptions = runtimeFile.statements.find(
     (statement) =>
       ts.isInterfaceDeclaration(statement) &&
-      statement.name.text === "CreateAgentRuntimeOptions",
+      statement.name.text === "SessionServicesOptions",
   );
   const agentRuntimeText = agentRuntime?.getText(runtimeFile) ?? "";
   const createOptionsText = createOptions?.getText(runtimeFile) ?? "";
@@ -4543,7 +4502,7 @@ export function inspectTurnContextProviderAssembly(records) {
     "for (const provider of assembledTurnContextProviders)",
     injectorIndex,
   );
-  const returnIndex = runtime.indexOf("return {\n    confirmationBroker,", contributionIndex);
+  const returnIndex = runtime.indexOf("return {\n    engineAuthority: options.execution.authority,\n    confirmationBroker,", contributionIndex);
   if (
     captureIndex < 0 ||
     roleAssemblyIndex < 0 ||
@@ -4556,7 +4515,7 @@ export function inspectTurnContextProviderAssembly(records) {
     !runtime.includes("return Object.freeze(captured);") ||
     runtime.includes("registerTurnContextProvider")
   ) {
-    failures.push("createAgentRuntime does not capture and register the fixed provider input before publication");
+    failures.push("assembleSession does not capture and register the fixed provider input before publication");
   }
 
   if (
@@ -4566,36 +4525,45 @@ export function inspectTurnContextProviderAssembly(records) {
     !host.includes("const turnContextProviders = this.opts.turnContextProviders?.();") ||
     !host.includes("...(turnContextProviders ? { turnContextProviders } : {}),") ||
     host.indexOf("const turnContextProviders = this.opts.turnContextProviders?.();") >
-      host.indexOf("return createAgentRuntime({") ||
+      host.indexOf("return assembleSession({") ||
     (host.match(/return this\.assemble\s*\(/gu) ?? []).length !== 3
   ) {
     failures.push("RuntimeHost does not pass one pre-publication provider projection to every issuance path");
   }
 
-  const schedulerCount = (providers.match(/new SchedulerProvider\s*\(/gu) ?? []).length;
-  const taskListCount = (providers.match(/new TaskListProvider\s*\(/gu) ?? []).length;
+  const schedulerCount = (providers.match(/new SessionSchedule\s*\(/gu) ?? []).length;
+  const taskListCount = (providers.match(/new SessionTasks\s*\(/gu) ?? []).length;
   if (
     !providers.includes("export function createCliTurnContextProviders(") ||
+    !providers.includes("class SessionSchedule extends SchedulerProvider") ||
+    !providers.includes("class SessionTasks extends TaskListProvider") ||
     !providers.includes("return Object.freeze([") ||
-    schedulerCount !== 1 ||
-    taskListCount !== 1 ||
-    providers.indexOf("new SchedulerProvider(") > providers.indexOf("new TaskListProvider(") ||
+    schedulerCount !== 1 || taskListCount !== 1 ||
+    providers.indexOf("new SessionSchedule(") > providers.indexOf("new SessionTasks(") ||
     /\bAgentRuntime\b|registerTurnContextProvider/iu.test(providers)
   ) {
     failures.push("CLI turn-context provider exact-set is not the frozen scheduler/task-list sequence");
   }
 
   if (
-    command.includes("onRuntimeCreated") ||
-    command.includes("registerTurnContextProvider") ||
-    command.includes("registerCliTurnContextProviders") ||
-    !command.includes("turnContextProviders: () =>") ||
-    !command.includes("createCliTurnContextProviders({")
+    /onRuntimeCreated|register(?:Cli)?TurnContextProviders?|\bturnContextProviders\b|\bnew RuntimeHost\b/u.test(command) ||
+    !command.includes("const runtimeHost = createSessionHost({") ||
+    !command.includes("getSchedulerStatus: () => schedulerApplication.readStatus().turnContext") ||
+    !command.includes("taskListService: builtinExtraTools.taskListService") ||
+    !command.includes("createSessionFeedback(runEventForwarder)") ||
+    !assembly.includes("turnContextProviders: () => createCliTurnContextProviders(live)")
   ) {
     failures.push("Anchor does not supply the one CLI provider assembly factory");
   }
-  if (executor.includes("turnContextProviders")) {
-    failures.push("ExecutorRuntimeSubstrate received Anchor turn-context providers");
+  if (/\bturnContextProviders\b|\bnew RuntimeHost\b/u.test(executor) ||
+      !executor.includes("this.#host = createSessionHost(options)") ||
+      !assembly.includes("turnContextProviders: () => createCliTurnContextProviders(live)") ||
+      !assembly.includes("segmentDeps: createSessionSegmentDeps(live)") ||
+      !assembly.includes("decorateRunBus: feedback.decorateRunBus") ||
+      !assembly.includes("onSecurityBlocked: feedback.onSecurityBlocked") ||
+      !assembly.includes("createRunEventSubscribers({ writer })") ||
+      !assembly.includes("onSecurityBlocked: createBlockedRenderer(writer)")) {
+    failures.push("ExecutorRuntimeSubstrate must use the signed turn snapshot and the shared host capabilities");
   }
 
   for (const record of records) {
@@ -4627,13 +4595,14 @@ export function inspectKernelProviderDependencyInversion(records) {
     "packages/orchestrator/src/runtime/kernel-runtime-environment.ts",
   );
   const runtime = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
   const host = required("packages/runtime-host/src/runtime-host.ts");
   const edge = required("packages/cli/src/runtime/kernel-runtime-bindings.ts");
   const command = required("packages/cli/src/serve/command.ts");
   const executor = required("packages/cli/src/serve/executor-role-runtime.ts");
+  const assembly = required("packages/cli/src/serve/session-host.ts");
 
   if (
     !modelContract.includes("export interface KernelModelProviderBinding") ||
@@ -4703,24 +4672,23 @@ export function inspectKernelProviderDependencyInversion(records) {
     failures.push("CLI Host edge is not the concrete Provider/configuration adapter owner");
   }
   if (
-    !command.includes("modelProvider: createHostKernelModelProviderFactory({") ||
-    !command.includes("configuration: modelConfiguration,") ||
-    !command.includes("runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({") ||
-    !command.includes("configuration: kernelEnvironmentConfiguration,") ||
-    command.includes("providerConfiguration:")
+    (assembly.match(/new RuntimeHost\s*\(/gu) ?? []).length !== 1 ||
+    !assembly.includes("modelProvider: createHostKernelModelProviderFactory({") ||
+    !assembly.includes("configuration: options.modelConfiguration,") ||
+    !assembly.includes("runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({") ||
+    !assembly.includes("configuration: options.kernelEnvironmentConfiguration,") ||
+    !assembly.includes("execution: bindHostExecution(options.zhixingHome)") ||
+    !command.includes("const runtimeHost = createSessionHost({") ||
+    !/modelConfiguration,\s*kernelEnvironmentConfiguration,\s*credentials: providerCredentials,/u.test(command) ||
+    command.includes("providerConfiguration:") || command.includes("new RuntimeHost(")
   ) {
     failures.push("Anchor composition does not inject the one concrete Kernel provider edge");
   }
   if (
-    !executor.includes("this.#modelProvider = createHostKernelModelProviderFactory({") ||
-    !executor.includes("configuration: options.modelConfiguration,") ||
-    !executor.includes("this.#runtimeEnvironment = createHostKernelRuntimeEnvironmentFactory({") ||
-    !executor.includes("configuration: options.kernelEnvironmentConfiguration,") ||
-    (executor.match(/modelProvider: this\.#modelProvider\.create\s*\(/gu) ?? []).length !== 2 ||
-    (executor.match(/const runtimeEnvironment = this\.#runtimeEnvironment\.create\s*\(/gu) ?? []).length !== 2 ||
-    (executor.match(/^\s+runtimeEnvironment,/gmu) ?? []).length !== 2 ||
-    executor.includes("providerConfiguration:") ||
-    executor.includes("createProviderRoles(")
+    !executor.includes("this.#host = createSessionHost(options)") ||
+    !executor.includes("this.#host.createConversationRuntime(createConversationRuntimeProjection({") ||
+    !executor.includes("this.#host.createJobRuntime({") ||
+    /new RuntimeHost\(|assembleSession\(|providerConfiguration:|createProviderRoles\(/u.test(executor)
   ) {
     failures.push("Executor production issuance bypasses the shared Host provider edge");
   }
@@ -4745,7 +4713,7 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
     return source ?? "";
   };
   const contract = required("packages/orchestrator/src/runtime/kernel-tool-implementation.ts");
-  const runtime = required("packages/orchestrator/src/runtime/create-agent-runtime.ts");
+  const runtime = required("packages/orchestrator/src/runtime/session-services.ts");
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
   const manifest = required("packages/orchestrator/package.json");
   const runtimeHost = required("packages/runtime-host/src/runtime-host.ts");
@@ -4812,7 +4780,7 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
     !contract.includes("export interface KernelToolImplementationPort") ||
     !contract.includes("export interface KernelToolImplementationRequest") ||
     !contract.includes("readonly requestedToolNames: readonly string[];") ||
-    !contract.includes("readonly callText: (prompt: string) => Promise<string>;") ||
+    !contract.includes("readonly callText: (prompt: string, signal?: AbortSignal) => Promise<string>;") ||
     !contract.includes("assembleKernelToolImplementation(") ||
     !contract.includes("exact requested sequence") ||
     /@zhixing-ai\/tools-builtin|BUILTIN_TOOL_FACTORIES|SkillCatalog|SkillMode|ArtifactStore/u.test(contract)
@@ -4821,7 +4789,7 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
     !runtime.includes("readonly toolImplementation: KernelToolImplementationPort;") ||
     !runtime.includes("assembleKernelToolImplementation(") ||
     !runtime.includes("profile.enabledTools.filter((name) => name !== \"Task\")") ||
-    !runtime.includes("callText: (prompt: string) => mainCallLLM([userMessage(prompt)])") ||
+    !runtime.includes("callText: (prompt: string, abortSignal?: AbortSignal) => mainCallLLM([userMessage(prompt)], { abortSignal })") ||
     /@zhixing-ai\/tools-builtin|BUILTIN_TOOL_FACTORIES|BUILTIN_TOOL_NAMES|WEB_FETCH_DEFAULT_RULES|createAssignmentSkillPorts|skillCatalogLoad|skillCatalogSave|skillCatalogAdmission|ArtifactStore/u.test(runtime)
   ) failures.push("AgentRuntime does not consume only the demand-owned Tool port");
   if (!runtimeIndex.includes('from "./kernel-tool-implementation.js";')) {
@@ -5011,16 +4979,19 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
   ) {
     failures.push("job requested-tool policy has more than one production owner");
   }
-  if (
-    !runtime.includes("const taskTool = createTaskTool({") ||
-    !runtime.includes("securityPipeline,") ||
-    !runtime.includes("parentBroker: confirmationBroker,") ||
-    !runtime.includes("parentTools: baseTools,") ||
-    !taskTool.includes("securityPipeline: env.securityPipeline,") ||
-    !taskTool.includes("parentBroker: env.parentBroker,") ||
-    !taskTool.includes("authorizeToolExecution: runCtx.authorizeToolExecution,")
-  ) {
+  const tools = required("packages/runtime-host/src/host-tools.ts");
+  const foreground = required("packages/runtime-host/src/foreground.ts");
+  if (!runtime.includes("const taskTool = createTaskTool(taskEnv)") ||
+      !runtime.includes("task: taskEnv && bindTask(taskEnv, childToolPool, runContextStorage.getStore()!)") ||
+      !runtime.includes("pipeline: securityPipeline") || !runtime.includes("securityApproval: securityExecution") ||
+      !toolInvocationUsesParentAuthority(tools, foreground, taskTool)) {
     failures.push("Task no longer reuses the parent controlled-effect chain");
+  }
+  function toolInvocationUsesParentAuthority(tools, foreground, task) {
+    return tools.includes("security!.inspect(") && tools.includes("entry.execute(ctx)") &&
+      tools.includes("foregroundTool(spec, task,") && foreground.includes('executionMode: "foreground"') &&
+      foreground.includes('kind: "delegate"') && task.includes("restrictLogQueryTools(") &&
+      !/runChildAgent\(|new SecurityPipeline\(/u.test(task);
   }
   for (const record of records) {
     if (
@@ -5617,7 +5588,7 @@ export function inspectWorksceneRuntimeProjectionBoundary(records) {
     failures.push("retired Kernel product identity contract remains reachable");
   }
   const kernelAssembly = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const baseTools = required("packages/cli/src/serve/builtin-extra-tools.ts");
   required("packages/cli/src/serve/segment-deps.ts");
@@ -5746,7 +5717,7 @@ export function inspectWorksceneRuntimeProjectionBoundary(records) {
     records.some(
       (record) =>
         record.relative.startsWith("packages/runtime-host/src/") &&
-        /(?:BuiltinExtraToolsAssembly|WorksceneToolDirectory|TaskListService|McpHub|createPersistentSegmentDeps|createTransientSegmentDeps|createWorkmodeEnterTool|@zhixing-ai\/(?:mcp|tools-builtin))/u.test(
+        /(?:BuiltinExtraToolsAssembly|WorksceneToolDirectory|TaskListService|McpHub|createPersistentSegmentDeps|createTransientSegmentDeps|createSessionSegmentDeps|createWorkmodeEnterTool|@zhixing-ai\/(?:mcp|tools-builtin))/u.test(
           record.text,
         ),
     ) ||
@@ -7600,11 +7571,11 @@ export function inspectTrustAdministrationOwnership(records) {
     "packages/orchestrator/src/security/secure-executor.ts",
   );
   const agentRuntime = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const taskTool = required("packages/orchestrator/src/tools/task.ts");
   const childFactory = required("packages/orchestrator/src/subagent/factory.ts");
-  const childLoop = required("packages/orchestrator/src/subagent/loop-runner.ts");
+  const childLoop = required("packages/orchestrator/src/subagent/child-run.ts");
   const agentNode = required(
     "packages/orchestrator/src/orchestration/agent-node-executor.ts",
   );
@@ -7721,20 +7692,17 @@ export function inspectTrustAdministrationOwnership(records) {
       "Agent runtime does not compose the one Trust application and readonly Security projection",
     );
   }
-
+  if (!taskTool.includes("bindTask(") || /\b(?:PermissionStore|SecurityPipeline|recordApproval|TrustAdministration)\b/u.test(taskTool.replace(/\/\*[\s\S]*?\*\//gu, ""))) {
+    failures.push("Task must not own a second security or trust authority");
+  }
   for (const [relative, text, binding] of [
-    [
-      "packages/orchestrator/src/tools/task.ts",
-      taskTool,
-      "securityApproval: env.securityApproval,",
-    ],
     [
       "packages/orchestrator/src/subagent/factory.ts",
       childFactory,
       "securityApproval: opts.securityApproval,",
     ],
     [
-      "packages/orchestrator/src/subagent/loop-runner.ts",
+      "packages/orchestrator/src/subagent/child-run.ts",
       childLoop,
       "securityApproval: opts.securityApproval,",
     ],
@@ -8703,7 +8671,7 @@ export function inspectAdvancementDetailApplicationOwnership(records) {
   const readinessRecovery = firstAwaitedStep(accessSurfaces, "protocol.recoverReadinessProjections", noArguments);
   const firstAssemblyPass = firstAwaitedStep(composition, "createConversationServices", firstObjectArgument);
   const runtimeHostConstruction = composition.indexOf(
-    "const runtimeHost = new RuntimeHost({",
+    "const runtimeHost = createSessionHost({",
   );
   const secondAssemblyPass = composition.indexOf(
     "const localExecutor = executor ?",
@@ -9314,10 +9282,12 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     !scheduleApplication.includes('draft.priority ?? "normal"') ||
     !scheduleApplication.includes("validateTaskDefinition({") ||
     scheduleApplication.split("normalizeOperation(command.operation, true)").length - 1 !== 2 ||
-    scheduleApplication.split("normalizeOperation(command.operation, false)").length - 1 !== 3 ||
+    scheduleApplication.split("normalizeOperation(command.operation, false)").length - 1 !== 4 ||
     scheduleApplication.split('requireString(command.taskId, "Schedule task id")').length - 1 !== 3 ||
     scheduleApplication.split("SCHEDULE_MANUAL_RUN_COMMAND").length - 1 !== 3 ||
     scheduleApplication.split("SCHEDULE_MANUAL_ABORT_COMMAND").length - 1 !== 3 ||
+    scheduleApplication.split("SCHEDULE_VERIFY_WRITER_STOP").length - 1 !== 3 ||
+    !scheduleApplication.includes("await this.execution.verifyWriterStop(") ||
     !scheduleApplication.includes("await this.#requiredUserTask(taskId);") ||
     !scheduleApplication.includes("await this.execution.run({ taskId, operation })") ||
     !scheduleApplication.includes("await this.execution.abort({ runId, operation })") ||
@@ -9336,6 +9306,7 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     !scheduleHandler.includes("SCHEDULE_MANAGEMENT_DELETE_COMMAND") ||
     !scheduleHandler.includes("SCHEDULE_MANUAL_RUN_COMMAND") ||
     !scheduleHandler.includes("SCHEDULE_MANUAL_ABORT_COMMAND") ||
+    !scheduleHandler.includes("SCHEDULE_VERIFY_WRITER_STOP") ||
     scheduleHandler.includes("function requireScheduler(") ||
     /\.scheduler\.(?:runTask|abortRun)\(/u.test(scheduleHandler) ||
     !/case "system-task":\s*return error;/u.test(scheduleHandler) ||
@@ -9645,7 +9616,7 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     failures.push("Schedule consumers do not converge on the one management application");
   }
   const agentRuntime = required(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
   );
   const executionSnapshot = required(
     "packages/core/src/protocol/execution-asset-snapshot.ts",
@@ -10418,7 +10389,7 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     failures.push("Skill Catalog load and usage invariants lack one domain application owner");
   }
   const loadContent = loadApplication.indexOf(
-    "await this.correctness.readContent(entry.contentRef)",
+    "await waitForRead(request.abortSignal, () => this.correctness.readContent(entry.contentRef!))",
   );
   const loadParse = loadApplication.indexOf("parseFrontmatter(document)");
   const loadStage = loadApplication.indexOf("await this.correctness.stageUsage(");
@@ -10431,7 +10402,7 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     !admissionService.includes("readonly #pending = new Map") ||
     !admissionService.includes("await assessSkillPackage(") ||
     !admissionService.includes("ADMISSION_TOKEN_TTL_MS") ||
-    !admissionService.includes("candidate.digest !== pending.digest") ||
+    !admissionService.includes("candidate.digest !== pending.report.candidateDigest") ||
     !admissionService.includes("`${operationId}:admit`")
   ) {
     failures.push("Skill Catalog admission lifecycle lacks one domain application owner");
@@ -11021,7 +10992,7 @@ export function inspectSkillCatalogApplicationOwnership(records) {
     !/loadApplication:\s*new SkillCatalogLoadApplicationService\(\s*createSkillCatalogLoadCorrectnessPort\(artifacts\)/u.test(
       assignmentSkillAdapter,
     ) ||
-    !assignmentSkillAdapter.includes("async readScope(skillId)") ||
+    !assignmentSkillAdapter.includes("async readScope(skillId, signal)") ||
     !assignmentSkillAdapter.includes("const run = requireRunSkillContext()") ||
     !assignmentSkillAdapter.includes("async stageUsage(operationId, mutation)")
   ) {
@@ -13601,7 +13572,12 @@ export function inspectPlannedAnchorTransferAssembly(records) {
     count(executorRoot, "new CurrentAnchorFirstPartyRpcRouter({") !== 1 ||
     count(executorRoot, "new ExecutorFirstPartyRpcRouter({") !== 1 ||
     count(firstParty, "export class CurrentAnchorFirstPartyRpcRouter") !== 1 ||
-    count(firstParty, "const current = this.input.currentAnchorDeviceId()") !== 1 ||
+    count(command, "localOwner: boundLocalConversationOwner?.port()") !== 1 ||
+    count(executorRoot, "localOwner: localConversationOwner.port()") !== 1 ||
+    count(firstParty, 'input.method === "session.toolOutput" && localOwner') !== 1 ||
+    count(firstParty, "await localOwner.currentAuthority(run.conversationId)") !== 1 ||
+    count(firstParty, "const current = destination ?? this.input.currentAnchorDeviceId()") !== 1 ||
+    count(firstParty, "this.input.remoteFor(current)") !== 1 ||
     count(firstParty, "result: await remote.dispatch(input.method, input.params, input.connection)") !== 1 ||
     count(firstParty, "captureCurrentAnchorRelayMethods()") !== 1 ||
     count(firstParty, "fulfillConnectionLifetimeObligation({") !== 1 ||
@@ -15716,6 +15692,7 @@ export function inspectLocalConversationOwnerIsolation(records) {
       "ensureSession",
       "finalHistory",
       "recoveryPage",
+      "readToolOutput",
       "listConversations",
       "listConversationAuthorities",
       "listDeferredIntents",

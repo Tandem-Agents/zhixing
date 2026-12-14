@@ -182,6 +182,7 @@ export class McpManagementApplication {
     private readonly ports: {
       discovery: McpManagementInfrastructurePort;
       llm?: McpResolveDeps["llm"];
+      runTextActions?: McpResolveDeps["runTextActions"];
       connection?: McpConnectionPort;
       editor?: McpManagementEditorPort;
     },
@@ -252,12 +253,13 @@ export class McpManagementApplication {
   }
 
   private resolvePorts(): McpResolveDeps {
-    if (!this.ports.llm) throw new Error("未装配 MCP 来源解析模型");
+    if (!this.ports.llm || !this.ports.runTextActions) throw new Error("未装配 MCP 来源解析模型");
     return {
       fetchSource: (name, signal) => this.ports.discovery.readSource(name, signal),
       search: (query, signal) => this.ports.discovery.search(query, signal),
       isServerIdValid: (id) => this.ports.discovery.isServerIdValid(id),
       llm: this.ports.llm,
+      runTextActions: this.ports.runTextActions,
     };
   }
 }

@@ -6,7 +6,7 @@
  * **公共 API 分类**:
  *
  * 1. 核心入口与类型
- *    - `createAgentRuntime` + `AgentRuntime` / `CreateAgentRuntimeOptions` /
+ *    - `assembleSession` + `AgentRuntime` / `SessionServicesOptions` /
  *      `KernelRunEnvelope` / `KernelRunEvent` / `KernelTerminal` / `KernelRunCompletion` /
  *      `RunBusContext` / `DecorateRunBusFn` /
  *      `ForceCompactResult`
@@ -19,8 +19,7 @@
  *    - `createMainCallLLM` / `createLightCallLLM`
  *    - `createMainCallLLMWithUsage` / `createLightCallLLMWithUsage`
  *
- * **不导出**(internal helper,仅 createAgentRuntime 内部装配使用):
- *   - `trackMessages`
+ * **不导出**(internal helper,仅 assembleSession 内部装配使用):
  *   - `prependContextBlock`(onBeforeRun 注入拼装,内部装配使用)
  *
  * 这些 helper 同包测试通过 `import "../X.js"` 直接消费 sub-module 文件,
@@ -48,16 +47,16 @@ export {
 } from "./call-llm.js";
 export {
   coordinateContextWindowMaxTokens,
-  createAgentRuntime,
+  assembleSession,
   meteredProviderCall,
   type AgentRuntime,
-  type CreateAgentRuntimeOptions,
+  type SessionServicesOptions,
   type DecorateRunBusFn,
   type ForceCompactResult,
   type RunBusContext,
   type RunOrchestrationV1Params,
   type TextCallOptions,
-} from "./create-agent-runtime.js";
+} from "./session-services.js";
 export {
   assertKernelModelProviderBinding,
   createKernelModelProviderBinding,
@@ -101,6 +100,8 @@ export {
 export type { KernelRunEnvelope } from "./kernel-run-envelope.js";
 export {
   assertKernelRunEvent,
+  toRunEvent,
+  projectAgentYieldToKernelRunEvent,
   type KernelRunEvent,
 } from "./kernel-run-event.js";
 export {
@@ -118,6 +119,7 @@ export {
   governToolExecution,
   type AgentRuntimeCapacityBinding,
 } from "./governed-agent-runtime.js";
+export { mergePostTurnControl } from "./post-turn-control-accumulator.js";
 export {
   runContextStorage,
   emitPostTurnControlIntent,
@@ -141,3 +143,5 @@ export {
   type DisposeReason,
   type AttentionWindowChangeReason,
 } from "./lifecycle.js";
+
+export type { RuntimeInvocation, RuntimeExecution } from "./invocation.js";

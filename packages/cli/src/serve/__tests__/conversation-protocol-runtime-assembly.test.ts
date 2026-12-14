@@ -1,7 +1,7 @@
 // 拆分自 conversation-protocol-runtime.test.ts（按主题分文件以便并行执行）：assembly。
 import { localConversationId } from "@zhixing-ai/core/conversation";
 import { userMessageFromTurnInput, type Message } from "@zhixing-ai/core";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { type PermissionRule } from "@zhixing-ai/core/security";
 import { createSignedTrustRuleSnapshot, protocolDigest } from "@zhixing-ai/core/protocol";
 import { ConversationManager, type TurnCommittedInfo } from "@zhixing-ai/owner-kernel/conversation-manager";

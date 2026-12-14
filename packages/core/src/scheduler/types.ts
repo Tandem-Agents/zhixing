@@ -177,6 +177,11 @@ export interface AgentTurnParams {
 }
 
 export interface AgentTurnResult {
+  /** Present only for committed jobs with retained tool output. */
+  toolOutput?: {
+    run: import("../contracts/authorization.js").ExecutionRefFor<"job">;
+    outputs: readonly import("../types/messages.js").PublishedToolOutput[];
+  };
   status: "ok" | "error";
   output?: string;
   error?: string;

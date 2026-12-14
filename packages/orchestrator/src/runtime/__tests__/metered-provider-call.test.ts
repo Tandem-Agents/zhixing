@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatRequest, StreamEvent } from "@zhixing-ai/core/types";
 import type { ModelCallResourceMeter } from "@zhixing-ai/core/contracts";
 import { markRequestUndelivered } from "@zhixing-ai/core/resilience";
-import { meteredProviderCall } from "../create-agent-runtime.js";
+import { meteredProviderCall } from "../session-services.js";
 
 const REQUEST: ChatRequest = { model: "test-model", messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] };
 const coded = (code: string) => Object.assign(new Error(`connect ${code}`), { code });
@@ -83,6 +83,35 @@ describe("meteredProviderCall · 失败尝试的预占收束", () => {
     const meter: ModelCallResourceMeter = { reserve: async () => ({ usageId: "u" }), consume: async () => { throw new Error("governor unavailable"); } };
     for await (const event of meteredProviderCall({ call: async function* () { yield { type: "error", error: connectionError("ECONNREFUSED") }; }, meter, nextCallIndex: () => ++index, defaultMaxOutputTokens: 100 })(REQUEST)) events.push(event);
     expect((events.at(-1) as Extract<StreamEvent, { type: "error" }>).error.message).toBe("Connection error.");
+  });
+
+  it("辅助调用重建后使用不同联系身份，缺报不按零归还，输出按同一上限发出", async () => {
+    const reserved: {attemptId?:string;tokenUpperBound:number}[] = [];
+    const consumed: {usageId:string;tokens:number}[] = [];
+    const emitted: number[] = [];
+    for (const known of [false, true]) {
+      const send = meteredProviderCall({
+        defaultMaxOutputTokens: 1000,
+        contextWindow: 400,
+        meter: {
+          reserve: async input => { reserved.push(input);return { usageId:input.attemptId! }; },
+          consume: async input => { consumed.push(input); },
+        },
+        async *call(request) {
+          emitted.push(request.maxTokens!);
+          yield {type:"message_end",stopReason:"end_turn",usageAuthoritative:known,
+            usage:{inputTokens:known ? 3 : 0, outputTokens:known ? 2 : 0}};
+        },
+      });
+      for await (const frame of send(REQUEST)) expect(frame.type).toBe("message_end");
+    }
+    expect(reserved).toHaveLength(2);
+    expect(new Set(reserved.map(r => r.attemptId)).size).toBe(2);
+    expect(emitted[0]).toBeLessThan(400);
+    expect(emitted[0]).toBe(emitted[1]);
+    expect(reserved[0]!.tokenUpperBound).toBeGreaterThan(emitted[0]!);
+    expect(reserved[0]!.tokenUpperBound).toBeLessThan(1000);
+    expect(consumed).toEqual([{usageId:reserved[1]!.attemptId,tokens:5}]);
   });
 
   it("成功调用照旧按实际用量收束一次", async () => {

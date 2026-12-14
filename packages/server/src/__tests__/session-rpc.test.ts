@@ -32,7 +32,7 @@ import type {
   AgentResult,
   AgentYield,
   RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import type {
   ContextBudget,
 } from "@zhixing-ai/core/context";

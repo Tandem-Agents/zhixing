@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 /**
  * 端到端集成测试 —— "拒绝理由回流到模型" 的完整闭环验证
  *
@@ -37,7 +38,7 @@
 
 import { describe, expect, it } from "vitest";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
-import { MockLLMProvider, drainAgentLoop } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { PermissionStore, SecurityPipeline } from "@zhixing-ai/core/security";
 import { userMessage, type Message, type ToolDefinition } from "@zhixing-ai/core/types";
 import {
@@ -50,7 +51,7 @@ import {
   toPermissionContext,
 } from "@zhixing-ai/core/security";
 import { TrustAdministrationExecutionApplicationService } from "@zhixing-ai/core/trust-administration";
-import { createSecureExecuteTool } from "../secure-executor.js";
+import { createToolSecurity } from "../secure-executor.js";
 
 // ─── 测试辅助 ───
 
@@ -142,7 +143,7 @@ describe("端到端：拒绝理由回流到模型", () => {
     }));
 
     // 4. 构造 secureExecuteTool
-    const secureExecute = createSecureExecuteTool({
+    const security = createToolSecurity({
       pipeline,
       securityApproval,
       originalExecute: (tool, input, context) => tool.call(input, context),
@@ -154,17 +155,10 @@ describe("端到端：拒绝理由回流到模型", () => {
     const tools = [makeBashTool()];
 
     await silentConsoleLog(() =>
-      drainAgentLoop({
-        provider,
-        model: "mock-model",
-        tools,
-        messages,
-        systemPrompt: "test",
-        workingDirectory: "/tmp/ws",
-        deps: {
-          callLLM: (req) => provider.chat(req),
-          executeTool: secureExecute,
-        },
+      bindHostExecution().run({
+        envelope: { modelInput: { messages, }, identity: { turnIndex: 0 }, control: {}, correctness: {}, observation: {} },
+        security, provider, model: "mock-model", tools, messages,
+        systemPrompt: () => "test", toolContext: { workingDirectory: "/tmp/ws" },
       }),
     );
 
@@ -215,7 +209,7 @@ describe("端到端：拒绝理由回流到模型", () => {
     const broker = new ConfirmationBroker();
     attachScriptedRenderer(broker, () => ({ kind: "deny" })); // 无 reason
 
-    const secureExecute = createSecureExecuteTool({
+    const security = createToolSecurity({
       pipeline,
       securityApproval,
       originalExecute: (tool, input, context) => tool.call(input, context),
@@ -223,17 +217,10 @@ describe("端到端：拒绝理由回流到模型", () => {
     });
 
     await silentConsoleLog(() =>
-      drainAgentLoop({
-        provider,
-        model: "mock-model",
-        tools: [makeBashTool()],
-        messages: [userMessage("访问 evil.com")],
-        systemPrompt: "test",
-        workingDirectory: "/tmp/ws",
-        deps: {
-          callLLM: (req) => provider.chat(req),
-          executeTool: secureExecute,
-        },
+      bindHostExecution().run({
+        envelope: { modelInput: { messages: [userMessage("访问 evil.com")], }, identity: { turnIndex: 0 }, control: {}, correctness: {}, observation: {} },
+        security, provider, model: "mock-model", tools: [makeBashTool()], messages: [userMessage("访问 evil.com")],
+        systemPrompt: () => "test", toolContext: { workingDirectory: "/tmp/ws" },
       }),
     );
 
@@ -275,25 +262,18 @@ describe("端到端：拒绝理由回流到模型", () => {
       } as ToolDefinition,
     ];
 
-    const secureExecute = createSecureExecuteTool({
+    const security = createToolSecurity({
       pipeline,
       securityApproval,
       originalExecute: (tool, input, context) => tool.call(input, context),
       broker,
     });
 
-    await drainAgentLoop({
-      provider,
-      model: "mock-model",
-      tools,
-      messages: [userMessage("列目录")],
-      systemPrompt: "test",
-      workingDirectory: "/tmp/ws",
-      deps: {
-        callLLM: (req) => provider.chat(req),
-        executeTool: secureExecute,
-      },
-    });
+    await bindHostExecution().run({
+        envelope: { modelInput: { messages: [userMessage("列目录")], }, identity: { turnIndex: 0 }, control: {}, correctness: {}, observation: {} },
+        security, provider, model: "mock-model", tools, messages: [userMessage("列目录")],
+        systemPrompt: () => "test", toolContext: { workingDirectory: "/tmp/ws" },
+      });
 
     expect(provider.calls).toHaveLength(2);
     const round2Messages = provider.calls[1]!.messages;

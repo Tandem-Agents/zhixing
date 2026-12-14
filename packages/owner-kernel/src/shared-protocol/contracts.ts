@@ -97,6 +97,8 @@ export interface InProcessDispatchContextFactory {
     method:
       | "executor.dispatch"
       | "executor.cancel"
+      | "executor.readToolOutput"
+      | "executor.verifyWriterStop"
       | "executor.supersede"
       | "executor.queryLedger",
     request: {

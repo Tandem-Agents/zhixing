@@ -13,6 +13,7 @@ import { conversationRunStateReducer, conversationStateBase as base, conversatio
   conversationResourceWitnessKey, conversationResourceHoldKey, conversationResourceUsageKey, conversationReductionContexts, CONVERSATION_RUN_STATE_PROJECTION_ID,
   type ResourceWitness } from './conversation-run-state-index.js';
 import { conversationRunRootKey, type ConversationRunRoot } from './conversation-run-state-extras.js';
+import { advancementSessionHead } from './conversation-journal/state/session-domain.js';
 import { advancementRecoveryReducer, advancementRecoveryRegistered } from './advancement-recovery-index.js';
 import { decisionPartitionKey } from './conversation-decision-partition-keys.js';
 
@@ -293,7 +294,7 @@ export async function encodeConversationDecisionRows(id: string, run: RunProject
   const outcomes = new Set<string>();
   for (const [digest, record] of run.mirrorBatches) {
     for (const entry of record.batch.entries) {
-      extra('mirrorRequests', record.assignmentId + '\0' + entry.requestId, true);
+      extra('mirrorRequests', record.assignmentId + '\0' + entry.requestId, entry.kind === 'allow-once' ? digest : true);
       if (entry.kind === "allow-once" && !outcomes.has(entry.requestId)) {
         outcomes.add(entry.requestId);
         extra('interactionOutcome', entry.requestId, entry.outcome.t === 'answered' ? { t: 'answered', decisionDigest: entry.outcome.decisionDigest } : { t: 'closed' });
@@ -310,7 +311,7 @@ export async function encodeConversationDecisionRows(id: string, run: RunProject
   for (const challenge of channel.preparedByChallenge?.keys() ?? []) if (!channel.closedByChallenge?.has(challenge)) pending('channel', challenge, challenge);
   for (const [runId, history] of run.statusHistoryByRun) if (history.length) extra('statusHistoryByRun', runId, [history.at(-1)]);
   for (const [key, value] of run.advancementWrites) extra('advancementWrites', key, value);
-  for (const [sessionId, session] of run.advancementSessions) { extra('advancementSessions', sessionId, session); extra('advancementStatuses', sessionId, (session as { status: string }).status); }
+  for (const [sessionId, session] of run.advancementSessions) { extra('advancementSessions', sessionId, session); extra('advancementStatuses', sessionId, session.status); }
   const committedByRun = new Map<string, (typeof run.commits)[number]>();
   for (const [assignmentId, committed] of run.committedByAssignment) {
     extra('committedByAssignment', assignmentId, committed);
@@ -335,7 +336,6 @@ export async function encodeConversationDecisionRows(id: string, run: RunProject
   }
   for (const [revision, value] of run.contentByRevision) extra('contentByRevision', revision, value);
   for (const [key, value] of run.projectedByAssignment) extra('projectedByAssignment', key, value);
-  const sessions = [...run.advancementSessions.values()] as unknown as { id: string; status: string }[];
   const clears = [...run.lifecycleByRequest.values()].filter(value => (value as { mutation?: string }).mutation === 'clear');
   const latestCommit = [...run.committedByAssignment.values()].sort((a, b) => b.commitRevision - a.commitRevision)[0];
   const root: ConversationRunRoot = { domainRevision: run.domainRevision, deleted: run.deleted, clearedThroughLsn: run.clearedThroughLsn,
@@ -347,9 +347,7 @@ export async function encodeConversationDecisionRows(id: string, run: RunProject
     ...(run.lastActiveAt !== undefined ? { lastActiveAt: run.lastActiveAt } : {}),
     ...(run.sessionMeta ? { sessionMeta: run.sessionMeta } : {}), ...(latestCommit ? { latestCommit } : {}),
     ...(run.segments.length ? { latestSegment: { segmentId: run.segments.at(-1)!.segmentId, timestamp: run.segments.at(-1)!.timestamp } } : {}),
-    ...(sessions.find(value => value.status === 'active') ? { activeAdvancementSessionId: sessions.find(value => value.status === 'active')!.id } : {}),
-    ...(sessions.find(value => value.status === 'active' || value.status === 'awaiting-rubric-confirmation')
-      ? { openAdvancementSessionId: sessions.find(value => value.status === 'active' || value.status === 'awaiting-rubric-confirmation')!.id } : {}),
+    ...advancementSessionHead(run.advancementSessions),
     taskList: run.taskList };
   rows.set(conversationRunRootKey(id), encode(root));
   let sliceEnd = performance.now() + LARGE_SLICE_MS;

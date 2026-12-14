@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
-  createLeaseBudgetTracker,
+  bindLeaseMeter,
   type AuthorityCallContext,
   type AuthorityError,
   type ControlCompletionPort,
-  type ModelCallResourceMeter,
   type ResourceReservationPort,
 } from "@zhixing-ai/core/contracts";
-import type { LLMRole, ThinkingConfig } from "@zhixing-ai/core/types";
-import { meteredProviderCall } from "./create-agent-runtime.js";
+import { collectModelCompletion, type LLMRole, type ThinkingConfig } from "@zhixing-ai/core/types";
+import { meteredProviderCall } from "./session-services.js";
 
 export interface ControlCompletionPortOptions {
   /** 未治理的原始角色通道——计量由本端口对调用方租约单点执行。 */
@@ -66,37 +65,14 @@ export function createControlCompletionPort(
         requestId: `control-completion:${randomUUID()}`,
         deadlineAt: request.deadlineAt,
       };
-      const nextCallIndex = (() => {
-        let index = 0;
-        return () => ++index;
-      })();
-      const tracker = createLeaseBudgetTracker(request.lease.budget);
-      const meter: ModelCallResourceMeter = {
-        budgetSnapshot: () => tracker.snapshot(),
-        reserve: async ({ callIndex, tokenUpperBound }) => {
-          const usageId = `usage:${request.lease.reservationId}:control:${callIndex}`;
-          await options.meter.reserveUsage(
-            request.lease,
-            { usageId, tokens: tokenUpperBound, calls: 1 },
-            ctx,
-          );
-          tracker.recordReserved(usageId, tokenUpperBound);
-          return { usageId };
-        },
-        consume: async ({ usageId, tokens }) => {
-          await options.meter.consume(
-            request.lease,
-            { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-            ctx,
-          );
-          tracker.recordConsumed(usageId, tokens);
-        },
-      };
+      const metering = bindLeaseMeter(
+        request.lease, request.lease.reservationId + ":control",
+        (method, usage) => options.meter[method](request.lease, usage, ctx),
+      );
       try {
         const metered = meteredProviderCall({
           call: (providerRequest) => role.chat(providerRequest),
-          meter,
-          nextCallIndex,
+          ...metering,
           defaultMaxOutputTokens: roleMaxOutputTokens,
           ...(role.provider.protocol !== undefined
             ? { protocol: role.provider.protocol }
@@ -105,10 +81,6 @@ export function createControlCompletionPort(
             ? { contextWindow: roleContextWindow }
             : {}),
         });
-        const chunks: string[] = [];
-        let usage: { inputTokens: number; outputTokens: number } | undefined;
-        let toolCall: { name: string; input: object } | undefined;
-        const toolArgs = new Map<string, { name: string; fragments: string[] }>();
         const tools = request.schemaToolName
           ? [
               {
@@ -118,7 +90,8 @@ export function createControlCompletionPort(
               },
             ]
           : [];
-        for await (const event of metered({
+        const response = await collectModelCompletion(metered({
+          includeStreamMetadata: true,
           model: role.model,
           messages: request.messages,
           tools,
@@ -128,45 +101,8 @@ export function createControlCompletionPort(
               ? options.thinking?.light
               : options.thinking?.main,
           abortSignal: request.abort,
-        })) {
-          if (event.type === "error") {
-            return {
-              ok: false,
-              error: toAuthorityError(event.error),
-            };
-          } else if (event.type === "text_delta") {
-            chunks.push(event.text);
-          } else if (event.type === "message_end") {
-            usage = event.usage;
-          } else if (event.type === "tool_call_start") {
-            toolArgs.set(event.id, { name: event.name, fragments: [] });
-          } else if (event.type === "tool_call_delta") {
-            toolArgs.get(event.id)?.fragments.push(event.argsFragment);
-          } else if (event.type === "tool_call_end") {
-            const entry = toolArgs.get(event.id);
-            if (
-              entry &&
-              request.schemaToolName !== undefined &&
-              entry.name === request.schemaToolName &&
-              !toolCall
-            ) {
-              try {
-                toolCall = {
-                  name: entry.name,
-                  input: JSON.parse(entry.fragments.join("")) as object,
-                };
-              } catch {
-                // 无有效工具提交——调用方按无 toolCall 分支处理。
-              }
-            }
-          }
-        }
-        return {
-          ok: true,
-          text: chunks.join(""),
-          ...(toolCall ? { toolCall } : {}),
-          usage: usage ?? { inputTokens: 0, outputTokens: 0 },
-        };
+        }), request.abort, request.schemaToolName);
+        return { ok: true, ...response };
       } catch (error) {
         return {
           ok: false,

@@ -8,6 +8,7 @@
 
 export {
   createTaskTool,
+  bindTask, childId, type TaskBinding,
   formatChildResultAsToolResult,
   TASK_TOOL_CAPABILITY_DESCRIPTOR,
   TASK_INPUT_SCHEMA,

@@ -1,10 +1,13 @@
 import { Buffer } from "node:buffer";
 import type { MeshServiceClient } from "@zhixing-ai/mesh";
 import type { MeshServiceRegistry } from "@zhixing-ai/mesh/service-registry";
-import type { RunInputPort } from "@zhixing-ai/core/loop";
+import type { RunInputPort } from "@zhixing-ai/core/types";
 import { isProtocolIdentifier, validateMessages } from "@zhixing-ai/core/protocol";
 import { validateConversationCommunicationRequest } from "@zhixing-ai/core/conversation/application";
 import type { ConversationCommunicationTransport } from "./conversation-tools.js";
+
+import { retryDurableObligation } from "./durable-obligation-retry.js";
+import { isRetryableMeshFailure } from "./remote-obligation-failure.js";
 
 const SERVICE = "conversation.communication";
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8");
@@ -66,7 +69,10 @@ export function registerConversationCommunicationMesh(input: {
           if (command.action === "receive") {
             if (
               !command.boundary ||
-              Object.keys(command.boundary).sort().join(",") !== "boundary,closing" ||
+              Object.keys(command.boundary).sort().join(",") !== (Object.hasOwn(command.boundary, "seen") ? "boundary,closing,seen" : "boundary,closing") ||
+              (command.boundary.seen !== undefined && (!Array.isArray(command.boundary.seen) ||
+                !command.boundary.seen.every(isProtocolIdentifier) ||
+                new Set(command.boundary.seen).size !== command.boundary.seen.length)) ||
               !Number.isSafeInteger(command.boundary.boundary) ||
               command.boundary.boundary < 1 ||
               typeof command.boundary.closing !== "boolean"
@@ -105,27 +111,27 @@ export function createMeshConversationCommunication(
 export async function createMeshRunInput(
   client: () => MeshServiceClient,
   address: ConversationInputAddress,
+  reattach = false,
+  signal?: AbortSignal,
 ): Promise<RunInputPort> {
-  await requestMesh(client(), { v: 1, kind: "input", address, action: "open" });
+  const send = (action: "open" | "receive" | "close", boundary?: unknown) => {
+    const request = () => requestMesh(client(), { v: 1, kind: "input", address, action, boundary }, signal);
+    return signal ? retryDurableObligation(request, signal, isRetryableMeshFailure) : request();
+  };
+  if (!reattach) await send("open");
   return Object.freeze<RunInputPort>({
     receive: async (boundary) => {
-      const result = await requestMesh(client(), {
-        v: 1,
-        kind: "input",
-        address,
-        action: "receive",
-        boundary,
-      });
+      const result = await send("receive",boundary);
       return validateMessages(result);
     },
     close: async () => {
-      await requestMesh(client(), { v: 1, kind: "input", address, action: "close" });
+      await send("close");
     },
   });
 }
 
-async function requestMesh(client: MeshServiceClient, command: unknown): Promise<unknown> {
-  const response = decode(await client.request(SERVICE, encode(command)));
+async function requestMesh(client: MeshServiceClient, command: unknown, signal?: AbortSignal): Promise<unknown> {
+  const response = decode(await client.request(SERVICE, encode(command), signal));
   if (response?.v !== 1 || typeof response.ok !== "boolean") throw new TypeError("通信响应无效");
   if (!response.ok) throw new Error(response.error);
   return response.result;

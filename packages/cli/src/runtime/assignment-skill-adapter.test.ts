@@ -334,6 +334,14 @@ describe("assignment skill ports", () => {
       const pending = (await admissionDirectories())
         .filter((name) => !before.includes(name));
       expect(pending).toHaveLength(1);
+      const candidate = path.join(os.tmpdir(), "zhixing-skill-admission", pending[0]!);
+      const aged = new Date(Date.now() - ADMISSION_TOKEN_TTL_MS - 120000);
+      await fs.utimes(candidate, aged, aged);
+      const sibling = createAssignmentSkillPorts(
+        new FileArtifactStore(path.join(root, "artifacts")), admissionOptions(),
+      );
+      await sibling.admissionApplication.admit({ mode: "main" });
+      expect((await fs.stat(candidate)).isDirectory()).toBe(true);
       await fs.appendFile(
         path.join(os.tmpdir(), "zhixing-skill-admission", pending[0]!, "SKILL.md"),
         "\nchanged",
@@ -563,6 +571,47 @@ describe("assignment skill ports", () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it("retains each same-digest report and lets a peer reclaim only expired candidates", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "assignment-admit-reports-"));
+    const before = await admissionDirectories();
+    let now = Date.now(), count = 0;
+    const cards: string[] = [];
+    const service = () => createAssignmentSkillPorts(new FileArtifactStore(path.join(root, "artifacts")), {
+      clock: () => now,
+      admissionLlm: async () => JSON.stringify({ decision: "needs-confirm", reason: `Review number [${++count}]` }),
+      getConfirmationBroker: () => ({
+        requestConfirmation: async (card: unknown) => {
+          cards.push(JSON.stringify(card));
+          return { kind: "allow-once", note: "review-and-publish" };
+        },
+      }) as never,
+    }).admissionApplication;
+    const peer = service();
+    const remaining = async () => (await admissionDirectories()).filter(name => !before.includes(name));
+    try {
+      const source = path.join(root, "SKILL.md");
+      await fs.writeFile(source, "---\nname: Report Owner\ndescription: review\n---\nBody.");
+      const issuer = service();
+      let first = "";
+      for (let i = 0; i < 65; i++) {
+        const result = await issuer.admit({ mode: "main", source: { kind: "local-path", path: source } });
+        if (result.kind !== "needs-confirm") throw new Error(`Expected a pending review, got ${result.kind}`);
+        first ||= result.admissionToken;
+      }
+      now += ADMISSION_TOKEN_TTL_MS - 1;
+      await peer.admit({ mode: "main" });
+      expect(await remaining()).toHaveLength(65);
+      await expect(confirmAdmission(issuer, first, [], "first-report")).resolves.toMatchObject({ kind: "admitted" });
+      expect(cards.at(-1)).toContain("Review number [1]");
+      expect(await remaining()).toHaveLength(64);
+    } finally {
+      now += ADMISSION_TOKEN_TTL_MS;
+      await peer.admit({ mode: "main" });
+      await fs.rm(root, { recursive: true, force: true });
+    }
+    expect(await remaining()).toHaveLength(0);
+  }, 30_000);
 
   it("sweeps only expired admission candidates from the real OS-temp workspace", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "assignment-admit-sweep-"));

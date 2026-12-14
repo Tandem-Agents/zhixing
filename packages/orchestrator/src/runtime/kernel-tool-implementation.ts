@@ -7,7 +7,7 @@ export interface KernelToolImplementationRequest {
   readonly requestedToolNames: readonly string[];
   readonly networkProxy?: string;
   /** Controlled generic text call used by concrete tools that need model judgment. */
-  readonly callText: (prompt: string) => Promise<string>;
+  readonly callText: (prompt: string, signal?: AbortSignal) => Promise<string>;
   /** Session confirmation broker forwarded to host-selected tools when available. */
   readonly confirmationBroker?: IConfirmationBroker;
   /** Identifiable non-secret safety referee binding for external skill admission. */

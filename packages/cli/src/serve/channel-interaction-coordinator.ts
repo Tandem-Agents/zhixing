@@ -14,6 +14,7 @@ import {
 import { channelSurfacePrincipal } from "@zhixing-ai/owner-kernel/control-admission";
 import { canonicalize } from "@zhixing-ai/core/protocol";
 import type { JobInteractionGrantPort } from "./durable-job-interactions.js";
+import type { AssignmentArtifactAuthority } from "./assignment-mesh-adapter.js";
 import type { JobSubmissionOwner } from "./job-assignment-worker.js";
 import {
   type ConversationChannelSessionInput,
@@ -73,28 +74,34 @@ interface JobSubmissionWaiter {
  * 统一 recover。这样第 26 单元只提供任务发现，不会再造 relay 生命周期。
  */
 export class JobRelayObligationDirectory {
-  readonly #openings = new Map<string, JobRelayOpening>();
-  readonly #submissions = new Map<string, JobChannelObligationJournal>();
+  readonly #submissions = new Map<string, {
+    journal: JobChannelObligationJournal;
+    authority?: AssignmentArtifactAuthority;
+    opening?: JobRelayOpening;
+  }>();
   readonly #waiters = new Map<string, Set<JobSubmissionWaiter>>();
 
-  register(opening: JobRelayOpening): () => void {
-    if (this.#openings.has(opening.assignmentId)) {
-      throw new Error("Job relay assignment is already registered");
-    }
-    const releaseSubmission = this.registerSubmission(opening.assignmentId, opening.journal);
-    this.#openings.set(opening.assignmentId, opening);
-    return once(() => {
-      if (this.#openings.get(opening.assignmentId) === opening) {
-        this.#openings.delete(opening.assignmentId);
-        releaseSubmission();
-      }
-    });
+  register(opening: JobRelayOpening, authority?: AssignmentArtifactAuthority): () => void {
+    return this.registerSubmission(opening.assignmentId, opening.journal, authority, opening);
   }
 
-  /** Every job needs its submission owner, even when interaction uses a surface ticket. */
-  registerSubmission(assignmentId: string, journal: JobChannelObligationJournal): () => void {
+  /** The owner, optional channel and signed dispatch share one lifetime. */
+  registerSubmission(
+    assignmentId: string,
+    journal: JobChannelObligationJournal,
+    authority?: AssignmentArtifactAuthority,
+    opening?: JobRelayOpening,
+  ): () => void {
     if (this.#submissions.has(assignmentId)) throw new Error("Job submission owner is already registered");
-    this.#submissions.set(assignmentId, journal);
+    if (authority && (
+      authority.capability.scope.execution !== "job" || authority.activation.ref.execution !== "job" ||
+      authority.capability.assignmentId !== assignmentId || authority.activation.assignmentId !== assignmentId ||
+      authority.capability.executorId !== authority.activation.executorId ||
+      authority.capability.scope.taskId !== authority.activation.ref.taskId ||
+      !authority.activation.capIds.includes(authority.capability.capId)
+    )) throw new TypeError("Job artifact authority does not match the registered assignment");
+    const entry = { journal, authority, opening };
+    this.#submissions.set(assignmentId, entry);
     const waiters = this.#waiters.get(assignmentId);
     if (waiters) {
       this.#waiters.delete(assignmentId);
@@ -104,18 +111,22 @@ export class JobRelayObligationDirectory {
       }
     }
     return once(() => {
-      if (this.#submissions.get(assignmentId) === journal) this.#submissions.delete(assignmentId);
+      if (this.#submissions.get(assignmentId) === entry) this.#submissions.delete(assignmentId);
     });
   }
 
   async listOpen(): Promise<readonly JobRelayOpening[]> {
-    return [...this.#openings.values()].sort((left, right) =>
+    return [...this.#submissions.values()].flatMap(item => item.opening ? [item.opening] : []).sort((left, right) =>
       left.assignmentId.localeCompare(right.assignmentId, "en-US"),
     );
   }
 
   submissionFor(assignmentId: string): JobChannelObligationJournal | undefined {
-    return this.#submissions.get(assignmentId);
+    return this.#submissions.get(assignmentId)?.journal;
+  }
+
+  authorityFor(assignmentId: string): AssignmentArtifactAuthority | undefined {
+    return this.#submissions.get(assignmentId)?.authority;
   }
 
   waitForSubmission(

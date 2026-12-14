@@ -9,10 +9,10 @@
  * 阶段化执行(每阶段独立 try/catch):
  *   1. 装配子原语:lineage 派生 / EventBus 派生 / Broker 创建 /
  *      tools 过滤 / system prompt 装配
- *   2. 跑子 loop:用 ALS 注入 child run context,再调 runSubAgentLoop
+ *   2. 跑子 loop:用 ALS 注入 child run context,再调 executeChild
  *   3. cleanup discipline:无论 happy / failed,finally 块清理 bus listener
  *      与 broker pending(防 listener 跨 dispatch 累积 / pending 永远悬挂)
- *   4. 折叠 ChildAgentResult:把 SubAgentLoopResult / caughtError 用
+ *   4. 折叠 ChildAgentResult:把 ChildOutcome / caughtError 用
  *      classifyResult / extractFinalAssistantText 折成三态
  *
  * 顶层兜底 try/catch:任何阶段意外漏掉的 throw,最外层捕获转 failed —
@@ -24,7 +24,6 @@ import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { createEventBus, type EventBus } from "@zhixing-ai/core/events";
 import {
   emptyUsage,
-  toToolSpec,
   type AgentErrorType,
   type AgentEventMap,
   type LLMProvider,
@@ -35,7 +34,6 @@ import {
   type TokenUsage,
   type ToolDefinition,
 } from "@zhixing-ai/core/types";
-import { TokenEstimator } from "@zhixing-ai/core/context";
 import { type AbortReason } from "@zhixing-ai/core/interrupt";
 import { type IConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { type SecurityPipeline } from "@zhixing-ai/core/security";
@@ -43,6 +41,7 @@ import type { KernelSecurityApprovalPort } from "../runtime/kernel-security-exec
 import { protocolDigest } from "@zhixing-ai/core/protocol";
 import { failureSourceFrames, logFailureEvidence } from "@zhixing-ai/core/logging";
 import {
+  bindLeaseMeter,
   createLeaseBudgetTracker,
   type ChildResourceLease,
   type ModelCallResourceMeter,
@@ -56,13 +55,13 @@ import {
 import { subAgentProfile } from "../profile/default-profiles.js";
 import { resolveSubAgentResolver } from "../confirmation/child-broker.js";
 import { deriveChildLineage } from "./lineage.js";
-import { resolveSubAgentBudget, type SubAgentBudget } from "./budget.js";
+import { CHILD_LIMIT_FAILURES, exceedsInitialContext, SUB_AGENT_CONTEXT_ERROR, resolveSubAgentBudget, type SubAgentBudget } from "./budget.js";
 import {
   classifyResult,
   extractFinalAssistantText,
   extractPartialText,
 } from "./result-classifier.js";
-import { runSubAgentLoop, type SubAgentLoopResult } from "./loop-runner.js";
+import { executeChild, type ChildOutcome } from "./child-run.js";
 
 // ─── 公共类型 ───
 
@@ -73,7 +72,7 @@ import { runSubAgentLoop, type SubAgentLoopResult } from "./loop-runner.js";
  * 避免散落字符串字面量(添加新 type 时编译器强制更新所有匹配点):
  *
  *   1. **透传 AgentErrorType**:sub-agent 内部 LLM / tool 错误经 agent-loop
- *      转成 AgentError, loop-runner 透传 type+message 字段, factory 在 reason="error"
+ *      转成 AgentError, child-run 透传 type+message 字段, factory 在 reason="error"
  *      时直接采用——例如 "provider_error" / "context_overflow" / "rate_limit"
  *
  *   2. **sub-agent 路径专属 type**:budget 软上限触发 + loop 基础设施崩 + 装配阶段
@@ -81,7 +80,7 @@ import { runSubAgentLoop, type SubAgentLoopResult } from "./loop-runner.js";
  *        - max_turns_exceeded / max_tokens_exceeded / wall_clock_timeout:三类
  *          budget 软上限触发(factory.deriveErrorMeta 从 budgetExceededKind 映射)
  *        - sub_agent_context_overflow:单次 inputTokens 注意力风险阈值触发
- *        - loop_error:runSubAgentLoop 基础设施崩(catchError 路径,极少见)
+ *        - loop_error:executeChild 基础设施崩(catchError 路径,极少见)
  *        - assembly_error:子原语装配阶段失败(EventBus / Broker / SystemPrompt
  *          构造抛错)
  *        - unexpected_error:runChildAgentInner 顶层兜底 catch(理论不可达)
@@ -104,6 +103,7 @@ export type SubAgentErrorType =
   | "unknown_error";
 
 export interface RunChildAgentOptions {
+  readonly execution: import("../runtime/invocation.js").RuntimeExecution;
   /** 共享父 LLMProvider 实例(连接池 / 限速 / 缓存共用,避免每次重建) */
   provider: LLMProvider;
   /** 共享父 primaryRole model id —— 子复用,不支持单独 override */
@@ -192,7 +192,7 @@ export interface RunChildAgentOptions {
    * 单次 input tokens 注意力风险阈值 —— 从 ModelCapability.riskMaxTokens 解析。
    *
    * sub-task prompt 累积超阈说明任务过大,继续执行会触发 attention 稀释致 LLM
-   * 响应质量下降。loop-runner 在每次 llm:request_end 后检查 usage.inputTokens,
+   * 响应质量下降。child-run 在每次 llm:request_end 后检查 usage.inputTokens,
    * 超阈则 graceful 中止,主 LLM 收到 ChildAgentResult.error.type
    * = "sub_agent_context_overflow" 后自主决策切分子任务。
    *
@@ -309,7 +309,7 @@ async function runChildAgentInner(
     // 跨 spawn 的静态前缀 byte-identical 利于 prompt cache
     //
     // ⚠ Prompt cache 死线:此处是 sub-agent systemPrompt 的**唯一构造点**,
-    // 子 agent 生命周期内 byte-equal 不变。loop-runner 透传后 agent-loop 不得
+    // 子 agent 生命周期内 byte-equal 不变。child-run 透传后 agent-loop 不得
     // 重建。同一 (profile, childTools, workspace) 跨 spawn 应得到字面一致的
     // systemPrompt —— 这是同角色子 agent 跨 spawn 命中 prompt cache 的前提。
     // 详见 buildSystemPrompt 的"调用契约"注释。
@@ -346,19 +346,16 @@ async function runChildAgentInner(
       },
     ];
 
-    const preflight = preflightContextBudget({
+    if (exceedsInitialContext({
       systemPrompt,
       initialMessages,
       childTools,
       riskMaxTokens: opts.riskMaxTokens,
-    });
-    if (!preflight.ok) {
+    })) {
       return buildFailedResult({
         subAgentId,
         startTime,
-        error: new Error(
-          "sub-task too large for reliable attention. Split the task into smaller, more focused sub-tasks.",
-        ),
+        error: new Error(SUB_AGENT_CONTEXT_ERROR),
         errorType: "sub_agent_context_overflow",
       });
     }
@@ -372,7 +369,7 @@ async function runChildAgentInner(
   }
 
   // 阶段 2 + 3:跑 loop + cleanup discipline
-  let runResult: SubAgentLoopResult | null = null;
+  let runResult: ChildOutcome | null = null;
   let caughtError: unknown = null;
   const parentContext = runContextStorage.getStore();
   let childLease: ChildResourceLease | undefined;
@@ -447,7 +444,8 @@ async function runChildAgentInner(
           : {}),
       },
       () =>
-        runSubAgentLoop({
+        executeChild({
+          execution: opts.execution,
           systemPrompt,
           messages: initialMessages,
           exemptSubAgentTaskMessageIndex: opts.backgroundMessages?.length ?? 0,
@@ -479,7 +477,7 @@ async function runChildAgentInner(
         }),
     );
   } catch (loopError) {
-    // 仅 runSubAgentLoop 基础设施崩才到这里(LLM/tool 异常已被 loop 内部 catch 转 reason="error")
+    // 仅 executeChild 基础设施崩才到这里(LLM/tool 异常已被 loop 内部 catch 转 reason="error")
     caughtError = loopError;
     // 结果只带 message 回给主模型；首因类别与源码位置进本机日志，供定位基础设施故障
     try {
@@ -531,32 +529,13 @@ function childModelMetering(
   binding: NonNullable<import("../runtime/run-context.js").RunContext["resourceReservation"]>,
   fallbackBudget: { readonly maxTokens: number; readonly maxCalls: number },
 ): { readonly meter: ModelCallResourceMeter; readonly nextCallIndex: () => number } {
-  let callIndex = 0;
-  const tracker = createLeaseBudgetTracker(lease.budget ?? fallbackBudget);
-  return {
-    nextCallIndex: () => ++callIndex,
-    meter: {
-      budgetSnapshot: () => tracker.snapshot(),
-      async reserve({ callIndex: index, tokenUpperBound }) {
-        const usageId = `usage:${lease.reservationId}:model:${index}`;
-        await binding.port.reserveUsage(
-          lease,
-          { usageId, tokens: tokenUpperBound, calls: 1 },
-          binding.contextFor(`${usageId}:reserve`),
-        );
-        tracker.recordReserved(usageId, tokenUpperBound);
-        return { usageId };
-      },
-      async consume({ usageId, tokens }) {
-        await binding.port.consume(
-          lease,
-          { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-          binding.contextFor(`${usageId}:consume`),
-        );
-        tracker.recordConsumed(usageId, tokens);
-      },
-    },
-  };
+  return bindLeaseMeter(
+    lease, lease.reservationId + ":model",
+    (method, usage) => binding.port[method](
+      lease, usage, binding.contextFor(usage.usageId + (method === "reserveUsage" ? ":reserve" : ":consume")),
+    ),
+    createLeaseBudgetTracker(lease.budget ?? fallbackBudget),
+  );
 }
 
 // ─── 折叠辅助 ───
@@ -564,7 +543,7 @@ function childModelMetering(
 interface FoldArgs {
   subAgentId: string;
   startTime: number;
-  runResult: SubAgentLoopResult | null;
+  runResult: ChildOutcome | null;
   caughtError: unknown;
 }
 
@@ -634,7 +613,7 @@ function foldResult(args: FoldArgs): ChildAgentResult {
 }
 
 function deriveErrorMeta(
-  runResult: SubAgentLoopResult | null,
+  runResult: ChildOutcome | null,
   caughtError: unknown,
 ): { message: string; type: SubAgentErrorType } {
   if (caughtError !== null && caughtError !== undefined) {
@@ -643,37 +622,9 @@ function deriveErrorMeta(
       type: "loop_error",
     };
   }
-  // 四类软上限触发 —— 用 budgetExceededKind 结构化字段映射,避免散落 reason 判断
-  // 与 abortReason.origin 字符串解析(loop-runner 已把"abort 来源"折进 kind)。
-  // message 写为 LLM 可读文本——Task 工具的 failed 渲染会把 message 直接拼入
-  // ToolResult content,主 LLM 据此自主决策(切片 / 调整策略等)。
-  if (runResult?.budgetExceededKind) {
-    switch (runResult.budgetExceededKind) {
-      case "max_turns":
-        return {
-          message: "sub-agent reached max turns budget",
-          type: "max_turns_exceeded",
-        };
-      case "max_tokens":
-        return {
-          message: "sub-agent reached max tokens budget",
-          type: "max_tokens_exceeded",
-        };
-      case "wall_clock":
-        return {
-          message: "sub-agent wall-clock timeout",
-          type: "wall_clock_timeout",
-        };
-      case "context_overflow":
-        return {
-          message:
-            "sub-task too large for reliable attention. Split the task into smaller, more focused sub-tasks.",
-          type: "sub_agent_context_overflow",
-        };
-    }
-  }
-  // reason="error" 透传真实 AgentError —— loop-runner 在 reason="error" 时把
-  // AgentError 的 type + message 通过 SubAgentLoopResult.error 字段透传上来。
+  if (runResult?.budgetExceededKind) return { ...CHILD_LIMIT_FAILURES[runResult.budgetExceededKind] };
+  // reason="error" 透传真实 AgentError —— child-run 在 reason="error" 时把
+  // AgentError 的 type + message 通过 ChildOutcome.error 字段透传上来。
   // 主 LLM 据此拿到结构化诊断信息(如 "provider_error: 400 invalid_request_error: ..."),
   // 而非历史的 "agent_error: sub-agent loop terminated with error" 占位文案。
   if (runResult?.error) {
@@ -682,7 +633,7 @@ function deriveErrorMeta(
       type: runResult.error.type,
     };
   }
-  // 兜底 —— reason="error" 但 error 字段透传缺失,属于 loop-runner 透传 bug;
+  // 兜底 —— reason="error" 但 error 字段透传缺失,属于 child-run 透传 bug;
   // 理论不可达,保留作 last-resort 防御。message 显式 "internal" 提示这是 zhixing
   // 自身的字段透传问题而非 LLM/工具错误,便于定位。
   return {
@@ -708,35 +659,6 @@ function buildFailedResult(args: FailedArgs): ChildAgentResult {
     durationMs: Date.now() - args.startTime,
     error: { message: errorMessage(args.error), type: args.errorType },
   };
-}
-
-interface PreflightContextBudgetInput {
-  systemPrompt: string;
-  initialMessages: readonly Message[];
-  childTools: readonly ToolDefinition[];
-  riskMaxTokens: number;
-}
-
-const CONTEXT_PREFLIGHT_CLEAR_OVERFLOW_RATIO = 1.1;
-
-function preflightContextBudget(
-  input: PreflightContextBudgetInput,
-): { ok: true } | { ok: false } {
-  if (!Number.isFinite(input.riskMaxTokens) || input.riskMaxTokens <= 0) {
-    return { ok: true };
-  }
-  try {
-    const estimator = new TokenEstimator();
-    const estimated =
-      estimator.estimateText(input.systemPrompt) +
-      estimator.estimateMessages(input.initialMessages) +
-      estimator.estimateTools(input.childTools.map(toToolSpec));
-    return estimated > input.riskMaxTokens * CONTEXT_PREFLIGHT_CLEAR_OVERFLOW_RATIO
-      ? { ok: false }
-      : { ok: true };
-  } catch {
-    return { ok: true };
-  }
 }
 
 async function emitChildStart(

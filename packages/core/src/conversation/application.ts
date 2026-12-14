@@ -888,6 +888,7 @@ export interface ConversationDeleteProjectionPort {
 }
 
 export type ConversationUncertainResolutionDecision =
+  | "user-verified-writer-stopped"
   | "user-verified-side-effects"
   | "user-abandoned"
   | "user-retry-acknowledged";
@@ -912,7 +913,7 @@ export abstract class ConversationCancellationResponseEffect {
 }
 
 export interface ConversationUncertainResolutionResult {
-  readonly state: "queued" | "cancelled" | "failed";
+  readonly state: "uncertain" | "queued" | "cancelled" | "failed";
   readonly factDigest: string;
 }
 
@@ -3319,6 +3320,7 @@ function isConversationResolutionDecision(
   value: unknown,
 ): value is ConversationUncertainResolutionDecision {
   return (
+    value === "user-verified-writer-stopped" ||
     value === "user-verified-side-effects" ||
     value === "user-abandoned" ||
     value === "user-retry-acknowledged"

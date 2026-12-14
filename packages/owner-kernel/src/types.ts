@@ -9,7 +9,7 @@
 
 import type { AbortReason } from "@zhixing-ai/core/interrupt";
 import type { AgentEventMap, EventBus, Message, TextCallLLMResult, TurnContext } from "@zhixing-ai/core";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import type {
   ContextBudget,
   EmergencyFloorPriorContext,
@@ -35,10 +35,12 @@ export type { TurnContext };
 
 /** SessionRuntime.run 的 per-turn 选项 */
 export interface RunTurnOptions {
+  /** Bound to the executor's original started record, never an execution permission. */
+  readonly engineRun?: import("@zhixing-ai/core/contracts").AssignmentEngineRun;
   /** Existing owner run identity, carried unchanged through local/remote execution. */
   readonly runId?: string;
   readonly assignmentId?: string;
-  inputPort?: import("@zhixing-ai/core/loop").RunInputPort;
+  inputPort?: import("@zhixing-ai/core/types").RunInputPort;
   abortSignal?: AbortSignal;
   turnContext?: TurnContext;
   /** Authenticated stable surface identity; transport connection ids are not identities. */
@@ -95,6 +97,7 @@ export type RuntimeDisposeReason =
   | "assembly-rollback";
 
 export interface SessionRuntime {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   /** Trusted owner identity for auxiliary execution that bypasses the main loop. */
   withRunObservation?<T>(identity: { readonly conversationId?: string; readonly refs?: readonly import("@zhixing-ai/core/logging").LogRef[] }, work: () => Promise<T>): Promise<T>;
   readonly sessionId: string;
@@ -161,6 +164,7 @@ export interface SessionRuntime {
   forceCompact?(
     messages: Message[],
     turnCount: number,
+    metering?: SessionRuntimeModelCallMetering,
   ): Promise<RuntimeCompactOutcome>;
   /**
    * run 外注意力窗口换代(清空 / 切换 / 手动压缩后)——旧窗 onWindowClose →
@@ -217,7 +221,7 @@ export interface SessionRuntime {
 /** assignment 域共享的模型调用计量序列——同一 run 树全部外调共用 usageId 空间 */
 export interface SessionRuntimeModelCallMetering {
   readonly meter: ModelCallResourceMeter;
-  readonly nextCallIndex: () => number;
+  readonly nextCallIndex?: () => number;
 }
 
 /** 单发文本调用选项——metering 存在时调用计入所属 assignment 的资源租约 */
@@ -310,6 +314,7 @@ export interface ConversationBootstrap {
 }
 
 export interface RuntimeFactory {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   /**
    * 创建新运行时——纯执行体发放。会话历史装填(启动装填对 → 窗口起始条目)
    * 归 ConversationManager,工厂不感知。

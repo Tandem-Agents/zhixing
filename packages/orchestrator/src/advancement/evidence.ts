@@ -1,5 +1,5 @@
 import { extractText, type Message } from "@zhixing-ai/core/types";
-import { finalAssistantMessageOf } from "@zhixing-ai/core/loop";
+import { finalAssistantMessageOf } from "@zhixing-ai/core/types";
 import { type RunRecordInput } from "@zhixing-ai/core/transcript";
 import type {
   EvidenceRequirementSpec,

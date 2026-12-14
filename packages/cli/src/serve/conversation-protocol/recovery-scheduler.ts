@@ -4,7 +4,7 @@ import type {
   RunExecutorPort,
 } from "@zhixing-ai/core/contracts";
 import { admittedConversationRunLifecycleSource } from "@zhixing-ai/core/delivery";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import {
   dispatchEnvelopeDigest,
   protocolDigest,
@@ -85,6 +85,7 @@ export interface RecoverySchedulerHost {
     runId: string;
   }): Promise<boolean>;
   run(input: DurableConversationTurnInput): AsyncGenerator<AgentYield, RunResult>;
+  resumeStarted: import("./turn-execution.js").TurnExecution["resumeStarted"];
   installCommittedConversationTransfer(input: {
     readonly manifest: ConversationTransferPublication["manifest"];
     readonly source: ConversationTransferPublication["source"];
@@ -762,6 +763,15 @@ export class RecoveryScheduler {
         continue;
       }
       if (snapshot.phase === "started") {
+        if (this.#shutdownDraining || candidate.state==="uncertain" || candidate.state==="committed") continue;
+        if (snapshot.execution && (candidate.state==="cancel-requested" || candidate.state==="dispatched")) continue;
+        if (candidate.state === "running") {
+          const outcome = await this.#host.resumeStarted(journal, candidate.dispatch, scopeState);
+          if (outcome !== "missing") {
+            if (outcome === "resumed") reconciled += 1;
+            continue;
+          }
+        }
         await journal.markAssignmentUncertain(
           candidate.assignmentId,
           "ledger-unknown",
@@ -932,7 +942,6 @@ export class RecoveryScheduler {
           runtimeOptions,
         ): AsyncGenerator<AgentYield, RunResult> {
           const meter = runtimeOptions?.modelCallResourceMeter;
-          let callIndex = 0;
           return await execute({
             manager,
             managed: { ...managed, runtime: baseRuntime },
@@ -944,14 +953,7 @@ export class RecoveryScheduler {
             ...(runtimeOptions?.runId ? { runId: runtimeOptions.runId } : {}),
             ...(runtimeOptions?.assignmentId ? { assignmentId: runtimeOptions.assignmentId } : {}),
             authorizeToolExecution: runtimeOptions?.authorizeToolExecution,
-            ...(meter
-              ? {
-                  modelCallMetering: {
-                    meter,
-                    nextCallIndex: () => ++callIndex,
-                  },
-                }
-              : {}),
+            ...(meter ? { modelCallMetering: { meter } } : {}),
           });
         },
         abort: (reason) => baseRuntime.abort(reason),

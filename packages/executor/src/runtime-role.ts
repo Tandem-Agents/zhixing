@@ -7,6 +7,7 @@ import {
 type AgentRuntime = Parameters<typeof createOwnerRuntimeAdapter>[1];
 
 export interface ExecutorRoleOptions {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   readonly createAgentRuntime: (
     sessionId: string,
     environment?: Parameters<RuntimeFactory["create"]>[1],
@@ -15,6 +16,7 @@ export interface ExecutorRoleOptions {
 
 /** 执行角色只持运行能力；权威状态、监听器和部署拓扑均由组合根负责。 */
 export interface ExecutorRole {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   createSessionRuntime(
     sessionId: string,
     environment?: Parameters<RuntimeFactory["create"]>[1],
@@ -27,6 +29,7 @@ export interface ExecutorRole {
 
 export function createExecutorRole(options: ExecutorRoleOptions): ExecutorRole {
   return {
+    get engineAuthority() { return options.engineAuthority; },
     async createSessionRuntime(sessionId, environment) {
       const runtime = await options.createAgentRuntime(sessionId, environment);
       return createOwnerRuntimeAdapter(sessionId, runtime);
@@ -43,6 +46,7 @@ export function createInProcessAssignmentRuntimeFactory(
   executor: ExecutorRole,
 ): RuntimeFactory {
   return {
+    get engineAuthority() { return executor.engineAuthority; },
     create(sessionId, environment) {
       return executor.createAssignmentRuntime(sessionId, environment);
     },
@@ -54,6 +58,7 @@ export function createInProcessRuntimeFactory(
   executor: ExecutorRole,
 ): RuntimeFactory {
   return {
+    get engineAuthority() { return executor.engineAuthority; },
     create(sessionId, environment) {
       return executor.createSessionRuntime(sessionId, environment);
     },

@@ -3,7 +3,7 @@ import { StorageMaintenanceAdmissionError, StorageMaintenanceCancelledError, isH
 import { FileArtifactStore } from "@zhixing-ai/core/authority";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { type Message } from "@zhixing-ai/core";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { StreamDigestChain } from "@zhixing-ai/core/protocol";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { ConversationRunJournal, ConversationPendingCancellationError } from "@zhixing-ai/owner-kernel/conversation-assignment";
@@ -213,7 +213,12 @@ describe("ConversationProtocolRuntime", () => {
       ref: { digest: expect.stringMatching(/^sha256:/u), bytes: expect.any(Number) },
     });
     const expectedStream = new StreamDigestChain(assignmentId);
-    const streamMeta = { turnOrigin: runOptions.turnContext.turnOrigin };
+    const streamMeta = {
+      turnOrigin: {
+        ...runOptions.turnContext.turnOrigin,
+        messageIdentity: { id: "channel:test:message-1", source: { kind: "channel" as const, channelId: "test" } },
+      },
+    };
     expectedStream.append({
       kind: "interaction",
       event: {

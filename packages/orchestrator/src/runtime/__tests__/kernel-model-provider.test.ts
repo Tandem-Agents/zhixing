@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { type LLMRole } from "@zhixing-ai/core/types";
 import {
   assertKernelModelProviderBinding,

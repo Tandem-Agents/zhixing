@@ -16,7 +16,7 @@
 
 import { userMessageFromTurnInput, type Message, type UserTurnInputLike } from "@zhixing-ai/core";
 import { type AbortReason } from "@zhixing-ai/core/interrupt";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { TranscriptOutcomeUnknownError, type TurnSource } from "@zhixing-ai/core/transcript";
 import type { ConversationManager } from "./conversation-manager.js";
 import type { RunTurnOptions, SessionRuntime } from "./types.js";
@@ -173,6 +173,7 @@ export interface DurableConversationResolveInput {
   readonly ownerEpoch: number;
   readonly openFactDigest: string;
   readonly decision:
+    | "user-verified-writer-stopped"
     | "user-verified-side-effects"
     | "user-abandoned"
     | "user-retry-acknowledged";
@@ -180,7 +181,7 @@ export interface DurableConversationResolveInput {
 }
 
 export interface DurableConversationResolutionResult {
-  readonly state: "queued" | "cancelled" | "failed";
+  readonly state: "uncertain" | "queued" | "cancelled" | "failed";
   readonly factDigest: string;
 }
 

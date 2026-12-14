@@ -1,0 +1,236 @@
+import { ExecutionStartRefusedError } from "@zhixing-ai/agent-engine";
+import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
+import { foregroundTool, taskName } from "./foreground.js";
+import {
+  type ApprovalTicketSpec,
+  type DurableParkedApprovalRecord,
+  type EngineControlSurface,
+  type EngineToolSpec,
+  type FileTransactionalJournal,
+  type PolicyAuthorizationContext,
+  type PolicyGate,
+} from "@zhixing-ai/agent-engine/durable";
+import { DEFAULT_CONFIRMATION_TIMEOUT_MS } from "@zhixing-ai/core/confirmation";
+import { COMMITMENT_SIGNAL, type ToolDefinition, type ToolResult } from "@zhixing-ai/core/types";
+import type { RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
+import { SecurityBlockError, type ToolInspection } from "@zhixing-ai/orchestrator/security";
+import { digest } from "./engine-transcript.js";
+
+export type ToolAdapter = (
+  tools: readonly ToolDefinition[],
+  workingDirectory: string,
+  journal?: FileTransactionalJournal,
+) => readonly EngineToolSpec[];
+
+/** The map holds only transient host callbacks. Authorization, edits and consumption belong to the journal. */
+export function bindTools(
+  request: RuntimeInvocation,
+  adapter: ToolAdapter,
+  root: string,
+  delivery: import("./delivery.js").Delivery,
+  journal?: FileTransactionalJournal,
+) {
+  const { security, toolContext, envelope } = request;
+  const { engineRun, abortSignal } = envelope.control;
+  // A bound assignment already has a durable dispatch and outcome under the call key.
+  const observer = engineRun ? undefined : envelope.correctness.toolSideEffectObserver;
+  const catalog = new Map(request.tools.map((tool) => [tool.name, tool]));
+  const task = request.task;
+  const childTools = new Map(task?.tools.map((tool) => [tool.name, tool]));
+  for (const name of childTools.keys()) if (!catalog.has(name)) throw Error("超出委派工具范围: " + name);
+  const prepared = new Map<string, ToolInspection>();
+  const presentation = new Map<string, Pick<ToolResult, "presentation" | "committedToUser">>();
+  const scope = (key: string, inspection: ToolInspection) =>
+    "confirm:" + digest(JSON.stringify([key, inspection.scope]));
+  const inspect = async (
+    key: string,
+    tool: ToolDefinition,
+    args: Readonly<Record<string, unknown>>,
+    runId = root,
+  ) => {
+    const child = runId === root ? undefined : task?.enter(runId);
+    const evaluate = () =>
+      security!.inspect(tool, { ...args }, { ...toolContext, toolCallId: key }, !prepared.has(key));
+    const assessment = child ? await runContextStorage.run(child, evaluate) : await evaluate();
+    const entry = !child
+      ? assessment
+      : {
+          ...assessment,
+          execute: (ctx: Parameters<ToolInspection["execute"]>[0]) =>
+            runContextStorage.run(child, () => assessment.execute(ctx)),
+        };
+    prepared.set(key, entry);
+    return entry;
+  };
+  const policy: PolicyGate = {
+    async authorize(ctx: PolicyAuthorizationContext) {
+      const tool = (ctx.runId === root ? catalog : childTools).get(ctx.toolName);
+      const policyRev = "runtime-v1";
+      if (!tool) return { decision: "deny", policyRev, reason: "该工具未获授权" };
+      const max = tool.maxCallsPerTurn;
+      if (max !== undefined && ctx.attempt) {
+        const calls = ctx.attempt.closedCalls.filter((call) => call.name === ctx.toolName);
+        if (calls.findIndex((call) => call.callKey === ctx.callKey) >= max) {
+          return { decision: "deny", policyRev, reason: `每轮最多调用 ${max} 次 ${ctx.toolName}` };
+        }
+      }
+      if (!security) {
+        await envelope.correctness.authorizeToolExecution?.({
+          toolName: tool.name,
+          toolInput: { ...ctx.args },
+        });
+        return { decision: "allow", policyRev, terminateAfterCall: request.finishOn === tool.name };
+      }
+      try {
+        const admission = await inspect(ctx.callKey, tool, ctx.args, ctx.runId);
+        if (!admission.needsConfirmation) return { decision: "allow", policyRev };
+        if (ctx.runId !== root) return { decision: "deny", policyRev, reason: "子运行没有新增审批权限" };
+        const requestedAtMs = Date.now();
+        return {
+          decision: "require_approval",
+          policyRev,
+          ticket: {
+            requestId: scope(ctx.callKey, admission),
+            toolName: ctx.toolName,
+            toolVersion: ctx.toolVersion,
+            argsDigest: ctx.argsDigest,
+            effectClass: ctx.effectClass,
+            targetResources: ctx.targetResources,
+            requestedAtMs,
+            deadlineMs: requestedAtMs + DEFAULT_CONFIRMATION_TIMEOUT_MS,
+            requiresCrossRestartDurability: !!journal,
+          },
+        };
+      } catch (err) {
+        return { decision: "deny", policyRev, reason: err instanceof Error ? err.message : "未能核实权限" };
+      }
+    },
+  };
+
+  const approve = async (
+    engine: EngineControlSurface,
+    runId: string,
+    ticket: ApprovalTicketSpec,
+    record?: DurableParkedApprovalRecord,
+  ) => {
+    const { requestId, requestedAtMs, deadlineMs } = ticket;
+    const pending = async () => {
+      if (!journal) return true;
+      const state = await journal.snapshot(runId);
+      return state?.parked && !state.cancelAccepted &&
+        state.pendingApprovals?.some(entry => entry.ticket.requestId === requestId) &&
+        !Object.values(state.bufferedNotifications ?? {}).some(({ payload }) =>
+          payload.notificationKind === "approval_decision" && payload.approvalRequestId === requestId);
+    };
+    if (abortSignal?.aborted || !(await pending())) return;
+    let decision = await engineRun?.readApproval(requestId);
+    if (decision === undefined && Date.now() < deadlineMs) {
+      if (requestedAtMs === undefined) throw new Error("Missing approval issue time");
+      const tool = catalog.get(ticket.toolName);
+      try {
+        const action = record && tool
+          ? await inspect(record.callKey, tool, record.args)
+          : [...prepared.entries()].find(([key, inspection]) => scope(key, inspection) === requestId)?.[1];
+        if (!action || (record && scope(record.callKey, action) !== requestId))
+          throw Error("原审批的权限或对象已变更");
+        const response = await action.confirm({ requestId, requestedAtMs, deadlineMs });
+        if (response === "steward") decision = { approved: true };
+        else if (engineRun) decision = await engineRun.readApproval(requestId);
+        else decision = {
+          approved: response.kind.startsWith("allow-") || response.kind === "edit-then-allow",
+          ...(response.kind === "edit-then-allow" && { editedArgs: response.modifiedInput }),
+        };
+      } catch (err) {
+        if (!(err instanceof SecurityBlockError)) throw err;
+        const recorded = await engineRun?.readApproval(requestId);
+        decision = recorded && !recorded.approved ? recorded : { approved: false, reason: err.message };
+      }
+      if (!await pending()) return;
+    }
+    if (!abortSignal?.aborted) {
+      const reply = decision?.approved !== false && Date.now() >= deadlineMs
+        ? { approved: false, reason: "expired" }
+        : decision ?? { approved: false, reason: "未收到有效审批" };
+      await engine.submit(runId, "decision:" + requestId, { type: "approval_decision", requestId, ...reply });
+    }
+  };
+
+  const wrapped: ToolDefinition[] = request.tools.map((tool) => ({
+    ...tool,
+    async call(args, ctx) {
+      const id = ctx.toolCallId!;
+      const entry = prepared.get(id);
+      prepared.delete(id);
+      if (security && !entry) throw new Error("缺少本次工具调用的运行上下文");
+      const monitor = tool.effectClass !== "pure_read" && !tool.isReadOnly ? observer : undefined;
+      if (engineRun?.authorize && tool.effectClass !== "pure_read") {
+        try {
+          await engineRun.authorize();
+        } catch {
+          throw new ExecutionStartRefusedError("permission_denied", "denied", "执行许可已失效");
+        }
+      }
+      const token = monitor && (await monitor.start(tool, args));
+      let result: ToolResult | undefined;
+      try {
+        const scope = runContextStorage.getStore();
+        const invoke = () => entry ? entry.execute(ctx) : tool.call(args, { ...toolContext, ...ctx });
+        result = await (scope && request.takeControl
+          ? runContextStorage.run({ ...scope, toolCallKey: id }, invoke)
+          : invoke());
+        if (!result.isError) await delivery.control(id, request.takeControl?.(id));
+        if (result.presentation || result.committedToUser) {
+          presentation.set(id, {
+            ...(result.presentation && { presentation: result.presentation }),
+            ...(result.committedToUser && { committedToUser: true }),
+          });
+        }
+        return result.committedToUser
+          ? { ...result, content: result.content + "\n" + COMMITMENT_SIGNAL }
+          : result;
+      } finally {
+        if (!result || result.isError) request.takeControl?.(id);
+        if (monitor)
+          await monitor.finish(token, {
+            status: result
+              ? result.isError
+                ? "failed"
+                : "ok"
+              : ctx.abortSignal?.aborted
+                ? "aborted"
+                : "failed",
+          });
+      }
+    },
+  }));
+  const tools = adapter(wrapped, toolContext.workingDirectory, journal).map((spec) => {
+    if (task && spec.name === taskName) {
+      return foregroundTool(spec, task, (id, result) => {
+        if (result.presentation) presentation.set(id, { presentation: result.presentation });
+      });
+    }
+    const limits = security?.limits(spec.name);
+    return !limits
+      ? spec
+      : {
+          ...spec,
+          timeoutMs: Math.min(limits.timeoutMs, spec.timeoutMs ?? Infinity),
+          maxOutputBytes: Math.min(limits.maxOutputBytes, spec.maxOutputBytes ?? Infinity),
+        };
+  });
+  const controls = new Map(
+    request.tools.flatMap((tool) =>
+      tool.exclusiveInitialControl
+        ? [[tool.name, tool.exclusiveInitialControl.validateInput] as const]
+        : [],
+    ),
+  );
+  return {
+    policy,
+    tools,
+    approve,
+    controls,
+
+    presentation: (key: string, id: string) => presentation.get(key) ?? presentation.get(id),
+  };
+}

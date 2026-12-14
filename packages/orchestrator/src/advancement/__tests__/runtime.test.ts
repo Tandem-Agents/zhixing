@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   assistantMessage,
@@ -6,7 +7,7 @@ import {
   type UserTurnInput,
   userMessage,
 } from "@zhixing-ai/core/types";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import {
   isAdvancementControlEvent,
   runReviewedEvents,
@@ -630,6 +631,7 @@ describe("AdvancementRuntime", () => {
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
+    expect(provider.callCount).toBe(1);
   });
 
   it("把可用证据放入裁判提示词，供模型引用", async () => {
@@ -1242,12 +1244,12 @@ function providerWithEvidence(
  * input field while the production constructor remains canonical-only.
  */
 function createAdvancementRuntime(
-  options: AdvancementRuntimeOptions & {
+  options: Omit<AdvancementRuntimeOptions, "execution"> & {
     readonly evidenceProvider?: AdvancementEvidenceProvider;
   },
 ) {
   const { evidenceProvider, ...productionOptions } = options;
-  const runtime = createProductionAdvancementRuntime(productionOptions);
+  const runtime = createProductionAdvancementRuntime({ ...productionOptions, execution: bindHostExecution() });
   return {
     review: async (
       input: Parameters<typeof runtime.review>[0],

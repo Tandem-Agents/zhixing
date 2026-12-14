@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import path from "node:path";
 import type {
   TrustRuleHitFact,
@@ -7,7 +6,7 @@ import type {
   TrustSedimentMirrorEntry,
 } from "@zhixing-ai/core/contracts";
 import { parseConversationId } from "@zhixing-ai/core/conversation";
-import { canonicalize } from "@zhixing-ai/core/protocol";
+import { byteDigest, canonicalize, validateTrustSedimentFact } from "@zhixing-ai/core/protocol";
 import {
   bindPermissionRuleExecutionSource,
   createPermissionStoreTrustAdministrationRepository,
@@ -133,12 +132,55 @@ export function trustRuleHitPendingId(assignmentId: string, hitId: string): stri
 
 /** 命中内容摘要：同一身份重复准备时据此判断内容是否相同。 */
 function trustRuleHitDigest(entry: TrustRuleHitMirrorEntry): string {
-  return `sha256:${createHash("sha256").update(canonicalize({
+  return byteDigest(Buffer.from(canonicalize({
     requestId: entry.requestId,
     seq: entry.seq,
     ruleId: entry.hit.ruleId,
     at: entry.at,
-  })).digest("hex")}`;
+  }), "utf8"));
+}
+
+/** Read-triggered reconciliation. Only the store decides which entries still need an answer. */
+function pendingChecks<Verify>(
+  pending: (bucket: string) => boolean,
+  apply: (bucket: string, verify: Verify, current: () => boolean) => Promise<void>,
+) {
+  let source: { verify: Verify } | undefined;
+  const outstanding = new Set<string>();
+  const running = new Map<string, boolean>();
+  const check = (bucket: string) => {
+    if (!pending(bucket)) {
+      outstanding.delete(bucket);
+      return;
+    }
+    const owner = source;
+    if (!owner) {
+      outstanding.add(bucket);
+      return;
+    }
+    if (running.has(bucket)) {
+      running.set(bucket, true);
+      return;
+    }
+    running.set(bucket, false);
+    void apply(bucket, owner.verify, () => source === owner).catch(() => undefined).finally(() => {
+      const again = running.get(bucket);
+      running.delete(bucket);
+      if (!pending(bucket)) outstanding.delete(bucket);
+      else {
+        outstanding.add(bucket);
+        if (again || source !== owner) check(bucket);
+      }
+    });
+  };
+  const retry = () => { for (const bucket of outstanding) check(bucket); };
+  return {
+    check, retry,
+    bind(verify: Verify) {
+      source = { verify };
+      retry();
+    },
+  };
 }
 
 /**
@@ -155,71 +197,44 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
   persistentApprovals?: boolean;
 }>): PermissionStorageInfrastructure {
   const hostPersistentApprovals = input.persistentApprovals === true;
-  let verifier: ExplicitApprovalVerifier | undefined;
-  const awaitingVerification = new Set<string>();
-  let effects: ExplicitApprovalEffects | undefined;
-  const reconcile = (bucket: string) => {
-    if (!effects) return;
-    if (!verifier) {
-      awaitingVerification.add(bucket);
-      return;
-    }
-    void effects.reconcile(bucket, verifier).catch(() => undefined);
-  };
-  // 待计数命中的核对：已随批次提交的计入；指派已关闭而批次未提交的清理；未知（含查询暂时
-  // 失败）的保留待核并登记为未决，在之后的管理读取、执行快照、重新绑定核对器与 owner 接纳
-  // 时再核对一次。同一桶同时只跑一轮，期间的再次请求合并为结束后的一轮；不另设轮询。
-  let hitVerifier: TrustRuleHitVerifier | undefined;
-  const awaitingHitVerification = new Set<string>();
-  const unresolvedHitBuckets = new Set<string>();
-  const reconcilingHitBuckets = new Set<string>();
-  const rerunHitBuckets = new Set<string>();
-  const reconcileHits = (bucket: string) => {
-    if (!hostPersistentApprovals) return;
-    if (!hitVerifier) {
-      awaitingHitVerification.add(bucket);
-      return;
-    }
-    if (reconcilingHitBuckets.has(bucket)) {
-      rerunHitBuckets.add(bucket);
-      return;
-    }
-    reconcilingHitBuckets.add(bucket);
-    const verify = hitVerifier;
-    void (async () => {
+  const durable: DurablePermissionRuleStore = new DurablePermissionRuleStore(
+    path.join(input.zhixingHome, "permissions"),
+    { onPendingLoaded: (bucket) => queueMicrotask(() => { approvals.check(bucket); hits.check(bucket); }) },
+  );
+  const effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;
+  const approvals = pendingChecks<ExplicitApprovalVerifier>(
+    bucket => !!effects && durable.unacceptedApprovals(bucket).length > 0,
+    async (bucket, verify, current) => {
+      await effects?.reconcile(bucket, async entry => {
+        const answer = await verify(entry);
+        return current() ? answer : "unknown";
+      });
+    },
+  );
+  const hits = pendingChecks<TrustRuleHitVerifier>(
+    bucket => hostPersistentApprovals && durable.unacceptedHits(bucket).length > 0,
+    async (bucket, verify, current) => {
       for (const hit of durable.unacceptedHits(bucket)) {
         const state = hit.batchDigest ? await verify(hit).catch(() => "unknown" as const) : "unknown";
+        if (!current()) return;
         const claim = { id: hit.id, digest: hit.digest, ...(hit.batchDigest ? { batchDigest: hit.batchDigest } : {}) };
         if (state === "committed") await durable.acceptHits(bucket, [claim]);
         else if (state === "rejected") await durable.discardHits(bucket, [claim]);
       }
-    })().catch(() => undefined).finally(() => {
-      reconcilingHitBuckets.delete(bucket);
-      if (durable.unacceptedHits(bucket).length > 0) unresolvedHitBuckets.add(bucket);
-      else unresolvedHitBuckets.delete(bucket);
-      if (rerunHitBuckets.delete(bucket)) reconcileHits(bucket);
-    });
-  };
-  const retryUnresolvedHits = () => {
-    for (const bucket of [...unresolvedHitBuckets]) reconcileHits(bucket);
-  };
-  const durable = new DurablePermissionRuleStore(
-    path.join(input.zhixingHome, "permissions"),
-    // 加载在同步读取里发生：核对排到之后异步进行，待生效记录在核对前不生效
-    { onPendingLoaded: (bucket) => queueMicrotask(() => { reconcile(bucket); reconcileHits(bucket); }) },
+    },
   );
-  effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;
+  const retryUnresolved = () => { approvals.retry(); hits.retry(); };
   const managementBase = createPermissionStoreTrustAdministrationRepository(() => new PermissionStore({ durable }));
   const management: TrustAdministrationRepository = Object.freeze({
     ...managementBase,
-    // 管理读取也是未决命中的再核对时机：结果在核对完成后的下一次读取可见
+    // 管理读取也是未决选择与命中的再核对时机：结果在核对完成后的下一次读取可见
     async list(context: Parameters<typeof managementBase.list>[0]) {
-      retryUnresolvedHits();
+      retryUnresolved();
       return managementBase.list(context);
     },
     // 管理面按页列范围：按存储键排序取页，只加载该页的范围文件
     async listScopes(input: { readonly after?: string; readonly limit: number }) {
-      retryUnresolvedHits();
+      retryUnresolved();
       const keys = (await durable.bucketKeys()).filter((key) => input.after === undefined || key > input.after);
       const scopes: { cursor: string; context: TrustAdministrationRepositoryRule["contextId"] & object; rules: TrustAdministrationRepositoryRule[] }[] = [];
       let examined = 0;
@@ -261,7 +276,7 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
     return undefined;
   };
   const trustRuleHits = hostPersistentApprovals
-    ? createTrustRuleHitAcceptance(durable, retryUnresolvedHits)
+    ? createTrustRuleHitAcceptance(durable, retryUnresolved)
     : undefined;
   const runtime: RuntimeSecurityExecutionInfrastructure = Object.freeze({
     bind(scopeInput: ExecutionTrustScopeInput, options: RuntimeSecurityExecutionBindOptions = {}) {
@@ -341,19 +356,8 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
       if (hitRecorders.includes(source)) throw new Error("Trust rule hit recorder is already added");
       hitRecorders.push(source);
     },
-    bindTrustRuleHitVerifier(verify: TrustRuleHitVerifier) {
-      hitVerifier = verify;
-      const buckets = [...awaitingHitVerification];
-      awaitingHitVerification.clear();
-      for (const bucket of buckets) reconcileHits(bucket);
-      retryUnresolvedHits();
-    },
-    bindExplicitApprovalVerifier(verify: ExplicitApprovalVerifier) {
-      verifier = verify;
-      const buckets = [...awaitingVerification];
-      awaitingVerification.clear();
-      for (const bucket of buckets) reconcile(bucket);
-    },
+    bindTrustRuleHitVerifier: hits.bind,
+    bindExplicitApprovalVerifier: approvals.bind,
     addTrustSedimentRecorder(source: TrustSedimentRecorder) {
       if (recorders.includes(source)) throw new Error("Trust sediment recorder is already added");
       recorders.push(source);
@@ -362,7 +366,7 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
       scope: ExecutionTrustScopeInput,
       builtinRuleSets: Parameters<PermissionStorageInfrastructure["executionRulesFor"]>[1] = [],
     ) {
-      retryUnresolvedHits();
+      retryUnresolved();
       const contextId = toPermissionContext(resolveExecutionTrustScope(scope));
       const store = new PermissionStore({ durable });
       for (const contribution of builtinRuleSets) {
@@ -417,7 +421,7 @@ function createTrustSedimentAcceptance(durable: DurablePermissionRuleStore): {
       requestId: pendingId,
       ...input.origin,
       assignmentId: input.assignmentId,
-      decisionDigest: `sha256:${createHash("sha256").update(canonicalize(sediment)).digest("hex")}`,
+      decisionDigest: byteDigest(Buffer.from(canonicalize(sediment),"utf8")),
       rule,
     });
     prepared.set(pendingId, bucket);
@@ -534,7 +538,7 @@ function createTrustRuleHitAcceptance(
 }
 
 function toTrustSedimentFact(sediment: TrustSedimentSubmission): TrustSedimentFact {
-  return {
+  return validateTrustSedimentFact({
     pattern: { tool: sediment.pattern.tool, argument: sediment.pattern.argument },
     riskLevel: sediment.riskLevel,
     operation: { tool: sediment.operation.tool, arguments: structuredClone({ ...sediment.operation.arguments }) },
@@ -543,7 +547,7 @@ function toTrustSedimentFact(sediment: TrustSedimentSubmission): TrustSedimentFa
       timestamp: entry.timestamp,
       ...(entry.requestId ? { requestId: entry.requestId } : {}),
     })),
-  };
+  });
 }
 
 function toRepositoryRule(rule: PermissionRule): TrustAdministrationRepositoryRule {

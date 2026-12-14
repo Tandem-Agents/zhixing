@@ -12,7 +12,7 @@ import type {
   StreamFrame,
 } from "@zhixing-ai/core/contracts";
 import type { LogRecordPort } from "@zhixing-ai/core/logging";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import type { StreamDataFramePayload } from "@zhixing-ai/core/protocol";
 import type { ForegroundActivityPort } from "@zhixing-ai/core/resources";
 import type { WorksceneContinuationQuery } from "@zhixing-ai/core/workscene/application";
@@ -143,6 +143,7 @@ export interface ConversationProtocolRuntimeOptions {
     input: DurableConversationSessionProjectionInput,
   ) => Promise<void>;
   readonly recoverAuxiliary: (conversationId: string) => Promise<void>;
+  readonly captureTurnContext?: import("../owner-turn-context.js").CaptureTurnContext;
   readonly advancementExecution?: ConversationAdvancementExecutionPort;
   readonly foreground?: ForegroundActivityPort;
 }
@@ -330,6 +331,7 @@ export class ConversationProtocolRuntime
       assignmentArtifactAuthority: this.#assignmentArtifactAuthority,
       interactions: options.interactions,
       losslessDataPlane: this.#losslessDataPlane,
+      captureTurnContext: options.captureTurnContext,
       advancementExecution: options.advancementExecution,
       foreground: options.foreground,
       phaseRecords: options.phaseRecords,
@@ -361,6 +363,7 @@ export class ConversationProtocolRuntime
         isWorksceneContinuationCurrent: (source) =>
           this.isWorksceneContinuationCurrent(source),
         run: (input) => this.run(input),
+        resumeStarted: (journal, dispatch, scope) => this.#execution.resumeStarted(journal, dispatch, scope),
         installCommittedConversationTransfer: (input) =>
           this.installCommittedConversationTransfer(input),
       },
@@ -571,8 +574,8 @@ export class ConversationProtocolRuntime
     return this.#access.findRunByIngress(conversationId, ingressId, source);
   }
 
-  findInteractionOutcome(conversationId: string, requestId: string) {
-    return this.#access.findInteractionOutcome(conversationId, requestId);
+  findInteractionOutcome(conversationId: string, requestId: string, assignmentId?: string) {
+    return this.#access.findInteractionOutcome(conversationId, requestId, assignmentId);
   }
 
   activeRunSecurityFacts(conversationId: string) {
@@ -760,6 +763,10 @@ export class ConversationProtocolRuntime
 
   isShuttingDown(): boolean {
     return this.#recovery.isRecoveryStopped();
+  }
+
+  readToolOutput(request: import("@zhixing-ai/core/contracts").ToolOutputRequest) {
+    return this.#access.readToolOutput(request);
   }
 
   statusHistory(

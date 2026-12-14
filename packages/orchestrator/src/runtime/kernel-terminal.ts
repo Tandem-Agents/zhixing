@@ -1,18 +1,12 @@
+import { isRecord, hasExactKeys, isFiniteNumber, isTokenUsage, isMessage, cloneAndFreeze } from "./kernel-values.js";
 import {
   AgentError,
   type AgentErrorType,
-  type ContentBlock,
   type Message,
   type PostTurnControlOutcome,
   type TokenUsage,
 } from "@zhixing-ai/core/types";
-import { type AgentResult } from "@zhixing-ai/core/loop";
-import {
-  isTextFileMaterial,
-  isTextProtocolState,
-  isThinkingProtocolState,
-  isToolResultDisposition,
-} from "@zhixing-ai/core/types";
+import { type AgentResult } from "@zhixing-ai/core/types";
 import { type AbortReason } from "@zhixing-ai/core/interrupt";
 import { type RunRecordInput } from "@zhixing-ai/core/transcript";
 import { type WindowCompact } from "@zhixing-ai/core/context";
@@ -55,6 +49,7 @@ export type KernelTerminal =
  * them.
  */
 export interface KernelRunArtifacts {
+  readonly engineTerminal?: import("@zhixing-ai/core/types").RunResult["engineTerminal"];
   readonly runRecord: Readonly<RunRecordInput>;
   readonly windowCompact?: Readonly<WindowCompact>;
   readonly newMessages: readonly Message[];
@@ -80,110 +75,6 @@ const AGENT_ERROR_TYPES: readonly AgentErrorType[] = [
   "aborted",
   "unknown",
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function hasExactKeys(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  optional: readonly string[] = [],
-): boolean {
-  const keys = Object.keys(value);
-  return (
-    required.every((key) => Object.hasOwn(value, key)) &&
-    keys.every((key) => required.includes(key) || optional.includes(key))
-  );
-}
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function isTokenUsage(value: unknown): value is TokenUsage {
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(
-      value,
-      ["inputTokens", "outputTokens"],
-      ["totalInputTokens", "cacheReadTokens", "cacheWriteTokens"],
-    ) ||
-    !isFiniteNumber(value.inputTokens) ||
-    !isFiniteNumber(value.outputTokens)
-  ) {
-    return false;
-  }
-  return [
-    value.totalInputTokens,
-    value.cacheReadTokens,
-    value.cacheWriteTokens,
-  ].every((entry) => entry === undefined || isFiniteNumber(entry));
-}
-
-function isContentBlock(value: unknown): value is ContentBlock {
-  if (!isRecord(value) || typeof value.type !== "string") return false;
-  switch (value.type) {
-    case "text":
-      return (
-        hasExactKeys(value, ["type", "text"], ["material", "protocolState"]) &&
-        typeof value.text === "string" &&
-        (value.material === undefined || isTextFileMaterial(value.material)) &&
-        (value.protocolState === undefined || isTextProtocolState(value.protocolState))
-      );
-    case "image":
-      if (!hasExactKeys(value, ["type", "source"]) || !isRecord(value.source)) {
-        return false;
-      }
-      if (value.source.type === "base64") {
-        return (
-          hasExactKeys(value.source, ["type", "mediaType", "data"]) &&
-          typeof value.source.mediaType === "string" &&
-          typeof value.source.data === "string"
-        );
-      }
-      return (
-        value.source.type === "url" &&
-        hasExactKeys(value.source, ["type", "url"]) &&
-        typeof value.source.url === "string"
-      );
-    case "tool_use":
-      return (
-        hasExactKeys(value, ["type", "id", "name", "input"]) &&
-        typeof value.id === "string" &&
-        typeof value.name === "string" &&
-        isRecord(value.input)
-      );
-    case "tool_result":
-      return (
-        hasExactKeys(value, ["type", "toolUseId", "content"], ["isError", "disposition"]) &&
-        typeof value.toolUseId === "string" &&
-        typeof value.content === "string" &&
-        (value.isError === undefined || typeof value.isError === "boolean") &&
-        (value.disposition === undefined || isToolResultDisposition(value.disposition))
-      );
-    case "thinking":
-      return (
-        hasExactKeys(value, ["type", "thinking"], ["signature", "protocolState"]) &&
-        typeof value.thinking === "string" &&
-        (value.signature === undefined || typeof value.signature === "string") &&
-        (value.protocolState === undefined ||
-          isThinkingProtocolState(value.protocolState))
-      );
-    default:
-      return false;
-  }
-}
-
-function isMessage(value: unknown): value is Message {
-  return (
-    isRecord(value) &&
-    hasExactKeys(value, ["role", "content"]) &&
-    (value.role === "user" || value.role === "assistant") &&
-    Array.isArray(value.content) &&
-    value.content.every(isContentBlock)
-  );
-}
 
 function isAbortReason(value: unknown): value is AbortReason {
   if (!isRecord(value) || typeof value.kind !== "string") return false;
@@ -221,9 +112,12 @@ function isAbortReason(value: unknown): value is AbortReason {
   }
 }
 
-function assertAgentResult(value: unknown): asserts value is AgentResult {
+function assertTerminal(value: unknown, kind: "AgentResult"): asserts value is AgentResult;
+function assertTerminal(value: unknown, kind: "Kernel"): asserts value is KernelTerminal;
+function assertTerminal(value: unknown, kind: "Kernel" | "AgentResult") {
   if (!isRecord(value) || typeof value.reason !== "string") {
-    throw new TypeError("Kernel terminal source is not an AgentResult object");
+    throw new TypeError(kind === "AgentResult"
+      ? "Kernel terminal source is not an AgentResult object" : "Kernel completion terminal is not an object");
   }
   let valid = false;
   switch (value.reason) {
@@ -251,7 +145,9 @@ function assertAgentResult(value: unknown): asserts value is AgentResult {
       const error = value.error;
       valid =
         hasExactKeys(value, ["reason", "error", "usage"]) &&
-        error instanceof AgentError &&
+        (kind === "AgentResult" ? error instanceof AgentError
+          : isRecord(error) && hasExactKeys(error, ["name", "message", "type", "recoverable"])) &&
+        isRecord(error) &&
         error.name === "AgentError" &&
         typeof error.message === "string" &&
         AGENT_ERROR_TYPES.some((type) => type === error.type) &&
@@ -260,75 +156,11 @@ function assertAgentResult(value: unknown): asserts value is AgentResult {
       break;
     }
     default:
-      throw new TypeError(`Unknown AgentResult terminal: ${value.reason}`);
+      throw new TypeError(`Unknown ${kind} terminal: ${value.reason}`);
   }
   if (!valid) {
-    throw new TypeError(`Incomplete AgentResult terminal: ${value.reason}`);
+    throw new TypeError(`Incomplete ${kind} terminal: ${value.reason}`);
   }
-}
-
-function isKernelError(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    hasExactKeys(value, ["name", "message", "type", "recoverable"]) &&
-    value.name === "AgentError" &&
-    typeof value.message === "string" &&
-    typeof value.type === "string" &&
-    AGENT_ERROR_TYPES.some((type) => type === value.type) &&
-    typeof value.recoverable === "boolean"
-  );
-}
-
-function assertKernelTerminalValue(
-  value: unknown,
-): asserts value is KernelTerminal {
-  if (!isRecord(value) || typeof value.reason !== "string") {
-    throw new TypeError("Kernel completion terminal is not an object");
-  }
-  let valid = false;
-  switch (value.reason) {
-    case "completed":
-      valid =
-        hasExactKeys(value, ["reason", "message", "usage"]) &&
-        isMessage(value.message) &&
-        isTokenUsage(value.usage);
-      break;
-    case "max_turns":
-      valid =
-        hasExactKeys(value, ["reason", "maxTurns", "usage"]) &&
-        Number.isSafeInteger(value.maxTurns) &&
-        Number(value.maxTurns) >= 0 &&
-        isTokenUsage(value.usage);
-      break;
-    case "aborted":
-      valid =
-        hasExactKeys(value, ["reason", "usage"], ["abortReason", "exitDelayMs"]) &&
-        isTokenUsage(value.usage) &&
-        (value.abortReason === undefined || isAbortReason(value.abortReason)) &&
-        (value.exitDelayMs === undefined || isFiniteNumber(value.exitDelayMs));
-      break;
-    case "error":
-      valid =
-        hasExactKeys(value, ["reason", "error", "usage"]) &&
-        isKernelError(value.error) &&
-        isTokenUsage(value.usage);
-      break;
-    default:
-      throw new TypeError(`Unknown Kernel terminal: ${value.reason}`);
-  }
-  if (!valid) throw new TypeError(`Incomplete Kernel terminal: ${value.reason}`);
-}
-
-function deepFreeze(value: unknown): void {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
-  for (const child of Object.values(value)) deepFreeze(child);
-  Object.freeze(value);
-}
-
-function cloneAndFreeze<T>(value: T): T {
-  const clone = structuredClone(value);
-  deepFreeze(clone);
-  return clone;
 }
 
 function unreachableAgentResult(value: never): never {
@@ -339,7 +171,7 @@ function unreachableAgentResult(value: never): never {
 export function projectAgentResultToKernelTerminal(
   value: unknown,
 ): KernelTerminal {
-  assertAgentResult(value);
+  assertTerminal(value, "AgentResult");
   switch (value.reason) {
     case "completed":
       return Object.freeze({
@@ -384,7 +216,7 @@ export function projectAgentResultToKernelTerminal(
 export function assertKernelTerminal(
   value: unknown,
 ): asserts value is KernelTerminal {
-  assertKernelTerminalValue(value);
+  assertTerminal(value, "Kernel");
 }
 
 /**
@@ -400,7 +232,7 @@ export function createKernelRunCompletion(
   terminal: KernelTerminal,
   artifacts: KernelRunArtifacts,
 ): KernelRunCompletion {
-  assertKernelTerminalValue(terminal);
+  assertKernelTerminal(terminal);
   return Object.freeze({
     terminal,
     artifacts: Object.freeze({ ...artifacts }),

@@ -14,7 +14,7 @@ import { projectRuntimeConfiguration } from "../../runtime/runtime-configuration
 import { createRuntimeConfigurationSnapshot } from "../../runtime/runtime-configuration-snapshot.js";
 
 const runtimeMocks = vi.hoisted(() => ({
-  createAgentRuntime: vi.fn(),
+  assembleSession: vi.fn(),
   modelProviderCreate: vi.fn((input) => ({ kind: "model", input })),
   runtimeEnvironmentCreate: vi.fn((input) => ({ kind: "environment", input })),
   readGuidanceFile: vi.fn(async (_input: { scopeRoot: string }) => "适用约定"),
@@ -29,7 +29,7 @@ vi.mock("@zhixing-ai/orchestrator/runtime", async () => {
     );
   return {
     ...actual,
-    createAgentRuntime: runtimeMocks.createAgentRuntime,
+    assembleSession: runtimeMocks.assembleSession,
   };
 });
 
@@ -94,7 +94,7 @@ const skillProjectionQuery = {
 } as never;
 
 beforeEach(() => {
-  runtimeMocks.createAgentRuntime.mockReset();
+  runtimeMocks.assembleSession.mockReset();
   runtimeMocks.modelProviderCreate.mockClear();
   runtimeMocks.runtimeEnvironmentCreate.mockClear();
   createToolImplementation.mockClear();
@@ -105,12 +105,12 @@ describe("executor role conversation runtime production assembly", () => {
   it.each(["/scene-workspace", null])(
     "projects scene focus without unavailable control instructions (workspace=%s)",
     async (workspace) => {
-      runtimeMocks.createAgentRuntime.mockResolvedValue({} as AgentRuntime);
+      runtimeMocks.assembleSession.mockResolvedValue({} as AgentRuntime);
       const agentIdentity = { displayName: "Executor instance" };
       runtimeMocks.runtimeEnvironmentCreate.mockImplementationOnce((input) => ({
         kind: "environment", input, agentIdentity, workspace: { path: workspace },
       }));
-      const configuration = projectRuntimeConfiguration(createRuntimeConfigurationSnapshot({}));
+      const configuration = projectRuntimeConfiguration(createRuntimeConfigurationSnapshot({ agent: agentIdentity }));
       const mcpTool = {
         name: "mcp__alpha__lookup",
         description: "lookup",
@@ -135,7 +135,7 @@ describe("executor role conversation runtime production assembly", () => {
 
       await substrate.createConversationRuntime(workspace, "ws:scene-a:primary");
 
-      const issued = runtimeMocks.createAgentRuntime.mock.calls[0]![0];
+      const issued = runtimeMocks.assembleSession.mock.calls[0]![0];
       const base = mainProfile({ agentIdentity, hasWorkspace: workspace !== null });
       expect(issued.profile).toEqual({
         ...base,
@@ -146,7 +146,8 @@ describe("executor role conversation runtime production assembly", () => {
       expect(issued.extraTools.map((tool: { name: string }) => tool.name)).toEqual([
         mcpTool.name, "workscene_task_list", "workscene_task_stop", "propose_advancement", "workmode_exit",
       ]);
-      expect(issued.extraTools[0]).toBe(mcpTool);
+      expect(issued.extraTools[0]).toEqual(mcpTool);
+      expect(Object.isFrozen(issued.extraTools[0])).toBe(true);
       expect(issued.extraTools.find((tool: { name: string }) => tool.name === "workmode_exit")).toMatchObject({
         needsPermission: true,
         requiresExplicitConfirmation: true,
@@ -156,7 +157,7 @@ describe("executor role conversation runtime production assembly", () => {
       expect(substrate.capabilityCatalog().tools).toEqual(expect.arrayContaining(["workscene_task_list", "workscene_task_stop"]));
       runtimeMocks.runtimeEnvironmentCreate.mockImplementationOnce((input) => ({ kind: "environment", input, agentIdentity, workspace: { path: workspace } }));
       await substrate.createConversationRuntime(workspace, "ws:scene-a:primary", { tools: ["workmode_exit"], mcpServers: [], providerIds: [] });
-      const frozen = runtimeMocks.createAgentRuntime.mock.calls[1]![0];
+      const frozen = runtimeMocks.assembleSession.mock.calls[1]![0];
       expect(frozen.extraTools.map((tool: { name: string }) => tool.name)).toEqual(["workmode_exit"]);
       expect(frozen.executionMcpServers).toEqual([]);
       expect(frozen.profile.enabledTools).toEqual([]);
@@ -199,7 +200,7 @@ describe("executor role conversation runtime production assembly", () => {
 
   it("forwards explicit workscene identity and keeps ordinary workspace runtimes in main mode", async () => {
     const runtime = {} as AgentRuntime;
-    runtimeMocks.createAgentRuntime.mockResolvedValue(runtime);
+    runtimeMocks.assembleSession.mockResolvedValue(runtime);
     const configuration = projectRuntimeConfiguration(
       createRuntimeConfigurationSnapshot({}),
     );
@@ -225,7 +226,7 @@ describe("executor role conversation runtime production assembly", () => {
       "/scene-workspace",
       "ws:scene-a:primary",
     );
-    expect(runtimeMocks.createAgentRuntime).toHaveBeenNthCalledWith(
+    expect(runtimeMocks.assembleSession).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({
         primaryRole: "power",
@@ -237,7 +238,7 @@ describe("executor role conversation runtime production assembly", () => {
     expect(runtimeMocks.runtimeEnvironmentCreate).toHaveBeenNthCalledWith(1, {
       workspace: "/scene-workspace",
     });
-    const worksceneSecurity = runtimeMocks.createAgentRuntime.mock.calls[0]![0]
+    const worksceneSecurity = runtimeMocks.assembleSession.mock.calls[0]![0]
       .securityExecution;
     expect(worksceneSecurity).toMatchObject({
       context: { sceneId: "scene-a" },
@@ -247,7 +248,7 @@ describe("executor role conversation runtime production assembly", () => {
       1,
       expect.objectContaining({ kind: "assignment", mode: "work" }),
     );
-    const workPrompt = await runtimeMocks.createAgentRuntime.mock.calls[0]![0]
+    const workPrompt = await runtimeMocks.assembleSession.mock.calls[0]![0]
       .windowPrompt.project(skillProjectionQuery);
     expect(workPrompt.content).toContain(
       "ZX_EXECUTOR_WORK_SKILL",
@@ -260,7 +261,7 @@ describe("executor role conversation runtime production assembly", () => {
       "/ordinary-workspace",
       "ordinary-conversation",
     );
-    const mainParams = runtimeMocks.createAgentRuntime.mock.calls[1]![0];
+    const mainParams = runtimeMocks.assembleSession.mock.calls[1]![0];
     expect(mainParams.profile).toEqual(mainProfile({ hasWorkspace: true }));
     expect(runtimeMocks.modelProviderCreate).toHaveBeenNthCalledWith(2, {
       primaryRole: "main",
@@ -277,9 +278,9 @@ describe("executor role conversation runtime production assembly", () => {
       undefined,
       binding,
     );
-    expect(runtimeMocks.createAgentRuntime.mock.lastCall![0].securityExecution.context)
+    expect(runtimeMocks.assembleSession.mock.lastCall![0].securityExecution.context)
       .toEqual({ workspace: binding });
-    expect(mainParams.primaryRole).toBeUndefined();
+    expect(mainParams.primaryRole).toBe("main");
     expect(createToolImplementation).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({ kind: "assignment", mode: "main" }),
@@ -298,7 +299,7 @@ describe("executor role conversation runtime production assembly", () => {
 
 describe("executor role job runtime production assembly", () => {
   it("freezes remote job tool and server inventories while newer MCP connections are available", async () => {
-    runtimeMocks.createAgentRuntime.mockResolvedValue({} as AgentRuntime);
+    runtimeMocks.assembleSession.mockResolvedValue({} as AgentRuntime);
     const configuration = projectRuntimeConfiguration(createRuntimeConfigurationSnapshot({}));
     const substrate = new ExecutorRuntimeSubstrate({
       zhixingHome: "/executor-home", modelConfiguration: configuration.model, kernelEnvironmentConfiguration: configuration.kernelEnvironment,
@@ -307,22 +308,23 @@ describe("executor role job runtime production assembly", () => {
       systemProtectedPaths: [], interactions: {} as never, artifactStore: () => ({} as ArtifactStore),
       deviceCapacity: { interactive: {} as never, scheduler: {} as never, orchestration: {} as never },
     });
-    await substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker, { tools: ["read", "mcp__alpha__tool"], mcpServers: ["alpha"] });
-    const issued = runtimeMocks.createAgentRuntime.mock.lastCall![0];
+    const workspace = { deviceId: "device-1", bindingRef: "binding-1", workspaceBindingRevision: 3 };
+    expect(() => substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker, { tools: ["read"], mcpServers: [] })).toThrow("unavailable tools");
+    await substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker, { tools: ["read", "mcp__alpha__tool"], mcpServers: ["alpha"] }, workspace);
+    const issued = runtimeMocks.assembleSession.mock.lastCall![0];
     expect(issued.profile.enabledTools).toEqual(["read"]);
     expect(issued.extraTools.map(t => t.name)).toEqual(["mcp__alpha__tool"]);
     expect(issued.executionMcpServers).toEqual(["alpha"]);
-    // 无工作区的 job 是主范围
-    expect(issued.securityExecution.context).toEqual({});
-
-    // 清单带工作区绑定：授权范围按该绑定及修订，不写死主范围
-    const workspace = { deviceId: "device-1", bindingRef: "binding-1", workspaceBindingRevision: 3 };
+    expect(issued.securityExecution.context).toEqual({workspace});
+    await substrate.createJobRuntime({kind:"agent-turn",prompt:"task"}, {} as IConfirmationBroker,
+      { tools: ["mcp__alpha__tool"], mcpServers: ["alpha"] });
+    expect(runtimeMocks.assembleSession.mock.lastCall![0].securityExecution.context).toEqual({});
     await substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker,
       { tools: ["read"], mcpServers: [] }, workspace);
-    expect(runtimeMocks.createAgentRuntime.mock.lastCall![0].securityExecution.context).toEqual({ workspace });
+    expect(runtimeMocks.assembleSession.mock.lastCall![0].securityExecution.context).toEqual({ workspace });
   });
   it("provides a real remote-main support entry without any workscene and returns its result to the original goal", async () => {
-    runtimeMocks.createAgentRuntime.mockResolvedValue({} as AgentRuntime);
+    runtimeMocks.assembleSession.mockResolvedValue({} as AgentRuntime);
     const configuration = projectRuntimeConfiguration(createRuntimeConfigurationSnapshot({}));
     const tools = createMcpManagementTools({ search: vi.fn(), readSource: vi.fn(), snapshot: async () => [] }, { deviceId: "remote", revision: () => "r1", canConnect: false });
     const substrate = new ExecutorRuntimeSubstrate({
@@ -334,7 +336,7 @@ describe("executor role job runtime production assembly", () => {
     });
     const profile = projectConversationCapabilitiesForDevice({ profile: { tools: [...mainProfile().enabledTools, "mcp_discover", "mcp_connect"], mcpServers: [], providerIds: [] }, ownerDeviceId: "anchor", executorDeviceId: "remote", capabilities: substrate.capabilityCatalog() });
     await substrate.createConversationRuntime("/remote-project", "remote-main", profile);
-    const actual = runtimeMocks.createAgentRuntime.mock.lastCall![0];
+    const actual = runtimeMocks.assembleSession.mock.lastCall![0];
     expect(actual.extraTools.map(t => t.name)).toEqual(["mcp_discover", "mcp_delegate"]);
     const bus = createEventBus<AgentEventMap>({ lineage: "main" });
     let intent: PostTurnControlIntent | undefined;
@@ -393,12 +395,12 @@ describe("executor role job runtime production assembly", () => {
       {} as IConfirmationBroker,
       { tools: ["memory"], mcpServers: [] },
     )).toThrow("Job requested unavailable tools: memory");
-    expect(runtimeMocks.createAgentRuntime).not.toHaveBeenCalled();
+    expect(runtimeMocks.assembleSession).not.toHaveBeenCalled();
   });
 
   it("constructs jobs through the scheduler runtime substrate", async () => {
     const runtime = {} as AgentRuntime;
-    runtimeMocks.createAgentRuntime.mockResolvedValueOnce(runtime);
+    runtimeMocks.assembleSession.mockResolvedValueOnce(runtime);
     const schedulerCapacity = {} as AgentRuntimeCapacityBinding;
     const orchestrationCapacity = {} as AgentRuntimeCapacityBinding;
     const artifactStore = {} as ArtifactStore;
@@ -429,9 +431,10 @@ describe("executor role job runtime production assembly", () => {
         { kind: "agent-turn", prompt: "scheduled" },
         confirmationBroker,
         { tools: [...mainProfile().enabledTools], mcpServers: [] },
+        { deviceId: "device-1", bindingRef: "binding-1", workspaceBindingRevision: 3 },
       ),
     ).resolves.toBe(runtime);
-    expect(runtimeMocks.createAgentRuntime).toHaveBeenCalledWith(
+    expect(runtimeMocks.assembleSession).toHaveBeenCalledWith(
       expect.objectContaining({
         confirmationBroker,
         toolImplementation,
@@ -444,7 +447,7 @@ describe("executor role job runtime production assembly", () => {
     expect(runtimeMocks.modelProviderCreate).toHaveBeenCalledWith({
       primaryRole: "main",
     });
-    expect(runtimeMocks.createAgentRuntime.mock.calls[0]![0].profile).toEqual(mainProfile());
+    expect(runtimeMocks.assembleSession.mock.calls[0]![0].profile).toEqual(mainProfile());
     expect(runtimeMocks.runtimeEnvironmentCreate).toHaveBeenCalledWith({});
     expect(createToolImplementation).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -453,7 +456,7 @@ describe("executor role job runtime production assembly", () => {
         artifacts: artifactStore,
       }),
     );
-    const jobPrompt = await runtimeMocks.createAgentRuntime.mock.calls[0]![0]
+    const jobPrompt = await runtimeMocks.assembleSession.mock.calls[0]![0]
       .windowPrompt.project(skillProjectionQuery);
     expect(jobPrompt.content).toContain(
       "ZX_EXECUTOR_MAIN_SKILL",

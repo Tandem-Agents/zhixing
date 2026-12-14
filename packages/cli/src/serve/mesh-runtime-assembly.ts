@@ -26,6 +26,7 @@ import type {
   MeshRoleBootConfig,
   RunExecutorPort,
   RunSubmissionPort,
+  JobInteractionSettlementPort,
   EvidenceHandlerPort,
   HomeTrustRecord,
 } from "@zhixing-ai/core/contracts";
@@ -52,6 +53,7 @@ import {
 } from "./program-conversation-mesh.js";
 import {
   canonicalize,
+  executorIdForDevice,
   type DeviceLifecycleAbort,
   type ExecutorRemovalLifecycleIdentity,
   type ExecutorRemovalReceipt,
@@ -61,6 +63,7 @@ import {
   MeshEndpointDirectory,
 } from "@zhixing-ai/mesh/bootstrap";
 import type { TrustedMeshPeer } from "@zhixing-ai/mesh/handshake";
+import type { MeshServiceClient } from "@zhixing-ai/mesh/request-channel";
 import type { DeviceKey } from "@zhixing-ai/mesh/device-identity";
 import { loadActiveAnchorIssuerKey } from "@zhixing-ai/mesh/device-key-store";
 import { MeshServiceRegistry } from "@zhixing-ai/mesh/service-registry";
@@ -217,7 +220,6 @@ import {
   registerDeviceRemovalIssuerMeshService,
   registerDeviceRemovalTargetMeshService,
 } from "./device-removal-mesh.js";
-import { executorIdForDevice } from "./executor-identity.js";
 
 type AnchorPostInstallDescriptor =
   | PlannedAnchorPostInstallDescriptor
@@ -288,7 +290,7 @@ function routedSubmissionMeshRole(
   protocol: ConversationProtocolRuntime,
   jobRelays: JobRelayObligationDirectory | undefined,
 ): {
-  readonly submission: RunSubmissionPort;
+  readonly submission: RunSubmissionPort & JobInteractionSettlementPort;
   readonly submissionGuard: AssignmentSubmissionPreflightPort;
 } {
   const conversation = protocol.submissionMeshRole();
@@ -326,6 +328,8 @@ function routedSubmissionMeshRole(
         isJob(context)
           ? jobJournal(context, assignmentId).submitCancelProof(assignmentId, proof, context)
           : conversation.submission.submitCancelProof(assignmentId, proof, context),
+      completeInteractionSettlement: (assignmentId, proof, context) =>
+        jobJournal(context, assignmentId).completeInteractionSettlement(assignmentId, proof, context),
       mirrorInteractions: (assignmentId, batch, context) =>
         isJob(context)
           ? jobJournal(context, assignmentId).mirrorInteractions(assignmentId, batch, context)
@@ -691,9 +695,11 @@ export class MeshRuntimeAssembly
               return;
             }
             await options.executor!.ledger.beginOwnerCancellation(assignmentId, fence, context);
-            if (worker?.requestOwnerCancellation(assignmentId) === false) return;
+            if (await worker?.requestOwnerCancellation(assignmentId) === false) return;
             await options.executor!.ledger.finishOwnerCancellation(assignmentId, fence, context);
           },
+          readToolOutput: (...args) => options.executor!.ledger.readToolOutput(...args),
+          verifyWriterStop:(...args)=>options.executor!.ledger.verifyWriterStop(...args),
           supersede: (assignmentId, fence, context) =>
             options.executor!.ledger.supersede(assignmentId, fence, context),
           queryLedger: (assignmentId, context, range) =>
@@ -794,13 +800,15 @@ export class MeshRuntimeAssembly
     if (roles.has("executor")) {
       const anchorId = () => this.#currentAnchorDeviceId();
       worker = new ConversationAssignmentWorker({
-        inputFor: async envelope => {
+        currentExecutionDigest: options.authority.currentExecutionDigest,
+        inputFor: async (envelope, reattach, signal) => {
           const address = { conversationId: envelope.work.conversationId, runId: envelope.work.runId, assignmentId: envelope.assignmentId };
           if (roles.has("anchor") && options.protocol) {
             const port = await options.protocol.remoteRunInput(address, envelope.executorId);
-            await port.open(); return port;
+            if (!reattach) await port.open();
+            return port;
           }
-          return createMeshRunInput(() => this.connections.client(anchorId()), address);
+          return createMeshRunInput(() => this.connections.client(anchorId()), address, reattach, signal);
         },
         ledger: options.executor!.ledger,
         runtimeFactory: options.executor!.runtimeFactory,
@@ -1933,8 +1941,8 @@ export class MeshRuntimeAssembly
 
   /** owner 侧获取指定 executor 的 job 答复转交客户端(JobRelayOpening.answers)。 */
   jobInteractionForExecutor(executorId: string): JobInteractionMeshClient {
-    const deviceId = this.#activeExecutorDeviceId(executorId);
-    return new JobInteractionMeshClient(this.connections.client(deviceId));
+    const deviceId = this.#assignedExecutorDeviceId(executorId);
+    return new JobInteractionMeshClient(this.#jobClient(deviceId));
   }
 
   /** Remote job candidates use the same authenticated executor links as conversations. */
@@ -1952,20 +1960,33 @@ export class MeshRuntimeAssembly
   }
 
   /** Owner-side job dispatcher for one authenticated remote executor. */
-  jobExecutorFor(
-    executorId: string,
-    authorizationFor: (
-      assignmentId: string,
-    ) => Promise<AssignmentArtifactAuthority>,
-  ): RunExecutorPort {
-    const deviceId = this.#activeExecutorDeviceId(executorId);
+  jobExecutorFor(executorId: string): RunExecutorPort {
+    const deviceId = this.#assignedExecutorDeviceId(executorId);
     return this.#composition.executorPort(deviceId, {
+      client: this.#jobClient(deviceId),
       verifier: this.options.authority.verifier,
-      authorizationFor,
+      authorizationFor: assignmentId => this.#jobAuthority(assignmentId),
     });
   }
 
-  /** Remote-only evidence mechanism; Host owns local/Mesh selection. */
+  #jobAuthority(assignmentId: string): AssignmentArtifactAuthority {
+    const authority = this.options.jobRelays?.authorityFor(assignmentId);
+    if (!authority) throw new JobInteractionRuntimeUnavailableError("Job assignment is not registered");
+    return authority;
+  }
+
+  // An existing assignment survives loss of its connection. The registry
+  // resolves the channel on every call, after we recheck the executor role.
+  #jobClient(deviceId: string): MeshServiceClient {
+    const client = this.connections.client(deviceId);
+    return {
+      request: (...args) => {
+        if (!this.#peerHasRole(deviceId, "executor")) throw new TypeError("Job executor is no longer authorized");
+        return client.request(...args);
+      },
+    };
+  }
+
   remoteEvidenceClient(executorId: string): EvidenceHandlerPort | undefined {
     try {
       const deviceId = this.#activeExecutorDeviceId(executorId);
@@ -1978,16 +1999,17 @@ export class MeshRuntimeAssembly
     }
   }
 
+  #assignedExecutorDeviceId(executorId: string): string {
+    const target = this.options.executorTopologyDirectory.forExecutor(executorId);
+    if (!target || !this.#peerHasRole(target.deviceId, "executor")) {
+      throw new Error(`Executor is unavailable: ${executorId}`);
+    }
+    return target.deviceId;
+  }
+
   #activeExecutorDeviceId(executorId: string): string {
-    const deviceId = this.#control.currentTrust().members
-      .filter(
-        (member) =>
-          member.state === "active" &&
-          member.roles.includes("executor"),
-      )
-      .map((member) => member.device.deviceId)
-      .find((candidate) => executorIdForDevice(candidate) === executorId);
-    if (!deviceId || !this.connections.has(deviceId)) {
+    const deviceId = this.#assignedExecutorDeviceId(executorId);
+    if (!this.connections.has(deviceId)) {
       throw new Error(`Executor data plane is unavailable: ${executorId}`);
     }
     return deviceId;
@@ -2056,9 +2078,9 @@ export class MeshRuntimeAssembly
     if (!this.options.protocol) {
       throw new TypeError("Local anchor role is not enabled for artifact authorization");
     }
-    const durable = await this.options.protocol.assignmentArtifactAuthority(
-      request.assignmentId,
-    );
+    const durable = request.capability.scope.execution === "job"
+      ? this.#jobAuthority(request.assignmentId)
+      : await this.options.protocol.assignmentArtifactAuthority(request.assignmentId);
     if (
       canonicalize(durable.capability) !== canonicalize(request.capability) ||
       canonicalize(durable.activation) !== canonicalize(request.activation)

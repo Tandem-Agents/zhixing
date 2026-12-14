@@ -1,9 +1,20 @@
+import { bindHostExecution } from "../runtime/engine-adapters.js";
+import { mainProfile } from "@zhixing-ai/orchestrator/profile";
+import { createConversationRuntimeProjection, createRuntimeToolProjection } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
+import { createSessionHost } from "../serve/session-host.js";
+import { DurableConversationInteractionObserver } from "../serve/durable-conversation-interactions.js";
+import { executionTurnContext } from "../serve/execution-turn-context.js";
+import { projectRuntimeConfiguration } from "../runtime/runtime-configuration-projections.js";
+import { createDeviceCapacityRuntime } from "./device-capacity-fixture.js";
+import { InMemoryTaskListStore } from "../runtime/task-list-stores.js";
+import { TaskListService } from "@zhixing-ai/core/conversation/application";
+import type { AssignmentMutationOverlayRecord, AssignmentMutationPort } from "@zhixing-ai/core/contracts";
 /**
  * 单元 2 · 端到端四协议运行接合、持久化恢复、旧执行器门控与基础配置入口验证
  *
  * 覆盖：
- * 1. ModelRuntimePort + createAgentRuntime + 真实本机 HTTP（OpenAI Responses 2 调用工具往返
- *    前缀字节不变 + task_list 实时刷新 + GPT-6.2 developer 首位 + 窗口重建诚实开新代际）；
+ * 1. ModelRuntimePort + 双角色会话宿主 + 真实本机 HTTP（OpenAI Responses 2 调用工具往返
+ *    同源续接与显式重放 + task_list 实时刷新 + GPT-6.2 developer 首位 + 窗口重建诚实开新代际）；
  * 2. Google Interactions 多 thought / 空摘要纯签名 + 工具往返 + TranscriptShardStore 耐久落盘
  *    与倒读恢复 + 同源换型号重传 + 跨连接/改址/跨协议隔离；
  * 3. 旧 v1 执行器门控（携带 ThinkingBlock.protocolState 或新协议连接的派发拒绝 v1 执行器）；
@@ -34,7 +45,7 @@ import {
   ShardedTranscriptStore,
 } from "@zhixing-ai/core/transcript";
 import {
-  createAgentRuntime,
+  assembleSession,
   createKernelRuntimeEnvironment,
   createKernelWindowPromptProjection,
   type KernelSecurityExecutionFactory,
@@ -174,7 +185,7 @@ function createTestSecurityExecution(): KernelSecurityExecutionFactory {
 }
 
 describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore + /config + error chain", () => {
-  it("drives a real 2-call OpenAI Responses tool roundtrip through ModelRuntimePort + createAgentRuntime with byte-identical HTTP prefix, live task_list C1, clean transcript, and honest reset on window rebuild", async () => {
+  it.each(["replay", "anchor", "executor"] as const)("drives a real 2-call OpenAI Responses roundtrip with %s host projection, live tasks and honest window reset", async mode => {
     const server = await startServer((_req, res, idx) => {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (idx === 0) {
@@ -189,7 +200,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
             `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_e2e_1", call_id: "call_e2e_1", name: "mark_done", arguments: "" } })}\n\n`,
             `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: "response.function_call_arguments.delta", output_index: 2, item_id: "fc_e2e_1", delta: "{}" })}\n\n`,
             `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_e2e_1", call_id: "call_e2e_1", name: "mark_done", arguments: "{}" } })}\n\n`,
-            `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_e2e_1", status: "completed", output: [{ type: "function_call" }], usage: { input_tokens: 500, output_tokens: 30, total_tokens: 530, input_tokens_details: { cached_tokens: 100 }, output_tokens_details: { reasoning_tokens: 10 } } } })}\n\n`,
+            `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: mode === "replay" ? undefined : "resp_e2e_1", status: "completed", output: [{ type: "function_call" }], usage: { input_tokens: 500, output_tokens: 30, total_tokens: 530, input_tokens_details: { cached_tokens: 100 }, output_tokens_details: { reasoning_tokens: 10 } } } })}\n\n`,
           ].join(""),
         );
         return;
@@ -240,46 +251,77 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       { connectionId: "openai", adapter: "openai-responses", ready: true },
     ]);
 
-    const factory = createHostKernelModelProviderFactory({
-      configuration: config,
-      credentials,
-      modelRuntimePort: port,
+    const conversationId = "conv-resp-e2e";
+    const service = new TaskListService(new InMemoryTaskListStore());
+    const tasks: TaskItem[] = [{ id: "1", content: "检查日志", status: "in_progress" }];
+    if (mode === "replay") await service.set(conversationId, tasks);
+    const staged: AssignmentMutationOverlayRecord[] = [];
+    const assignmentMutations: AssignmentMutationPort = {
+      execution: "conversation", assignmentId: "e2e",
+      async stage({ mutation, operationId, domain }) {
+        const record = { recordSeq: staged.length + 1, requestId: operationId, mutationDigest: "digest" };
+        staged.push({ ...record, mutation, domain });
+        return { ...record, kind: "assignment-mutation-staged" };
+      },
+      async readOverlay() { return staged; },
+    };
+    const ingress = {
+      kind: "first-party" as const, ingressId: "turn-1", surfacePrincipal: "owner",
+      deviceId: "executor", receivedAt: new Date().toISOString(),
+    };
+    const turnContext = mode === "replay" ? undefined : executionTurnContext({
+      ingress, controlContext: [{ source: "owner-turn-context", block: JSON.stringify({
+        turnId: ingress.ingressId, inProgress: true, tasks: new TaskListProvider(() => tasks).render(),
+        scheduler: { title: "调度", body: "调度-本轮" }, acceptance: "验收条件-本轮",
+      }) }],
     });
-
-    let tasks: TaskItem[] = [{ id: "1", content: "检查日志", status: "in_progress" }];
     const markDoneTool: ToolDefinition = {
       name: "mark_done",
       description: "标记任务完成",
       inputSchema: { type: "object", properties: {} },
       boundaries: [{ boundaryType: "app-state", access: "write", dynamic: false }],
       async call() {
-        tasks = [{ id: "1", content: "检查日志", status: "completed" }];
+        const items = [{ id: "1", content: "检查日志", status: "completed" as const }];
+        if (mode === "replay") await service.set(conversationId, items);
+        else await assignmentMutations.stage({
+          operationId: "mark-done", domain: "session",
+          mutation: { kind: "task-list-op", op: { op: "set", state: { items } } },
+        });
         return { content: "done" };
       },
     };
 
-    const runtime = await createAgentRuntime({
-      modelProvider: factory.create({ primaryRole: "main" }),
-      primaryRole: "main",
-      runtimeEnvironment: createKernelRuntimeEnvironment({
-        agentIdentity: { displayName: "知行" },
-        sessionType: "interactive",
-        workspace: { source: "none", path: null },
-        globalConfigPath: path.join(makeTempDir("zhixing-unit2-env-"), "config.jsonc"),
-      }),
-      toolImplementation: createTestToolImplementation(),
-      securityExecution: createTestSecurityExecution(),
-      windowPrompt: createTestWindowPrompt(),
-      extraTools: [markDoneTool],
-      turnContextProviders: [new TaskListProvider(() => tasks)],
+    const zhixingHome = makeTempDir("zhixing-unit2-env-");
+    const capacity = createDeviceCapacityRuntime(zhixingHome);
+    const projected = projectRuntimeConfiguration(config);
+    const host = createSessionHost({
+      zhixingHome,
+      modelConfiguration: projected.model, kernelEnvironmentConfiguration: projected.kernelEnvironment,
+      credentials, modelRuntimePort: port, interactions: new DurableConversationInteractionObserver(),
+      systemProtectedPaths: [],
+      deviceCapacity: {
+        interactive: capacity.workload("workload-interactive"), scheduler: capacity.workload("workload-scheduler"),
+        orchestration: capacity.workload("workload-orchestration"),
+      },
+    }, mode === "executor" ? undefined : {
+      taskListService: service,
+      getSchedulerStatus: () => ({ active: [], recentlyCompleted: [], recentlyFailed: [] }),
     });
+    const runtime = await host.createConversationRuntime(createConversationRuntimeProjection({
+      workspace: null, primaryRole: "main",
+      profile: { ...mainProfile({ hasWorkspace: false }), enabledTools: [] },
+      runtimeTools: createRuntimeToolProjection({
+        implementation: createTestToolImplementation(), extraTools: [markDoneTool], executionMcpServers: [],
+      }),
+      securityExecution: createTestSecurityExecution(), windowPrompt: createTestWindowPrompt(),
+    }));
     cleanups.push(() => runtime.dispose("shutdown"));
 
     const completion = await runtime.run({
-      identity: { conversationId: "conv-resp-e2e", turnIndex: 0, source: "terminal" },
+      identity: { conversationId, turnIndex: 0, source: "terminal", turnContext },
       modelInput: { messages: [userMessage("执行检查")] },
       control: {},
-      correctness: {},
+      correctness: mode === "replay" ? {} : { assignmentMutations },
       observation: {},
     });
 
@@ -293,28 +335,30 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
     expect(server.requests[0]!.body.instructions).toBeUndefined();
     expect(req1Input[0]!.role).toBe("developer");
 
-    // 2. Call 2 在 R0 之前的前缀（developer + U0 + user(C0)）与 Call 1 逐字节完全一致
-    expect(req2Input.slice(0, req1Input.length)).toEqual(req1Input);
+    expect(server.requests[1]!.body.store).toBe(false);
     expect(JSON.stringify(req1Input.at(-1))).toContain("[~] 检查日志");
     expect(req1Input.at(-1)!.role).toBe("user");
 
     // 3. Call 2 尾部刷新后的 C1 为普通 user 角色，包含更新后的任务状态
     expect(req2Input.at(-1)!.role).toBe("user");
     expect(JSON.stringify(req2Input.at(-1))).toContain("[x] 检查日志");
-
-    // 4. Call 2 原样重放 reasoning(enc_e2e_xyz) + commentary message + function_call + function_call_output
-    expect(req2Input[req1Input.length]).toEqual({
-      type: "reasoning",
-      id: "rs_e2e_1",
-      summary: [{ type: "summary_text", text: "规划工具调用" }],
-      encrypted_content: "enc_e2e_xyz",
-    });
-    expect(req2Input[req1Input.length + 1]).toMatchObject({
-      type: "message",
-      role: "assistant",
-      phase: "commentary",
-      id: "msg_e2e_1",
-    });
+    if (mode === "replay") {
+      expect(server.requests[1]!.body.previous_response_id).toBeUndefined();
+      expect(req2Input.slice(0, req1Input.length)).toEqual(req1Input);
+      expect(req2Input[req1Input.length]).toEqual({
+        type: "reasoning", id: "rs_e2e_1",
+        summary: [{ type: "summary_text", text: "规划工具调用" }], encrypted_content: "enc_e2e_xyz",
+      });
+      expect(req2Input[req1Input.length + 1]).toMatchObject({
+        type: "message", role: "assistant", phase: "commentary", id: "msg_e2e_1",
+      });
+    } else {
+      expect(server.requests[1]!.body.previous_response_id).toBe("resp_e2e_1");
+      expect(req2Input.some(item => item.type === "function_call_output" && item.call_id === "call_e2e_1")).toBe(true);
+      expect(JSON.stringify(req2Input)).not.toMatch(/enc_e2e_xyz|执行检查/);
+      expect(JSON.stringify(req1Input)).toContain("验收条件-本轮");
+      expect(JSON.stringify(req1Input.at(-1))).toContain("调度-本轮");
+    }
 
     // 5. 权威转录记录中绝不含 <turn-context>，但完整保真 protocolState
     expect(JSON.stringify(completion.artifacts.runRecord.messages)).not.toContain("<turn-context>");
@@ -332,6 +376,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       observation: {},
     });
     const req3Input = server.requests[2]!.body.input as Array<Record<string, unknown>>;
+    expect(server.requests[2]!.body.previous_response_id).toBeUndefined();
     expect(JSON.stringify(req3Input)).not.toContain("enc_e2e_xyz");
   });
 
@@ -402,7 +447,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       configuration: config,
       credentials,
     });
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       modelProvider: googleFactory.create({ primaryRole: "main" }),
       primaryRole: "main",
       runtimeEnvironment: createKernelRuntimeEnvironment({

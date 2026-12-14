@@ -4,6 +4,7 @@ import type {
   ConversationRunState,
   Digest,
   IsoTime,
+  JsonValue,
   InteractionDisplay,
   JobRunState,
   Signature,
@@ -70,7 +71,7 @@ export type ControlResultBody =
   | { t: "job-cancel"; runState: JobRunState }
   | {
       t: "uncertain-resolve";
-      state: UncertainResolutionTargetState;
+      state: UncertainResolutionTargetState | "uncertain";
       factDigest: Digest;
     }
   | { t: "delivery-resolve"; applied: boolean };
@@ -245,7 +246,7 @@ export interface TrustSedimentFact {
   pattern: { tool: string; argument: string };
   riskLevel: "low" | "medium" | "high";
   /** 触发沉淀的那次操作；owner 据此核对模式是它的代表建议模式。 */
-  operation: { tool: string; arguments: Record<string, unknown> };
+  operation: { tool: string; arguments: Record<string, JsonValue> };
   /** 贡献时间线；用户贡献带产生它的确认请求 id。 */
   contributors: Array<{ origin: "user" | "steward"; timestamp: number; requestId?: string }>;
 }

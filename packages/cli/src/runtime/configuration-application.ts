@@ -1,3 +1,4 @@
+import { runTextActions } from "@zhixing-ai/runtime-host/text-actions";
 /** Node 配置保存/应用编排，复用 Configuration、Secret、Channel 与 MCP owners。 */
 import { randomUUID } from "node:crypto";
 import type { ChannelStatus } from "@zhixing-ai/core/channels";
@@ -385,7 +386,7 @@ export async function prepareMcpConfiguration(deps: McpConfigurationDeps) {
   const inferLlm: NonNullable<ConstructorParameters<typeof McpManagementApplication>[0]["llm"]> = (prompt, signal) =>
     deps.llmComplete(prompt, "main", signal);
   if (deps.llmConsume) inferLlm.consume = (prompt, consume, signal) => deps.llmConsume!(prompt, consume, 'main', signal);
-  const application = new McpManagementApplication({ discovery: management, llm: inferLlm });
+  const application = new McpManagementApplication({ discovery: management, runTextActions, llm: inferLlm });
 
   // 连接状态取进屏时刻的宿主快照——管理屏打开期间不实时刷新(编辑器 runtime
   // 期望同步读;状态权威在宿主,重开 /mcp 即最新)。
@@ -401,5 +402,5 @@ export async function prepareMcpConfiguration(deps: McpConfigurationDeps) {
     // 阶段2：搜索引导选中真实包后，读其 README 提取启动配置（与 mcpResolve 分开）
     mcpExtract: (name: string, signal?: AbortSignal) => application.extract(name, signal),
   };
-  return { runtime, mcpApplication: (editor: McpManagementEditorPort) => new McpManagementApplication({ discovery: management, llm: inferLlm, editor }) };
+  return { runtime, mcpApplication: (editor: McpManagementEditorPort) => new McpManagementApplication({ discovery: management, runTextActions, llm: inferLlm, editor }) };
 }

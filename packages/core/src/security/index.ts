@@ -77,6 +77,7 @@ export { DurablePermissionRuleStore, GLOBAL_PERMISSION_BUCKET } from "./durable-
 export {
   ExplicitApprovalEffects,
   explicitApprovalBucket,
+  explicitApprovalVerdict,
   explicitApprovalRuleId,
   trustSedimentRuleId,
 } from "./explicit-approvals.js";

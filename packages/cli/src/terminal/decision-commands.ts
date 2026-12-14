@@ -156,6 +156,7 @@ export class TerminalDecisionCommands {
           options: [
             { value: 'return', label: '暂不处理', tone: 'muted' },
             { value: 'user-abandoned', label: '结束这次运行', description: '保留已有操作，不再执行本轮', tone: 'primary' },
+            { value: 'user-verified-writer-stopped', label: '我已核实本轮所有旧操作都无法再写入', description: '仅在最终提交已被封住，或写者已终止且在途提交均已排尽时选择。解除冲突保护，保留待核实结果。', tone: 'danger' },
             { value: 'user-verified-side-effects', label: '我已检查已有操作，结束本轮', description: '记录已核实的裁决，不重做操作' },
             { value: 'user-retry-acknowledged', label: '接受重复风险，重新执行', description: '仅在确认可以重复操作后选择', tone: 'danger' },
           ], initialValue: 'return', submitLabel: '确认', cancelLabel: '返回',
@@ -164,7 +165,8 @@ export class TerminalDecisionCommands {
         scope.assertCurrent();
         await controller.resolveUncertain(notice, selected.value);
         scope.assertCurrent();
-        await this.options.publish({ title: '处理待确认结果', message: selected.value === 'user-retry-acknowledged'
+        await this.options.publish({ title: '处理待确认结果', message: selected.value === 'user-verified-writer-stopped'
+          ? '已核实旧操作无法再写入。历史结果仍待确认，本轮没有重跑。' : selected.value === 'user-retry-acknowledged'
           ? '已提交重新执行。' : '本次运行已结束，可以继续对话。' });
       }
     } catch (error) {

@@ -434,6 +434,7 @@ export interface CommitPublishFacts {
     | undefined;
   findAllowOnceInteractionOutcome(
     requestId: string,
+    assignmentId?: string,
   ):
     | { readonly t: "answered"; readonly decisionDigest: string }
     | { readonly t: "closed" }
@@ -1026,8 +1027,9 @@ export function readCommitPublishFacts(
         ? (Object.freeze({ ...entry }) as DeepReadonly<typeof entry>)
         : undefined;
     },
-    findAllowOnceInteractionOutcome: (requestId) => {
+    findAllowOnceInteractionOutcome: (requestId, assignmentId) => {
       for (const batch of state.mirrorBatches.values()) {
+        if (assignmentId !== undefined && batch.assignmentId !== assignmentId) continue;
         for (const entry of batch.batch.entries) {
           if (entry.kind !== "allow-once" || entry.requestId !== requestId) {
             continue;

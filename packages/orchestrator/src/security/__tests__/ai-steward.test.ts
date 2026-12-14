@@ -24,10 +24,28 @@ function stewardWith(chat: LLMRole["chat"]): AISecuritySteward {
 function emitting(text: string): LLMRole["chat"] {
   return async function* () {
     yield { type: "text_delta", text } as StreamEvent;
+    yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 2, outputTokens: 1 } } as StreamEvent;
   };
 }
 
 describe("AISecuritySteward", () => {
+  it.each(["missing", "error", "max_tokens", "content_filter"])("不采纳未闭合的安全结论 %s", async stop => {
+    const steward = stewardWith(async function* () {
+      yield { type: "text_delta", text: '{"decision":"safe","reason":"ok","confidence":1}' };
+      if (stop === "error") throw Error("failed");
+      if (stop !== "missing") yield { type: "message_end", stopReason: stop } as StreamEvent;
+    });
+    expect(await steward.review(INPUT)).toMatchObject({ decision: "needs-confirm", unassessed: true });
+  });
+  it("将取消交到供应端，不再采纳迟到的结论", async () => {
+    const stop = new AbortController();
+    const steward = stewardWith(async function* (req) {
+      expect(req.abortSignal).toBe(stop.signal);
+      stop.abort(Error("cancelled"));
+      yield* emitting('{"decision":"safe","reason":"ok","confidence":1}')(req);
+    });
+    await expect(steward.review(INPUT, stop.signal)).rejects.toThrow("cancelled");
+  });
   it("safe 裁决 → safe", async () => {
     const v = await stewardWith(
       emitting('{"decision":"safe","reason":"意图对齐","confidence":0.9}'),

@@ -92,6 +92,10 @@ export type JobChannelInteractions = { readonly domain: "job" } & {
 
 export type JobEnvelope = Extract<DispatchEnvelope, { execution: "job" }>;
 export type JobBundle = ReturnType<typeof validateJobSealedBundle>;
+export type CommittedJobOutcome = JobBundle["body"]["outcome"] & {
+  /** Derived from the commit, not the live assignment index retired on completion. */
+  readonly outputAssignmentId?: string;
+};
 export type JobResolutionFact = Extract<
   UncertainResolutionFact,
   { subject: { execution: "job" } }
@@ -288,7 +292,7 @@ export interface JobProjection {
   readonly resolutions: KeyedMap<string, JobResolutionFact>;
   readonly statusHistoryByRun: KeyedMap<string, JobStatusHistoryEntry[]>;
   readonly committed: KeyedMap<string, Extract<JobJournalRecord, { t: "committed" }>>;
-  readonly outcomeByRun: KeyedMap<string, JobBundle["body"]["outcome"]>;
+  readonly outcomeByRun: KeyedMap<string, CommittedJobOutcome>;
   readonly bundleAcknowledgements: KeyedMap<
     string,
     Extract<JobJournalRecord, { t: "bundle-ack-observed" }>

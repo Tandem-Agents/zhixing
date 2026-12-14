@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 /**
  * runChildAgent 集成测试 —— 装配 / 运行 / 折叠 / 永不抛 全流程
  *
@@ -26,7 +27,7 @@ import {
   type LLMRoles,
   type ToolDefinition,
 } from "@zhixing-ai/core/types";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { PermissionStore, SecurityPipeline } from "@zhixing-ai/core/security";
 import type {
   AssignmentGlobalQueryPort,
@@ -74,6 +75,8 @@ function makeBaseOpts(
 ): RunChildAgentOptions {
   const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
   return {
+    execution: bindHostExecution(),
+    securityApproval: { contextId: {kind:"main" as const}, recordApproval: () => ({ kind: "recorded" as const }) },
     provider,
     model: "mock-model",
     llmRoles: makeRoles(provider),

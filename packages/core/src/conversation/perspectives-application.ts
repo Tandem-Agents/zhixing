@@ -11,7 +11,7 @@ import {
   type OrchestrationTemplateArrayItemV1,
 } from "../orchestration/index.js";
 import type { ModelCallResourceMeter } from "../contracts/ports.js";
-import type { RunResult } from "../loop/types.js";
+import type { RunResult } from "../types/run.js";
 import type { DurableToolExecutionAuthorizer } from "../security/types.js";
 import type { AgentEventMap } from "../types/agent-events.js";
 import { AgentError } from "../types/errors.js";
@@ -56,7 +56,7 @@ export interface PerspectiveAllocation {
 
 export interface ConversationPerspectivesModelCallMetering {
   readonly meter: ModelCallResourceMeter;
-  readonly nextCallIndex: () => number;
+  readonly nextCallIndex?: () => number;
 }
 
 /**

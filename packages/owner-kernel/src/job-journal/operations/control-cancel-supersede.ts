@@ -712,7 +712,7 @@ export function decideAcceptDispatchRejection(input: {
       input.anchorEpoch,
       input.legacyAbortTickets,
     ) ||
-    (current?.state !== "dispatched" && current?.state !== "uncertain")
+    (current?.state !== "dispatched" && current?.state !== "cancel-requested" && current?.state !== "uncertain")
   ) {
     throw new Error("Dispatch rejection does not bind the current assignment");
   }

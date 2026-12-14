@@ -6,15 +6,15 @@ import type {
 import {
   assertKernelWindowPromptProjectionPort,
   type AgentRuntimeLifecycle,
-  type CreateAgentRuntimeOptions,
+  type SessionServicesOptions,
   type KernelPrimaryRoleOverrides,
   type KernelSecurityExecutionFactory,
   type KernelWindowPromptProjectionPort,
   type KernelToolImplementationPort,
 } from "@zhixing-ai/orchestrator/runtime";
 
-type RuntimeProfile = NonNullable<CreateAgentRuntimeOptions["profile"]>;
-type RuntimePrimaryRole = NonNullable<CreateAgentRuntimeOptions["primaryRole"]>;
+type RuntimeProfile = NonNullable<SessionServicesOptions["profile"]>;
+type RuntimePrimaryRole = NonNullable<SessionServicesOptions["primaryRole"]>;
 
 /**
  * Product-owned, immutable tool input for issuing any Anchor runtime.

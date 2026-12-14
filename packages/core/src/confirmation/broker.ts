@@ -43,6 +43,20 @@ import type {
 
 // ─── 常量 ───
 
+/** 取消仅撤回本次请求，不影响同一队列的其他确认。 */
+export async function requestConfirmationWithAbort(
+  broker: IConfirmationBroker, request: ConfirmationRequest, signal?: AbortSignal,
+): Promise<ConfirmationDecision> {
+  if (signal?.aborted) return { kind: "cancelled", cause: "aborted" };
+  const pending = broker.requestConfirmation(request);
+  if (!signal) return pending;
+  const abort = () => broker.cancel(request.id, "aborted");
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try { return await pending; }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
 /**
  * 已 resolve 的请求保留多久后从内存清除。
  * 学 OpenClaw 的 RESOLVED_ENTRY_GRACE_MS=15_000——允许迟到的 resolve/cancel
@@ -589,7 +603,7 @@ export class ConfirmationBroker implements IConfirmationBroker {
     terminal: TerminalRequest,
   ): Promise<boolean> {
     try {
-      await this.lifecycleObserver!.afterResolved(
+      const recorded = await this.lifecycleObserver!.afterResolved(
         entry.request,
         terminal.decision,
         terminal.source,
@@ -598,9 +612,17 @@ export class ConfirmationBroker implements IConfirmationBroker {
       this.pending.delete(entry.request.id);
       entry.terminal = undefined;
       entry.deferredTerminal = undefined;
-      this.markResolved(entry.request.id, terminal.decision);
-      entry.resolvePromise(terminal.decision);
-      terminal.emit();
+      const denial = (terminal.source.kind === "cancel" || terminal.source.kind === "expired") &&
+        recorded?.kind === "deny" ? recorded : undefined;
+      const decision = denial ?? terminal.decision;
+      this.markResolved(entry.request.id, decision);
+      entry.resolvePromise(decision);
+      if (denial) {
+        this.emitEvent("confirmation:resolved", {
+          requestId: entry.request.id, tool: entry.request.tool, decision: denial,
+          durationMs: this.now() - entry.createdAt, timestamp: this.now(),
+        });
+      } else terminal.emit();
       this.showHead();
       return true;
     } catch (error) {

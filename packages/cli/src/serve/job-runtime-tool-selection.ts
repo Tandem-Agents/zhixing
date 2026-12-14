@@ -1,3 +1,4 @@
+import { zhixingProfile } from "./zhixing-agent-profile.js";
 import type { ToolDefinition } from "@zhixing-ai/core";
 import type { JobExecutionInstruction } from "@zhixing-ai/core/contracts";
 import type { AgentRoleProfile } from "@zhixing-ai/orchestrator/profile";
@@ -21,6 +22,13 @@ export type JobRuntimeCapabilities = Pick<
 /**
  * 装配已签发 Job 的冻结能力；实时目录只能提供实现，不能扩张签发范围。
  */
+export function jobProfile(
+  agentIdentity: NonNullable<Parameters<typeof zhixingProfile>[0]>["agentIdentity"],
+  workspace?: import("@zhixing-ai/core/contracts").EnvironmentRequirement["workspace"] | null,
+) {
+  return zhixingProfile({ agentIdentity, hasWorkspace: !!workspace });
+}
+
 export function selectJobRuntimeTools(
   input: Readonly<{
     instruction: JobExecutionInstruction;

@@ -1,3 +1,4 @@
+import { meteredProviderCall } from "@zhixing-ai/orchestrator/runtime";
 import { describe, expect, it, vi } from "vitest";
 import type {
   ConversationPerspectivesDurableExecutionInput,
@@ -71,7 +72,15 @@ describe("Conversation perspective Host Correctness adapter", () => {
   });
 
   it("rebuilds the durable synthetic runtime without taking ownership of the manager", async () => {
-    const meter = {} as never;
+    const identities:string[]=[];
+    const paid:string[]=[];
+    const meter = {
+      reserve: async (r:{attemptId?:string;callIndex?:number}) => {
+        const usageId=r.attemptId ?? String(r.callIndex);
+        identities.push(usageId);return { usageId };
+      },
+      consume: async ({usageId}:{usageId:string})=>{paid.push(usageId);},
+    };
     const authorizeToolExecution = vi.fn();
     const outcome = { status: "completed" } as never;
     const runResult = { runRecord: {} } as never;
@@ -117,8 +126,14 @@ describe("Conversation perspective Host Correctness adapter", () => {
       expect(runtime.conversationId).toBe("conversation-1");
       expect(controls.authorizeToolExecution).toBe(authorizeToolExecution);
       expect(controls.modelCallMetering?.meter).toBe(meter);
-      expect(controls.modelCallMetering?.nextCallIndex()).toBe(1);
-      expect(controls.modelCallMetering?.nextCallIndex()).toBe(2);
+      const send=meteredProviderCall({
+        ...controls.modelCallMetering!,defaultMaxOutputTokens:10,
+        async *call() {yield {type:"message_end",stopReason:"end_turn",usage:{inputTokens:3,outputTokens:2}};},
+      });
+      for(let i=0;i<2;i++)for await(const frame of send({model:"test",messages:[]}))expect(frame.type).toBe("message_end");
+      expect(new Set(identities).size).toBe(2);
+      expect(identities.every(id=>id.startsWith("aux:"))).toBe(true);
+      expect(paid).toEqual(identities);
       return { outcome, runResult };
     });
 

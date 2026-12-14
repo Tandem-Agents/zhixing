@@ -1,4 +1,4 @@
-import { isOpenAdvancementSession } from '@zhixing-ai/core/advancement';
+import { advancementSessionHead } from './conversation-journal/state/session-domain.js';
 import { corruptRunJournal } from './conversation-run-contracts.js';
 import { isAuthenticatedConversationFacts, type AuthenticatedConversationFacts, type ConversationBaseLocation } from './conversation-base-source.js';
 import type { ArtifactStore, DurableLogCheckpoint, DurableProjectionReadContext } from '@zhixing-ai/core/authority';
@@ -239,7 +239,9 @@ export async function foldConversationRunExtras(input: {
       for (const raw of batch.entries) {
         const entry = validateConversationInteractionMirrorEntry(raw), key = body.assignmentId + '\0' + entry.requestId;
         if (entry.ordinal !== ordinal + 1 || entry.seq <= seq || await get('mirrorRequests', key)) throw corruptRunJournal('Interaction mirror sequence or request identity is invalid');
-        ordinal = entry.ordinal; seq = entry.seq; put('mirrorRequests', key, true);
+        ordinal = entry.ordinal; seq = entry.seq;
+        // The assignment-scoped marker locates the signed answer even if another assignment reused the request id.
+        put('mirrorRequests', key, entry.kind === 'allow-once' ? digest : true);
         if (entry.kind === 'allow-once' && await get('interactionOutcome', entry.requestId) === undefined) put('interactionOutcome', entry.requestId,
           entry.outcome.t === 'answered' ? { t: 'answered', decisionDigest: entry.outcome.decisionDigest } : { t: 'closed' });
       }
@@ -298,9 +300,7 @@ export async function foldConversationRunExtras(input: {
         put('advancementSessions', sessionId, session);
         put('advancementStatuses', sessionId, session.status);
       }
-      root.activeAdvancementSessionId = [...validated.advancementSessions.values()].find(value => value.status === 'active')?.id;
-      root.openAdvancementSessionId = [...validated.advancementSessions.values()].find(value => value.status === 'active' || value.status === 'awaiting-rubric-confirmation')?.id;
-      root.hasOpenAdvancement = [...validated.advancementSessions.values()].some(value => isOpenAdvancementSession(value)) || undefined;
+      Object.assign(root, advancementSessionHead(validated.advancementSessions));
       break;
     }
     case 'committed': {

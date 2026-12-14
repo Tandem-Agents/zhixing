@@ -1,7 +1,7 @@
 // conversation-protocol-runtime.test.ts 拆分后的共享常量与助手。
 import type { SecretRef, SecretStorePort } from "@zhixing-ai/core/contracts";
 import { userTurnInputFromText, type Message } from "@zhixing-ai/core";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { protocolDigest } from "@zhixing-ai/core/protocol";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { type ConversationMutationPublisher } from "@zhixing-ai/owner-kernel/conversation-assignment";

@@ -1,9 +1,9 @@
+import { claimWorkerExecution, assignmentModelMeter } from "./assignment-execution.js";
 import { ConfirmationBroker, type IConfirmationBroker } from "@zhixing-ai/core/confirmation";
-import { type AgentYield } from "@zhixing-ai/core/loop";
+import { getTotalInputTokens, type AgentYield, type TokenUsage } from "@zhixing-ai/core/types";
 import { type PermissionRule } from "@zhixing-ai/core/security";
 import { type ToolSideEffectObserver } from "@zhixing-ai/core";
 import {
-  createLeaseBudgetTracker,
   type AuthorityCallContext,
   type ChannelInteractionGrant,
   type ContentAssetRef,
@@ -30,6 +30,7 @@ import type {
 import {
   asError,
   assignmentSubmissionContext,
+  closeCancelledOutput,
   resumeSealedSubmission,
   retryRemoteObligation,
   submitBundleUntilAcknowledged,
@@ -46,7 +47,6 @@ import {
   createAssignmentMutationPort,
 } from "./assignment-global-state-ports.js";
 import type { JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
-import { retryResourceUsage } from "./conversation-admission-retry.js";
 
 const COMMIT_REJECTION_PREFIX = "Job commit rejected";
 const JOB_RECOVERY_PAGE_SIZE = 32;
@@ -55,13 +55,12 @@ const JOB_RECOVERY_CONCURRENCY = 4;
 type JobEnvelope = Extract<DispatchEnvelope, { execution: "job" }>;
 
 export interface JobRunOutcome {
+  readonly toolOutputs?: import("@zhixing-ai/core/contracts").JobCommitBundle["outcome"]["toolOutputs"];
+  readonly engineTerminal?: import("@zhixing-ai/core/types").RunResult["engineTerminal"];
   readonly status: "completed" | "failed";
   readonly summary: string;
   readonly contentAssets: readonly ContentAssetRef[];
-  readonly usage: {
-    readonly inputTokens: number;
-    readonly outputTokens: number;
-  };
+  readonly usage: TokenUsage;
 }
 
 export interface JobAcceptedWorkItem {
@@ -70,6 +69,7 @@ export interface JobAcceptedWorkItem {
 }
 
 export interface JobRuntimeRunOptions {
+  readonly engineRun?: import("@zhixing-ai/core/contracts").AssignmentEngineRun;
   readonly runId?: string;
   readonly assignmentId?: string;
   readonly abortSignal: AbortSignal;
@@ -102,6 +102,7 @@ export interface JobRuntimeHandle {
  * 实现由后续单元从组合根接缝接入,conformance 只在此边界替换。
  */
 export interface JobRuntimePort {
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   create(input: {
     readonly taskId: string;
     readonly jobRunId: string;
@@ -122,6 +123,7 @@ export type JobSubmissionOwner = ConstructorParameters<
 
 export interface JobAssignmentWorkerOptions {
   readonly ledger: ConversationAssignmentLedger;
+  readonly currentExecutionDigest?: () => import("@zhixing-ai/core/contracts").Digest;
   readonly runtime: JobRuntimePort;
   readonly submissionFor: (
     envelope: JobEnvelope,
@@ -172,7 +174,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     ReturnType<typeof setTimeout>
   >();
   readonly #interactionRecoveryRetryMs = new Map<string, number>();
-  readonly #recoveryQueue = new BoundedTaskQueue(JOB_RECOVERY_CONCURRENCY);
+  readonly #interactionQueue = new BoundedTaskQueue(JOB_RECOVERY_CONCURRENCY);
   readonly #activeInteractionBindings = new Map<
     string,
     ActiveJobInteractionBinding
@@ -412,7 +414,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       }
       this.#interactionRecoveryTimers.clear();
       this.#interactionRecoveryRetryMs.clear();
-      this.#recoveryQueue.close(
+      this.#interactionQueue.close(
         new Error("Job assignment recovery was stopped"),
       );
       await Promise.all(
@@ -436,8 +438,9 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       owner,
     });
     this.#executionStages.set(assignmentId, "starting");
-    const started = await this.options.ledger.start(assignmentId);
-    if (!started.started) {
+    const claimed = await claimWorkerExecution(envelope, this.options.ledger,
+      this.options.runtime.engineAuthority, this.options.currentExecutionDigest);
+    if (!claimed) {
       const phase =
         await this.options.ledger.jobAssignmentPhaseForRecovery(assignmentId);
       if (phase === "sealed") {
@@ -460,7 +463,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     }
     this.#executionStages.set(assignmentId, "started");
     try {
-      await owner.reportStarted(assignmentId, context);
+      if (claimed.engineRun?.mode !== "deliver") await owner.reportStarted(assignmentId, context);
     } catch (error) {
       if (!shouldRetryRemoteObligation(error)) throw error;
     }
@@ -522,6 +525,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
           : {}),
       });
       const generator = runtime.run(envelope.work.instruction, {
+        ...(claimed.engineRun && { engineRun: claimed.engineRun }),
         runId: envelope.work.jobRunId,
         assignmentId: envelope.assignmentId,
         abortSignal,
@@ -531,7 +535,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
             { kind: "agent-event", event },
             streamMeta,
             abortSignal,
-            `event:${protocolEventOrdinal}`,
+            claimed.engineRun?.mode === "resume" ? undefined : `event:${protocolEventOrdinal}`,
           );
         },
         authorizeToolExecution: () =>
@@ -570,35 +574,8 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
           contextFor: (requestId: string) =>
             jobResourceContext(envelope, requestId),
         },
-        modelCallResourceMeter: (() => {
-          const tracker = createLeaseBudgetTracker(
-            envelope.resourceLease.budget,
-          );
-          return {
-            budgetSnapshot: () => tracker.snapshot(),
-            reserve: async ({ callIndex, tokenUpperBound }: {
-              callIndex: number;
-              tokenUpperBound: number;
-            }) => {
-              const usageId = `usage:${assignmentId}:model:${callIndex}`;
-              await retryResourceUsage(() => this.options.resources.reserveUsage(
-                envelope.resourceLease,
-                { usageId, tokens: tokenUpperBound, calls: 1 },
-                jobResourceContext(envelope, usageId),
-              ), abortSignal);
-              tracker.recordReserved(usageId, tokenUpperBound);
-              return { usageId };
-            },
-            consume: async ({ usageId, tokens }: { usageId: string; tokens: number }) => {
-              await retryResourceUsage(() => this.options.resources.consume(
-                envelope.resourceLease,
-                { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-                jobResourceContext(envelope, usageId),
-              ), abortSignal);
-              tracker.recordConsumed(usageId, tokens);
-            },
-          };
-        })(),
+        modelCallResourceMeter: assignmentModelMeter(envelope, () => this.options.resources, abortSignal,
+          id => jobResourceContext(envelope, id)),
       });
       while (true) {
         const item = await this.#interactions.withBinding(
@@ -615,7 +592,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
           { kind: "agent-yield", yield: item.value },
           streamMeta,
           abortSignal,
-          `yield:${yieldOrdinal}`,
+          claimed.engineRun?.mode === "resume" ? undefined : `yield:${yieldOrdinal}`,
         );
       }
     } catch (error) {
@@ -628,21 +605,25 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
         executionError ??= asError(error);
       }
     }
+    const cancelled = () => closeCancelledOutput(
+      this.options.ledger, assignmentId, stream,
+      async () => {
+        if (interactionBinding) await this.#interactions.drainAssignment({
+          ...interactionBinding, signal: this.#recoveryAbort.signal,
+        });
+      },
+      this.#recoveryAbort.signal,
+    );
+    if (await cancelled()) return;
+    if (claimed.engineRun && executionError) throw executionError;
+    const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope, abortSignal);
+    if (await cancelled()) return;
+    if (claimed.engineRun && (outcome?.engineTerminal?.uncertain || await this.options.ledger.hasOpenSideEffects(assignmentId))) {
+      if (stream) await this.#markStreamTerminal(stream);
+      return;
+    }
     if (executionError || !outcome) {
       executionError ??= new Error("Job runtime ended without an outcome");
-      if (await this.#hasPendingCancellation(assignmentId)) {
-        await this.#settleCancelledStream(interactionBinding, stream);
-        return;
-      }
-      const usageFinal = await this.#finalizeUsageUntilAvailable(
-        assignmentId,
-        envelope,
-        abortSignal,
-      );
-      if (await this.#hasPendingCancellation(assignmentId)) {
-        await this.#settleCancelledStream(interactionBinding, stream);
-        return;
-      }
       try {
         await this.#prepareRunEndUntilAvailable(
           assignmentId,
@@ -669,19 +650,6 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     if (!interactionBinding) {
       throw new TypeError("Job runtime completed without interaction binding");
     }
-    if (await this.#hasPendingCancellation(assignmentId)) {
-      await this.#settleCancelledStream(interactionBinding, stream);
-      return;
-    }
-    const usageFinal = await this.#finalizeUsageUntilAvailable(
-      assignmentId,
-      envelope,
-      abortSignal,
-    );
-    if (await this.#hasPendingCancellation(assignmentId)) {
-      await this.#settleCancelledStream(interactionBinding, stream);
-      return;
-    }
     let streamFinal: Awaited<ReturnType<JobRunStream["final"]>>;
     try {
       await this.#prepareRunEndUntilAvailable(
@@ -706,13 +674,16 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     // 只有执行器自身异常才走上面的 failExecution 路径。
     const bundle = await this.options.ledger.sealJobBundle(assignmentId, {
       fence: envelope.work.fence,
-      outcome: { status: outcome.status, summary: outcome.summary },
+      outcome: {
+        status: outcome.status, summary: outcome.summary,
+        ...(outcome.toolOutputs?.length && { toolOutputs:outcome.toolOutputs }),
+      },
       contentAssets: [...outcome.contentAssets],
       streamFinal,
       usage: {
-        inputTokens: outcome.usage.inputTokens,
+        inputTokens: getTotalInputTokens(outcome.usage),
         outputTokens: outcome.usage.outputTokens,
-        toolCalls,
+        toolCalls: outcome.engineTerminal?.toolCalls ?? toolCalls,
       },
       usageFinal,
     });
@@ -735,17 +706,19 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
   ): Promise<void> {
     let page = firstPage;
     while (!this.#recoveryAbort.signal.aborted) {
-      const tasks = page.entries.map((obligation) =>
-        this.#recoverObligation(obligation).catch((error) => {
-          if (!this.#recoveryAbort.signal.aborted) {
-            this.options.onError?.(
-              obligation.envelope.assignmentId,
-              asError(error),
-            );
+      // Long jobs may await their own interactive delivery. Only short delivery work uses the shared queue.
+      const entries = page.entries.values();
+      await Promise.all(Array.from({ length: Math.min(JOB_RECOVERY_CONCURRENCY, page.entries.length) }, async () => {
+        for (const obligation of entries) {
+          if (this.#recoveryAbort.signal.aborted) return;
+          try {
+            await this.#recoverObligation(obligation);
+          } catch (error) {
+            if (!this.#recoveryAbort.signal.aborted)
+              this.options.onError?.(obligation.envelope.assignmentId, asError(error));
           }
-        }),
-      );
-      await Promise.all(tasks);
+        }
+      }));
       if (!page.continuation || this.#recoveryAbort.signal.aborted) return;
       page = await this.options.ledger.recoverableJobObligations({
         limit: JOB_RECOVERY_PAGE_SIZE,
@@ -767,9 +740,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       await this.#interactionRecoveries.get(envelope.assignmentId);
     }
     if (obligation.execution && !this.#recoveryAbort.signal.aborted) {
-      await this.#recoveryQueue.run(async () => {
-        await this.#startExecution(envelope);
-      });
+      await this.#startExecution(envelope);
     }
   }
 
@@ -782,7 +753,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     }
     this.#interactionRecoveryRequested.add(envelope.assignmentId);
     if (this.#interactionRecoveries.has(envelope.assignmentId)) return;
-    const task = this.#recoveryQueue.run(async () => {
+    const task = this.#interactionQueue.run(async () => {
       do {
         this.#interactionRecoveryRequested.delete(envelope.assignmentId);
         await this.#recoverInteractionObligation(envelope);
@@ -988,14 +959,6 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     );
   }
 
-  async #hasPendingCancellation(assignmentId: string): Promise<boolean> {
-    const [owner, ticket] = await Promise.all([
-      this.options.ledger.hasPendingOwnerCancellation(assignmentId),
-      this.options.ledger.hasPendingTicketCancellation(assignmentId),
-    ]);
-    return owner || ticket;
-  }
-
   async #prepareRunEndUntilAvailable(
     assignmentId: string,
     submission: InProcessAssignmentSubmission,
@@ -1069,19 +1032,6 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       () => stream.markTerminal!().then(() => undefined),
       signal,
     );
-  }
-
-  async #settleCancelledStream(
-    binding: DurableJobInteractionBinding | undefined,
-    stream: JobRunStream | undefined,
-  ): Promise<void> {
-    if (binding) {
-      await retryDurableObligation(
-        () => this.#interactions.drainAssignment(binding),
-        this.#recoveryAbort.signal,
-      );
-    }
-    if (stream) await this.#markStreamTerminal(stream);
   }
 }
 

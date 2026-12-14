@@ -8,7 +8,7 @@ import type { SessionRuntime } from "@zhixing-ai/owner-kernel/types";
 import { projectSessionTurn } from "@zhixing-ai/rpc";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
-import { executorIdForDevice } from "../executor-identity.js";
+import { executorIdForDevice } from "@zhixing-ai/core/protocol";
 import { loadOrCreateDeviceKey } from "../mesh-device-key.js";
 import {
   TEST_LOCAL_EXECUTOR, TEST_RUNTIME_AUTHORITY_FACTS, setupAuthorityRuntime, createProtocol, getOrCreateActiveConversation, expectSettled,

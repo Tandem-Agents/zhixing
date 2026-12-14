@@ -3,7 +3,7 @@
  *
  * 只发出提议意图、不执行任何效果：提议随运行提交，由推进应用接受、生成 Rubric 草案并请用户确认，
  * 确认前不执行原任务。它是排他初始控制工具：只在本运行还没有启动任何工具、且产品为本运行启用时可用，
- * 同批其他调用不启动，成功后本运行结束（批次门在 core loop）。工具常驻会话运行时，是否可用由每次运行的
+ * 同批其他调用不启动，成功后本运行结束（排他资格由宿主判断）。工具常驻会话运行时，是否可用由每次运行的
  * turnOrigin.enabledControls 决定，不逐回合增删工具集。
  */
 import { ADVANCEMENT_PROPOSAL_TOOL } from "@zhixing-ai/core/advancement/proposal-identity";
@@ -23,7 +23,7 @@ export function createAdvancementProposalTool(): ToolDefinition {
     name: ADVANCEMENT_PROPOSAL_TOOL,
     description: DESCRIPTION,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    isReadOnly: false,
+    isReadOnly: false, effectClass:"stateful_local", conflictDomain:"advancement-proposal",
     isParallelSafe: false,
     needsPermission: false,
     // 提议只写入本地推进状态（随运行提交登记），无外部副作用：按应用状态写归 internal，不弹确认

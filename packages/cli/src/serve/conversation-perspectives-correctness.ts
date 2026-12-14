@@ -1,4 +1,4 @@
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import { parseConversationId } from "@zhixing-ai/core/conversation";
 import type {
   ConversationPerspectivesCorrectnessPort,
@@ -131,7 +131,6 @@ async function runDurablePerspective(
     sessionId: `perspectives:${input.conversationId}`,
     async *run(_messages, options): AsyncGenerator<AgentYield, RunResult> {
       const meter = options?.modelCallResourceMeter;
-      let callIndex = 0;
       const execution = await input.execute(
         projectConversationPerspectivesRuntime(managed, baseRuntime, {
           conversationId: input.conversationId,
@@ -145,14 +144,7 @@ async function runDurablePerspective(
           ...(options?.authorizeToolExecution
             ? { authorizeToolExecution: options.authorizeToolExecution }
             : {}),
-          ...(meter
-            ? {
-                modelCallMetering: {
-                  meter,
-                  nextCallIndex: () => ++callIndex,
-                },
-              }
-            : {}),
+          ...(meter ? { modelCallMetering: { meter } } : {}),
         },
       );
       outcome = execution.outcome;

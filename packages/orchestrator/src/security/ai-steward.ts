@@ -14,7 +14,7 @@
  * 管家无权放行 critical 与禁区（bypassImmune）——那些在进入管家前已被排除。
  */
 
-import { userMessage, type LLMRole } from "@zhixing-ai/core/types";
+import { collectModelCompletion, userMessage, type LLMRole } from "@zhixing-ai/core/types";
 import { type TrustLevel } from "@zhixing-ai/core/security";
 
 /** 提交给管家研判的客观操作事实（agent 此刻要做什么，非自述）。 */
@@ -63,23 +63,19 @@ const SYSTEM_PROMPT = `你是知行 AI 助手的安全裁判。你独立于执�
 export class AISecuritySteward {
   constructor(private readonly llm: LLMRole) {}
 
-  async review(input: StewardInput): Promise<StewardVerdict> {
-    let text = "";
+  async review(input: StewardInput, signal?: AbortSignal): Promise<StewardVerdict> {
     try {
-      const stream = this.llm.chat({
+      signal?.throwIfAborted();
+      const { text } = await collectModelCompletion(this.llm.chat({
         systemPrompt: SYSTEM_PROMPT,
         messages: [userMessage(buildPrompt(input))],
-        temperature: 0,
-      });
-      for await (const event of stream) {
-        if (event.type === "text_delta" && event.text) {
-          text += event.text;
-        }
-      }
+        temperature: 0, includeStreamMetadata: true, abortSignal: signal,
+      }), signal);
+      return parseVerdict(text);
     } catch {
+      signal?.throwIfAborted();
       return failSafe("管家 LLM 调用失败");
     }
-    return parseVerdict(text);
   }
 }
 

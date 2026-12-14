@@ -298,6 +298,111 @@ describe("DurableConversationInteractionObserver", () => {
     await expect(observer.pendingInteractions()).resolves.toEqual([]);
   });
 
+  it("delivers a recorded surface rejection without a second submission or a new grant", async () => {
+    const observer = new DurableConversationInteractionObserver();
+    const broker = new ConfirmationBroker({ lifecycleObserver: observer });
+    const request: ConfirmationRequest = {
+      id: "rejected-once",
+      tool: "write",
+      toolInput: {},
+      workingDirectory: ".",
+      display: { title: "Review", body: { kind: "generic", summary: "write" }, cwd: "." },
+      options: [{ kind: "allow-once", label: "Allow" }],
+      sessionType: "interactive",
+      contextId: { kind: "main" },
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 30000,
+    };
+    const answer = {
+      assignmentId: "task",
+      requestId: request.id,
+      ticketId: "one",
+      surfacePrincipal: "surface:ui",
+      decision: { kind: "deny" as const, reason: "no change" },
+    };
+    const mirror = vi.fn(async () => 0);
+    let committed = false;
+    const finish = vi.fn(async () => {
+      committed = true;
+      throw Error("reply lost");
+    });
+    const binding = {
+      assignmentId: answer.assignmentId,
+      surfacePrincipal: answer.surfacePrincipal,
+      broker,
+      ledger: {
+        requestInteraction: async () => ({ accepted: true }),
+        prepareInteractionAnswerFromSurface: async () =>
+          committed ? { kind: "replayed" } : { kind: "authorized", ...answer },
+        conversationInteractionOutcome: async () => {
+          throw new TypeError("read unavailable");
+        },
+        interactionStreamEvents: async () => [],
+      },
+      submission: { finishAndMirror: finish, flushInteractionMirrors: mirror },
+      context: {},
+      stream: { append: vi.fn() },
+      streamMeta: {},
+    } as unknown as DurableInteractionBinding;
+    const pending = observer.withBinding(binding, () => broker.requestConfirmation(request));
+    await vi.waitFor(() => expect(broker.listPending()).toHaveLength(1));
+    await expect(observer.answerInteractionWithTicket(answer)).rejects.toThrow("reply lost");
+    expect(broker.listPending()).toHaveLength(1);
+    await observer.answerInteractionWithTicket(answer);
+    expect(await pending).toEqual(answer.decision);
+    expect(broker.listPending()).toHaveLength(0);
+    expect(finish).toHaveBeenCalledOnce();
+    expect(mirror).toHaveBeenCalledOnce();
+  });
+
+  it("retiring an old delivery cannot clear a replacement with the same request id", async () => {
+    const observer = new DurableConversationInteractionObserver();
+    let release!: () => void, signal!: () => void;
+    const entered = new Promise<void>((go) => {
+      signal = go;
+    });
+    const gate = new Promise<void>((go) => {
+      release = go;
+    });
+    const active = (assignmentId: string, finishAndMirror: () => Promise<void>) =>
+      ({
+        assignmentId,
+        surfacePrincipal: "surface:test",
+        ledger: {
+          requestInteraction: async () => ({ accepted: true }),
+          interactionStreamEvents: async () => [],
+        },
+        submission: { finishAndMirror },
+        context: {},
+        stream: { append: vi.fn() },
+        streamMeta: {},
+      }) as unknown as DurableInteractionBinding;
+    const original = active("a", async () => {
+      signal();
+      await gate;
+    });
+    const finish = vi.fn(async () => {});
+    const next = active("b", finish);
+    const request = {
+      id: "same",
+      tool: "write",
+      display: { title: "Check", body: {} },
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 30000,
+    } as ConfirmationRequest;
+    const replacement = { ...request };
+    await observer.withBinding(original, () => observer.beforeRequest(request));
+    const old = observer.afterResolved(request, { kind: "deny" }, { kind: "surface" });
+    await entered;
+    observer.releaseAssignment("a");
+    await observer.withBinding(next, () => observer.beforeRequest(replacement));
+    release();
+    await old;
+    await expect(observer.afterResolved(request, { kind: "deny" }, { kind: "surface" })).rejects.toThrow();
+    await observer.afterResolved(replacement, { kind: "deny" }, { kind: "surface" });
+    expect(finish).toHaveBeenCalledOnce();
+  });
+
   it("accepts an authority cancellation that wins before the runtime broker settles", async () => {
     const terminalConflict = new Error(
       "Interaction requestId already has a different terminal result",

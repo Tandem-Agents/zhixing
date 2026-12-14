@@ -338,6 +338,7 @@ export interface AuthorityRuntimeStack {
     bundle: ExecutionAssetBundle,
   ) => Promise<ExecutorCapabilitySnapshot>;
   readonly currentExecutorSnapshot: () => Promise<ExecutorCapabilitySnapshot>;
+  readonly currentExecutionDigest: () => import("@zhixing-ai/core/contracts").Digest;
   readonly plannedAnchorReadiness: PlannedAnchorReadinessPort;
   readonly commitExtensionDecision: <T>(operation: () => Promise<T>) => Promise<T>;
   readonly installPermissionSnapshot: (
@@ -2526,6 +2527,7 @@ export async function setupAuthorityRuntime(
       commitExtensionDecision: plannedAnchorReadiness.runRevisionChange,
       installExecutionAssetBundle,
       currentExecutorSnapshot,
+      currentExecutionDigest: () => deviceDigestFor(readinessSource()),
       installPermissionSnapshot,
       acceptExecutorSnapshot,
       ...(anchorEnabled ? { synchronizeExecutorBaseline } : {}),

@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 /**
  * Task 工具测试矩阵
  *
@@ -32,12 +33,12 @@ import {
   type ToolDefinition,
   type ToolExecutionContext,
 } from "@zhixing-ai/core/types";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { PermissionStore, SecurityPipeline } from "@zhixing-ai/core/security";
 import { type AbortReason } from "@zhixing-ai/core/interrupt";
 import {
   buildTaskToolPrompt,
-  createTaskTool,
+  createTaskTool, bindTask,
   formatChildResultAsToolResult,
   TASK_DESCRIPTION_MAX_CHARS,
   TASK_ERROR_REASON_MAX_CHARS,
@@ -70,26 +71,8 @@ function makeReadOnlyTool(name: string): ToolDefinition {
   };
 }
 
-function makeEnv(provider: MockLLMProvider): TaskToolEnv {
-  const childToolNames = ["read", "glob", "grep", "web_fetch"];
-  return {
-    provider,
-    model: "mock-model",
-    llmRoles: makeRoles(provider),
-    securityPipeline: new SecurityPipeline({
-      trustContext: { kind: "workspace", dir: process.cwd() },
-      sessionType: "ci",
-      permissionStore: new PermissionStore({ rootDir: null }),
-    }),
-    workspace: process.cwd(),
-    workspaceSource: "cwd-fallback",
-    parentBroker: new ConfirmationBroker({ id: "parent-broker-test" }),
-    parentTools: childToolNames.map(makeReadOnlyTool),
-    childToolNames,
-    // 默认大阈值,避免现有测试场景误触发 context_overflow;
-    // 专项测试需要触发时单独构造 env 注入更小值
-    riskMaxTokens: 10_000_000,
-  };
+function makeEnv(_provider: MockLLMProvider): TaskToolEnv {
+  return { childToolNames:["read","glob","grep","web_fetch"], workspace:process.cwd(), riskMaxTokens:10_000_000 };
 }
 
 /** 构造 ToolExecutionContext —— Task call 接口契约要求,实际只读 abortSignal */
@@ -116,6 +99,14 @@ function makeResult(overrides: Partial<ChildAgentResult>): ChildAgentResult {
 // ─── A. 三态格式化:completed ───
 
 describe("formatChildResultAsToolResult · completed", () => {
+  it("shows the same total cached input in the model receipt and the parent display", () => {
+    const result = formatChildResultAsToolResult(makeResult({
+      usage: { inputTokens: 20, cacheReadTokens: 70, cacheWriteTokens: 10, totalInputTokens: 100, outputTokens: 5 },
+      finalAssistantText: "done",
+    }), "test", "parent");
+    expect(result.content).toContain("tokens: 105,");
+    expect(result.presentation).toMatchObject({ toolCallId: "parent", usage: { inputTokens: 100, outputTokens: 5 } });
+  });
   it("拼接 finalText + <usage> trailer,无 isError(默认 false)", () => {
     const r = makeResult({
       status: "completed",
@@ -438,7 +429,7 @@ describe("createTaskTool · 工具元信息(fail-closed 契约)", () => {
 
   it("description 按实际子工具集生成，避免承诺不存在的工具", () => {
     const provider = new MockLLMProvider([{ text: "ok" }]);
-    const tool = createTaskTool({
+    const tool = createTaskTool({ execution: bindHostExecution(),
       ...makeEnv(provider),
       childToolNames: ["read", "grep"],
     });
@@ -576,34 +567,35 @@ describe("createTaskTool.call · 契约前置校验", () => {
 
 // ─── F. 集成 happy path ───
 
-describe("createTaskTool.call · 集成 happy path", () => {
-  it("ALS 包裹下:Task call → runChildAgent → ToolResult(含 final text + <usage>)", async () => {
-    const provider = new MockLLMProvider([{ text: "sub agent final answer" }]);
-    const tool = createTaskTool(makeEnv(provider));
-    const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
+async function exerciseTask(child: { text?: string; error?: Error }, description: string) {
+  const provider = new MockLLMProvider([
+    { toolCalls: [{ id: "t", name: "Task", input: {description, prompt:"research X"} }] },
+    child, { text: "main" },
+  ]);
+  const env = makeEnv(provider);
+  const tools = env.childToolNames.map(makeReadOnlyTool);
+  const scope = { bus: createEventBus<AgentEventMap>({ lineage: "main" }), lineage: "main" };
+  const messages = [{ role: "user" as const, content: [{ type: "text" as const, text: "test" }] }];
+  const result = await runContextStorage.run(scope, () => bindHostExecution().run({
+    envelope: { modelInput: {messages}, identity:{turnIndex:0}, control:{}, observation:{}, correctness:{} },
+    messages, provider, model:"mock-model", systemPrompt: () => "test", toolContext: makeToolCtx(),
+    tools: [createTaskTool(env), ...tools], task: bindTask(env, tools, scope),
+  }));
+  const settlement = result.newMessages.flatMap(m => m.content).find(b => b.type === "tool_result");
+  if (!settlement || settlement.type !== "tool_result") throw Error("Task result missing");
+  return settlement;
+}
 
-    const tr = await runContextStorage.run(
-      { bus: parentBus, lineage: "main" },
-      async () => tool.call({ description: "test task", prompt: "research X" }, makeToolCtx()),
-    );
-
-    expect(tr.isError).toBe(false);
+describe("Task 前景委托", () => {
+  it("父委托收到子终态和用量", async () => {
+    const tr = await exerciseTask({text:"sub agent final answer"},"test task");
+    expect(tr.isError).toBeFalsy();
     expect(tr.content).toContain("sub agent final answer");
     expect(tr.content).toMatch(/<usage>status: succeeded, tokens: \d+, tool_uses: 0, duration_ms: \d+, sub_id: [0-9a-f]{6}<\/usage>/);
   });
 
-  it("provider error → ToolResult 含 [Task X failed (<type>): ...] + isError=true(永不抛) + 透传真实 type/message", async () => {
-    const provider = new MockLLMProvider([
-      { error: new Error("upstream rejected") },
-    ]);
-    const tool = createTaskTool(makeEnv(provider));
-    const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
-
-    const tr = await runContextStorage.run(
-      { bus: parentBus, lineage: "main" },
-      async () => tool.call({ description: "fetch", prompt: "x" }, makeToolCtx()),
-    );
-
+  it("子模型失败保留真实原因，父委托仍可完成", async () => {
+    const tr = await exerciseTask({error: Error("upstream rejected")}, "fetch");
     expect(tr.isError).toBe(true);
     // 真实 AgentError type 透传(provider_error)+ message 文本透传 → 主 LLM 拿到
     // 结构化诊断信号。历史输出"[Task fetch failed: sub-agent loop terminated

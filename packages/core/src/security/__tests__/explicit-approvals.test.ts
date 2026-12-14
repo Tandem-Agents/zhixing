@@ -93,6 +93,39 @@ describe("显式持久批准三态", () => {
     expect(file.pending).toBeUndefined();
   });
 
+  it.each(["accepted", "rejected"] as const)("旧批准核验迟到 %s 只能处置原待项", async (verdict) => {
+    const store = new DurablePermissionRuleStore(await createTempDir("explicit-approval-late"));
+    const effects = new ExplicitApprovalEffects(store);
+    const original = approval("same");
+    await effects.prepare(original);
+    const replacement = approval("same", {
+      decisionDigest: "digest:next",
+      decision: { kind: "allow-context", pattern: { pattern: { tool: "bash", argument: "npm run lint" }, label: "lint" } },
+    });
+    await effects.reconcile(BUCKET, async () => {
+      await effects.prepare(replacement);
+      return verdict;
+    });
+    expect(store.context(BUCKET)).toEqual([]);
+    expect(store.unacceptedApprovals(BUCKET).map(entry => entry.decisionDigest)).toEqual(["digest:next"]);
+    await effects.settle(replacement, replacement.decisionDigest);
+    expect(store.context(BUCKET).map(rule => rule.pattern.argument)).toEqual(["npm run lint"]);
+  });
+
+  it("同名的另一指派不能替换或领取原批准", async () => {
+    const store = new DurablePermissionRuleStore(await createTempDir("explicit-approval-owner"));
+    const effects = new ExplicitApprovalEffects(store);
+    const original = approval("same");
+    const other = approval("same", { assignmentId: "other" });
+    await effects.prepare(original);
+    await expect(effects.prepare(other)).rejects.toThrow(/different request/u);
+    await effects.settle(other, original.decisionDigest);
+    expect(store.context(BUCKET)).toEqual([]);
+    expect(store.unacceptedApprovals(BUCKET)).toHaveLength(1);
+    await effects.settle(original, original.decisionDigest);
+    expect(store.context(BUCKET)).toHaveLength(1);
+  });
+
   it("重开后待生效记录先不生效，按耐久决定核对：一致才接纳，不同则删除", async () => {
     const rootDir = await createTempDir("explicit-approval-reopen");
     const first = new ExplicitApprovalEffects(new DurablePermissionRuleStore(rootDir));

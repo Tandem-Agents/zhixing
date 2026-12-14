@@ -1,64 +1,19 @@
-/**
- * 单发文本 LLM 调用的角色档位装配
- *
- * 把"消费 LLM 流式响应、拼接 text_delta"模式抽成两条独立 callLLM 入口，
- * 按档位分流到不同角色：
- *
- *   main 档（callText "main"）           ←─ createMainCallLLM  ─→ roles.main.chat
- *   light 档（callText 默认）             ←─ createLightCallLLM ─→ roles.light.chat
- *
- * **职责分工**：
- *
- *   - 质量敏感的单发任务（MCP 接入标识推断、skill 起草等撰写 / 研判类）
- *     产物质量直接面向用户，用 main 档位
- *   - 低成本的默认单发文本任务用 light 档位
- *
- * **隔离价值**：两个助手都通过独立 ChatRequest 调用，prompt 不出现在主对话的
- * conversation history——这切断了"工具结果中的 prompt injection 注入主对话"
- * 的攻击向量，并把噪音剥离从模型选择中解耦。即便 light 与 main 是同一
- * provider+model，独立 conversation 调用本身仍有此价值。
- *
- * 返回类型统一为 core 单源契约 `TextCallLLMFn`，全部注入点共享同一签名，
- * 避免重复定义带来的类型漂移。
- */
-
-import type {
-  TextCallLLMFn,
-  TextCallLLMWithUsageFn,
-  LLMRole,
-  LLMRoles,
-  TokenUsage,
-  ThinkingConfig,
+import {
+  collectModelCompletion,
+  type TextCallLLMFn,
+  type TextCallLLMWithUsageFn,
+  type LLMRole,
+  type LLMRoles,
+  type ThinkingConfig,
 } from "@zhixing-ai/core/types";
 
-/**
- * 把"消费流式响应 → 拼接 text_delta → 返回完整字符串"的模式抽成内部 helper，
- * 让两个对外 helper 复用同一实现，避免代码重复。
- *
- * 返回纯拼接结果（空响应即空字符串），不做任何语义兜底——caller 各自处理：
- * callText 消费方自行处理空文本。
- */
 function callLLMTextWithUsage(
   role: LLMRole,
   thinking?: ThinkingConfig,
 ): TextCallLLMWithUsageFn {
-  return async (messages, opts) => {
-    const chunks: string[] = [];
-    let usage: TokenUsage | undefined;
-    for await (const event of role.chat({
-      messages,
-      tools: [],
-      thinking,
-      abortSignal: opts?.abortSignal,
-    })) {
-      if (event.type === "text_delta") {
-        chunks.push(event.text);
-      } else if (event.type === "message_end") {
-        usage = event.usage;
-      }
-    }
-    return { text: chunks.join(""), usage };
-  };
+  return (messages, opts) => collectModelCompletion(role.chat({
+    messages, tools: [], thinking, includeStreamMetadata: true, abortSignal: opts?.abortSignal,
+  }), opts?.abortSignal);
 }
 
 function callLLMText(

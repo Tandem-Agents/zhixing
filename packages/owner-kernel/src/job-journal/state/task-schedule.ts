@@ -97,7 +97,9 @@ export function scheduleOccurrenceOf(
     state: current?.state ?? occurrence.state,
   });
   const outcome = state.outcomeByRun.get(occurrence.jobRunId);
-  return { ...projected, ...(outcome ? { outcome: snapshot(outcome) } : {}) };
+  if (!outcome) return projected;
+  const { status, summary, toolOutputs } = outcome;
+  return { ...projected, outcome: { status, summary, ...(toolOutputs && { toolOutputs: snapshot(toolOutputs) }) } };
 }
 
 export function latestOccurrence(

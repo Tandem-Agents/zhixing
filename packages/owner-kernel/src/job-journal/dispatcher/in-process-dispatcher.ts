@@ -1,3 +1,4 @@
+import { recoverExecution } from "../../shared-protocol/execution-status.js";
 import type {
   AuthorityCallContext,
   AuthorityError,
@@ -10,6 +11,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   assignmentActivationDigest,
+  hasCurrentRuntime,
   canonicalize,
   dispatchEnvelopeDigest,
 } from "@zhixing-ai/core/protocol";
@@ -164,8 +166,13 @@ export class InProcessJobDispatcher {
     if (terminal && Date.now() >= this.#nextTerminalReconciliationAt) {
       this.#nextTerminalReconciliationAt =
         Date.now() + (terminal.intervalMs ?? 5_000);
-      await this.reconcileExecutorTerminal(terminal.assignmentId);
+      if (await this.reconcileExecutorTerminal(terminal.assignmentId)) return;
+      if (!this.#recoveryStopped) await this.dispatchPending();
     }
+  }
+
+  #owns(assignmentId: string): boolean {
+    return !this.#terminalReconciliation || this.#terminalReconciliation.assignmentId === assignmentId;
   }
 
   async dispatchPending(): Promise<readonly DispatchResult[]> {
@@ -173,6 +180,7 @@ export class InProcessJobDispatcher {
     const pending = await this.#journal.pendingDispatches();
     const outcomes: DispatchResult[] = [];
     for (const item of pending) {
+      if (!this.#owns(item.assignmentId) || !hasCurrentRuntime(item.envelope)) continue;
       const outcome = await this.#journal.validateExecutorDispatchResult(
         await this.#executor.dispatch(
           item.envelope,
@@ -198,12 +206,20 @@ export class InProcessJobDispatcher {
     const pending = await this.#journal.dispatchesAwaitingStarted();
     let recovered = 0;
     for (const item of pending) {
+      if (!this.#owns(item.assignmentId)) continue;
       const ledger = await this.#journal.validateExecutorLedgerSnapshot(
         await this.#executor.queryLedger(
           item.assignmentId,
           this.#queryContext(item.assignmentId),
         ),
       );
+      const action = await recoverExecution(
+        ledger, item.envelope, "dispatched", this.#journal, this, id => this.#journal.markUncertain(id, "ledger-unknown"),
+      );
+      if (action) {
+        if (action !== "observed") recovered++;
+        continue;
+      }
       if (
         ledger.phase === "started" ||
         ledger.phase === "sealed" ||
@@ -232,7 +248,7 @@ export class InProcessJobDispatcher {
     const pending = await this.#journal.pendingCancellations();
     const now = Date.now();
     const due = pending.filter((item) => {
-      if (this.#stoppedCancellationRecovery.has(item.assignmentId)) {
+      if (!this.#owns(item.assignmentId) || this.#stoppedCancellationRecovery.has(item.assignmentId)) {
         return false;
       }
       const retry = this.#cancellationRetry.get(item.assignmentId);
@@ -333,43 +349,40 @@ export class InProcessJobDispatcher {
   async recoverSupersedes(): Promise<number> {
     if (!this.#enabled) return 0;
     const pending = await this.#journal.pendingSupersedes();
+    let recovered = 0;
     for (const item of pending) {
+      if (!this.#owns(item.assignmentId)) continue;
       const proof = await this.#executor.supersede(
         item.assignmentId,
         item.fence,
         this.#fenceContext(item.assignmentId, "executor.supersede", item.fence),
       );
       await this.#journal.acceptSupersedeProof(proof);
+      recovered++;
     }
-    return pending.length;
+    return recovered;
   }
 
-  /**
-   * 单个指派在执行端到达终态后的 owner 侧收尾：执行端耐久失败落成 failed；
-   * 执行端已确认的提交写回执观察（started 上报丢失时先补 running）。
-   * 只按指派精确读取一次 owner 待办与一次执行端台账；取消证明与密封包由各自
-   * 所属路径推进（锚点本机装配里由执行端自担），这里不碰。重复调用幂等。
-   */
+  /** 只收回当前指派的原始证明。封包仍由持有它的执行器重投。 */
   async reconcileExecutorTerminal(assignmentId: string): Promise<boolean> {
     if (!this.#enabled) return false;
     const candidate =
       await this.#journal.assignmentAwaitingRecovery(assignmentId);
     if (!candidate) return false;
-    if (
-      candidate.state !== "dispatched" &&
-      candidate.state !== "running" &&
-      candidate.state !== "committed"
-    ) {
-      return false;
-    }
     const ledger = await this.#journal.validateExecutorLedgerSnapshot(
       await this.#executor.queryLedger(
         assignmentId,
         this.#queryContext(assignmentId),
       ),
     );
-    if (ledger.assignmentId !== assignmentId) {
-      throw new TypeError("Executor ledger snapshot names another assignment");
+    const action = await this.#recoverExecution(candidate, ledger);
+    if (action) return action === "retired";
+    if (candidate.state === "cancel-requested" || candidate.state === "uncertain") return false;
+    if (
+      candidate.state === "dispatched" &&
+      (ledger.phase === "started" || ledger.phase === "sealed")
+    ) {
+      await this.#journal.reconcileStarted(assignmentId, ledger);
     }
     if (ledger.phase === "failed" && candidate.state !== "committed") {
       await this.#acceptExecutorFailure(candidate, ledger);
@@ -380,6 +393,22 @@ export class InProcessJobDispatcher {
       return true;
     }
     return false;
+  }
+
+  async #recoverExecution(candidate: JobRecoveryCandidate, ledger: LedgerSnapshot) {
+    // A lost execution can still owe cancellation and interaction proofs.
+    // Recover its signed prefix before assigning a reason to the uncertainty.
+    if (
+      ledger.phase === "started" && candidate.state !== "uncertain" && candidate.state !== "committed" &&
+      (ledger.execution?.status === "uncertain" || ledger.execution?.status === "missing" ||
+        (!ledger.execution && (candidate.state === "cancel-requested" || !hasCurrentRuntime(candidate.dispatch.envelope)))) &&
+      await this.#reconcileCancellation(candidate.assignmentId, ledger)
+    ) return "retired" as const;
+    return recoverExecution(
+      ledger, candidate.dispatch.envelope, candidate.state, this.#journal, this,
+      id => this.#journal.markUncertain(id, "ledger-unknown"),
+      candidate.stoppedProofKinds,
+    );
   }
 
   async #observeAcknowledgement(
@@ -416,32 +445,16 @@ export class InProcessJobDispatcher {
     const candidates = await this.#journal.assignmentsAwaitingRecovery();
     let recovered = 0;
     for (const candidate of candidates) {
+      if (!this.#owns(candidate.assignmentId)) continue;
       const ledger = await this.#journal.validateExecutorLedgerSnapshot(
         await this.#executor.queryLedger(
           candidate.assignmentId,
           this.#queryContext(candidate.assignmentId),
         ),
       );
-      if (ledger.phase === "dispatch-rejected") {
-        if (candidate.stoppedProofKinds.includes("dispatch-rejection")) {
-          // owner 已耐久拒绝该矛盾的 dispatch-rejection 证明：本恢复动作
-          // 永久停止，保持 uncertain 与 open fact 待用户裁决或迟到 bundle。
-          continue;
-        }
-        const result = await this.#journal.validateExecutorDispatchResult(
-          await this.#executor.dispatch(
-            candidate.dispatch.envelope,
-            candidate.dispatch.activation,
-            this.#dispatchContext(candidate.dispatch),
-          ),
-        );
-        if (result.accepted || result.outcome !== "rejected-before-received") {
-          throw new Error(
-            "Rejected job dispatch did not replay its terminal proof",
-          );
-        }
-        await this.#journal.acceptDispatchRejection(result);
-        recovered += 1;
+      const action = await this.#recoverExecution(candidate, ledger);
+      if (action) {
+        if (action !== "observed") recovered++;
         continue;
       }
       if (ledger.phase === "failed") {
@@ -498,42 +511,8 @@ export class InProcessJobDispatcher {
         continue;
       }
       if (candidate.state === "uncertain" || ledger.lastSeq <= 0) continue;
-      const assignmentId = candidate.assignmentId;
-      const executor = this.#executor;
-      const contexts = this.#contexts;
-      const pages = (async function* (): AsyncGenerator<LedgerEvidencePage> {
-        let fromSeq = 1;
-        while (fromSeq <= ledger.lastSeq) {
-          const page = await executor.queryLedger(
-            assignmentId,
-            contexts.create(assignmentId, "executor.queryLedger", {
-              requestId: `ledger:${assignmentId}:${fromSeq}:${Math.min(256, ledger.lastSeq - fromSeq + 1)}`,
-              body: {
-                range: {
-                  fromSeq,
-                  limit: Math.min(256, ledger.lastSeq - fromSeq + 1),
-                },
-              },
-            }),
-            { fromSeq, limit: Math.min(256, ledger.lastSeq - fromSeq + 1) },
-          );
-          if (!("entries" in page)) {
-            throw new TypeError(
-              "Executor returned a snapshot for job evidence query",
-            );
-          }
-          yield page;
-          fromSeq = page.toSeq + 1;
-        }
-      })();
-      if (
-        await this.#journal.reconcileCancellationEvidence(
-          candidate.assignmentId,
-          ledger,
-          pages,
-        )
-      ) {
-        recovered += 1;
+      if (await this.#reconcileCancellation(candidate.assignmentId, ledger)) {
+        recovered++;
         continue;
       }
       if (ledger.phase === "started" && candidate.state === "dispatched") {
@@ -542,6 +521,20 @@ export class InProcessJobDispatcher {
       }
     }
     return recovered;
+  }
+
+  #reconcileCancellation(id: string, ledger: LedgerSnapshot) {
+    return this.#journal.reconcileCancellationEvidence(id, ledger, this.#evidence(id, ledger.lastSeq));
+  }
+
+  async *#evidence(id: string, lastSeq: number): AsyncGenerator<LedgerEvidencePage> {
+    for (let fromSeq = 1; fromSeq <= lastSeq;) {
+      const range = { fromSeq, limit: Math.min(256, lastSeq - fromSeq + 1) };
+      const page = await this.#executor.queryLedger(id, this.#queryContext(id, range), range);
+      if (!("entries" in page)) throw new TypeError("Executor returned a snapshot for job evidence query");
+      yield page;
+      fromSeq = page.toSeq + 1;
+    }
   }
 
   async #submitCancellation(assignmentId: string): Promise<boolean> {

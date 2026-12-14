@@ -855,7 +855,9 @@ export class JobReduction {
             throw new Error("bundle identity does not match");
           }
           this.assertAssignmentUsageFinal(assigned.record, bundle.usageFinal);
-          state.outcomeByRun.set(body.jobRunId, snapshot(bundle.body.outcome));
+          const outcome = bundle.body.outcome;
+          state.outcomeByRun.set(body.jobRunId, snapshot(outcome.toolOutputs
+            ? { ...outcome, outputAssignmentId: body.assignmentId } : outcome));
           this.#delivery.assertJobCommit(
             {
               at: envelope.at,
@@ -2288,6 +2290,16 @@ export class JobReduction {
             mirrored.requestIds,
           ),
         });
+        for (const entry of batch.entries) {
+          if (entry.kind !== "allow-once" || entry.outcome.t !== "answered" ||
+              entry.outcome.authority.via !== "surface-ticket") continue;
+          // Issuance already bound this ticket to the original manual ingress.
+          // Mirror delivery may occur after the ticket has expired.
+          const ticket = target.ticketSlice.ticketsById.get(entry.outcome.authority.ticketId);
+          if (ticket?.kind !== "run-interact" || ticket.assignmentId !== body.assignmentId ||
+              ticket.surfacePrincipal !== entry.outcome.by)
+            throw corruptJobJournal("Job answer does not match its issued interaction ticket");
+        }
         target.interactionMirrorBatches.add(batchKey);
         target.interactionMirrors.set(body.assignmentId, {
           upTo: last.seq,

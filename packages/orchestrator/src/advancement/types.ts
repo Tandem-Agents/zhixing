@@ -20,6 +20,7 @@ export type {
 export type AdvancementRuntime = AdvancementReviewerPort;
 
 export interface AdvancementRuntimeOptions {
+  readonly execution: import("../runtime/invocation.js").RuntimeExecution;
   /** 未治理的主档 provider——裁判调用的计量由本运行体对传入租约单点执行。 */
   readonly provider: LLMProvider;
   readonly model: string;

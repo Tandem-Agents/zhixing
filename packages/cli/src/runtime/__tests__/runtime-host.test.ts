@@ -6,13 +6,13 @@ import {
   createKernelWindowPromptProjection,
 } from "@zhixing-ai/orchestrator/runtime";
 
-const { createAgentRuntimeMock } = vi.hoisted(() => ({
-  createAgentRuntimeMock: vi.fn(),
+const { assembleSessionMock } = vi.hoisted(() => ({
+  assembleSessionMock: vi.fn(),
 }));
 
 vi.mock("@zhixing-ai/orchestrator/runtime", async (orig) => {
   const actual = await orig<typeof import("@zhixing-ai/orchestrator/runtime")>();
-  return { ...actual, createAgentRuntime: createAgentRuntimeMock };
+  return { ...actual, assembleSession: assembleSessionMock };
 });
 
 const { RuntimeHost } = await import("@zhixing-ai/runtime-host/runtime-host");
@@ -131,8 +131,8 @@ function projection(overrides: { workspace?: string | null } = {}) {
 }
 
 beforeEach(() => {
-  createAgentRuntimeMock.mockReset();
-  createAgentRuntimeMock.mockImplementation(async () => ({ marker: "runtime" }));
+  assembleSessionMock.mockReset();
+  assembleSessionMock.mockImplementation(async () => ({ marker: "runtime" }));
 });
 
 describe("generic conversation projection", () => {
@@ -152,7 +152,7 @@ describe("generic conversation projection", () => {
 
     await host.createConversationRuntime(input);
 
-    const params = createAgentRuntimeMock.mock.calls[0]![0];
+    const params = assembleSessionMock.mock.calls[0]![0];
     expect(params.segmentDeps).toBe(segmentDeps);
     expect(params.decorateRunBus).toBe(decorateRunBus);
     expect(params).not.toHaveProperty("artifactStore");
@@ -202,7 +202,7 @@ describe("generic conversation projection", () => {
     await expect(host.createConversationRuntime(mutable)).rejects.toThrow(
       "Conversation runtime projection must be immutable",
     );
-    expect(createAgentRuntimeMock).not.toHaveBeenCalled();
+    expect(assembleSessionMock).not.toHaveBeenCalled();
   });
 
   it("rejects a mutable Security execution factory before publishing a runtime", async () => {
@@ -216,7 +216,7 @@ describe("generic conversation projection", () => {
     await expect(host.createConversationRuntime(invalid)).rejects.toThrow(
       "Conversation Security execution must be immutable",
     );
-    expect(createAgentRuntimeMock).not.toHaveBeenCalled();
+    expect(assembleSessionMock).not.toHaveBeenCalled();
   });
 });
 
@@ -256,7 +256,7 @@ describe("shared assembly inputs", () => {
     } as never)).rejects.toThrow(
       "Runtime profile projection must be immutable",
     );
-    expect(createAgentRuntimeMock).not.toHaveBeenCalled();
+    expect(assembleSessionMock).not.toHaveBeenCalled();
     expect(modelProvider.create).not.toHaveBeenCalled();
   });
 
@@ -290,7 +290,7 @@ describe("shared assembly inputs", () => {
         "scheduler",
         "task-list",
       ]);
-      expect(createAgentRuntimeMock.mock.calls[index]![0].turnContextProviders).toBe(
+      expect(assembleSessionMock.mock.calls[index]![0].turnContextProviders).toBe(
         providers,
       );
     }
@@ -305,7 +305,7 @@ describe("shared assembly inputs", () => {
     const host = new RuntimeHost(options);
 
     await expect(host.createConversationRuntime(projection())).rejects.toBe(failure);
-    expect(createAgentRuntimeMock).not.toHaveBeenCalled();
+    expect(assembleSessionMock).not.toHaveBeenCalled();
   });
 
   it("forwards the product-selected job profile while preserving model and capacity binding", async () => {
@@ -322,7 +322,7 @@ describe("shared assembly inputs", () => {
       modelOverride: "job-model",
     });
 
-    const params = createAgentRuntimeMock.mock.calls[0]![0];
+    const params = assembleSessionMock.mock.calls[0]![0];
     expect(params.profile).toBe(profile);
     expect(modelProvider.create).toHaveBeenCalledWith({
       primaryRole: "main",

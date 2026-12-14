@@ -1,3 +1,4 @@
+import { invokeWithPolicy } from "../../../orchestrator/src/security/__tests__/exercise-policy.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { Writable } from "node:stream";
 import { createTempDir } from "@zhixing-ai/test-utils";
@@ -8,9 +9,10 @@ import { createEventBus } from "@zhixing-ai/core/events";
 import type { AgentEventMap, ToolDefinition } from "@zhixing-ai/core/types";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { SecurityPipeline, BoundaryRegistry } from "@zhixing-ai/core/security";
-import { executeToolCalls } from "../../../core/src/loop/tool-executor.js";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
+import { userMessage } from "@zhixing-ai/core/types";
+import { openSession } from "../runtime/__tests__/engine-probe.js";
 import { createKernelLogFactory, observeKernelRun, observeProviderCall } from "../../../orchestrator/src/runtime/logging.js";
-import { createSecureExecuteTool } from "../../../orchestrator/src/security/secure-executor.js";
 import { runContextStorage } from "../../../orchestrator/src/runtime/run-context.js";
 import { recordingFixture } from "../../../core/src/logging/__tests__/recording.js";
 import { createDeviceCapacityRuntime } from "../__tests__/device-capacity-fixture.js";
@@ -32,7 +34,12 @@ async function fixture() {
   await recorder.start(1000);
   return { home, store, recorder, ports, bus, app: new LogApplication(store, () => LOCAL_LOG_OWNER, SHIPPED_LOG_SOURCES) };
 }
-const passthrough = { callLLM: () => { throw Error("not used"); }, executeTool: (tool: ToolDefinition, input: Record<string, unknown>, context: any) => tool.call(input, context) };
+function invoke(f:Awaited<ReturnType<typeof fixture>>, tools:ToolDefinition[], calls:[string,string][],abortSignal?:AbortSignal) {
+  return openSession({
+    provider:new MockLLMProvider([{toolCalls:calls.map(([name,id])=>({name,id,input:{}}))},{text:"finished"}]),
+    model:"mock-model", tools, messages:[userMessage("exercise tools")], eventBus:f.bus,workingDirectory:f.home,abortSignal,
+  });
+}
 const tool = (name: string, call: ToolDefinition["call"]): ToolDefinition => ({ name, description: "fixture", inputSchema: { type: "object" }, call });
 async function drain(generator: AsyncGenerator<any, any>) { const output = []; for (;;) { const step = await generator.next(); if (step.done) return { output, result: step.value }; output.push(step.value); } }
 async function records(f: Awaited<ReturnType<typeof fixture>>): Promise<readonly LogRecord[]> { await f.recorder.flush(5000); expect(f.recorder.health().captureFailures).toBe(0); return (await f.app.search({ ref: { kind: "run", id: "run-one" } })).records; }
@@ -60,13 +67,13 @@ describe("production boundaries through Recorder, native Store and public reader
   it("retains scheduler refusal and in-flight unknown outcomes without duplicating model results", async () => {
     const f = await fixture();
     const task = { ...tool("Task", async () => ({ content: "ok" })), maxCallsPerTurn: 1 };
-    const batch = await drain(executeToolCalls({ toolCalls: ["first", "limited"].map(id => ({ type: "tool_use", id, name: "Task", input: {} })), tools: [task], deps: passthrough, workingDirectory: f.home, eventBus: f.bus }));
+    const batch = await drain(invoke(f,[task],[["Task","first"],["Task","limited"]]));
     expect(batch.output.filter(item => item.type === "tool_end")).toHaveLength(2);
     const abort = new AbortController();
     const effect = tool("effect", async () => { abort.abort(); throw Error("remote interruption; token=private-value"); });
-    const interrupted = await drain(executeToolCalls({ toolCalls: ["inflight", "never-started"].map(id => ({ type: "tool_use", id, name: "effect", input: {} })), tools: [effect], deps: passthrough, workingDirectory: f.home, eventBus: f.bus, abortSignal: abort.signal }));
-    expect(interrupted.output.filter(item => item.type === "tool_end")).toHaveLength(0);
-    expect(interrupted.result.unexecutedToolUses).toHaveLength(2);
+    const interrupted = await drain(invoke(f,[effect],[["effect","inflight"],["effect","never-started"]],abort.signal));
+    expect(interrupted.output.filter(item => item.type === "tool_end").map(event=>event.id)).toEqual(["inflight","never-started"]);
+    expect(interrupted.result.reason).not.toBe("completed");
     const all = await records(f);
     for (const [id, result] of [["limited", "refused"], ["inflight", "unknown"], ["never-started", "cancelled"]]) {
       expect(all).toContainEqual(expect.objectContaining({ event: "toolFinished", result, refs: expect.arrayContaining([{ kind: "toolCall", id }]) }));
@@ -77,16 +84,16 @@ describe("production boundaries through Recorder, native Store and public reader
     const f = await fixture();
     const abort = new AbortController();
     const success = tool("success", async () => ({ content: "done" }));
-    const generator = executeToolCalls({ toolCalls: [{ type: "tool_use", id: "consumer-cancel", name: "success", input: {} }], tools: [success], deps: passthrough, workingDirectory: f.home, eventBus: f.bus, abortSignal: abort.signal });
+    const generator = invoke(f,[success],[["success","consumer-cancel"]],abort.signal);
     for (;;) { const step = await generator.next(); if (step.done) throw Error("missing result"); if (step.value.type === "tool_end") { abort.abort(); await generator.return(undefined as never); break; } }
     const parallelAbort = new AbortController();
     let done!: () => void;
     const completed = new Promise<void>(resolve => { done = resolve; });
-    const first = { ...tool("first", async () => { done(); return { content: "done" }; }), isParallelSafe: true };
-    const second = { ...tool("second", async () => { await completed; await new Promise(resolve => setImmediate(resolve)); parallelAbort.abort(); throw Error("cancelled effect"); }), isParallelSafe: true };
-    const parallel = await drain(executeToolCalls({ toolCalls: ["first", "second"].map(name => ({ type: "tool_use" as const, id: name, name, input: {} })), tools: [first, second], deps: passthrough, workingDirectory: f.home, eventBus: f.bus, abortSignal: parallelAbort.signal }));
-    expect(parallel.result.completedResults).toHaveLength(1);
-    expect(parallel.result.unexecutedToolUses).toHaveLength(1);
+    const first = { effectClass:"pure_read" as const, conflictDomain:"one", ...tool("first", async () => { done(); return { content: "done" }; }), isParallelSafe: true };
+    const second = { effectClass:"stateful_local" as const, conflictDomain:"two", ...tool("second", async () => { await completed; await new Promise(resolve => setImmediate(resolve)); parallelAbort.abort(); throw Error("cancelled effect"); }), isParallelSafe: true };
+    const parallel = await drain(invoke(f,[first,second],[["first","first"],["second","second"]],parallelAbort.signal));
+    expect(parallel.output.filter(item => item.type === "tool_end" && !item.result.isError).map(event=>event.id)).toEqual(["first"]);
+    expect(parallel.result.reason).not.toBe("completed");
     const all = await records(f);
     for (const [id, result] of [["consumer-cancel", "success"], ["first", "success"], ["second", "unknown"]]) expect(all.filter(item => item.event === "toolFinished" && item.refs.some(ref => ref.kind === "toolCall" && ref.id === id))).toEqual([expect.objectContaining({ result })]);
   }, 15000);
@@ -96,7 +103,7 @@ describe("production boundaries through Recorder, native Store and public reader
     const bash = { ...tool("bash", async () => { invoked++; return { content: "done" }; }), needsPermission: true, permissionArgumentKey: "command" };
     const broker = new ConfirmationBroker();
     broker.onRequest(request => queueMicrotask(() => broker.resolve(request.id, { kind: decision } as never)));
-    const execute = createSecureExecuteTool({ pipeline: new SecurityPipeline({ sessionType: "interactive", toolBoundaryRegistry: BoundaryRegistry.fromTools([bash]) }), securityApproval: { contextId: { kind: "main" }, recordApproval: () => ({ kind: "recorded" }) }, broker, originalExecute: (selected, input, context) => selected.call(input, context) });
+    const execute = invokeWithPolicy({ pipeline: new SecurityPipeline({ sessionType: "interactive", toolBoundaryRegistry: BoundaryRegistry.fromTools([bash]) }), securityApproval: { contextId: { kind: "main" }, recordApproval: async () => ({ kind: "recorded" }) }, broker, originalExecute: (selected, input, context) => selected.call(input, context) });
     await runContextStorage.run({ bus: f.bus, lineage: "main", logPorts: f.ports }, async () => { try { await execute(bash, { command: "curl https://example.com" }, { workingDirectory: f.home, toolCallId: "confirmed-call" }); } catch { /* expected refusal */ } });
     expect(invoked).toBe(decision === "allow-once" ? 1 : 0);
     const all = await records(f);

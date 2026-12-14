@@ -7,7 +7,7 @@ import {
   type DurableLogCheckpoint,
   type VerifiedAnchorTenure,
 } from "@zhixing-ai/core/authority";
-import { ProtocolVerificationIdentityCache, type ProtocolSignatureVerifier } from "@zhixing-ai/core/protocol";
+import { executorIdForDevice, ProtocolVerificationIdentityCache, type ProtocolSignatureVerifier } from "@zhixing-ai/core/protocol";
 import type { DeviceIdentity, SecretStorePort } from "@zhixing-ai/core/contracts";
 import type { LogRecordPort } from "@zhixing-ai/core/logging";
 import type { DeviceCapacityArbiterPort, StorageMaintenanceGovernorPort } from "@zhixing-ai/core/resources";
@@ -20,7 +20,6 @@ import { createLiveTrustedDeviceProtocolVerifier } from "./trusted-device-protoc
 import { loadAuthorityCacheIntegrity } from "./authority-cache-integrity.js";
 import { artifactReadCapacity, projectionReadCapacity } from "./artifact-read-capacity.js";
 import { loadExistingDeviceKey } from "./mesh-device-key.js";
-import { executorIdForDevice } from "./executor-identity.js";
 import { enrollDeviceIdentity } from "@zhixing-ai/mesh/device-identity";
 import { createHomeAssetLifecycle, type HomeAssetLifecycle } from "./home-asset-lifecycle.js";
 

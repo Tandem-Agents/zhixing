@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rm } from "node:fs/promises";
 import type { Message } from "@zhixing-ai/core";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import type { RunExecutorPort, TrustRuleSnapshot } from "@zhixing-ai/core/contracts";
 import {
   createSignedCapabilityDescriptor,

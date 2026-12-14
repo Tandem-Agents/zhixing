@@ -274,7 +274,7 @@
     "packages/orchestrator/src/orchestration/__tests__/agent-node-executor.test.ts",
     "packages/orchestrator/src/profile/__tests__/default-profiles.test.ts",
     "packages/orchestrator/src/runtime/__tests__/control-completion-port.test.ts",
-    "packages/orchestrator/src/runtime/__tests__/create-agent-runtime.test.ts",
+    "packages/orchestrator/src/runtime/__tests__/session-services.test.ts",
     "packages/orchestrator/src/runtime/__tests__/system-prompt.test.ts",
     "packages/orchestrator/src/security/__tests__/deny-reflow-e2e.test.ts",
     "packages/orchestrator/src/security/__tests__/tool-permission-e2e.test.ts",

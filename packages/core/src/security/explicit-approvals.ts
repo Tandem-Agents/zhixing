@@ -62,7 +62,11 @@ export class ExplicitApprovalEffects {
     const bucket = explicitApprovalBucket(input.contextId, input.decision.kind);
     const previous = this.#requests.get(input.requestId);
     if (previous && previous.bucket !== bucket) {
-      await this.#store.discardPending(previous.bucket, input.requestId);
+      const old = this.#store.unacceptedApprovals(previous.bucket).find(item => item.requestId === input.requestId);
+      if (old) {
+        if (!sameRequest(old, input)) throw new Error("Cannot replace an unrelated pending approval");
+        await this.#store.discardPending(previous.bucket, input.requestId, old);
+      }
     }
     const rule = explicitApprovalRule(bucket, input, this.#now());
     const entry: PendingPermissionApproval = {
@@ -82,18 +86,42 @@ export class ExplicitApprovalEffects {
     if (!tracked) return undefined;
     const pending = this.#store.unacceptedApprovals(tracked.bucket)
       .find((entry) => entry.requestId === requestId);
-    let outcome: Awaited<ReturnType<DurablePermissionRuleStore["acceptPending"]>>;
-    try {
-      outcome = await this.#store.acceptPending(tracked.bucket, requestId);
-    } catch {
-      outcome = "missing";
+    return pending ? this.#apply(tracked.bucket, pending, "accepted") : this.#effectiveState(tracked.bucket, requestId);
+  }
+
+  /** Apply the original signed decision, independently of a later cancellation or timeout. */
+  async settle(
+    input: Omit<ExplicitApprovalInput, "decision" | "decisionDigest">,
+    acceptedDigest: string | undefined,
+  ): Promise<void> {
+    const current = this.#requests.get(input.requestId);
+    if (current?.state) return;
+    const context = explicitApprovalBucket(input.contextId, "allow-context");
+    const buckets = current ? [current.bucket] : [context, GLOBAL_PERMISSION_BUCKET];
+    for (const bucket of buckets) {
+      if (bucket !== context && bucket !== GLOBAL_PERMISSION_BUCKET) continue;
+      const entry = this.#store.unacceptedApprovals(bucket).find(item => sameRequest(item, input));
+      if (entry) await this.#apply(bucket, entry, explicitApprovalVerdict(entry, acceptedDigest));
     }
-    const state = outcome === "revoked"
-      ? { kind: "revoked" as const }
-      : outcome === "missing" || !pending
-        ? this.#effectiveState(tracked.bucket, requestId)
-        : { kind: "effective" as const, rule: pending.rule, materialized: outcome === "materialized" };
-    if (state) this.#track(requestId, { bucket: tracked.bucket, state });
+  }
+
+  async #apply(bucket: string, entry: PendingPermissionApproval, verdict: ExplicitApprovalVerdict): Promise<ExplicitApprovalState | undefined> {
+    const { requestId } = entry;
+    const prior = this.#requests.get(requestId);
+    if (verdict === "unknown") return;
+    if (verdict === "rejected") {
+      await this.#store.discardPending(bucket, requestId, entry).catch(() => undefined);
+      if (prior?.bucket === bucket && !prior.state && prior === this.#requests.get(requestId)) this.#requests.delete(requestId);
+      return;
+    }
+    const accepted = await this.#store.acceptPending(bucket, requestId, entry).catch(() => "missing" as const);
+    if (accepted === "missing") return this.#effectiveState(bucket, requestId);
+    const state: ExplicitApprovalState = accepted === "revoked"
+      ? { kind: "revoked" }
+      : { kind: "effective", rule: entry.rule, materialized: accepted === "materialized" };
+    if (this.#requests.get(requestId) === prior && (!prior || prior.bucket === bucket)) {
+      this.#track(requestId, { bucket, state });
+    }
     return state;
   }
 
@@ -101,8 +129,8 @@ export class ExplicitApprovalEffects {
   async discard(requestId: string): Promise<void> {
     const tracked = this.#requests.get(requestId);
     if (!tracked || tracked.state) return;
-    await this.#store.discardPending(tracked.bucket, requestId).catch(() => undefined);
-    this.#requests.delete(requestId);
+    const entry = this.#store.unacceptedApprovals(tracked.bucket).find(item => item.requestId === requestId);
+    if (entry) await this.#apply(tracked.bucket, entry, "rejected");
   }
 
   /** 运行时批准端口读取本请求的结果。 */
@@ -140,12 +168,7 @@ export class ExplicitApprovalEffects {
       } catch {
         verdict = "unknown";
       }
-      if (verdict === "accepted") {
-        this.#track(entry.requestId, { bucket });
-        await this.accept(entry.requestId);
-      } else if (verdict === "rejected") {
-        await this.#store.discardPending(bucket, entry.requestId).catch(() => undefined);
-      }
+      await this.#apply(bucket, entry, verdict);
     }
   }
 
@@ -164,6 +187,15 @@ export class ExplicitApprovalEffects {
       this.#requests.delete(this.#requests.keys().next().value!);
     }
   }
+}
+
+function sameRequest(entry: PendingPermissionApproval, input: Pick<ExplicitApprovalInput, "requestId" | "assignmentId" | "conversationId">) {
+  return !entry.taskId && entry.requestId === input.requestId &&
+    entry.assignmentId === input.assignmentId && entry.conversationId === input.conversationId;
+}
+
+export function explicitApprovalVerdict(entry: PendingPermissionApproval, acceptedDigest: string | undefined): ExplicitApprovalVerdict {
+  return acceptedDigest === entry.decisionDigest ? "accepted" : "rejected";
 }
 
 export function explicitApprovalBucket(

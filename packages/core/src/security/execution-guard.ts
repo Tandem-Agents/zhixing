@@ -118,7 +118,7 @@ export class ExecutionGuardMiddleware implements SecurityMiddleware {
     next: () => Promise<SecurityMiddlewareResult>,
   ): Promise<SecurityMiddlewareResult> {
     const toolName = ctx.toolName.toLowerCase();
-    const profile = this.profiles[toolName] ?? DEFAULT_PROFILE;
+    const profile = this.profile(toolName);
 
     // 先 check 不 record——被 block 的调用不应占用配额
     const rateCheck = this.limiter.check(toolName);
@@ -157,11 +157,25 @@ export class ExecutionGuardMiddleware implements SecurityMiddleware {
     }
 
     // 放行：记录一次调用
-    this.limiter.record(toolName);
+    if (!ctx.preview) this.limiter.record(toolName);
     return next();
   }
 
   /** 获取底层 rate limiter（便于测试和 /security 命令展示） */
+  profile(name: string): Readonly<ToolExecutionProfile> {
+    return this.profiles[name.toLowerCase()] ?? DEFAULT_PROFILE;
+  }
+
+  /** Policy checks may repeat. Spend the rate quota only at actual entry. */
+  consume(name: string): void {
+    const key = name.toLowerCase();
+    const current = this.limiter.check(key);
+    if (!current.allowed) throw new RateLimitError({
+      ...this.profile(key), rateLimited: true, rateLimit: current.limit, rateWindowMs: current.windowMs, rateRemaining: current.remaining,
+    });
+    this.limiter.record(key);
+  }
+
   getRateLimiter(): SlidingWindowRateLimiter {
     return this.limiter;
   }

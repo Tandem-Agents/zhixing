@@ -151,14 +151,14 @@ describe('terminal decision commands', () => {
     f.owner.invalidate(); gate.resolve(); await work;
     expect(captured!.signal.aborted).toBe(true); expect(f.publish).not.toHaveBeenCalled();
   });
-  it.each(['user-abandoned', 'user-verified-side-effects', 'user-retry-acknowledged'] as const)('preserves uncertainty risks and the original %s authority fence', async decision => {
+  it.each(['user-abandoned', 'user-verified-writer-stopped', 'user-verified-side-effects', 'user-retry-acknowledged'] as const)('preserves uncertainty risks and the original %s authority fence', async decision => {
     const f = fixture(), pending = notice(); f.controller.uncertainRuns.mockResolvedValueOnce([pending]);
     f.choose.mockResolvedValueOnce({ itemId: `option:${decision}` });
     await f.owner.run('resolve');
     expect(f.controller.resolveUncertain).toHaveBeenCalledExactlyOnceWith(pending, decision);
     expect(f.text()).toContain('文件修改等操作可能已经发生'); expect(f.text()).toContain('重新执行可能产生重复效果');
-    expect(f.choose.mock.calls[0]![0].choices?.slice(0, 4).map(item => item.id)).toEqual([
-      'option:return', 'option:user-abandoned', 'option:user-verified-side-effects', 'option:user-retry-acknowledged',
+    expect(f.choose.mock.calls[0]![0].choices?.slice(0, 5).map(item => item.id)).toEqual([
+      'option:return', 'option:user-abandoned', 'option:user-verified-writer-stopped', 'option:user-verified-side-effects', 'option:user-retry-acknowledged',
     ]);
     expect(f.publish).toHaveBeenCalledOnce();
   });

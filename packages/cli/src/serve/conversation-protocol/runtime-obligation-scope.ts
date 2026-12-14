@@ -15,7 +15,7 @@ import type {
   ReservationOrigin,
   TranscriptRunRecord,
 } from "@zhixing-ai/core/contracts";
-import type { RunResult } from "@zhixing-ai/core/loop";
+import type { RunResult } from "@zhixing-ai/core/types";
 import {
   MAX_CONTROL_LEASE_TTL_MS,
   canonicalize,
@@ -600,7 +600,7 @@ export function inputControlRequestId(ingress: IngressContext): string {
 }
 
 export function runOptionsForPending(
-  pending: PendingConversationInput,
+  pending: Pick<PendingConversationInput, "ingress" | "invocation">,
   abortSignal?: AbortSignal,
   recovered = false,
 ) {

@@ -10,16 +10,17 @@
  *   器负责 dispose),host 只管装配。
  *
  * turnContextProviders 是资产层的固定 provider 工厂:每次发放先取得只读投影，
- * 再作为 createAgentRuntime 装配输入同步注册，运行体对外可见后不再二次装配。
+ * 再作为 assembleSession 装配输入同步注册，运行体对外可见后不再二次装配。
  */
 
 import {
   assertKernelWindowPromptProjectionPort,
-  createAgentRuntime,
+  assembleSession,
   type AgentRuntime,
+  type RuntimeExecution,
   type AgentRuntimeCapacityBinding,
   type AgentRuntimeLifecycle,
-  type CreateAgentRuntimeOptions,
+  type SessionServicesOptions,
   type KernelModelProviderFactory,
   type KernelRuntimeEnvironmentFactory,
   type RuntimeKind,
@@ -37,21 +38,21 @@ import {
   type RuntimeToolProjection,
 } from "./conversation-runtime-projection.js";
 
-/** 从 createAgentRuntime 公共契约推导类型——避免依赖 orchestrator 内部路径 */
-type DecorateRunBusFn = NonNullable<CreateAgentRuntimeOptions["decorateRunBus"]>;
+/** 从 assembleSession 公共契约推导类型——避免依赖 orchestrator 内部路径 */
+type DecorateRunBusFn = NonNullable<SessionServicesOptions["decorateRunBus"]>;
 type OnSecurityBlockedFn = NonNullable<
-  CreateAgentRuntimeOptions["onSecurityBlocked"]
+  SessionServicesOptions["onSecurityBlocked"]
 >;
-type SegmentDepsOption = CreateAgentRuntimeOptions["segmentDeps"];
+type SegmentDepsOption = SessionServicesOptions["segmentDeps"];
 type ConfirmationLifecycleObserverOption =
-  CreateAgentRuntimeOptions["confirmationLifecycleObserver"];
+  SessionServicesOptions["confirmationLifecycleObserver"];
 type TurnContextProvidersOption = NonNullable<
-  CreateAgentRuntimeOptions["turnContextProviders"]
+  SessionServicesOptions["turnContextProviders"]
 >;
 
 export interface JobAgentRuntimeOptions {
   readonly confirmationBroker: IConfirmationBroker;
-  readonly profile: NonNullable<CreateAgentRuntimeOptions["profile"]>;
+  readonly profile: NonNullable<SessionServicesOptions["profile"]>;
   readonly runtimeTools: RuntimeToolProjection;
   readonly windowPrompt: RuntimeProductProjection["windowPrompt"];
   readonly securityExecution: RuntimeProductProjection["securityExecution"];
@@ -62,7 +63,8 @@ export interface JobAgentRuntimeOptions {
 }
 
 export interface RuntimeHostOptions {
-  readonly createLogRecords?: CreateAgentRuntimeOptions["createLogRecords"];
+  readonly execution: RuntimeExecution;
+  readonly createLogRecords?: SessionServicesOptions["createLogRecords"];
   /** Host-owned concrete Provider adapter; RuntimeHost only requests a finite binding. */
   readonly modelProvider: KernelModelProviderFactory;
   /** Host-owned configuration/workspace projection; no source object enters the Kernel. */
@@ -87,13 +89,15 @@ export interface RuntimeHostOptions {
   /** 生命周期订阅者集合(资产层共享)——随每个发放实例下发,实例内恒定。 */
   lifecycle?: readonly AgentRuntimeLifecycle[];
   /** Host-injected sub-agent supplemental tools (e.g. system-only skill_read / runtime_inspect). */
-  readonly subAgentSupplementalTools?: CreateAgentRuntimeOptions["subAgentSupplementalTools"];
+  readonly subAgentSupplementalTools?: SessionServicesOptions["subAgentSupplementalTools"];
   /** Pre-rendered read-only system skill index injected into regular sub-agents. */
   readonly subAgentSkillIndex?: string | null;
 }
 
 export class RuntimeHost {
   constructor(private readonly opts: RuntimeHostOptions) {}
+
+  get engineAuthority() { return this.opts.execution.authority; }
 
   /** 发放一个已由产品组合边界完整裁决的 conversation runtime 实例。 */
   async createConversationRuntime(
@@ -158,8 +162,8 @@ export class RuntimeHost {
       opts?.runtimeKind === "ephemeral"
         ? this.opts.deviceCapacity?.scheduler
         : this.opts.deviceCapacity?.interactive;
-    // 先取得完整装配输入；factory 抛错时 createAgentRuntime 尚未开始，绝不发布
-    // 缺少部分 provider 的运行体。createAgentRuntime 再同步捕获只读序列。
+    // 先取得完整装配输入；factory 抛错时 assembleSession 尚未开始，绝不发布
+    // 缺少部分 provider 的运行体。assembleSession 再同步捕获只读序列。
     const sessionOverride = job?.modelSelection ?? conversation?.modelSelection;
     const primaryRoleOverrides =
       job?.primaryRoleOverrides ?? conversation?.primaryRoleOverrides;
@@ -177,7 +181,8 @@ export class RuntimeHost {
         : {}),
     });
     const turnContextProviders = this.opts.turnContextProviders?.();
-    return createAgentRuntime({
+    return assembleSession({
+      execution: this.opts.execution,
       createLogRecords: this.opts.createLogRecords,
       ...(capacityBinding ? { deviceCapacity: capacityBinding } : {}),
       ...(this.opts.deviceCapacity
@@ -221,7 +226,7 @@ export class RuntimeHost {
 }
 
 function assertRuntimeProfileProjection(
-  profile: NonNullable<CreateAgentRuntimeOptions["profile"]>,
+  profile: NonNullable<SessionServicesOptions["profile"]>,
 ): void {
   if (
     !profile ||

@@ -49,6 +49,12 @@ export function createTaskListTool(
         },
         required: ["items"],
       },
+      effectClass: "stateful_local",
+      conflictDomain: "conversation-tasks",
+      resolveResourceKeys: () => {
+        const id = getConversationId();
+        return id ? ["conversation-tasks:" + encodeURIComponent(id)] : ["domain:conversation-tasks:*"];
+      },
       isReadOnly: false,
       isParallelSafe: false,
       needsPermission: false,

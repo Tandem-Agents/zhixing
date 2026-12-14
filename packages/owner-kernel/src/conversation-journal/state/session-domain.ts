@@ -90,6 +90,22 @@ export function isAdvancementCleanupEvent(event: AdvancementControlEvent): boole
   );
 }
 
+/** A proposal blocks program admission even before there is a rubric to resume. */
+export function advancementSessionHead(sessions: AdvancementFoldMap) {
+  let activeAdvancementSessionId: string | undefined;
+  let openAdvancementSessionId: string | undefined;
+  let hasOpenAdvancement: true | undefined;
+  for (const session of sessions.values()) {
+    if (!isOpenAdvancementSession(session)) continue;
+    hasOpenAdvancement = true;
+    if (session.status === "active") activeAdvancementSessionId ??= session.id;
+    if (session.status === "active" || session.status === "awaiting-rubric-confirmation") {
+      openAdvancementSessionId ??= session.id;
+    }
+  }
+  return { activeAdvancementSessionId, openAdvancementSessionId, hasOpenAdvancement };
+}
+
 export function findActiveAdvancementSessionId(
   state: Pick<
     SessionDomainMutableSlice,
@@ -98,9 +114,7 @@ export function findActiveAdvancementSessionId(
 ): string | undefined {
   return (
     state.activeAdvancementSessionId ??
-    [...state.advancementSessions.values()].find(
-      (session) => session.status === "active",
-    )?.id
+    advancementSessionHead(state.advancementSessions).activeAdvancementSessionId
   );
 }
 
@@ -519,12 +533,9 @@ export async function reduceConversationSessionFact<
         });
       }
       applyAdvancementEvent(state.advancementSessions, event);
-      state.activeAdvancementSessionId = [
-        ...state.advancementSessions.values(),
-      ].find((session) => session.status === "active")?.id;
-      state.hasOpenAdvancement = [
-        ...state.advancementSessions.values(),
-      ].some((session) => isOpenAdvancementSession(session));
+      const head = advancementSessionHead(state.advancementSessions);
+      state.activeAdvancementSessionId = head.activeAdvancementSessionId;
+      state.hasOpenAdvancement = head.hasOpenAdvancement ?? false;
       return state;
     }
   }

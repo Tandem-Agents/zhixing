@@ -4,7 +4,9 @@ import {
   type DeviceCapacityBudget,
   type DeviceCapacityClass,
 } from "@zhixing-ai/core/resources";
-import type { AgentLoopDeps } from "@zhixing-ai/core/loop";
+import type { ToolDefinition } from "@zhixing-ai/core/types";
+
+type Execute = (tool: ToolDefinition, ...args: Parameters<ToolDefinition["call"]>) => ReturnType<ToolDefinition["call"]>;
 
 export interface AgentRuntimeCapacityBinding {
   readonly arbiter: DeviceCapacityArbiterPort;
@@ -26,9 +28,9 @@ export interface AgentRuntimeCapacityBinding {
  * 整轮对话的长 permit。
  */
 export function governToolExecution(
-  execute: AgentLoopDeps["executeTool"],
+  execute: Execute,
   binding: AgentRuntimeCapacityBinding,
-): AgentLoopDeps["executeTool"] {
+): Execute {
   const neverAbort = new AbortController().signal;
   return (tool, input, context) =>
     runWithDeviceCapacity(

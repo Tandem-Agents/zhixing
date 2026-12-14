@@ -789,6 +789,11 @@ export function decideApplyJobControl(input: {
       ),
     };
   }
+  if (body.decision === "user-verified-writer-stopped") {
+    return { result: { v: 1, status: "ok", body: {
+      t: "uncertain-resolve", state: "uncertain", factDigest: open.openFactDigest,
+    } } };
+  }
   const nextState: JobRunState =
     body.decision === "user-verified-side-effects"
       ? "failed"

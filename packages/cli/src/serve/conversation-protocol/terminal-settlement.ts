@@ -1,5 +1,5 @@
 import type { FinalFrame, PublishResultNotice } from "@zhixing-ai/core/contracts";
-import type { RunResult } from "@zhixing-ai/core/loop";
+import type { RunResult } from "@zhixing-ai/core/types";
 import { SerialTaskQueue } from "@zhixing-ai/core/persistence";
 import { canonicalize } from "@zhixing-ai/core/protocol";
 import {
@@ -581,6 +581,23 @@ export class TerminalSettlement {
     }
     if (outcome.result.body.t !== "uncertain-resolve") {
       throw new Error("Conversation resolution returned another control result");
+    }
+    if(input.decision==="user-verified-writer-stopped") {
+      const open=await journal.currentResolution(input.runId);
+      if(!open || open.resolution || open.openFactDigest!==input.openFactDigest ||
+         outcome.result.body.state!=="uncertain" || outcome.result.body.factDigest!==input.openFactDigest ||
+         !this.#scope.isCurrent(scopeState) || input.ownerEpoch!==this.#access.ownerEpochFor(input.conversationId,scopeState))
+         throw Error("待核实的效果已变化，请刷新后重试");
+      const assignmentId=open.subject.assignmentId;
+      await this.#access.primeAssignmentRouting(journal,scopeState);
+      const routing=this.#access.capturedAssignmentRouting(scopeState);
+      const { executor }=this.#access.createRecoveryDispatcher(journal,scopeState);
+      if(!executor.verifyWriterStop) throw Error("执行端无法接收证停凭据");
+      const proof={runId:input.runId,openFactDigest:input.openFactDigest};
+      await executor.verifyWriterStop(assignmentId,proof,routing.contexts.create(assignmentId,"executor.verifyWriterStop",{
+        requestId:input.requestId, body:proof,
+      }));
+      return {state:"uncertain",factDigest:input.openFactDigest};
     }
     const result = {
       state: outcome.result.body.state,

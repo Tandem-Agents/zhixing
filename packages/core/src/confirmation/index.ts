@@ -30,6 +30,7 @@ export type {
 export {
   ConfirmationBroker,
   createConfirmationBroker,
+  requestConfirmationWithAbort,
   generateRequestId,
 } from "./broker.js";
 export type { ConfirmationBrokerOptions } from "./broker.js";
@@ -43,6 +44,7 @@ export {
 } from "./non-interactive.js";
 
 export {
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
   buildConfirmationRequest,
   buildConfirmationOptions,
   buildDisplayBody,

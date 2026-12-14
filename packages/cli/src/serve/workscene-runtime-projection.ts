@@ -32,7 +32,7 @@ import {
   type RuntimeProductProjection,
   type RuntimeToolProjection,
 } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
-import { selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
+import { jobProfile, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
 import {
   createWorkmodeEnterTool,
   createWorksceneTaskTools,
@@ -394,8 +394,10 @@ export function createAnchorRuntimeProjectionAssembly(input: {
     const available = runtimeProduct("main");
     return {
       tools: [...new Set([
-        ...zhixingProfile().enabledTools.filter((name) => !JOB_EXCLUDED_SKILL_TOOLS.has(name)),
-        ...available.runtimeTools.extraTools.map((tool) => tool.name),
+        ...jobProfile(input.agentIdentity).enabledTools.filter((name) => !JOB_EXCLUDED_SKILL_TOOLS.has(name)),
+        ...available.runtimeTools.extraTools
+          .filter(tool => tool.name !== "task_list" && tool.name !== "mcp_delegate")
+          .map(tool => tool.name),
       ])].sort(),
       mcpServers: [...available.runtimeTools.executionMcpServers],
     };
@@ -406,10 +408,6 @@ export function createAnchorRuntimeProjectionAssembly(input: {
     workspaceBinding?: RuntimeWorkspaceBinding | null,
     manifestModelSelection?: import("@zhixing-ai/core/contracts").CrossDeviceModelSelectionIntent,
   ) => {
-    const baseProfile = zhixingProfile({
-      agentIdentity: input.agentIdentity,
-      hasWorkspace: workspaceBinding !== null,
-    });
     const isLegacyV1Job =
       capabilities.tools.includes("load_skill") && !capabilities.tools.includes("skill_read");
     const available = runtimeProduct(
@@ -422,22 +420,10 @@ export function createAnchorRuntimeProjectionAssembly(input: {
         ...(workspaceBinding ? { includeWorkspaceJobTools: true } : {}),
       },
     );
-    const filteredBaseProfile = Object.freeze({
-      ...baseProfile,
-      constraints: Object.freeze([...baseProfile.constraints]),
-      enabledTools: Object.freeze(
-        baseProfile.enabledTools.filter(
-          (name) => !JOB_EXCLUDED_SKILL_TOOLS.has(name) || capabilities.tools.includes(name),
-        ),
-      ),
-      ...(baseProfile.capabilities
-        ? { capabilities: Object.freeze({ ...baseProfile.capabilities }) }
-        : {}),
-    });
     const selection = selectJobRuntimeTools({
       instruction,
       capabilities,
-      baseProfile: filteredBaseProfile,
+      baseProfile: jobProfile(input.agentIdentity, workspaceBinding),
       extraTools: available.runtimeTools.extraTools,
       executionMcpServers: available.runtimeTools.executionMcpServers,
       implementation: available.runtimeTools.implementation,

@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
-import type { AgentYield } from "@zhixing-ai/core/loop";
+import type { AgentYield } from "@zhixing-ai/core/types";
 import type { ConversationControlCursor, ConversationControlPage, ConversationInputCursor, ConversationInputPage } from '@zhixing-ai/core/contracts';
 import { RPC_ERROR_CODES, RpcClientError, RpcClientClosedError } from "@zhixing-ai/server";
 import {

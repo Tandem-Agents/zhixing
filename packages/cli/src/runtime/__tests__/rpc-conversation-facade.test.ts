@@ -631,6 +631,7 @@ describe("RpcConversationFacade · 方法域", () => {
     });
     expect((await facade.contextBudget("conv-1")).turnCount).toBe(3);
     expect((await facade.usage("conv-1")).subUsages).toHaveLength(1);
+    const beforeResume = Date.now();
     expect(await facade.resume("conv-1")).toMatchObject({
       conversationId: "conv-1",
       active: true,
@@ -648,8 +649,11 @@ describe("RpcConversationFacade · 方法域", () => {
       { method: "session.compact", params: { conversationId: "conv-1" } },
       { method: "session.contextBudget", params: { conversationId: "conv-1" } },
       { method: "session.usage", params: { conversationId: "conv-1" } },
-      { method: "session.resume", params: { conversationId: "conv-1" } },
+      { method: "session.resume", params: { conversationId: "conv-1" }, options: { deadline: expect.any(Number) } },
     ]);
+    const { deadline } = fake.requests.at(-1)!.options as { deadline: number };
+    expect(deadline).toBeGreaterThanOrEqual(beforeResume + 15 * 60_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
   });
 
   it("resumeIfExists 只把 NOT_FOUND 翻译为 null,其它错误保持异常", async () => {

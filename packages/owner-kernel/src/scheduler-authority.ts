@@ -67,6 +67,10 @@ export interface AnchorSchedulerOptions {
     journal: JobJournal,
     acceptedJobRunIds?: ReadonlySet<string>,
   ) => Promise<void>;
+  readonly verifyWriterStop?: (input: {
+    readonly taskId: string; readonly assignmentId: string; readonly executorId: string;
+    readonly requestId: string; readonly proof: { readonly runId: string; readonly openFactDigest: string };
+  }) => Promise<void>;
   readonly cancelUserJob?: (input: {
     readonly journal: JobJournal;
     readonly jobRunId: string;
@@ -841,6 +845,34 @@ export class AnchorScheduler {
     return await this.#waitForResult(taskId, occurrence.jobRunId, startedAt);
   }
 
+  async verifyWriterStop(jobRunId: string, openFactDigest: string, requestId: string, caller: SchedulerControlSource) {
+    this.#requireAccepting();
+    const verify = this.#options.verifyWriterStop;
+    if (!verify || caller.ingress.kind !== "first-party") throw Error("当前入口不能提交作业证停");
+    const target = await this.#decide(async () => {
+      const taskId = this.#taskForRun(jobRunId) ?? await this.#options.findTaskForRun?.(jobRunId);
+      if (!taskId) throw Error("找不到待核实作业");
+      const journal = this.#journal(taskId);
+      const at = this.#now().toISOString();
+      const { ingress: _, ...source } = this.#manualSource(requestId, at, caller);
+      const result = await journal.applyControl({
+        admission: this.#options.admission, source,
+        envelope: createJobControlEnvelope({
+          requestId, source, at, body: {
+            t: "uncertain-resolve", decision: "user-verified-writer-stopped", openFactDigest,
+            ref: { execution: "job", taskId, jobRunId, anchorEpoch: this.#options.anchorEpoch },
+          },
+        }),
+      });
+      if (result.kind === "rejected" || result.result.status !== "ok" ||
+        result.result.body.t !== "uncertain-resolve" || result.result.body.state !== "uncertain" ||
+        result.result.body.factDigest !== openFactDigest) throw Error("已拒绝作业证停请求");
+      return { taskId, ...await journal.unresolvedWriter(jobRunId, openFactDigest), requestId: result.canonicalRequestId };
+    });
+    this.#requireAccepting();
+    await verify({ ...target, proof: { runId: jobRunId, openFactDigest } });
+  }
+
   async abortRun(
     jobRunId: string,
     requestId = `schedule-cancel-${randomUUID()}`,
@@ -1228,10 +1260,18 @@ export class AnchorScheduler {
   ): Promise<AgentTurnResult> {
     const state = await this.#waitForTerminalState(taskId, jobRunId);
     const occurrence = state ? await this.#journal(taskId).scheduleOccurrence(jobRunId) : undefined;
+    const outputs = occurrence?.outcome?.toolOutputs;
+    const published = state === "committed" && outputs?.length ? {
+      toolOutput: {
+        run: { execution: "job" as const,taskId,jobRunId,anchorEpoch:this.#options.anchorEpoch },
+        outputs,
+      },
+    } : {};
     if (state === "committed" && !isScheduleFailure({ state, outcome: occurrence?.outcome })) {
       return {
         status: "ok",
         output: occurrence?.outcome?.summary ?? "Scheduled job completed.",
+        ...published,
         durationMs: Math.max(0, this.#now().getTime() - startedAt),
       };
     }
@@ -1239,6 +1279,7 @@ export class AnchorScheduler {
       return {
         status: "error",
         error: occurrence?.outcome?.summary ?? `Scheduled job ended as ${state}.`,
+        ...published,
         durationMs: Math.max(0, this.#now().getTime() - startedAt),
       };
     }

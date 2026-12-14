@@ -1,7 +1,7 @@
 /**
  * 端到端集成测试
  *
- * 用真实 API 验证：Provider 创建 → LLM 调用 → Agent Loop 连通。
+ * 用真实 API 验证：Provider 创建 → LLM 调用 → AgentEngine 连通。
  * 需要环境变量 SILICONFLOW_API_KEY，未设置时自动跳过。
  *
  * 运行方式：
@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from "vitest";
 import { userMessage, extractText, type Message } from "@zhixing-ai/core";
-import { drainAgentLoop } from "@zhixing-ai/core/loop";
+import { exerciseSession } from "../../../cli/src/runtime/__tests__/engine-probe.js";
 import { createProvider, createProviderDirect } from "../create-provider.js";
 
 const SF_KEY = process.env["SILICONFLOW_API_KEY"];
@@ -64,7 +64,7 @@ describeWithKey("integration: 硅基流动 真实 LLM 调用", () => {
     expect(hasText).toBe(true);
   }, 30_000);
 
-  it("Agent Loop + 真实 LLM 应能完成一轮对话", async () => {
+  it("AgentEngine + 真实 LLM 应能完成一轮对话", async () => {
     const provider = createProviderDirect("siliconflow", {
       apiKey: SF_KEY!,
     });
@@ -73,7 +73,7 @@ describeWithKey("integration: 硅基流动 真实 LLM 调用", () => {
       userMessage("请用一个字回答：天空是什么颜色？"),
     ];
 
-    const { result, yields } = await drainAgentLoop({
+    const { result, yields } = await exerciseSession({
       provider,
       model: TEST_MODEL,
       messages,

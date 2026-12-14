@@ -513,6 +513,7 @@ export function decideOpenRunInput(input: {
 }
 
 export function decideReceiveRunInput(input: {
+  readonly seen?: readonly string[];
   readonly conversationId: string;
   readonly runId: string;
   readonly assignmentId: string;
@@ -540,7 +541,7 @@ export function decideReceiveRunInput(input: {
   if (assignment.getAssignmentIdForRun(input.runId) !== input.assignmentId) {
     throw new Error("Stale input assignment");
   }
-  if (previous) {
+  if (previous && input.seen === undefined) {
     return { kind: "return", value: materialize(previous.ingressKeys) };
   }
   if (
@@ -553,34 +554,23 @@ export function decideReceiveRunInput(input: {
     input.runId,
     input.assignmentId,
   );
-  if (keys.length === 0) {
-    if (input.closing) {
-      return {
-        kind: "append",
-        entries: [
-          runRecord(input.conversationId, {
-            t: "run-input-closed",
-            runId: input.runId,
-            assignmentId: input.assignmentId,
-          }),
-        ],
-        value: [],
-      };
-    }
-  }
-  return {
-    kind: "append",
-    entries: [
-      runRecord(input.conversationId, {
-        t: "run-input-consumed",
-        runId: input.runId,
-        assignmentId: input.assignmentId,
-        boundary: input.boundary,
-        ingressKeys: keys,
-      }),
-    ],
-    value: materialize(keys),
-  };
+  // A request carrying engine evidence only consumes input the model actually saw.
+  // Direct synchronous consumers take ownership at receive().
+  const seen = input.seen === undefined ? undefined : new Set(input.seen);
+  const isSeen = (key: string) => seen?.has(queueInput.getAppendedInput(key)!.record.ingress.turnOrigin!.messageIdentity!.id);
+  const consumed = seen ? keys.filter(isSeen) : keys;
+  const offered = seen ? keys.filter(key => !isSeen(key)) : keys;
+  if (previous && consumed.length) throw Error("Conflicting input delivery at the same boundary");
+  const entries: LogicalRecord<ConversationCommitLogRecord>[] = [];
+  if (consumed.length || (!seen && !input.closing)) entries.push(runRecord(input.conversationId, {
+    t: "run-input-consumed", runId: input.runId, assignmentId: input.assignmentId,
+    boundary: input.boundary, ingressKeys: consumed,
+  }));
+  if (input.closing && !offered.length) entries.push(runRecord(input.conversationId, {
+    t: "run-input-closed", runId: input.runId, assignmentId: input.assignmentId,
+  }));
+  const value = materialize(offered);
+  return entries.length ? { kind: "append", entries, value } : { kind: "return", value };
 }
 
 export function decideCloseRunInput(input: {

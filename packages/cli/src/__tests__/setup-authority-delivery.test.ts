@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import type { ChannelDeliveryEffectSource } from "@zhixing-ai/core/delivery/channel-effect";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { createDeliveryResolutionFence } from "@zhixing-ai/owner-kernel/delivery";
 import type { SessionRuntime } from "@zhixing-ai/owner-kernel/types";

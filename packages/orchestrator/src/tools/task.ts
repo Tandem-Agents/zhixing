@@ -1,123 +1,35 @@
-/**
- * Task 工具 —— 主 agent 显式委派子 agent 的"研究型"工具。
- *
- * 产品定位:
- *   - 主 LLM 调用 `Task({ description, prompt })`,得到一个 `tool_result`
- *     (子 agent 的 final assistant text + usage trailer)
- *   - 子 agent 中间步骤 / 工具调用 / 多轮 LLM 都发生在本工具 call() 内部,
- *     **不**写独立 Turn 记录入 transcript;父 turn 的 toolCalls 数组记录这次调用
- *
- * 架构契约:
- *   - 工具放 orchestrator(本包)而非 tools-builtin —— 依赖 runChildAgent,反向不行,
- *     依赖图严格 acyclic
- *   - 防递归"子 agent 不能再派子 agent" —— 由 sub-agent profile.enabledTools
- *     不含 "Task" 保证
- *   - `interruptBehavior: "cancel"` —— ctx.abortSignal 抛 AbortError,父 abort 自动级联
- *     给子(runChildAgent 内部 createInterruptController 派生 child controller)
- *   - `isParallelSafe: true` —— LLM I/O bound,主 agent 单 turn 可并发派多个 Task
- *
- * 双通道注入(env vs ALS):
- *   - env(closure)持装配期已知的服务:provider / pipeline / broker / parentTools 等
- *   - ALS(`runContextStorage`)持 per-run 上下文:eventBus / lineage —— 这俩是
- *     `runtime.run()` 入口才创建的,closure 在 createAgentRuntime 装配期 capture 不到
- *
- * 三态结果折叠:
- *   - `runChildAgent` 永不抛,返 ChildAgentResult { status: completed/failed/aborted }
- *   - `formatChildResultAsToolResult` 折成 ToolResult { content, isError } 给主 LLM
- *   - 三态结果都保留结构化 <usage> trailer，让主 LLM 和用量视图读取同一协议
- */
-
-import { restrictToolExecution, type BoundaryCrossing, type SecurityPipeline } from "@zhixing-ai/core/security";
+import { createHash } from "node:crypto";
+import type { BoundaryCrossing } from "@zhixing-ai/core/security";
 import { conversationLogScope, restrictLogQueryTools } from "@zhixing-ai/core/logging/application";
-import { randomUUID } from "node:crypto";
-import { type IConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import {
-  type JsonSchema,
-  type LLMProvider,
-  type LLMRoles,
-  type ResolvedRoleThinking,
-  type SubAgentResultPresentationArtifact,
-  type ThinkingConfig,
-  type ToolDefinition,
-  type ToolExecutionContext,
-  type ToolResult,
+  getTotalInputTokens, userMessage,
+  type JsonSchema, type SubAgentResultPresentationArtifact, type ToolDefinition, type ToolResult,
 } from "@zhixing-ai/core/types";
-import type { KernelSecurityApprovalPort } from "../runtime/kernel-security-execution.js";
-import { runChildAgent, type ChildAgentResult } from "../subagent/factory.js";
+import { createEventBus } from "@zhixing-ai/core/events";
 import { formatAbortReasonForLLM } from "../subagent/abort-format.js";
+import type { ChildAgentResult } from "../subagent/factory.js";
+import { deriveChildLineage } from "../subagent/lineage.js";
+import { CHILD_LIMIT_FAILURES, childLimitKind, exceedsInitialContext, resolveSubAgentBudget, SUB_AGENT_CONTEXT_ERROR } from "../subagent/budget.js";
+import { subAgentProfile } from "../profile/default-profiles.js";
+import { buildSystemPrompt, SUB_AGENT_SEGMENTS } from "../runtime/system-prompt.js";
 import { runContextStorage, type RunContext } from "../runtime/run-context.js";
+
 
 export const TASK_TOOL_CAPABILITY_DESCRIPTOR = {
   name: "Task",
   authorityWrite: true,
 } as const;
 
-// ─── env / 工具元信息 ───
-
-/**
- * Task closure 持有的"父级共享服务"。
- *
- * 设计取舍:不持 `AgentRuntime` 整体引用 —— 在 `createAgentRuntime` 函数体内
- * `createTaskTool` 调用时,return 对象尚未构造;直接 capture 装配期局部变量
- * 避免 forward reference / 循环依赖,且更精确表达"Task 需要哪些服务"。
- *
- * 字段对齐 `RunChildAgentOptions` 的"shared" 子集(剔除 task / parentBus /
- * parentLineage / parentSignal —— 这些走 ALS / ctx),`call()` 内可
- * 直接 `runChildAgent({ ...env, parentBus, parentLineage, parentSignal, task })`。
- */
 export interface TaskToolEnv {
-  /** 父 LLMProvider 实例 —— 子复用,共享连接池 / 限速 / 缓存 */
-  provider: LLMProvider;
-  /** 父 model id —— 子复用父 primaryRole 模型,不支持单独 override */
-  model: string;
-  /**
-   * 子 agent 自身 loop 的思考控制 —— 与 model 配对（= 父 primaryRole 的
-   * 生效思考解析）。role-agnostic：子 loop 跑哪个 role 的 model 由装配期决定，
-   * 这里只收解析后的值，loop-runner 不需知角色。
-   */
-  loopThinking?: ThinkingConfig;
-  /**
-   * 各角色生效思考控制（真实 per-role 映射）—— 子工具在 I/O 边界调
-   * ctx.llm.<role> 时按所用角色取，不跟随 primaryRole。
-   */
-  roleThinking?: ResolvedRoleThinking;
-  /** 父 LLMRoles —— 子工具调 light/power 角色时透传 */
-  llmRoles: LLMRoles;
-  /** 父 SecurityPipeline —— 权限规则 / boundary registry 跨 agent 共用 */
-  securityPipeline: SecurityPipeline;
-  /** 与父 runtime 共用的有限安全批准端口。 */
-  securityApproval: KernelSecurityApprovalPort;
-  readonly agentIdentity?: import("@zhixing-ai/core/identity").AgentIdentity;
+  readonly workspace: string | null;
+  readonly workspaceSource?: string;
+  readonly globalConfigPath?: string;
   readonly delegationInstructions?: string;
-  /** 工作区路径(null 表示无工作区) */
-  workspace: string | null;
-  /** 工作区来源标识(runtime / global-config / cwd-fallback / none) */
-  workspaceSource?: string;
-  /** 全局配置文件路径(可选,用于 environment 段渲染) */
-  globalConfigPath?: string;
-  /**
-   * 父 ConfirmationBroker —— 子 broker 透传 parentBroker.id 作审计血缘元信息;
-   * 子 broker 不读父实际状态(无 listener 透传 / 无 pending 共享),仅引用其 id。
-   */
-  parentBroker: IConfirmationBroker;
-  /** 父工具集 —— 子工具按 sub-agent profile.enabledTools 过滤后从此派生 */
-  parentTools: readonly ToolDefinition[];
-  /** 可选的子运行补充工具（按同名覆盖/追加合并进子工具池，不影响 logOnly 收窄） */
-  readonly supplementalTools?: readonly ToolDefinition[];
-  /** 子 agent 实际可用工具名，用于生成 byte-stable 的 Task 描述。 */
-  childToolNames: readonly string[];
+  readonly childToolNames: readonly string[];
   readonly subAgentSkillIndex?: string | null;
-  readonly lineageRole?: "main" | "light" | "power";
-  readonly effectivePrimaryRole?: "main" | "light" | "power";
-  /**
-   * 单次 input tokens 注意力风险阈值 —— 从 ModelCapability.riskMaxTokens 解析。
-   *
-   * sub-task prompt 累积超阈说明任务过大,继续执行会触发 attention 稀释致 LLM
-   * 响应质量下降。loop-runner 在每次 llm:request_end 后检查 usage.inputTokens,
-   * 超阈则 graceful 中止,主 LLM 收到 sub_agent_context_overflow 信号自主决策切片。
-   */
-  riskMaxTokens: number;
+  readonly riskMaxTokens: number;
 }
+
 
 export const TASK_DESCRIPTION_MAX_CHARS = 160;
 export const TASK_ERROR_REASON_MAX_CHARS = 2_000;
@@ -342,7 +254,7 @@ export function formatChildResultAsToolResult(
  *     描述层重复 —— 单一真相源原则
  */
 function formatUsageTag(result: ChildAgentResult): string {
-  const totalTokens = result.usage.inputTokens + result.usage.outputTokens;
+  const totalTokens = getTotalInputTokens(result.usage) + result.usage.outputTokens;
   const status = result.status === "completed" ? "succeeded" : result.status;
   const fields: string[] = [`status: ${status}`, `tokens: ${totalTokens}`];
   fields.push(`tool_uses: ${result.toolUses}`);
@@ -366,7 +278,7 @@ function buildSubAgentPresentation(
     status,
     durationMs: result.durationMs,
     usage: {
-      inputTokens: result.usage.inputTokens,
+      inputTokens: getTotalInputTokens(result.usage),
       outputTokens: result.usage.outputTokens,
     },
     toolUses: result.toolUses,
@@ -435,33 +347,6 @@ function truncateBoundedText(
   return `${chars.slice(0, maxChars - suffix.length).join("")}${truncationSuffix}`;
 }
 
-// ─── 前置契约校验 ───
-
-/**
- * Task call() 入口的契约校验集中点 —— fail-fast 而非 fallback。
- *
- * 失败语义取舍:任一契约不满足 → throw,主 agent 看到 tool_result.isError 触发
- * LLM 自我修正(改输入重派 / 放弃);避免用残缺输入派一个"无任务"子 agent
- * 浪费 token + 产出无意义 tool_result。所有错误消息以 "Task tool" 前缀,
- * 让主 LLM 在 tool_result 文本中能直接定位错误源(对比泛型错误"Invalid input")。
- *
- * 校验项与实现解耦:
- *   - runCtx:ALS 包裹缺失 → runtime.run() 没正确建上下文(基础设施 bug,非用户错)
- *   - abortSignal:tool-executor 契约保证非空,但 Task 直接 testing path 可能漏
- *     传 —— 显式 throw 比 ! 非空断言更早暴露(类型层 optional 是 ToolExecutionContext
- *     的历史接口形状,不是 Task 工具的契约让步)
- *   - description / prompt:schema 已声明 required,但 client-side schema 校验
- *     依赖 LLM 提供商执行,部分 provider 不严格 —— 重复一道运行期校验是
- *     defense-in-depth,且 trim() 防纯空白输入
- *
- * 返回 ValidatedCall,后续 call body 直接解构使用,杜绝运行期再次 narrow / 断言。
- */
-interface ValidatedCall {
-  runCtx: RunContext;
-  abortSignal: AbortSignal;
-  description: string;
-  prompt: string;
-}
 
 type ParseTaskInputResult =
   | { ok: true; description: string; prompt: string }
@@ -516,130 +401,94 @@ function parseTaskInput(input: Record<string, unknown>): ParseTaskInputResult {
   return { ok: true, description, prompt };
 }
 
-function assertRunContract(
-  parsed: Extract<ParseTaskInputResult, { ok: true }>,
-  ctx: ToolExecutionContext,
-): ValidatedCall {
-  const runCtx = runContextStorage.getStore();
-  if (!runCtx) {
-    throw new Error(
-      "Task tool called outside an agent run context — must be invoked within `runContextStorage.run({ bus, lineage }, ...)` (set by runtime.run() entry).",
-    );
-  }
-  if (!ctx.abortSignal) {
-    throw new Error(
-      "Task tool requires ctx.abortSignal — tool-executor must propagate the per-call AbortSignal so the sub-agent loop can be cancelled together with the parent run.",
-    );
-  }
-  return {
-    runCtx,
-    abortSignal: ctx.abortSignal,
-    description: parsed.description,
-    prompt: parsed.prompt,
-  };
-}
-
-// ─── 工具工厂 ───
-
-/**
- * 创建 Task 工具实例 —— 由 `createAgentRuntime` 在装配主 runtime 时调用,
- * **不**通过 attachTool 后置注入(env 字段需在装配期完整可见,后置注入会破坏依赖完整性)。
- *
- * call() 调用流程:
- *   1. parseTaskInput 严格校验 LLM 入参，assertRunContract 校验运行上下文
- *   2. 调 runChildAgent —— 永不抛,返 ChildAgentResult 三态
- *   3. formatChildResultAsToolResult 折成 ToolResult 给主 LLM
- *
- * description 字段的处理:父侧用于状态栏、ToolResult 错误标签与摘要展示；子侧
- * 通过专用 task message 读取同一结构，不进入 system prompt。
- *
- * 可观察性:子 agent 的事件通过 createEventBus({ parent: parentBus, ... })
- * 自动冒泡到父 bus,父订阅方按 lineage 过滤可看到全部子事件。
- */
-function mergeSupplementalTools(
-  base: readonly ToolDefinition[],
-  supplemental?: readonly ToolDefinition[],
-): readonly ToolDefinition[] {
-  if (!supplemental || supplemental.length === 0) return base;
-  const byName = new Map(supplemental.map((tool) => [tool.name, tool] as const));
-  const merged = base.map((tool) => byName.get(tool.name) ?? tool);
-  for (const extra of supplemental) {
-    if (!base.some((tool) => tool.name === extra.name)) {
-      merged.push(extra);
-    }
-  }
-  return merged;
-}
-
+/** Task produces a bounded request. The run tree executes it after releasing the parent slot. */
 export function createTaskTool(env: TaskToolEnv): ToolDefinition {
   return {
     name: TASK_TOOL_CAPABILITY_DESCRIPTOR.name,
     description: buildTaskToolPrompt(env.childToolNames),
     inputSchema: TASK_INPUT_SCHEMA,
-    isReadOnly: false,
-    isParallelSafe: true,
-    maxCallsPerTurn: TASK_MAX_CALLS_PER_TURN,
-    needsPermission: false,
-    interruptBehavior: "cancel",
-    boundaries: [...TASK_TOOL_BOUNDARIES],
-    call: async (input, ctx): Promise<ToolResult> => {
+    // The child catalog is narrowed by the frozen parent. Its targets are
+    // resolved at leaf admission, never against a fictitious Task resource.
+    effectClass: "stateful_local", isReadOnly: false, isParallelSafe: true,
+    maxCallsPerTurn: TASK_MAX_CALLS_PER_TURN, needsPermission: false,
+    interruptBehavior: "cancel", boundaries: [...TASK_TOOL_BOUNDARIES],
+    async call(input, ctx) {
       const parsed = parseTaskInput(input);
       if (!parsed.ok) return { content: parsed.message, isError: true };
-
-      const { runCtx, abortSignal } = assertRunContract(parsed, ctx);
-      const { description, prompt } = parsed;
-      let parentTools = mergeSupplementalTools(env.parentTools, env.supplementalTools);
-      let childContext = runCtx;
-      let childActive = true;
-      if (input.logOnly === true) {
-        if (!runCtx.conversationId || !ctx.toolCallId) return { isError: true, content: "仅查日志的委派需要当前会话和真实工具调用身份" };
-        try {
-          parentTools = restrictLogQueryTools(env.parentTools, {
-            scope: conversationLogScope(runCtx.conversationId),
-            subject: `log-task:${randomUUID()}`,
-            revision: "conversation-only-v1",
-            assertActive: () => {
-              abortSignal.throwIfAborted();
-              if (!childActive) throw Error("日志子任务已结束");
-            },
-          });
-          childContext = { ...runCtx, toolExecutionCeiling: restrictToolExecution(parentTools, runCtx.toolExecutionCeiling) };
-        } catch (error) { return { isError: true, content: error instanceof Error ? error.message : "日志委派不可用" }; }
+      const run = runContextStorage.getStore();
+      if (!run) throw new Error("Task tool called outside an agent run context");
+      if (!ctx.abortSignal) throw new Error("Task tool requires ctx.abortSignal");
+      ctx.abortSignal.throwIfAborted();
+      if (input.logOnly === true && (!run.conversationId || !ctx.toolCallId)) {
+        return { isError: true, content: "仅查日志的委派需要当前会话和真实工具调用身份" };
       }
-      const result = await runContextStorage.run(childContext, () => runChildAgent({
-        provider: env.provider,
-        model: env.model,
-        loopThinking: env.loopThinking,
-        roleThinking: env.roleThinking,
-        llmRoles: env.llmRoles,
-        securityPipeline: env.securityPipeline,
-        securityApproval: env.securityApproval,
-        agentIdentity: env.agentIdentity,
-        delegationInstructions: env.delegationInstructions,
-        workspace: env.workspace,
-        workspaceSource: env.workspaceSource,
-        globalConfigPath: env.globalConfigPath,
-        parentBus: runCtx.bus,
-        parentLineage: runCtx.lineage,
-        parentBroker: env.parentBroker,
-        parentTools,
-        parentSignal: abortSignal,
-        task: prompt,
-        taskDescription: description,
-        parentToolCallId: ctx.toolCallId,
-        childOperationId: ctx.toolCallId,
-        riskMaxTokens: env.riskMaxTokens,
-        // 顶层用户意图沿子 agent 链路透传，让子 agent 工具调用时 AI 安全管家
-        // 仍按顶层意图研判（子 agent 不能借助 task 文本伪装意图绕过管家）
-        userIntent: ctx.userIntent,
-        authorizeToolExecution: runCtx.authorizeToolExecution,
-        subAgentSkillIndex: env.subAgentSkillIndex,
-        childRuntimeKind: "sub-agent",
-        lineageRole: env.lineageRole ?? runCtx.lineageRole,
-        effectivePrimaryRole: env.effectivePrimaryRole ?? runCtx.effectivePrimaryRole,
-      })).finally(() => { childActive = false; });
-
-      return formatChildResultAsToolResult(result, description, ctx.toolCallId);
+      const { description, prompt } = parsed;
+      return { content: JSON.stringify({ kind: "sub_agent_task", description, prompt }), isError: false };
     },
   };
 }
+
+export function childId(runId: string): string {
+  return createHash("sha256").update(runId).digest("hex").slice(0, 24);
+}
+
+export function bindTask(env: TaskToolEnv, tools: readonly ToolDefinition[], parent: RunContext) {
+  const profile = subAgentProfile({ subAgentId: "worker", delegationInstructions: env.delegationInstructions });
+  const enabled = new Set(env.childToolNames);
+  const candidates = tools.filter(tool => enabled.has(tool.name));
+  const logs = candidates.filter(t => t.name === "log_search" || t.name === "log_read");
+  const children = candidates.filter(t => !logs.includes(t));
+  if (parent.conversationId && logs.length === 2) {
+    children.push(...restrictLogQueryTools(logs, {
+      scope: conversationLogScope(parent.conversationId), subject: "task:" + parent.conversationId,
+      revision: "conversation-only-v1",
+      assertActive: () => { if (runContextStorage.getStore()?.conversationId !== parent.conversationId) throw new Error("日志子任务已结束"); },
+    }));
+  }
+  const prompt = (allowed: readonly ToolDefinition[], skillIndex?: string | null) => buildSystemPrompt({
+    profile, tools: [...allowed], segments: SUB_AGENT_SEGMENTS, cwd: process.cwd(),
+    workspace: env.workspace, workspaceSource: env.workspaceSource, globalConfigPath: env.globalConfigPath, skillIndex,
+  });
+  const logNames = children.filter(t=>logs.some(log=>log.name===t.name)).map(t => t.name);
+  const systemPrompt = prompt(children, env.subAgentSkillIndex);
+  const logsPrompt = prompt(logs, null);
+  const promptFor = (tools: readonly { name: string }[]) =>
+    tools.length && tools.every(tool => logNames.includes(tool.name)) ? logsPrompt : systemPrompt;
+  const plan = (input: string, logOnly: boolean) => {
+    const selected = logOnly ? children.filter(tool => logNames.includes(tool.name)) : children;
+    const overflow = exceedsInitialContext({
+      systemPrompt: promptFor(selected), initialMessages: [userMessage(input)],
+      childTools: selected, riskMaxTokens: env.riskMaxTokens,
+    });
+    return {
+      allowedTools: selected.map(tool => tool.name),
+      ...(overflow && { error: SUB_AGENT_CONTEXT_ERROR }),
+    };
+  };
+  const childrenById = new Map<string, RunContext>();
+  const enter = (runId: string, names?: readonly string[]) => {
+    const stored = childrenById.get(runId);
+    if (stored) return stored;
+    const id = childId(runId);
+    const lineage = deriveChildLineage(parent.lineage, id);
+    const bus = createEventBus<import("@zhixing-ai/core/types").AgentEventMap>({ parent: parent.bus, lineage });
+    const scope: RunContext = {
+      ...parent, runtimeKind: "sub-agent", lineage, childTaskId: id, bus,
+      toolNames: Object.freeze(names ? [...names] : children.map(t => t.name)),
+      mountedMcpServers: [], ownerContext: undefined,
+    };
+    // Only an actual child model request can bind the granted tool list.
+    if (names) childrenById.set(runId, scope);
+    return scope;
+  };
+  return {
+    tools: children, systemPrompt, promptFor, plan, budget: resolveSubAgentBudget(undefined),
+    riskMaxTokens: env.riskMaxTokens,
+    limitError(code?: string) {
+      const kind = childLimitKind(code);
+      if (kind) return CHILD_LIMIT_FAILURES[kind];
+    },
+    enter, leave(runId: string) { childrenById.delete(runId); },
+  };
+}
+export type TaskBinding = ReturnType<typeof bindTask>;

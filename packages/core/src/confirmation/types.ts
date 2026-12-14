@@ -466,11 +466,12 @@ export interface ConfirmationLifecycleObserver {
     request: ConfirmationRequest,
     requester?: { readonly brokerId: string },
   ): Promise<void | ConfirmationAdmissionDisposition>;
+  /** Cleanup may discover a prior durable denial. It can never grant a permission. */
   afterResolved(
     request: ConfirmationRequest,
     decision: ConfirmationDecision,
     source: ConfirmationResolutionSource,
-  ): Promise<void>;
+  ): Promise<void | Extract<ConfirmationDecision, { kind: "deny" }>>;
 }
 
 export type ConfirmationResolutionSource =

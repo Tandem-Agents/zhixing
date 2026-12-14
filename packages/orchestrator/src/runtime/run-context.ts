@@ -49,6 +49,8 @@ export type { DurableToolExecutionAuthorizer } from "@zhixing-ai/core/security";
  *     而触发不变量违反
  */
 export interface RunContext {
+  /** Scope transient business requests to the tool that emitted them. */
+  readonly toolCallKey?: string;
   /** Runtime kind for runtime_inspect & execution observability. */
   readonly runtimeKind?: "conversation" | "ephemeral" | "sub-agent" | "orchestration-node";
   /** Effective role lineage & primary role active in this runtime scope. */
@@ -80,13 +82,14 @@ export interface RunContext {
    * 远程确认或通知目标时从这里读取明确目标。
    */
   turnOrigin?: TurnOrigin;
+  ownerContext?: import("@zhixing-ai/core/types").TurnContext["ownerContext"];
   worksceneTasks?: readonly import("@zhixing-ai/core/workscene/application").WorksceneTaskReference[];
   /** Assignment-scoped authority inherited by every descendant tool executor. */
   authorizeToolExecution?: DurableToolExecutionAuthorizer;
   /** One shared metering sequence for every provider attempt in this durable run tree. */
   modelCallMetering?: {
     readonly meter: ModelCallResourceMeter;
-    readonly nextCallIndex: () => number;
+    readonly nextCallIndex?: () => number;
   };
   /**
    * 主循环模型调用阶段回调：只在运行主循环发起 provider 调用的同步入口期间存在，由角色通道包装层当场取走；
@@ -140,14 +143,7 @@ export function hasPostTurnControlCapability(): boolean {
   );
 }
 
-/**
- * 向当前 run 的 EventBus 发 turn 边界控制意图 —— turn 内只发意图不执行控制,
- * accumulator last-wins 收集后随 Kernel artifacts 带出,由调用方
- * 在 turn 边界唯一消费(当前 CLI 经定向通知消费;其它接入面必须先声明 capability)。
- *
- * 经 ALS 取 per-run bus(与 task_list 工具取 conversationId 同款机制);
- * 非 run 上下文(装配期 / 单测)静默 no-op。
- */
+/** Emit a request. Only a successful settlement can carry it into the business commit. */
 export function emitPostTurnControlIntent(intent: PostTurnControlIntent): void {
   runContextStorage.getStore()?.bus.emit("post_turn_control:requested", intent);
 }

@@ -320,7 +320,7 @@ describe("Slice A & B leaf contracts, AST facade gate, state encapsulation & sem
     expect(syntheticViolations[0]).toContain("../conversation-assignment.js");
   });
 
-  it("preserves exact baseline public export surface on conversation-assignment.ts (34 values, 48 types, zero extra PublishDomainPlan)", () => {
+  it("preserves exact baseline public export surface on conversation-assignment.ts (35 values, 49 types, zero extra PublishDomainPlan)", () => {
     const facadePath = path.join(
       REPO_ROOT,
       "packages/owner-kernel/src/conversation-assignment.ts",
@@ -358,6 +358,7 @@ describe("Slice A & B leaf contracts, AST facade gate, state encapsulation & sem
       "reduceConversationSessionFact",
       "reduceConversationSubmissionGuard",
       "reduceImportedConversationGuard",
+      "registerConversationRunReadProjection",
       "rejectedNotStartedKey",
       "startConversationDecisionMigration",
       "stopConversationDecisionMigration",
@@ -395,6 +396,7 @@ describe("Slice A & B leaf contracts, AST facade gate, state encapsulation & sem
       "ConversationRunJournalRecord",
       "ConversationRunRecordType",
       "ConversationRunReductionContext",
+      "ConversationRunValidationBinding",
       "ConversationSubmissionGuardContext",
       "ConversationTrustSedimentPort",
       "DataPlaneTicketFacts",

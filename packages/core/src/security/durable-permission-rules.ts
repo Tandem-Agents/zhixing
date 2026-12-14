@@ -228,6 +228,8 @@ export class DurablePermissionRuleStore {
       const current = this.#bucket(bucket);
       const existing = current.pending.find((item) => item.requestId === entry.requestId);
       if (existing) {
+        if (existing.assignmentId !== entry.assignmentId || existing.conversationId !== entry.conversationId ||
+            existing.taskId !== entry.taskId) throw new Error("Pending approval belongs to a different request");
         if (existing.decisionDigest === entry.decisionDigest && sameRuleContent(existing.rule, entry.rule)) return;
         if (current.accepted.has(entry.requestId)) {
           throw new Error(`Permission approval ${entry.requestId} is already accepted with another decision`);
@@ -244,11 +246,12 @@ export class DurablePermissionRuleStore {
    * 耐久决定已提交：接纳并立即生效，再尝试物化。物化写失败不上抛（决定已固定），
    * 返回 "accepted"，由该范围文件的下一次写入补做。
    */
-  acceptPending(bucket: string, requestId: string): Promise<PendingApprovalAcceptance> {
+  acceptPending(bucket: string, requestId: string, expected?: PendingPermissionApproval): Promise<PendingApprovalAcceptance> {
     return this.#serialize(async () => {
       const current = this.#bucket(bucket);
       const entry = current.pending.find((item) => item.requestId === requestId);
-      if (!entry) return "missing";
+      // A verification may have awaited a remote owner while the user changed scope or pattern.
+      if (!entry || (expected && expected !== entry)) return "missing";
       if (this.#revokedSet().has(entry.rule.id)) {
         await this.#write(bucket, { ...current, pending: current.pending.filter((item) => item !== entry) })
           .catch(() => undefined);
@@ -266,11 +269,11 @@ export class DurablePermissionRuleStore {
   }
 
   /** 删掉某请求尚未接纳的待生效记录（决定改为别的、取消或过期）。 */
-  discardPending(bucket: string, requestId: string): Promise<void> {
+  discardPending(bucket: string, requestId: string, expected?: PendingPermissionApproval): Promise<void> {
     return this.#serialize(async () => {
       const current = this.#bucket(bucket);
       if (current.accepted.has(requestId)) return;
-      if (!current.pending.some((item) => item.requestId === requestId)) return;
+      if (!current.pending.some((item) => item.requestId === requestId && (!expected || item === expected))) return;
       await this.#write(bucket, {
         ...current,
         pending: current.pending.filter((item) => item.requestId !== requestId),

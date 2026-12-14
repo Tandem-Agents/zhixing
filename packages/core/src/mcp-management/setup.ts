@@ -1,3 +1,4 @@
+import type { RunTextActions } from "../types/text-actions.js";
 /**
  * MCP 接入引导编排 —— 把"用户选预设 / 输入标识"变成"可验证、可写盘的接入候选"。
  *
@@ -46,6 +47,7 @@ export type McpSourceFetcher = (
 
 /** resolveMcpSetup 的注入依赖：搜真实包 + 查真实信息源 + 据源文本提取的 LLM。 */
 export interface McpResolveDeps {
+  runTextActions: RunTextActions;
   fetchSource: McpSourceFetcher;
   search: (
     query: string,
@@ -132,6 +134,7 @@ export async function resolveMcpSetup(
   const discovery = await runMcpDiscovery(
     trimmed,
     {
+      runTextActions: deps.runTextActions,
       search: deps.search,
       fetchSource: deps.fetchSource,
       complete: deps.llm,

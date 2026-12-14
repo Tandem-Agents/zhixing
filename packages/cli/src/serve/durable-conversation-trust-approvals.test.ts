@@ -25,7 +25,7 @@ const PATTERN = { pattern: { tool: "bash", argument: "npm test" }, label: "npm t
  */
 function ledgerDouble() {
   const outcomes = new Map<string, ConversationInteractionOutcome>();
-  const faults = { finish: 0, mirror: 0 };
+  const faults = { finish: 0, mirror: 0, read: 0 };
   const finishAndMirror = vi.fn(async (_assignmentId: string, requestId: string, outcome: ConversationInteractionOutcome) => {
     if (faults.finish > 0) {
       faults.finish -= 1;
@@ -51,12 +51,12 @@ function ledgerDouble() {
   return { outcomes, faults, finishAndMirror, flushInteractionMirrors };
 }
 
-async function fixture(options: { readonly rootDir?: string } = {}) {
+async function fixture(options: { readonly rootDir?: string; readonly now?: () => number } = {}) {
   const rootDir = options.rootDir ?? await createTempDir("trust-approval-lifecycle");
   const store = new DurablePermissionRuleStore(rootDir);
   const effects = new ExplicitApprovalEffects(store);
   const observer = new DurableConversationInteractionObserver({ explicitApprovals: effects });
-  const broker = new ConfirmationBroker({ lifecycleObserver: observer });
+  const broker = new ConfirmationBroker({ lifecycleObserver: observer, now: options.now });
   const ledger = ledgerDouble();
   const binding = {
     assignmentId: "assignment-1",
@@ -66,7 +66,13 @@ async function fixture(options: { readonly rootDir?: string } = {}) {
     ledger: {
       requestInteraction: async () => ({ accepted: true }),
       interactionStreamEvents: async () => [],
-      conversationInteractionOutcome: async (_assignmentId: string, requestId: string) => ledger.outcomes.get(requestId),
+      conversationInteractionOutcome: async (_assignmentId: string, requestId: string) => {
+        if (ledger.faults.read > 0) {
+          ledger.faults.read -= 1;
+          throw new TypeError("decision read unavailable");
+        }
+        return ledger.outcomes.get(requestId);
+      },
     },
     submission: { finishAndMirror: ledger.finishAndMirror, flushInteractionMirrors: ledger.flushInteractionMirrors },
     context: {},
@@ -128,6 +134,51 @@ describe("显式持久批准接在执行端耐久决定上", () => {
     expect(broker.listPending()).toEqual([]);
     expect(store.context(BUCKET).map((rule) => rule.id)).toEqual([explicitApprovalRuleId(BUCKET, "request-1")]);
     expect(effects.state("request-1")).toMatchObject({ kind: "effective", materialized: true });
+  });
+
+  it.each([
+    ["allow-context", "cancelled"],
+    ["allow-global", "expired"],
+  ] as const)("提交 %s 后回执与首次回读丢失，%s 只结束本次调用", async (kind, end) => {
+    let now = Date.now();
+    const { broker, store, rootDir, ledger, ask } = await fixture({ now: () => now });
+    const id = "request-1";
+    const { decision } = await ask(id);
+    ledger.faults.mirror = ledger.faults.read = 1;
+    if (end === "expired") now += 90_000;
+    await expect(broker.resolveDurably(id, { kind, pattern: PATTERN })).rejects.toThrow("mirror flush failed");
+    const bucket = explicitApprovalBucket(SCOPE, kind);
+    expect(store.unacceptedApprovals(bucket)).toHaveLength(1);
+    if (end === "cancelled") expect(broker.cancel(id, "aborted")).toBe(true);
+    await expect(decision).resolves.toMatchObject({ kind: end });
+    expect(ledger.finishAndMirror).toHaveBeenCalledTimes(1);
+    for (const rules of [store, new DurablePermissionRuleStore(rootDir)]) {
+      expect(rules.context(BUCKET)).toHaveLength(kind === "allow-context" ? 1 : 0);
+      expect(rules.global()).toHaveLength(kind === "allow-global" ? 1 : 0);
+      expect(rules.unacceptedApprovals(bucket)).toEqual([]);
+    }
+  });
+
+  it.each([true, false])("改选之前只读核对首次提交，已写入为 %s", async (committed) => {
+    let now = Date.now();
+    const { broker, store, ledger, ask } = await fixture({ now: () => now });
+    const id = "request-1";
+    const { decision } = await ask(id);
+    ledger.faults[committed ? "mirror" : "finish"] = ledger.faults.read = 1;
+    await expect(broker.resolveDurably(id, allowContext)).rejects.toThrow(/failed/u);
+    if (committed) now += 90_000;
+    const retry = broker.resolveDurably(id, { kind: "allow-global", pattern: PATTERN });
+    if (committed) {
+      await expect(retry).rejects.toThrow(/different terminal result/u);
+    } else {
+      await expect(retry).resolves.toBe(true);
+    }
+    expect((await decision).kind).toBe(committed ? "expired" : "allow-global");
+    expect(broker.listPending()).toEqual([]);
+    expect(ledger.finishAndMirror).toHaveBeenCalledTimes(committed ? 1 : 2);
+    expect(store.context(BUCKET)).toHaveLength(committed ? 1 : 0);
+    expect(store.global()).toHaveLength(committed ? 0 : 1);
+    expect(store.unacceptedApprovals(BUCKET)).toEqual([]);
   });
 
   it("接纳后物化失败：本次放行、规则已生效，重开按耐久决定恢复", async () => {

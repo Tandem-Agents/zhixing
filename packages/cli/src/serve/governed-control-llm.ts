@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  bindLeaseMeter,
   createLeaseBudgetTracker,
   type AuthorityCallContext,
   type ImmediateRootResourceLease,
@@ -103,44 +104,17 @@ async function openControlWorkSession(
     options.origin,
     ctx,
   );
-  // 未收束预占——调用中断（结果未知）时按上限保守 consume 计终值
-  const pending = new Map<string, number>();
   const tracker = createLeaseBudgetTracker(lease.budget);
-  const meter: ModelCallResourceMeter = {
-    budgetSnapshot: () => tracker.snapshot(),
-    reserve: async ({ callIndex, tokenUpperBound }) => {
-      const usageId = `usage:${lease.reservationId}:model:${callIndex}`;
-      await options.governor.reserveUsage(
-        lease,
-        { usageId, tokens: tokenUpperBound, calls: 1 },
-        ctx,
-      );
-      pending.set(usageId, tokenUpperBound);
-      tracker.recordReserved(usageId, tokenUpperBound);
-      return { usageId };
-    },
-    consume: async ({ usageId, tokens }) => {
-      await options.governor.consume(
-        lease,
-        { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-        ctx,
-      );
-      pending.delete(usageId);
-      tracker.recordConsumed(usageId, tokens);
-    },
-  };
-  let callIndex = 0;
+  const metering = bindLeaseMeter(
+    lease, lease.reservationId + ":model",
+    (method, usage) => options.governor[method](lease, usage, ctx), tracker,
+  );
   return {
-    metering: { meter, nextCallIndex: () => ++callIndex },
+    metering,
     async finalize(hadError: boolean): Promise<void> {
       try {
-        for (const [usageId, upperBound] of pending) {
-          await options.governor.consume(
-            lease,
-            { usageId, tokens: upperBound, calls: 1 },
-            ctx,
-          );
-        }
+        for (const [usageId, tokens] of tracker.pendingReservations())
+          await metering.meter.consume({ usageId, tokens });
         await options.governor.settleAndRelease(lease, ctx);
       } catch (settlementError) {
         if (!hadError) throw settlementError;
@@ -169,6 +143,15 @@ export async function governControlWork<T>(
   } finally {
     await session.finalize(hadError);
   }
+}
+
+export function governManualCompact(governor: ControlLlmGovernor) {
+  return <T>(work: (metering: GovernedControlMetering) => Promise<T>) => governControlWork({
+    governor,
+    origin: { admissionClass: "interactive", entry: "conversation-input" },
+    workPrefix: "manual-compact",
+    budget: { ...DEFAULT_CONTROL_BUDGET, maxCalls: 4 },
+  }, work);
 }
 
 /**

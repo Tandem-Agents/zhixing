@@ -1,3 +1,4 @@
+import { bindHostExecution } from "./engine-adapters.js";
 import { resolveModelInfo } from "@zhixing-ai/core/context";
 import {
   resolveManualThinkingBudgetConstraint,
@@ -174,6 +175,7 @@ export function createHostAdvancementModelProviderFactory(input: {
             },
           }),
           reviewer: createAdvancementRuntime({
+            execution: bindHostExecution(),
             provider: roles.main.provider,
             model: roles.main.model,
             thinking: mainThinking,

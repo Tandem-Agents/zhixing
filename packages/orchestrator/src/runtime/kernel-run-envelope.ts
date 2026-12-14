@@ -40,6 +40,8 @@ export interface KernelRunEnvelope {
     readonly turnContext?: TurnContext;
   };
   readonly control: {
+    readonly engineRun?: import("@zhixing-ai/core/contracts").AssignmentEngineRun;
+    readonly surfacePrincipal?: string;
     readonly abortSignal?: AbortSignal;
     readonly watchdog?: WatchdogPolicy;
     readonly modelCallResourceMeter?: ModelCallResourceMeter;
@@ -47,7 +49,7 @@ export interface KernelRunEnvelope {
     readonly modelProviderPhases?: ModelProviderPhases;
   };
   readonly correctness: {
-    readonly inputPort?: import("@zhixing-ai/core/loop").RunInputPort;
+    readonly inputPort?: import("@zhixing-ai/core/types").RunInputPort;
     readonly toolSideEffectObserver?: ToolSideEffectObserver;
     readonly authorizeToolExecution?: DurableToolExecutionAuthorizer;
     readonly assignmentMutations?: AssignmentMutationPort;
@@ -124,6 +126,8 @@ export function captureKernelRunEnvelope(
       turnContext,
     }),
     control: Object.freeze({
+      engineRun: input.control.engineRun ? cloneAndFreezePlainValue(input.control.engineRun) : undefined,
+      surfacePrincipal: input.control.surfacePrincipal,
       abortSignal: input.control.abortSignal,
       watchdog: input.control.watchdog
         ? cloneAndFreezePlainValue(input.control.watchdog)

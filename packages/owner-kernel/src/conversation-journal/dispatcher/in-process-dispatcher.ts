@@ -1,3 +1,4 @@
+import { recoverExecution } from "../../shared-protocol/execution-status.js";
 import type {
   AuthorityCallContext,
   AuthorityError,
@@ -7,6 +8,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   assignmentActivationDigest,
+  hasCurrentRuntime,
   dispatchEnvelopeDigest,
 } from "@zhixing-ai/core/protocol";
 import type {
@@ -71,6 +73,7 @@ export class InProcessConversationDispatcher {
     if (!this.#enabled) return [];
     const outcomes: DispatchResult[] = [];
     for (const item of await this.#journal.pendingDispatches()) {
+      if (!hasCurrentRuntime(item.envelope)) continue;
       outcomes.push(await this.dispatchAssignment(item));
     }
     return outcomes;
@@ -109,6 +112,13 @@ export class InProcessConversationDispatcher {
           this.#queryContext(item.assignmentId),
         ),
       );
+      const action = await recoverExecution(
+        snapshot, item.envelope, "dispatched", this.#journal, this, id => this.#journal.markAssignmentUncertain(id, "ledger-unknown"),
+      );
+      if (action) {
+        if (action !== "observed") recovered++;
+        continue;
+      }
       if (
         snapshot.phase === "started" ||
         snapshot.phase === "sealed" ||
@@ -174,24 +184,11 @@ export class InProcessConversationDispatcher {
           this.#queryContext(candidate.assignmentId),
         ),
       );
-      if (ledger.phase === "dispatch-rejected") {
-        const outcome = await this.#journal.validateExecutorDispatchResult(
-          await this.#executor.dispatch(
-            candidate.dispatch.envelope,
-            candidate.dispatch.activation,
-            this.#dispatchContext(candidate.dispatch),
-          ),
-        );
-        if (
-          outcome.accepted ||
-          outcome.outcome !== "rejected-before-received"
-        ) {
-          throw new Error(
-            "Dispatch rejection terminal did not replay its original proof",
-          );
-        }
-        await this.#journal.acceptDispatchRejection(outcome);
-        recovered += 1;
+      const action = await recoverExecution(
+        ledger, candidate.dispatch.envelope, candidate.state, this.#journal, this, id => this.#journal.markAssignmentUncertain(id, "ledger-unknown"),
+      );
+      if (action) {
+        if (action !== "observed") recovered++;
         continue;
       }
       if (ledger.phase === "failed") {

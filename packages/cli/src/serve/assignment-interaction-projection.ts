@@ -1,3 +1,6 @@
+import type { ConfirmationDecision, ConfirmationRequest, ConfirmationResolutionSource } from "@zhixing-ai/core/confirmation";
+import { canonicalize, confirmationDecisionDigest, type AssignmentInteractionOutcome } from "@zhixing-ai/core/protocol";
+import { retryDurableObligation } from "./durable-obligation-retry.js";
 import type { ToolDefinition } from "@zhixing-ai/core";
 import type { IngressContext } from "@zhixing-ai/core/contracts";
 import type { StreamFrameAppender } from "@zhixing-ai/core/protocol";
@@ -63,11 +66,14 @@ export class AssignmentInteractionProjector {
       afterRecordSeq: this.#projectedRecordSeq.get(binding.assignmentId),
       signal: binding.signal,
     });
-    if (binding.projectionDomain === "job") {
-      if (
-        projection.projected > 0 &&
-        projection.receipts.length !== projection.projected
-      ) {
+    // Legacy interaction frames still go to the user. Only a ledger that
+    // enabled durable stream projection can accept the corresponding receipts.
+    if (
+      binding.projectionDomain === "job" &&
+      projection.projected > 0 &&
+      await binding.ledger.interactionStreamProjectionEnabled(binding.assignmentId)
+    ) {
+      if (projection.receipts.length !== projection.projected) {
         throw new TypeError(
           "Job interaction stream requires durable projection receipts",
         );
@@ -135,4 +141,107 @@ export async function finishAssignmentSideEffect(
     value.effectSeq!,
     result,
   );
+}
+
+/** A request has a single delivery in flight, regardless of the source. */
+export class BoundConfirmation<Binding> {
+  #reply?: {
+    kind: "authorized" | "replayed";
+    outcome: AssignmentInteractionOutcome;
+    completion: Promise<boolean>;
+  };
+
+  constructor(
+    readonly binding: Binding,
+    readonly request: ConfirmationRequest,
+  ) {}
+
+  get answer() {
+    return this.#reply?.outcome;
+  }
+
+  get #recorded() {
+    return this.#reply?.kind === "replayed" ? this.#reply.outcome : undefined;
+  }
+
+  async deliver(
+    kind: "authorized" | "replayed",
+    outcome: AssignmentInteractionOutcome,
+    send: () => Promise<boolean> | boolean,
+  ): Promise<boolean> {
+    if (this.#reply) {
+      if (canonicalize(this.#reply.outcome) !== canonicalize(outcome))
+        throw new Error("Confirmation already has a different surface answer or channel decision");
+      return this.#reply.completion;
+    }
+    const reply = { kind, outcome, completion: Promise.resolve().then(send) };
+    this.#reply = reply;
+    try {
+      return await reply.completion;
+    } finally {
+      if (this.#reply === reply) this.#reply = undefined;
+    }
+  }
+
+  // A failed observation leaves a read obligation on this request only.
+  #inspect?: () => Promise<AssignmentInteractionOutcome | undefined>;
+
+  async commit(input: {
+    outcome: AssignmentInteractionOutcome;
+    source: ConfirmationResolutionSource;
+    current: () => boolean;
+    prepare?: () => Promise<void>;
+    commit: () => Promise<unknown>;
+    read: () => Promise<AssignmentInteractionOutcome | undefined>;
+    project?: (record: AssignmentInteractionOutcome, recovered: boolean) => Promise<void>;
+  }): Promise<void | Extract<ConfirmationDecision, { kind: "deny" }>> {
+    const { source, outcome, current } = input;
+    const check = () => {
+      if (!current()) throw new TypeError("Confirmation binding changed");
+    };
+    const inspect = async () => {
+      const read = this.#inspect;
+      if (!read) return;
+      const budget = Math.max(1, Math.min(5000, this.request.expiresAt - this.request.createdAt));
+      const prior = await retryDurableObligation(async () => {
+        check();
+        return read();
+      }, AbortSignal.timeout(budget));
+      check();
+      if (!prior) this.#inspect = undefined;
+      return prior;
+    };
+
+    // The executor already checked the lease for a ticket or channel offer.
+    // Direct UI decisions must resolve an earlier attempt before staging a replacement.
+    check();
+    let prior = this.#recorded;
+    if (!this.#reply && this.#inspect) prior = await inspect();
+    if (!prior) {
+      if (input.prepare) await input.prepare();
+      check();
+      try {
+        await input.commit();
+      } catch (failure) {
+        this.#inspect = input.read;
+        prior = await inspect().catch(() => undefined);
+        if (!prior) throw failure;
+      }
+    }
+    // Materialize the actual decision even when this callback is a timeout,
+    // cancellation, or a conflicting answer that the broker must reject.
+    if (current()) await input.project?.(prior ?? outcome, !!prior);
+    if (!prior) return;
+    if (source.kind === "expired" || source.kind === "cancel") {
+      if (prior.t === "auto-resolved") return { kind: "deny", reason: prior.reason };
+      if (prior.t === "answered" && !prior.decision.allowed) {
+        const { reason } = prior.decision;
+        const denial = { kind: "deny" as const, ...(reason !== undefined && { reason }) };
+        if (confirmationDecisionDigest(this.request.id, denial) === prior.decisionDigest) return denial;
+      }
+      return;
+    }
+    if (canonicalize(prior) !== canonicalize(outcome))
+      throw new Error("Interaction already has a different terminal result");
+  }
 }

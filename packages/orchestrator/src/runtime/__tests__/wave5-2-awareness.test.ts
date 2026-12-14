@@ -1,7 +1,8 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 import { describe, expect, it } from "vitest";
 import { createEventBus } from "@zhixing-ai/core/events";
 import { createLogQueryTools } from "@zhixing-ai/core/logging/application";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { loadOrchestrationDefinitionV1, type OrchestrationSystemCapsV1 } from "@zhixing-ai/core/orchestration";
 import {
   bindPermissionRuleExecutionSource,
@@ -15,7 +16,7 @@ import {
   type LLMRole,
   type ToolDefinition,
 } from "@zhixing-ai/core/types";
-import { createAgentRuntime } from "../create-agent-runtime.js";
+import { assembleSession } from "../session-services.js";
 import { createKernelModelProviderBinding } from "../kernel-model-provider.js";
 import { createKernelRuntimeEnvironment } from "../kernel-runtime-environment.js";
 import type { KernelSecurityExecutionFactory } from "../kernel-security-execution.js";
@@ -182,7 +183,7 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
     ]);
 
     const capturedSubContexts: Array<RunContext | undefined> = [];
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       primaryRole: "main",
       modelProvider: createBinding(provider),
       runtimeEnvironment: createKernelRuntimeEnvironment({
@@ -195,6 +196,14 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
       windowPrompt: stubWindowPrompt(null),
       securityExecution: createTestSecurityExecution(),
       extraTools: [
+        {
+          name: "runtime_inspect",
+          description: "parent runtime inspection",
+          inputSchema: { type: "object" },
+          isReadOnly: true,
+          boundaries: [{ boundaryType: "process", access: "read", dynamic: false }],
+          call: async () => { throw Error("Child must use its narrower implementation"); },
+        },
         {
           name: "mcp__docs__search",
           description: "mounted mcp tool",
@@ -291,7 +300,7 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
     const mainProvider = new MockLLMProvider([]);
     const observed: Array<RunContext | undefined> = [];
 
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       primaryRole: "main",
       modelProvider: createBinding(mainProvider, lightProvider),
       runtimeEnvironment: createKernelRuntimeEnvironment({
@@ -434,7 +443,7 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
     );
     let injectNext = true;
 
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       primaryRole: "main",
       modelProvider: createBinding(provider),
       runtimeEnvironment: createKernelRuntimeEnvironment({

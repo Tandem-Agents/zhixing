@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { RunResult } from "../loop/types.js";
+import type { RunResult } from "../types/run.js";
 import type { Message } from "../types/messages.js";
 import {
   ConversationPerspectivesApplicationService,

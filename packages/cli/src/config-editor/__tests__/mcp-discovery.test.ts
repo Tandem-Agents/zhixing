@@ -1,3 +1,4 @@
+import { runTextActions } from "@zhixing-ai/runtime-host/text-actions";
 /**
  * MCP 搜索引导测试 —— mock complete（LLM 决策）+ mock search + mock fetchSource，
  * 无真网、无真 LLM、无定时器。重点验证场景护栏:换词重搜、编造候选被 reject、≤5、空→没找到。
@@ -42,7 +43,7 @@ describe("runMcpDiscovery", () => {
       call("search_npm", { query: "context7" }),
       final([{ name: "@upstash/context7-mcp", summary: "MCP server for Context7", reason: "下载最高" }]),
     );
-    const r = await runMcpDiscovery("context7", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("context7", { runTextActions, search, fetchSource: noSource, complete });
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.choices).toHaveLength(1);
@@ -58,7 +59,7 @@ describe("runMcpDiscovery", () => {
       call("search_npm", { query: "weather mcp" }),
       final([{ name: "weather-mcp", summary: "天气", reason: "唯一" }]),
     );
-    const r = await runMcpDiscovery("weather", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("weather", { runTextActions, search, fetchSource: noSource, complete });
     expect(search).toHaveBeenCalledTimes(2);
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.choices[0]?.name).toBe("weather-mcp");
@@ -71,7 +72,7 @@ describe("runMcpDiscovery", () => {
       final([{ name: "totally-fake-pkg", summary: "假", reason: "编的" }]),
       final([{ name: "real-mcp", summary: "真", reason: "搜到的" }]),
     );
-    const r = await runMcpDiscovery("x", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("x", { runTextActions, search, fetchSource: noSource, complete });
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.choices).toHaveLength(1);
@@ -87,7 +88,7 @@ describe("runMcpDiscovery", () => {
       final(six.map((p) => ({ name: p.name, summary: "s", reason: "r" }))), // 6 个 → reject
       final(six.slice(0, 5).map((p) => ({ name: p.name, summary: "s", reason: "r" }))),
     );
-    const r = await runMcpDiscovery("x", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("x", { runTextActions, search, fetchSource: noSource, complete });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.choices).toHaveLength(5);
   });
@@ -95,7 +96,7 @@ describe("runMcpDiscovery", () => {
   it("LLM 判断没有合适的 → ok:false 诚实没找到", async () => {
     const search = vi.fn(async () => []);
     const complete = scripted(call("search_npm", { query: "nonsense" }), final([]));
-    const r = await runMcpDiscovery("nonsense", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("nonsense", { runTextActions, search, fetchSource: noSource, complete });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toContain("没找到");
   });
@@ -103,7 +104,7 @@ describe("runMcpDiscovery", () => {
   it("用尽轮数仍不收尾 → ok:false（诚实，不卡死）", async () => {
     const search = vi.fn(async () => [pkg("x-mcp")]);
     const complete = vi.fn(async () => call("search_npm", { query: "x" })); // 恒搜不收尾
-    const r = await runMcpDiscovery("x", { search, fetchSource: noSource, complete });
+    const r = await runMcpDiscovery("x", { runTextActions, search, fetchSource: noSource, complete });
     expect(r.ok).toBe(false);
     expect(search.mock.calls.length).toBeGreaterThan(1); // 跑了多轮
   });
@@ -118,7 +119,7 @@ describe("runMcpDiscovery", () => {
       call("read_readme", { name: "foo-mcp" }),
       final([{ name: "foo-mcp", summary: "确认是 MCP", reason: "README 写了" }]),
     );
-    const r = await runMcpDiscovery("foo", { search, fetchSource, complete });
+    const r = await runMcpDiscovery("foo", { runTextActions, search, fetchSource, complete });
     expect(fetchSource.mock.calls[0]?.[0]).toBe("foo-mcp");
     expect(r.ok).toBe(true);
   });

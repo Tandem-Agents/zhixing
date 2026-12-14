@@ -1,5 +1,6 @@
+import { bindHostExecution } from "../../runtime/engine-adapters.js";
 import path from "node:path";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { advancementExecutionTurnId, advancementReviewAttemptId, advancementReviewLineageId, advancementReviewRootRequestId, type AdvancementReviewAttempt, type ConfirmedRubricSnapshot } from "@zhixing-ai/core/advancement";
 import { type RunRecordInput } from "@zhixing-ai/core/transcript";
 import { AdvancementStore } from "../../../../core/src/advancement/store.js";
@@ -146,7 +147,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
         },
       }],
     }]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: resources,
@@ -232,7 +233,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
       passedReviewResponse("review-call-1"),
       passedReviewResponse("review-call-2"),
     ]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: governor,
@@ -311,7 +312,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
       { error: new Error("provider unavailable") },
       passedReviewResponse("review-call-2"),
     ]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: governor,
@@ -398,7 +399,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
 
     const governor = createGovernor(root);
     const provider = new MockLLMProvider([passedReviewResponse("review-call-1")]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: governor,
@@ -442,7 +443,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
     const governor = createGovernor(root);
     const held = holdFirstAcquireResponse(governor);
     const provider = new MockLLMProvider([passedReviewResponse("review-call-1")]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: held.resources,
@@ -501,7 +502,7 @@ describe("advancement review attempt production recovery", { timeout: 30_000 }, 
     const governor = createGovernor(root);
     const held = holdFirstAcquireAfterQueue(governor);
     const provider = new MockLLMProvider([passedReviewResponse("review-call-1")]);
-    const reviewer = createAdvancementRuntime({
+    const reviewer = createAdvancementRuntime({ execution: bindHostExecution(),
       provider,
       model: "mock-model",
       resourceMeter: held.resources,

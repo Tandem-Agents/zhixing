@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../engine-adapters.js";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -31,7 +32,7 @@ import {
 import { createExecutorReadinessSource } from "../../serve/executor-readiness.js";
 import { exposureGuardedSecretStore } from "../../serve/credential-exposure-authority.js";
 import {
-  createAgentRuntime,
+  assembleSession,
   createKernelModelProviderBinding,
   createKernelRuntimeEnvironment,
   createKernelWindowPromptProjection,
@@ -1085,7 +1086,7 @@ describe("Unit 1 Group B: ModelRuntimePort, narrow vs full activation, revocatio
       },
     });
     const dir = await createTempDir("f7-runtime");
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       modelProvider: binding,
       runtimeEnvironment: createKernelRuntimeEnvironment({
         agentIdentity: resolveAgentIdentity(),

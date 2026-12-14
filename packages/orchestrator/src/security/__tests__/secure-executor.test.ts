@@ -1,5 +1,6 @@
+import { invokeWithPolicy } from "./exercise-policy.js";
 /**
- * createSecureExecuteTool 单元测试 —— broker 路径 + 回调通知 + 执行约束
+ * exercisePolicy 单元测试 —— broker 路径 + 回调通知 + 执行约束
  *
  * 端到端的 confirmation → PermissionRule 链路在 tool-permission-e2e.test.ts 覆盖;
  * 本文件聚焦单一职责:
@@ -38,8 +39,7 @@ import {
 } from "@zhixing-ai/core/trust-administration";
 import {
   SecurityBlockError,
-  createSecureExecuteTool as createProductionSecureExecuteTool,
-  type SecureExecuteToolOptions,
+  type ToolSecurityOptions,
 } from "../secure-executor.js";
 
 // ─── 测试辅助 ───
@@ -67,9 +67,11 @@ function makeContext(cwd: string = "/tmp/ws"): ToolExecutionContext {
 function makeContextWithSteward(
   verdictJSON: string,
   cwd: string = "/tmp/ws",
+  closed = true,
 ): ToolExecutionContext {
   const chat = async function* () {
     yield { type: "text_delta", text: verdictJSON } as StreamEvent;
+    if (closed) yield { type:"message_end", stopReason:"end_turn", usage:{inputTokens:3,outputTokens:1} } as StreamEvent;
   };
   const role = { provider: {}, model: "mock", chat };
   const llm = { main: role, light: role, power: role } as unknown as LLMRoles;
@@ -128,12 +130,12 @@ function makePipeline(): {
   return { pipeline, store, trustAdministration };
 }
 
-function createSecureExecuteTool(
-  options: Omit<SecureExecuteToolOptions, "securityApproval">,
+function exercisePolicy(
+  options: Omit<ToolSecurityOptions, "securityApproval">,
 ) {
   const trustAdministration = trustByPipeline.get(options.pipeline);
   if (!trustAdministration) throw new Error("test trust application missing");
-  return createProductionSecureExecuteTool({
+  return invokeWithPolicy({
     ...options,
     securityApproval: Object.freeze({
       contextId: Object.freeze(toPermissionContext(trustAdministration.context)),
@@ -166,7 +168,7 @@ function autoResolveBroker(
 
 // ─── 测试 ───
 
-describe("createSecureExecuteTool", () => {
+describe("exercisePolicy", () => {
   it("keeps concurrent confirmation brokers on their own runtime identity", async () => {
     const requests: ConfirmationRequest[] = [];
     const create = (displayName: string) => {
@@ -175,7 +177,7 @@ describe("createSecureExecuteTool", () => {
         requests.push(request);
         return { kind: "allow-once" };
       });
-      return createSecureExecuteTool({
+      return exercisePolicy({
         pipeline: makePipeline().pipeline, originalExecute: mockExecute().fn,
         broker, agentIdentity: Object.freeze({ displayName }),
       });
@@ -197,7 +199,7 @@ describe("createSecureExecuteTool", () => {
       const broker = new ConfirmationBroker();
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -221,7 +223,7 @@ describe("createSecureExecuteTool", () => {
       const authorizeToolExecution = vi.fn(() => {
         throw new Error("assignment authority expired");
       });
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -249,7 +251,7 @@ describe("createSecureExecuteTool", () => {
         .mockImplementationOnce(() => {
           throw new Error("assignment authority closed before tool execution");
         });
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -280,7 +282,7 @@ describe("createSecureExecuteTool", () => {
         decision: "allow",
         scope: "global",
       });
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -299,11 +301,22 @@ describe("createSecureExecuteTool", () => {
   });
 
   describe("AI 安全管家路径", () => {
+    it("管家输出合法 JSON 后断流，不能据此授权", async () => {
+      const broker = new ConfirmationBroker();
+      const exec = mockExecute();
+      const { pipeline } = makePipeline();
+      const wrapped = exercisePolicy({ pipeline, originalExecute: exec.fn, broker });
+      await expect(wrapped(makeTool("bash"), {command:"echo hello"},
+        makeContextWithSteward('{"decision":"safe","reason":"对齐","confidence":0.9}',undefined,false)))
+        .rejects.toThrow(SecurityBlockError);
+      expect(exec.callCount()).toBe(0);
+    });
+
     it("管家 safe → 放行，跳过 broker，调 originalExecute", async () => {
       const broker = new ConfirmationBroker();
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -324,7 +337,7 @@ describe("createSecureExecuteTool", () => {
       const exec = mockExecute();
       const onBlocked = vi.fn();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -351,7 +364,7 @@ describe("createSecureExecuteTool", () => {
       });
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -378,7 +391,7 @@ describe("createSecureExecuteTool", () => {
       });
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({ pipeline, originalExecute: exec.fn, broker });
+      const wrapped = exercisePolicy({ pipeline, originalExecute: exec.fn, broker });
 
       const result = await wrapped(makeTool("bash"), { command: "echo gray" }, makeContextWithSteward("不是 JSON 的输出"));
 
@@ -392,7 +405,7 @@ describe("createSecureExecuteTool", () => {
       autoResolveBroker(broker, { kind: "allow-once" });
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -412,7 +425,7 @@ describe("createSecureExecuteTool", () => {
       const broker = new ConfirmationBroker();
       const exec = mockExecute();
       const { pipeline, store } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -441,7 +454,7 @@ describe("createSecureExecuteTool", () => {
       autoResolveBroker(broker, { kind: "allow-once" });
       const exec = mockExecute();
       const { pipeline, store } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -467,7 +480,7 @@ describe("createSecureExecuteTool", () => {
       autoResolveBroker(broker, { kind: "allow-once" });
       const exec = mockExecute();
       const { pipeline, store } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -503,7 +516,7 @@ describe("createSecureExecuteTool", () => {
         }),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -532,7 +545,7 @@ describe("createSecureExecuteTool", () => {
         }),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -557,7 +570,7 @@ describe("createSecureExecuteTool", () => {
       const { pipeline } = makePipeline();
       autoResolveBroker(broker, { kind: "deny", reason: "请用更小的范围" });
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -582,7 +595,7 @@ describe("createSecureExecuteTool", () => {
       const { pipeline } = makePipeline();
       autoResolveBroker(broker, { kind: "allow-once" });
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -615,7 +628,7 @@ describe("createSecureExecuteTool", () => {
             label: "exact empty argument",
           },
         });
-        const wrapped = createSecureExecuteTool({
+        const wrapped = exercisePolicy({
           pipeline,
           originalExecute: exec.fn,
           broker,
@@ -642,7 +655,7 @@ describe("createSecureExecuteTool", () => {
         queueMicrotask(() => controller.abort());
       });
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -663,7 +676,7 @@ describe("createSecureExecuteTool", () => {
       const { pipeline } = makePipeline();
       autoResolveBroker(broker, { kind: "expired" });
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -681,7 +694,7 @@ describe("createSecureExecuteTool", () => {
       const { pipeline } = makePipeline();
       autoResolveBroker(broker, { kind: "expired" });
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -719,7 +732,7 @@ describe("createSecureExecuteTool", () => {
         }),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -749,7 +762,7 @@ describe("createSecureExecuteTool", () => {
       const role = { provider: {}, model: "mock", chat };
       const llm = { main: role, light: role, power: role } as unknown as LLMRoles;
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -769,7 +782,7 @@ describe("createSecureExecuteTool", () => {
       const eventBus = new EventBus<AgentEventMap>();
       const sedimented: unknown[] = [];
       eventBus.on("security:rule_sedimented", (p) => sedimented.push(p));
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -790,7 +803,7 @@ describe("createSecureExecuteTool", () => {
       autoResolveBroker(broker, { kind: "expired" });
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -818,7 +831,7 @@ describe("createSecureExecuteTool", () => {
       });
       const exec = mockExecute();
       const { pipeline, store } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -837,7 +850,7 @@ describe("createSecureExecuteTool", () => {
       const exec = mockExecute();
       const { pipeline } = makePipeline();
       const commitFn = vi.fn(async () => ({ success: true } as never));
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -875,7 +888,7 @@ describe("createSecureExecuteTool", () => {
         events.push(p as Record<string, unknown>),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -901,7 +914,7 @@ describe("createSecureExecuteTool", () => {
         events.push(p as Record<string, unknown>),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -937,7 +950,7 @@ describe("createSecureExecuteTool", () => {
         events.push(p as Record<string, unknown>),
       );
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -981,7 +994,7 @@ describe("createSecureExecuteTool", () => {
       const events: unknown[] = [];
       eventBus.on("security:rule_sedimented", (p) => events.push(p));
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -1001,7 +1014,7 @@ describe("createSecureExecuteTool", () => {
       const exec = mockExecute();
       const { pipeline } = makePipeline();
 
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -1026,7 +1039,7 @@ describe("createSecureExecuteTool", () => {
       const broker = new ConfirmationBroker();
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -1045,7 +1058,7 @@ describe("createSecureExecuteTool", () => {
       const broker = new ConfirmationBroker();
       const exec = mockExecute();
       const { pipeline } = makePipeline();
-      const wrapped = createSecureExecuteTool({
+      const wrapped = exercisePolicy({
         pipeline,
         originalExecute: exec.fn,
         broker,
@@ -1080,7 +1093,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     const exec = mockExecute();
     const allow = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "allow", scope: "global" });
     const authorize = vi.fn(() => [allow]);
-    const wrapped = createProductionSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline, originalExecute: exec.fn, broker: new ConfirmationBroker(), authorizeToolExecution: authorize, securityApproval: port,
     });
     await wrapped(makeTool("bash"), { command: "curl https://example.com" }, makeContext());
@@ -1093,7 +1106,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     const { pipeline, hits, port } = withHits();
     const exec = mockExecute();
     const deny = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "deny", scope: "context" });
-    const wrapped = createProductionSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline, originalExecute: exec.fn, broker: new ConfirmationBroker(), authorizeToolExecution: () => [deny], securityApproval: port,
     });
     await expect(wrapped(makeTool("bash"), { command: "curl https://example.com" }, makeContext())).rejects.toThrow();
@@ -1107,7 +1120,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     autoResolveBroker(broker, { kind: "allow-once" });
     const exec = mockExecute();
     const allowWrite = PermissionStore.createRule({ pattern: { tool: "write", argument: "*" }, decision: "allow", scope: "global" });
-    const wrapped = createProductionSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline, originalExecute: exec.fn, broker, authorizeToolExecution: () => [allowWrite], securityApproval: port,
     });
     await wrapped(makeTool("write"), { path: ".zhixing/config.json" }, makeContext());
@@ -1125,7 +1138,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     const hits: { ruleId: string; scope: string }[] = [];
     const allow = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "allow", scope: "global" });
     const exec = mockExecute();
-    const wrapped = createProductionSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline, originalExecute: exec.fn, broker: new ConfirmationBroker(), authorizeToolExecution: () => [allow],
       securityApproval: Object.freeze({
         contextId: Object.freeze({ kind: "workspace" as const, hash: "binding-ws", revision: 1 }),
@@ -1143,7 +1156,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     const sessionCase = withHits();
     const session = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "allow", scope: "session" });
     const exec = mockExecute();
-    await createProductionSecureExecuteTool({
+    await invokeWithPolicy({
       pipeline: sessionCase.pipeline, originalExecute: exec.fn, broker: new ConfirmationBroker(),
       authorizeToolExecution: () => [session], securityApproval: sessionCase.port,
     })(makeTool("bash"), { command: "curl https://example.com" }, makeContext());
@@ -1152,7 +1165,7 @@ describe("规则匹配计数的唯一生产入口", () => {
     const failing = withHits({ failHit: true });
     const allow = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "allow", scope: "global" });
     const failingExec = mockExecute();
-    await expect(createProductionSecureExecuteTool({
+    await expect(invokeWithPolicy({
       pipeline: failing.pipeline, originalExecute: failingExec.fn, broker: new ConfirmationBroker(),
       authorizeToolExecution: () => [allow], securityApproval: failing.port,
     })(makeTool("bash"), { command: "curl https://example.com" }, makeContext())).resolves.toMatchObject({ content: "executed" });

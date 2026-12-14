@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
 import { describe, expect, it } from "vitest";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { createEventBus } from "@zhixing-ai/core/events";
@@ -9,7 +10,7 @@ import {
   type Message,
   type ToolDefinition,
 } from "@zhixing-ai/core/types";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { PermissionStore, SecurityPipeline } from "@zhixing-ai/core/security";
 import {
   type NormalizedOrchestrationNodeV1,
@@ -32,7 +33,7 @@ describe("ChildAgentNodeExecutorV1", () => {
     };
     const authorizeToolExecution = () => [];
     const agentIdentity = Object.freeze({ displayName: "ParentAgent" });
-    const executor = createAgentNodeExecutorV1({
+    const executor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(),
       authorizeToolExecution,
       agentIdentity,
@@ -91,7 +92,7 @@ describe("ChildAgentNodeExecutorV1", () => {
   });
 
   it("maps failed and aborted child-agent results into structured node results with partial output", async () => {
-    const failedExecutor = createAgentNodeExecutorV1({
+    const failedExecutor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(),
       runChildAgent: async () =>
         childResult({
@@ -112,7 +113,7 @@ describe("ChildAgentNodeExecutorV1", () => {
     });
     expect(failed.partial).toBe("partial analysis");
 
-    const abortedExecutor = createAgentNodeExecutorV1({
+    const abortedExecutor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(),
       runChildAgent: async () =>
         childResult({
@@ -140,7 +141,7 @@ describe("ChildAgentNodeExecutorV1", () => {
     const powerRole = createRole(powerProvider, "power-model");
     const powerThinking = { mode: "effort", effort: "high" } as const;
     let captured: RunChildAgentOptions | undefined;
-    const executor = createAgentNodeExecutorV1({
+    const executor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(mainProvider),
       model: "main-model",
       llmRoles: {
@@ -177,7 +178,7 @@ describe("ChildAgentNodeExecutorV1", () => {
 
   it("fails loudly when declared node tools are not available in the parent tool set", async () => {
     let called = false;
-    const executor = createAgentNodeExecutorV1({
+    const executor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(),
       runChildAgent: async () => {
         called = true;
@@ -213,7 +214,7 @@ describe("ChildAgentNodeExecutorV1", () => {
       },
       { text: "read completed" },
     ]);
-    const executor = createAgentNodeExecutorV1({
+    const executor = createAgentNodeExecutorV1({ execution: bindHostExecution(),
       ...createExecutorOptions(provider),
       parentTools: [createTool("read")],
     });

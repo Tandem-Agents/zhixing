@@ -11,7 +11,6 @@ import {
 } from "@zhixing-ai/core/advancement/execution-context";
 import { AuthorityStorageError } from "@zhixing-ai/core/authority";
 import {
-  createLeaseBudgetTracker,
   type AssignmentResourceLease,
   type AuthorityCallContext,
   type FinalFrame,
@@ -20,7 +19,7 @@ import {
   type TranscriptRunRecord,
 } from "@zhixing-ai/core/contracts";
 import type { LogRecordPort } from "@zhixing-ai/core/logging";
-import type { AgentYield, RunInputPort, RunResult } from "@zhixing-ai/core/loop";
+import { getTotalInputTokens, type AgentYield, type RunInputPort, type RunResult } from "@zhixing-ai/core/types";
 import {
   canonicalize,
   protocolDigest,
@@ -58,21 +57,20 @@ import {
   assignmentGlobalCapability,
   createAssignmentGlobalQueryPort,
 } from "../assignment-global-state-ports.js";
-import {
-  retryControlAdmission,
-  retryResourceUsage,
-} from "../conversation-admission-retry.js";
+import { retryControlAdmission } from "../conversation-admission-retry.js";
+import { assignmentModelMeter } from "../assignment-execution.js";
 import type {
   ConversationAssignmentArtifactAuthorityIndex,
   ConversationExecutorDispatchApplication,
   ConversationExecutorDispatchPlan,
   ConversationExecutorExecutionEffect,
   ConversationExecutorInteractionScope,
+  RecoveredConversationExecution,
 } from "../conversation-executor-dispatch.js";
 import type { ConversationOwnerRuntimeStack } from "../conversation-owner-runtime.js";
 import type { DurableConversationInteractionObserver } from "../durable-conversation-interactions.js";
 import { retryDurableObligation } from "../durable-obligation-retry.js";
-import { executionTurnContext } from "../execution-turn-context.js";
+import { executionTurnContext, loadWindowMessages } from "../execution-turn-context.js";
 import type { FirstPartyFinalitySession } from "../first-party-finality-session.js";
 import type {
   FirstPartySurfaceSession,
@@ -106,6 +104,8 @@ import {
   runTrustScope,
   usageReporterContext,
   type CapturedRunAttemptHandle,
+  type AuthorityScopeState,
+  runOptionsForPending,
   type RuntimeObligationScope,
 } from "./runtime-obligation-scope.js";
 import type { TerminalSettlement } from "./terminal-settlement.js";
@@ -132,6 +132,7 @@ export interface TurnExecutionOptions {
   readonly assignmentArtifactAuthority: ConversationAssignmentArtifactAuthorityIndex;
   readonly interactions: DurableConversationInteractionObserver;
   readonly losslessDataPlane: ConversationLosslessDataPlaneTopology;
+  readonly captureTurnContext?: import("../owner-turn-context.js").CaptureTurnContext;
   readonly advancementExecution?: ConversationAdvancementExecutionPort;
   readonly foreground?: ForegroundActivityPort;
   readonly phaseRecords?: LogRecordPort;
@@ -180,6 +181,7 @@ export class TurnExecution {
   readonly #assignmentArtifactAuthority: ConversationAssignmentArtifactAuthorityIndex;
   readonly #interactions: DurableConversationInteractionObserver;
   readonly #losslessDataPlane: ConversationLosslessDataPlaneTopology;
+  readonly #captureTurnContext: TurnExecutionOptions["captureTurnContext"];
   readonly #advancementExecution: ConversationAdvancementExecutionPort | undefined;
   readonly #foreground: ForegroundActivityPort | undefined;
   readonly #phaseRecords: LogRecordPort | undefined;
@@ -203,6 +205,7 @@ export class TurnExecution {
     this.#assignmentArtifactAuthority = options.assignmentArtifactAuthority;
     this.#interactions = options.interactions;
     this.#losslessDataPlane = options.losslessDataPlane;
+    this.#captureTurnContext = options.captureTurnContext;
     this.#advancementExecution = options.advancementExecution;
     this.#foreground = options.foreground;
     this.#phaseRecords = options.phaseRecords;
@@ -496,6 +499,7 @@ export class TurnExecution {
         ),
       );
       const controlContext = [
+        ...(await this.#captureTurnContext?.(input.conversationId, executionIngress) ?? []),
         ...worksceneTaskContext(
           await WorksceneContinuationApplication.tasks(
             (id, query) => this.#host.worksceneContinuationSources(id, query),
@@ -614,11 +618,7 @@ export class TurnExecution {
       );
       executorPlan.bindRuntime(preparedAuthority.binding);
       const submissionContext = assignmentSubmissionContext(dispatch.envelope);
-      const resourceSubmissionContext = assignmentResourceContext(dispatch.envelope);
-      const flushResourceUsage = () =>
-        this.#authority.finalizeUsage(assignmentId, (report) =>
-          usageReporterContext(report.reporterId, report.digest, this.#clock()),
-        );
+
       await this.#phase("dispatch", () =>
         plannedDispatch.dispatch({
           journal,
@@ -775,457 +775,24 @@ export class TurnExecution {
       }
       firstPartySurfaceSession?.start();
 
-      const executeLocal = (async function* (
-        this: TurnExecution,
-        effect: ConversationExecutorExecutionEffect,
-      ): AsyncGenerator<AgentYield, RunResult> {
-        const executionRuntime = effect.runtime;
-        executionScope ??= effect.openExecutionScope();
-        await this.#phase("start-and-report", () =>
-          effect.startAndReport(submissionContext),
-        );
 
-        const stream = await this.#phase("create-stream", () =>
-          effect.createStream({ assignmentId, ref: streamRef }),
-        );
-        let beforeFirstModelCall = true;
-        const appendObservedFrame = async (
-          ...args: Parameters<typeof stream.append>
-        ) => {
-          this.#foreground?.pulse();
-          const frame = await stream.append(...args);
-          if (
-            executionIngress.kind === "first-party" &&
-            this.#losslessDataPlane.kind === "absent" &&
-            this.#onFirstPartyFrame
-          ) {
-            await this.#onFirstPartyFrame(validateStreamFrame(frame));
-          }
-        };
-        const streamMeta = executionIngress.turnOrigin
-          ? { turnOrigin: executionIngress.turnOrigin }
-          : {};
-        let observedFinal: Awaited<ReturnType<typeof stream.final>> | undefined;
-        let streamEndPublished = false;
-        const finishObservedStream = async () => {
-          const final = (observedFinal ??= await stream.final(streamMeta));
-          firstPartyStreamFinalSeq = final.finalSeq;
-          if (
-            !streamEndPublished &&
-            executionIngress.kind === "first-party" &&
-            this.#losslessDataPlane.kind === "absent"
-          ) {
-            this.#onFirstPartyStreamEnd?.({
-              conversationId: input.conversationId,
-              runId,
-              assignmentId,
-              finalSeq: final.finalSeq,
-            });
-            streamEndPublished = true;
-          }
-          return final;
-        };
-        const yieldToDurableCancellation = async (): Promise<boolean> => {
-          const state = await journal.runState(runId);
-          if (state !== "cancel-requested" && state !== "cancelled") return false;
-          if (state === "cancel-requested") {
-            await this.#settlement.drivePendingCancellations(journal, capturedScope);
-          }
-          if (!observedFinal) await interactionScope.drain();
-          await finishObservedStream();
-          await stream.markTerminal?.();
-          this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
-          this.#settlement.kickDelivery(input.hooks?.onFinalPublishFailure);
-          return true;
-        };
-        const settleTerminal = async <T>(
-          operation: (cancelled: boolean) => Promise<T>,
-        ): Promise<T> => {
-          return retryDurableObligation(
-            async () => {
-              const outcome = await retryControlAdmission(
-                () =>
-                  this.#settlement.terminalOperations.run(async () => {
-                    if (currentMaintenanceAbortSignal().aborted) {
-                      throw new StorageMaintenanceCancelledError();
-                    }
-                    const cancelled = await yieldToDurableCancellation();
-                    try {
-                      return { ok: true as const, value: await operation(cancelled) };
-                    } catch (error) {
-                      if (maintenanceRetryDelayMs(error) !== undefined) throw error;
-                      return { ok: false as const, error };
-                    }
-                  }),
-                async () => {},
-              );
-              if (!outcome.ok) throw outcome.error;
-              return outcome.value;
-            },
-            currentMaintenanceAbortSignal(),
-            (error) => error instanceof RetryableRunEndPreparation,
-          );
-        };
-        let toolCalls = 0;
-        const programOrigin = isProgramOrigin(executionIngress);
-        const interactionScope = effect.createInteractionScope({
-          conversationId: input.conversationId,
-          interactions: this.#interactions,
-          context: submissionContext,
-          surfacePrincipal: executionIngress.surfacePrincipal,
-          broker: executionRuntime.confirmationBroker,
-          stream,
-          streamMeta,
-          ...(programOrigin ? { isProgramOrigin: true } : {}),
-        });
-        if (programOrigin) {
-          await interactionScope.drain();
-        }
-        const controlHeartbeat = effect.startHeartbeat();
-        let runEndPrepared = false;
-        const settleFailure = async (error: unknown): Promise<never> => {
-          await controlHeartbeat.stop();
-          try {
-            await settleTerminal(async (cancelled) => {
-              if (cancelled) return;
-              const usageFinal = await flushResourceUsage();
-              if (await effect.hasOpenSideEffects()) {
-                await journal.markAssignmentUncertain(
-                  assignmentId,
-                  "ledger-unknown",
-                );
-              } else {
-                if (!runEndPrepared) {
-                  await this.#prepareRunEndUntilAvailable(
-                    effect,
-                    submissionContext,
-                    interactionScope,
-                  );
-                  runEndPrepared = true;
-                }
-                const failure = await effect.failExecution({
-                  reason: executionFailureReason(error),
-                  usageFinal,
-                });
-                if (failure) {
-                  const currentState = await journal.runState(runId);
-                  if (currentState === "dispatched" || currentState === "running") {
-                    await journal.failAssignedRun(
-                      runId,
-                      assignmentId,
-                      failure.reason,
-                      failure.usageFinal,
-                    );
-                  }
-                  await finishObservedStream();
-                  await stream.markTerminal?.();
-                }
-              }
-              this.#settlement.kickDelivery();
-            });
-          } catch (settlementError) {
-            throw new AggregateError(
-              [error, settlementError],
-              `Conversation execution failed (${executionFailureReason(error)}) and durable failure settlement failed (${executionFailureReason(settlementError)})`,
-            );
-          }
-          throw error;
-        };
-
-        let runResult: RunResult;
-        let inputPort: RunInputPort | undefined;
-        let releaseConfirmation: (() => void) | undefined;
-        try {
-          releaseConfirmation = this.#requiredManager().bindExecutionConfirmation(
-            input.conversationId,
-            executionRuntime,
-          );
-          inputPort =
-            input.invocation.kind === "agent"
-              ? await this.#phase("open-run-input", () =>
-                  journal.openRunInput(runId, assignmentId),
-                )
-              : undefined;
-          const generator = effect.runKernel(executionMessages, {
-            ...input.options,
-            inputPort,
-            turnContext: executionTurnContext(
-              dispatch.envelope.work,
-              input.options?.turnContext,
-            ),
-            modelProviderPhases: {
-              entered: () => attemptForeground.pause(),
-              settled: () => attemptForeground.resume(),
-            },
-            onProtocolEvent: async (event, meta) => {
-              const append = () =>
-                appendObservedFrame(
-                  { kind: "agent-event", event },
-                  {
-                    ...streamMeta,
-                    ...(meta.lineage ? { lineage: meta.lineage } : {}),
-                  },
-                );
-              await (beforeFirstModelCall
-                ? this.#phase(`event-append.${event.event}`, append)
-                : append());
-            },
-            toolSideEffectObserver: this.#interactions,
-            assignmentIssuedAt: dispatch.envelope.issuedAt,
-            assignmentMutations: effect.assignmentMutations({
-              execution: "conversation",
-              anchorEpoch: this.#authority.ownerEpoch,
-              allowGlobal: this.#authority.globalPublishing,
-              ...(this.#authority.globalPublishing
-                ? {
-                    capability: assignmentGlobalCapability({
-                      assignmentId,
-                      execution: "conversation",
-                      capabilities: dispatch.envelope.capabilities,
-                    }),
-                  }
-                : {}),
-            }),
-            ...(this.#authority.globalState
-              ? {
-                  globalQuery: createAssignmentGlobalQueryPort({
-                    state: this.#authority.globalState,
-                    capability: assignmentGlobalCapability({
-                      assignmentId,
-                      execution: "conversation",
-                      capabilities: dispatch.envelope.capabilities,
-                    }),
-                    anchorEpoch: this.#authority.ownerEpoch,
-                  }),
-                }
-              : this.#authority.executionAssetCatalog
-                ? { globalQuery: this.#authority.executionAssetCatalog }
-                : {}),
-            authorizeToolExecution: () =>
-              effect.authorizeToolExecution(dispatch.envelope.permissionLease),
-            modelCallResourceMeter: (() => {
-              const tracker = createLeaseBudgetTracker(
-                dispatch.envelope.resourceLease.budget,
-              );
-              return {
-                budgetSnapshot: () => tracker.snapshot(),
-                reserve: async ({ callIndex, tokenUpperBound }) => {
-                  const usageId = `usage:${assignmentId}:model:${callIndex}`;
-                  beforeFirstModelCall = false;
-                  await this.#phase("model-usage-reserve", () =>
-                    retryResourceUsage(
-                      () =>
-                        this.#requireExecutionResources().reserveUsage(
-                          dispatch.envelope.resourceLease,
-                          { usageId, tokens: tokenUpperBound, calls: 1 },
-                          resourceSubmissionContext,
-                        ),
-                      input.options?.abortSignal,
-                    ),
-                  );
-                  tracker.recordReserved(usageId, tokenUpperBound);
-                  return { usageId };
-                },
-                consume: async ({ usageId, tokens }) => {
-                  await this.#phase("model-usage-consume", () =>
-                    retryResourceUsage(
-                      () =>
-                        this.#requireExecutionResources().consume(
-                          dispatch.envelope.resourceLease,
-                          { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-                          resourceSubmissionContext,
-                        ),
-                      input.options?.abortSignal,
-                    ),
-                  );
-                  tracker.recordConsumed(usageId, tokens);
-                },
-              };
-            })(),
-          });
-          try {
-            while (true) {
-              const item = await interactionScope.run(() => generator.next());
-              if (item.done) {
-                runResult = item.value;
-                break;
-              }
-              if (item.value.type === "tool_start") toolCalls += 1;
-              await appendObservedFrame(
-                { kind: "agent-yield", yield: item.value },
-                streamMeta,
-              );
-              if (
-                executionIngress.kind !== "first-party" ||
-                !this.#onFirstPartyFrame
-              ) {
-                yield item.value;
-              }
-            }
-          } finally {
-            await interactionScope.run(() => generator.return(undefined as never));
-          }
-        } catch (error) {
-          return await settleFailure(error);
-        } finally {
-          try {
-            releaseConfirmation?.();
-          } finally {
-            try {
-              await controlHeartbeat.stop();
-            } finally {
-              await inputPort?.close();
-            }
-          }
-        }
-
-        if (runResult.agentResult.reason !== "completed") {
-          const cancelled = await settleTerminal(async (cancelled) => {
-            if (cancelled) return true;
-            const usageFinal = await flushResourceUsage();
-            if (await effect.hasOpenSideEffects()) {
-              await journal.markAssignmentUncertain(
-                assignmentId,
-                "ledger-unknown",
-              );
-            } else {
-              if (!runEndPrepared) {
-                await this.#prepareRunEndUntilAvailable(
-                  effect,
-                  submissionContext,
-                  interactionScope,
-                );
-                runEndPrepared = true;
-              }
-              await finishObservedStream();
-              const failure = await effect.failExecution({
-                reason: runFailureReason(runResult.agentResult),
-                usageFinal,
-              });
-              if (failure) {
-                const currentState = await journal.runState(runId);
-                if (currentState === "dispatched" || currentState === "running") {
-                  await journal.failAssignedRun(
-                    runId,
-                    assignmentId,
-                    failure.reason,
-                    failure.usageFinal,
-                  );
-                }
-              }
-              await stream.markTerminal?.();
-            }
-            return false;
-          });
-          if (cancelled) return cancelledRunResult(runResult);
-          this.#settlement.kickDelivery(
-            input.hooks?.onFinalPublishFailure,
-            runResult,
-          );
-          return runResult;
-        }
-
-        const terminal = await settleTerminal(async (cancelled) => {
-          if (cancelled) {
-            return { kind: "cancelled" as const };
-          }
-          if (!runEndPrepared) {
-            await this.#prepareRunEndUntilAvailable(
-              effect,
-              submissionContext,
-              interactionScope,
-            );
-            runEndPrepared = true;
-          }
-          const sourceValue = runResult.runRecord.source ?? input.options?.source;
-          const advancement =
-            runResult.runRecord.advancement ?? input.options?.advancement;
-          const transcriptRun: TranscriptRunRecord = {
-            ...runResult.runRecord,
-            type: "run",
-            runId,
-            runIndex: dispatch.envelope.work.baseRevision,
-            ...(sourceValue ? { source: sourceValue } : {}),
-            ...(advancement ? { advancement } : {}),
-          };
-          const usageFinal = await flushResourceUsage();
-          const bundle = await effect.sealConversationBundle({
-            runRecord: transcriptRun,
-            ...(runResult.windowCompact
-              ? { windowCompact: runResult.windowCompact }
-              : {}),
-            contentAssets: [...appliedAdmission.attachments],
-            streamFinal: await finishObservedStream(),
-            usage: {
-              inputTokens: runResult.agentResult.usage.inputTokens,
-              outputTokens: runResult.agentResult.usage.outputTokens,
-              toolCalls,
-            },
-            usageFinal,
-          });
-          const committed = await effect.submitSealedBundle(submissionContext);
-          if (!committed.committed) {
-            const error = new Error(
-              `Conversation commit rejected: ${committed.error.message}`,
-            );
-            input.hooks?.onCommitFailure?.(error, runResult);
-            throw error;
-          }
-          await stream.markTerminal?.();
-          return { kind: "committed" as const, bundle, committed };
-        }).catch(settleFailure);
-
-        if (terminal.kind === "cancelled") return cancelledRunResult(runResult);
-        const { bundle, committed } = terminal;
-        let publishConflicts = 0;
-        if (firstPartySurfaceSession && firstPartyFinalitySession) {
-          const final = (await journal.pendingFinalFrames()).find(
-            (candidate) =>
-              candidate.conversationId === input.conversationId &&
-              candidate.runId === runId &&
-              candidate.commitRevision === committed.commitRevision,
-          );
-          if (!final) {
-            throw new Error(
-              "Committed first-party run has no durable final projection",
-            );
-          }
-          publishConflicts = final.publishConflicts ?? 0;
-          const finalIdentity = canonicalize(final);
-          capturedScope.pendingFirstPartyFinals.add(finalIdentity);
-          try {
-            await firstPartyFinalitySession.confirmConversationFinal({
-              frame: final,
-              bundle,
-            });
-          } catch (error) {
-            input.hooks?.onFinalPublishFailure?.(error, runResult);
-          }
-          drainFirstPartyProjection(bundle.streamFinal.finalSeq, finalIdentity);
-        } else if ((bundle.body.mutationBatch?.globalCount ?? 0) > 0) {
-          publishConflicts = (await journal.publishResults(assignmentId)).filter(
-            (notice) => notice.decision.t === "conflicted",
-          ).length;
-        }
-        this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
-        this.#settlement.kickDelivery(
-          input.hooks?.onFinalPublishFailure,
-          runResult,
-        );
-        return publishConflicts > 0
-          ? { ...runResult, publishConflicts }
-          : runResult;
-      }).bind(this);
 
       return yield* executorPlan.run({
-        execute: executeLocal,
+        execute: effect => {
+          executionScope ??= effect.openExecutionScope();
+          return this.#executeLocal(effect, {
+            input, executionMessages, capturedScope, journal, dispatch, attemptForeground,
+            firstPartySurfaceSession, firstPartyFinalitySession,
+            finishProjection: seq => { firstPartyStreamFinalSeq = seq; },
+            drainFirstPartyProjection,
+          });
+        },
         foreground: attemptForeground,
-        onCommitted: (committed) =>
-          replayCommittedRun(
-            committed.runRecord,
-            committed.windowCompact,
-            committed.publishConflicts,
-          ),
+        onCommitted: (committed) => {
+          // Only this assignment's verified bundle can close its stream.
+          if (committed.assignmentId === assignmentId) firstPartyStreamFinalSeq = committed.streamFinal.finalSeq;
+          return replayCommittedRun(committed.runRecord, committed.windowCompact, committed.publishConflicts);
+        },
         onRemoteSettled: () => {
           this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
           this.#settlement.kickDelivery();
@@ -1300,6 +867,492 @@ export class TurnExecution {
         });
       }
     }
+  }
+
+  /** Recover only the execution named by the original signed assignment. */
+  async resumeStarted(
+    journal: ConversationRunJournal,
+    dispatch: Awaited<ReturnType<ConversationRunJournal["assign"]>>,
+    capturedScope: AuthorityScopeState,
+  ): Promise<"missing" | "active" | "unavailable" | "resumed"> {
+    const { envelope, assignmentId } = dispatch;
+    const { conversationId, runId, ingress } = envelope.work;
+    const invocation = await journal.assignedInvocation(runId, assignmentId);
+    if (invocation?.kind !== "agent") return "missing";
+    const claim = Symbol(assignmentId);
+    this.#scope.claimAssignmentInScope(capturedScope, assignmentId, runId, claim);
+    try {
+      const recovery = await this.#executorDispatch.recoverStarted({
+        envelope, journal, contexts: this.#access.capturedAssignmentRouting(capturedScope).contexts,
+      });
+      if (typeof recovery === "string") return recovery;
+      let scope: { close(): void } | undefined;
+      try {
+        scope = recovery.effect.openExecutionScope();
+        if (!this.#scope.isCurrent(capturedScope) || (await journal.runState(runId)) !== "running") return "unavailable";
+        const executionMessages = await loadWindowMessages(envelope, this.#authority.artifacts);
+        const options = runOptionsForPending({ ingress, invocation }, undefined, true);
+        const stream = this.#executeLocal(recovery.effect, {
+          input: { conversationId, invocation, options }, executionMessages,
+          capturedScope, journal, dispatch, recovered: recovery,
+          attemptForeground: NO_FOREGROUND_OBLIGATION,
+        });
+        for await (const _ of stream) { /* The durable stream is published by the same executor. */ }
+        return "resumed";
+      } finally {
+        scope?.close();
+        await recovery.dispose();
+      }
+    } finally {
+      this.#scope.releaseAssignmentClaimInScope(capturedScope, assignmentId, claim);
+    }
+  }
+
+  async *#executeLocal(
+    effect: ConversationExecutorExecutionEffect,
+    {
+      input, executionMessages, capturedScope, journal, dispatch, attemptForeground, recovered,
+      firstPartySurfaceSession, firstPartyFinalitySession, finishProjection, drainFirstPartyProjection,
+    }: {
+      readonly input: Pick<DurableConversationTurnInput, "conversationId" | "invocation" | "options" | "hooks">;
+      readonly executionMessages: DurableConversationTurnInput["messages"];
+      readonly capturedScope: AuthorityScopeState;
+      readonly journal: ConversationRunJournal;
+      readonly dispatch: Awaited<ReturnType<ConversationRunJournal["assign"]>>;
+      readonly attemptForeground: CapturedRunAttemptHandle["attemptForeground"];
+      readonly recovered?: Exclude<RecoveredConversationExecution, string>;
+      readonly firstPartySurfaceSession?: FirstPartySurfaceSession;
+      readonly firstPartyFinalitySession?: FirstPartyFinalitySession;
+      readonly finishProjection?: (seq: number) => void;
+      readonly drainFirstPartyProjection?: (seq: number, identity?: string) => void;
+    },
+  ): AsyncGenerator<AgentYield, RunResult> {
+    const executionRuntime = effect.runtime;
+    const { envelope, assignmentId } = dispatch;
+    const { runId, ingress: executionIngress, conversationId, ownerEpoch } = envelope.work;
+    const submissionContext = assignmentSubmissionContext(envelope);
+    const binding = recovered ? recovered.binding : await this.#phase("start-and-report", () =>
+      effect.startAndReport(submissionContext, envelope),
+    );
+    const resourceSubmissionContext = assignmentResourceContext(envelope);
+    const flushResourceUsage = () =>
+      this.#authority.finalizeUsage(assignmentId, (report) =>
+        usageReporterContext(report.reporterId, report.digest, this.#clock()),
+      );
+    const streamRef = { execution: "conversation", conversationId, runId, ownerEpoch } as const;
+    const stream = await this.#phase("create-stream", () =>
+      effect.createStream({ assignmentId, ref: streamRef }),
+    );
+    let beforeFirstModelCall = true;
+    const appendObservedFrame = async (
+      ...args: Parameters<typeof stream.append>
+    ) => {
+      this.#foreground?.pulse();
+      const frame = await stream.append(...args);
+      if (
+        executionIngress.kind === "first-party" &&
+        this.#losslessDataPlane.kind === "absent" &&
+        this.#onFirstPartyFrame
+      ) {
+        await this.#onFirstPartyFrame(validateStreamFrame(frame));
+      }
+    };
+    const streamMeta = executionIngress.turnOrigin
+      ? { turnOrigin: executionIngress.turnOrigin }
+      : {};
+    let observedFinal: Awaited<ReturnType<typeof stream.final>> | undefined;
+    let streamEndPublished = false;
+    const finishObservedStream = async () => {
+      const final = (observedFinal ??= await stream.final(streamMeta));
+      finishProjection?.(final.finalSeq);
+      if (
+        !streamEndPublished &&
+        executionIngress.kind === "first-party" &&
+        this.#losslessDataPlane.kind === "absent"
+      ) {
+        this.#onFirstPartyStreamEnd?.({
+          conversationId: input.conversationId,
+          runId,
+          assignmentId,
+          finalSeq: final.finalSeq,
+        });
+        streamEndPublished = true;
+      }
+      return final;
+    };
+    const closeWithoutCommit = async () => {
+      if (!observedFinal) await interactionScope.drain();
+      await finishObservedStream();
+      await stream.markTerminal?.();
+    };
+    const yieldToDurableCancellation = async (): Promise<boolean> => {
+      const state = await journal.runState(runId);
+      if (state !== "cancel-requested" && state !== "cancelled") return false;
+      if (state === "cancel-requested") {
+        await this.#settlement.drivePendingCancellations(journal, capturedScope);
+      }
+      await closeWithoutCommit();
+      this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
+      this.#settlement.kickDelivery(input.hooks?.onFinalPublishFailure);
+      return true;
+    };
+    const settleTerminal = async <T>(
+      operation: (cancelled: boolean) => Promise<T>,
+    ): Promise<T> => {
+      return retryDurableObligation(
+        async () => {
+          const outcome = await retryControlAdmission(
+            () =>
+              this.#settlement.terminalOperations.run(async () => {
+                if (currentMaintenanceAbortSignal().aborted) {
+                  throw new StorageMaintenanceCancelledError();
+                }
+                const cancelled = await yieldToDurableCancellation();
+                try {
+                  return { ok: true as const, value: await operation(cancelled) };
+                } catch (error) {
+                  if (maintenanceRetryDelayMs(error) !== undefined) throw error;
+                  return { ok: false as const, error };
+                }
+              }),
+            async () => {},
+          );
+          if (!outcome.ok) throw outcome.error;
+          return outcome.value;
+        },
+        currentMaintenanceAbortSignal(),
+        (error) => error instanceof RetryableRunEndPreparation,
+      );
+    };
+    let toolCalls = 0;
+    const programOrigin = isProgramOrigin(executionIngress);
+    const interactionScope = effect.createInteractionScope({
+      conversationId: input.conversationId,
+      interactions: this.#interactions,
+      context: submissionContext,
+      surfacePrincipal: executionIngress.surfacePrincipal,
+      broker: executionRuntime.confirmationBroker,
+      stream,
+      streamMeta,
+      ...(programOrigin ? { isProgramOrigin: true } : {}),
+    });
+    if (programOrigin) {
+      await interactionScope.drain();
+    }
+    const controlHeartbeat = effect.startHeartbeat();
+    let runEndPrepared = false;
+    const settleFailure = async (error: unknown): Promise<never> => {
+      // A handoff keeps the stream open. A durable cancellation can still
+      // close it, even if the final model notification was interrupted.
+      if (binding) this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
+      await controlHeartbeat.stop();
+      try {
+        await settleTerminal(async (cancelled) => {
+          if (cancelled || binding) return;
+          const usageFinal = await flushResourceUsage();
+          if (await effect.hasOpenSideEffects()) {
+            await journal.markAssignmentUncertain(
+              assignmentId,
+              "ledger-unknown",
+            );
+            await closeWithoutCommit();
+          } else {
+            if (!runEndPrepared) {
+              await this.#prepareRunEndUntilAvailable(
+                effect,
+                submissionContext,
+                interactionScope,
+              );
+              runEndPrepared = true;
+            }
+            const failure = await effect.failExecution({
+              reason: executionFailureReason(error),
+              usageFinal,
+            });
+            if (failure) {
+              const currentState = await journal.runState(runId);
+              if (currentState === "dispatched" || currentState === "running") {
+                await journal.failAssignedRun(
+                  runId,
+                  assignmentId,
+                  failure.reason,
+                  failure.usageFinal,
+                );
+              }
+              await finishObservedStream();
+              await stream.markTerminal?.();
+            }
+          }
+          this.#settlement.kickDelivery();
+        });
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          `Conversation execution failed (${executionFailureReason(error)}) and durable failure settlement failed (${executionFailureReason(settlementError)})`,
+        );
+      }
+      throw error;
+    };
+
+    let runResult!: RunResult;
+    let inputPort: RunInputPort | undefined;
+    let releaseConfirmation: (() => void) | undefined;
+    try {
+      releaseConfirmation = this.#requiredManager().bindExecutionConfirmation(
+        input.conversationId,
+        executionRuntime,
+      );
+      inputPort =
+        input.invocation.kind !== "agent" ? undefined : recovered
+          ? { receive: boundary => journal.receiveRunInput(runId, assignmentId, boundary), close: () => journal.closeRunInput(runId, assignmentId) }
+          : await this.#phase("open-run-input", () => journal.openRunInput(runId, assignmentId));
+      if (binding && !recovered?.terminal) await effect.authorizeToolExecution(envelope.permissionLease);
+      const generator = effect.runKernel(executionMessages, {
+        ...input.options,
+        runId, assignmentId, surfacePrincipal: executionIngress.surfacePrincipal,
+        ...(binding ? {
+          engineRun: { binding, mode: recovered?.terminal ? "deliver" : recovered ? "resume" : "open", readApproval: effect.readApproval,
+            authorize: async () => { await effect.authorizeToolExecution(envelope.permissionLease); } },
+        } : {}),
+        inputPort,
+        turnContext: executionTurnContext(
+          dispatch.envelope.work,
+          input.options?.turnContext,
+        ),
+        modelProviderPhases: {
+          entered: () => attemptForeground.pause(),
+          settled: () => attemptForeground.resume(),
+        },
+        onProtocolEvent: async (event, meta) => {
+          const append = () =>
+            appendObservedFrame(
+              { kind: "agent-event", event },
+              {
+                ...streamMeta,
+                ...(meta.lineage ? { lineage: meta.lineage } : {}),
+              },
+            );
+          await (beforeFirstModelCall
+            ? this.#phase(`event-append.${event.event}`, append)
+            : append());
+        },
+        toolSideEffectObserver: this.#interactions,
+        assignmentIssuedAt: dispatch.envelope.issuedAt,
+        assignmentMutations: effect.assignmentMutations({
+          execution: "conversation",
+          anchorEpoch: this.#authority.ownerEpoch,
+          allowGlobal: this.#authority.globalPublishing,
+          ...(this.#authority.globalPublishing
+            ? {
+                capability: assignmentGlobalCapability({
+                  assignmentId,
+                  execution: "conversation",
+                  capabilities: dispatch.envelope.capabilities,
+                }),
+              }
+            : {}),
+        }),
+        ...(this.#authority.globalState
+          ? {
+              globalQuery: createAssignmentGlobalQueryPort({
+                state: this.#authority.globalState,
+                capability: assignmentGlobalCapability({
+                  assignmentId,
+                  execution: "conversation",
+                  capabilities: dispatch.envelope.capabilities,
+                }),
+                anchorEpoch: this.#authority.ownerEpoch,
+              }),
+            }
+          : this.#authority.executionAssetCatalog
+            ? { globalQuery: this.#authority.executionAssetCatalog }
+            : {}),
+        authorizeToolExecution: () =>
+          effect.authorizeToolExecution(dispatch.envelope.permissionLease),
+        modelCallResourceMeter: assignmentModelMeter(
+          dispatch.envelope,
+          () => this.#requireExecutionResources(),
+          input.options?.abortSignal,
+          () => resourceSubmissionContext,
+          (method, work) => {
+            if (method === "reserveUsage") beforeFirstModelCall = false;
+            return this.#phase(method === "reserveUsage" ? "model-usage-reserve" : "model-usage-consume", work);
+          },
+        ),
+      });
+      try {
+        while (true) {
+          const item = await interactionScope.run(() => generator.next());
+          if (item.done) {
+            runResult = item.value;
+            break;
+          }
+          if (item.value.type === "tool_start") toolCalls += 1;
+          await appendObservedFrame(
+            { kind: "agent-yield", yield: item.value },
+            streamMeta,
+          );
+          if (
+            executionIngress.kind !== "first-party" ||
+            !this.#onFirstPartyFrame
+          ) {
+            yield item.value;
+          }
+        }
+      } finally {
+        await interactionScope.run(() => generator.return(undefined as never));
+      }
+    } catch (error) {
+      return await settleFailure(error);
+    } finally {
+      try {
+        releaseConfirmation?.();
+      } finally {
+        try {
+          await controlHeartbeat.stop();
+        } finally {
+          if (!binding || runResult) await inputPort?.close();
+        }
+      }
+    }
+
+    if (runResult.agentResult.reason !== "completed") {
+      const cancelled = await settleTerminal(async (cancelled) => {
+        if (cancelled) return true;
+        const usageFinal = await flushResourceUsage();
+        if (runResult.engineTerminal?.uncertain || await effect.hasOpenSideEffects()) {
+          await journal.markAssignmentUncertain(
+            assignmentId,
+            "ledger-unknown",
+          );
+          await closeWithoutCommit();
+        } else {
+          if (!runEndPrepared) {
+            await this.#prepareRunEndUntilAvailable(
+              effect,
+              submissionContext,
+              interactionScope,
+            );
+            runEndPrepared = true;
+          }
+          await finishObservedStream();
+          const failure = await effect.failExecution({
+            reason: runFailureReason(runResult.agentResult),
+            usageFinal,
+          });
+          if (failure) {
+            const currentState = await journal.runState(runId);
+            if (currentState === "dispatched" || currentState === "running") {
+              await journal.failAssignedRun(
+                runId,
+                assignmentId,
+                failure.reason,
+                failure.usageFinal,
+              );
+            }
+          }
+          await stream.markTerminal?.();
+        }
+        return false;
+      });
+      if (cancelled) return cancelledRunResult(runResult);
+      this.#settlement.kickDelivery(
+        input.hooks?.onFinalPublishFailure,
+        runResult,
+      );
+      return runResult;
+    }
+
+    const terminal = await settleTerminal(async (cancelled) => {
+      if (cancelled) {
+        return { kind: "cancelled" as const };
+      }
+      if (!runEndPrepared) {
+        await this.#prepareRunEndUntilAvailable(
+          effect,
+          submissionContext,
+          interactionScope,
+        );
+        runEndPrepared = true;
+      }
+      const sourceValue = runResult.runRecord.source ?? input.options?.source;
+      const advancement =
+        runResult.runRecord.advancement ?? input.options?.advancement;
+      const transcriptRun: TranscriptRunRecord = {
+        ...runResult.runRecord,
+        type: "run",
+        runId,
+        runIndex: dispatch.envelope.work.baseRevision,
+        ...(sourceValue ? { source: sourceValue } : {}),
+        ...(advancement ? { advancement } : {}),
+      };
+      const usageFinal = await flushResourceUsage();
+      const bundle = await effect.sealConversationBundle({
+        runRecord: transcriptRun,
+        ...(runResult.windowCompact
+          ? { windowCompact: runResult.windowCompact }
+          : {}),
+        contentAssets: [...envelope.work.contentAssets],
+        streamFinal: await finishObservedStream(),
+        usage: {
+          inputTokens: getTotalInputTokens(runResult.agentResult.usage),
+          outputTokens: runResult.agentResult.usage.outputTokens,
+          toolCalls: runResult.engineTerminal?.toolCalls ?? toolCalls,
+        },
+        usageFinal,
+      });
+      const committed = await effect.submitSealedBundle(submissionContext);
+      if (!committed.committed) {
+        const error = new Error(
+          `Conversation commit rejected: ${committed.error.message}`,
+        );
+        input.hooks?.onCommitFailure?.(error, runResult);
+        throw error;
+      }
+      await stream.markTerminal?.();
+      return { kind: "committed" as const, bundle, committed };
+    }).catch(settleFailure);
+
+    if (terminal.kind === "cancelled") return cancelledRunResult(runResult);
+    const { bundle, committed } = terminal;
+    let publishConflicts = 0;
+    if (firstPartySurfaceSession && firstPartyFinalitySession) {
+      const final = (await journal.pendingFinalFrames()).find(
+        (candidate) =>
+          candidate.conversationId === input.conversationId &&
+          candidate.runId === runId &&
+          candidate.commitRevision === committed.commitRevision,
+      );
+      if (!final) {
+        throw new Error(
+          "Committed first-party run has no durable final projection",
+        );
+      }
+      publishConflicts = final.publishConflicts ?? 0;
+      const finalIdentity = canonicalize(final);
+      capturedScope.pendingFirstPartyFinals.add(finalIdentity);
+      try {
+        await firstPartyFinalitySession.confirmConversationFinal({
+          frame: final,
+          bundle,
+        });
+      } catch (error) {
+        input.hooks?.onFinalPublishFailure?.(error, runResult);
+      }
+      drainFirstPartyProjection?.(bundle.streamFinal.finalSeq, finalIdentity);
+    } else if ((bundle.body.mutationBatch?.globalCount ?? 0) > 0) {
+      publishConflicts = (await journal.publishResults(assignmentId)).filter(
+        (notice) => notice.decision.t === "conflicted",
+      ).length;
+    }
+    this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
+    this.#settlement.kickDelivery(
+      input.hooks?.onFinalPublishFailure,
+      runResult,
+    );
+    return publishConflicts > 0
+      ? { ...runResult, publishConflicts }
+      : runResult;
   }
 
   async #prepareRunEndUntilAvailable(

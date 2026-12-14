@@ -10,6 +10,8 @@ import {
   type ProtocolSignatureVerifier,
 } from "@zhixing-ai/core/protocol";
 import type { AssignmentSubmissionAuthorizer } from "@zhixing-ai/owner-kernel/conversation-assignment";
+import type { ConversationAssignmentLedger } from "@zhixing-ai/executor";
+import { retryDurableObligation } from "./durable-obligation-retry.js";
 import { shouldRetryRemoteObligation } from "./remote-obligation-failure.js";
 
 /**
@@ -17,6 +19,22 @@ import { shouldRetryRemoteObligation } from "./remote-obligation-failure.js";
  * 这里只有与执行域无关的重试、提交、恢复与提交能力鉴权骨架;输入、终态与取消退避策略
  * 属于各域 worker/runtime,不进入本文件。
  */
+
+/** A cancelled producer can close its output independently of effect verification.
+ * Use the worker lifetime for the drain. Its execution signal has already stopped. */
+export async function closeCancelledOutput(
+  ledger: Pick<ConversationAssignmentLedger, "hasPendingTicketCancellation" | "hasPendingOwnerCancellation">,
+  assignmentId: string,
+  stream: { markTerminal?(): Promise<unknown> } | undefined,
+  drain: () => Promise<void>,
+  lifetime: AbortSignal,
+): Promise<boolean> {
+  if (!await ledger.hasPendingTicketCancellation(assignmentId) &&
+      !await ledger.hasPendingOwnerCancellation(assignmentId)) return false;
+  await retryDurableObligation(drain, lifetime);
+  if (stream?.markTerminal) await retryDurableObligation(() => stream.markTerminal!(), lifetime);
+  return true;
+}
 
 export function assignmentSubmissionContext(
   envelope: Pick<DispatchEnvelope, "assignmentId" | "capabilities">,

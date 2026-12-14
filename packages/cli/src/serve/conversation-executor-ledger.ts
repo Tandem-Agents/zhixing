@@ -20,6 +20,7 @@ export interface ConversationAssignmentLedgerConstructor {
 
 export interface ConversationExecutorLedgerOptions {
   readonly Constructor: ConversationAssignmentLedgerConstructor;
+  readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   readonly authority: Omit<
     Pick<
       ConversationOwnerRuntimeStack,
@@ -63,6 +64,7 @@ export function createConversationExecutorLedger(
 ): ConversationAssignmentLedger {
   const clock = options.clock ?? (() => new Date().toISOString());
   return new options.Constructor({
+    engineAuthority:options.engineAuthority,
     log: options.authority.executorLog,
     artifacts: options.authority.artifacts,
     executorId: options.authority.executorId,

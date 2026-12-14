@@ -1,14 +1,14 @@
 /**
  * MCP server 搜索引导 —— "关键词 → 搜真实 npm 包 → LLM 挑主流候选" 的场景层。
  *
- * 它是通用「轻量工具循环」的一个使用者：注入两个工具（搜 npm / 读 README）+ 一段任务说明，
+ * 它是运行引擎的文本适配器的一个使用者：注入两个工具（搜 npm / 读 README）+ 一段任务说明，
  * 让 LLM 自主多轮地搜、判断、挑出候选。事实焊死在两处场景护栏：
  *   - 工具 `run` 把每次真实搜索结果累积进 `seen` 集合；
  *   - `parseFinal` 校验 LLM 给的每个候选包名必须 ∈ `seen`（编不出不存在的包），且最多 5 个。
  * 判断（搜什么、换不换词、挑哪几个）全交给 LLM；框架与本层都不替它臆造事实。
  */
 
-import { runToolLoop, type ToolLoopDeps, type ToolLoopProgress, type ToolLoopSpec, type ToolLoopTool } from "../tool-loop/index.js";
+import type { RunTextActions, TextAction, TextCompletion, TextActionProgress, TextActionRequest } from "../types/text-actions.js";
 import type {
   McpManagementSearchResult,
   McpManagementSourceResult,
@@ -29,15 +29,16 @@ export type McpDiscoveryResult =
   | { ok: false; error: string };
 
 export interface McpDiscoveryDeps {
+  runTextActions: RunTextActions;
   /** 搜真实 npm 包（具体 registry/network 实现由 Host adapter 提供）。 */
   search: (query: string, signal?: AbortSignal) => Promise<readonly McpManagementSearchResult[]>;
   /** 读包 README（具体 registry/network 实现由 Host adapter 提供）。 */
   fetchSource: (packageName: string, signal?: AbortSignal) => Promise<McpManagementSourceResult>;
   /** LLM 文本完成（callText 风格，绑 "main" 档）。 */
   complete: (prompt: string, signal?: AbortSignal) => Promise<string>;
-  consumeComplete?: ToolLoopDeps['consumeComplete'];
+  consumeComplete?: TextCompletion['consumeComplete'];
   /** 进度观察（可选）——结构化进度，由调用方经 mcpProgressText 翻译成人话。 */
-  onProgress?: (progress: ToolLoopProgress) => void;
+  onProgress?: (progress: TextActionProgress) => void;
 }
 
 const MAX_CHOICES = 5;
@@ -59,7 +60,8 @@ export async function runMcpDiscovery(
   // seen：本次所有搜索真实返回的包名 → 结果。工具 run 累积，parseFinal 据此校验"不许编造"。
   const seen = new Map<string, McpManagementSearchResult>();
 
-  const searchTool: ToolLoopTool = {
+  const searchTool: TextAction = {
+    readOnly: true,
     name: "search_npm",
     description:
       "按关键词搜 npm 上真实存在的包，返回名称 / 描述 / keywords / 下载量。一次没合适就换关键词再搜。",
@@ -81,7 +83,8 @@ export async function runMcpDiscovery(
     },
   };
 
-  const readmeTool: ToolLoopTool = {
+  const readmeTool: TextAction = {
+    readOnly: true,
     name: "read_readme",
     description: "读取某个包的 README，用于确认它是不是 MCP server、看它的用途。",
     inputSchema: {
@@ -99,14 +102,14 @@ export async function runMcpDiscovery(
     },
   };
 
-  const spec: ToolLoopSpec<McpDiscoveryChoice[]> = {
+  const spec: TextActionRequest<McpDiscoveryChoice[]> = {
     goal: buildGoal(input),
     tools: [searchTool, readmeTool],
     maxRounds: MAX_ROUNDS,
     parseFinal: (payload) => parseChoices(payload, seen),
   };
 
-  const result = await runToolLoop(spec, { complete: deps.complete, consumeComplete: deps.consumeComplete, ...(deps.onProgress ? { onProgress: deps.onProgress } : {}) }, signal);
+  const result = await deps.runTextActions(spec, { complete: deps.complete, consumeComplete: deps.consumeComplete, ...(deps.onProgress ? { onProgress: deps.onProgress } : {}) }, signal);
 
   if (result.kind === "done") {
     return result.result.length > 0
@@ -120,7 +123,7 @@ export async function runMcpDiscovery(
 }
 
 /** 把 LLM 决策进度翻译成给用户看的当前步骤文案（场景特定，框架只给结构化进度）。 */
-export function mcpProgressText(progress: ToolLoopProgress): string {
+export function mcpProgressText(progress: TextActionProgress): string {
   if (progress.phase === "deciding") return "正在分析…";
   const input = progress.input as Record<string, unknown> | undefined;
   if (progress.tool === "search_npm") {

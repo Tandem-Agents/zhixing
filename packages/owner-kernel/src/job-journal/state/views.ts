@@ -33,7 +33,7 @@ import {
 import type { AssignmentResourceCoordinator } from "../../resource-governor.js";
 import type {
   AssignedJob,
-  JobBundle,
+  CommittedJobOutcome,
   JobChannelInteractions,
   JobProjection,
   JobResolutionFact,
@@ -115,7 +115,7 @@ export interface JobTaskScheduleFacts {
   getIngress(jobRunId: string): DeepReadonly<IngressContext> | undefined;
   getOutcome(
     jobRunId: string,
-  ): DeepReadonly<JobBundle["body"]["outcome"]> | undefined;
+  ): DeepReadonly<CommittedJobOutcome> | undefined;
   getSystemFence(jobRunId: string): DeepReadonly<SystemJobFence> | undefined;
   getSystemResult(
     jobRunId: string,
@@ -535,7 +535,7 @@ export function readJobDecisionFacts(state: JobProjection): JobDecisionFacts {
       state.ingressByJob.get(jobRunId) as DeepReadonly<IngressContext> | undefined,
     getOutcome: (jobRunId) =>
       state.outcomeByRun.get(jobRunId) as
-        | DeepReadonly<JobBundle["body"]["outcome"]>
+        | DeepReadonly<CommittedJobOutcome>
         | undefined,
     getSystemFence: (jobRunId) =>
       state.systemFences.get(jobRunId) as DeepReadonly<SystemJobFence> | undefined,

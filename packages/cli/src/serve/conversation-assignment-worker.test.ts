@@ -581,6 +581,7 @@ describe("ConversationAssignmentWorker", () => {
       start: vi.fn(async () => ({ started: true })),
       closePendingInteractionsForRunEnd: vi.fn(async () => 0),
       pendingInteractionMirrorBatch: vi.fn(async () => undefined),
+      conversationAssignmentForRecovery: vi.fn(async () => undefined),
       hasPendingTicketCancellation: vi.fn(async () => false), hasPendingOwnerCancellation: vi.fn(async () => ownerCancelled),
       failExecution,
       openExecutionScope: () => ({ close() {} }),
@@ -626,7 +627,7 @@ describe("ConversationAssignmentWorker", () => {
     expect(run.mock.calls[0]?.[1]).toMatchObject({ turnContext: { worksceneTasks: [{ conversationId: "main-1", runId: "root-1", goal: "整理报告" }] } });
     if (kind === "owner") {
       ownerCancelled = true;
-      expect(worker.requestOwnerCancellation(assignmentId)).toBe(false);
+      expect(await worker.requestOwnerCancellation(assignmentId)).toBe(false);
       expect(finalizeUsage).not.toHaveBeenCalled();
       cleanup.resolve();
     } else expect(worker.abort(assignmentId, new Error("cancelled"))).toBe(true);
@@ -635,7 +636,8 @@ describe("ConversationAssignmentWorker", () => {
     expect(observedSignal?.aborted).toBe(true);
     if (kind === "owner") {
       expect(failExecution).not.toHaveBeenCalled();
-      expect(worker.requestOwnerCancellation(assignmentId)).toBe(true);
+      expect(await worker.requestOwnerCancellation(assignmentId)).toBe(true);
+      expect(ledger.conversationAssignmentForRecovery).toHaveBeenCalledExactlyOnceWith(assignmentId);
     } else {
       expect(failExecution).toHaveBeenCalledWith(assignmentId, {
         reason: "运行已中止",
@@ -1172,7 +1174,7 @@ describe("ConversationAssignmentWorker", () => {
               return {
                 agentResult: {
                   reason: "completed",
-                  usage: { inputTokens: 1, outputTokens: 1 },
+                  usage: { inputTokens: 1, totalInputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 1, outputTokens: 1 },
                 },
                 runRecord: { source: "interactive" },
               };
@@ -1228,7 +1230,7 @@ describe("ConversationAssignmentWorker", () => {
     );
     expect(sealConversationBundle).toHaveBeenCalledWith(
       assignmentId,
-      expect.objectContaining({ streamFinal: expected.final() }),
+      expect.objectContaining({ streamFinal: expected.final(), usage: { inputTokens: 3, outputTokens: 1, toolCalls: 0 } }),
     );
     if (fault === "none") {
       expect(failExecution).not.toHaveBeenCalled();

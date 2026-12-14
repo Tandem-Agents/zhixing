@@ -24,6 +24,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@zhixing-ai/agent-engine": "workspace:*",
     "@zhixing-ai/core": "workspace:*",
     "@zhixing-ai/executor": "workspace:*",
     "@zhixing-ai/mcp": "workspace:*",

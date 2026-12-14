@@ -531,6 +531,7 @@ export interface SecurityMiddleware {
  * 提供工具调用信息、安全请求和共享状态给各中间件使用。
  */
 export interface SecurityMiddlewareContext {
+  readonly preview?: boolean;
   /** 安全评估请求 */
   request: SecurityRequest;
   /** 工具名称 */

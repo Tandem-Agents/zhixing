@@ -1,3 +1,4 @@
+import { invokeWithPolicy } from "./exercise-policy.js";
 /**
  * 端到端验收测试 —— 信任沉淀(自动持久化)链路
  *
@@ -25,7 +26,6 @@ import {
   toPermissionContext,
 } from "@zhixing-ai/core/security";
 import { TrustAdministrationExecutionApplicationService } from "@zhixing-ai/core/trust-administration";
-import { createSecureExecuteTool } from "../secure-executor.js";
 
 // ─── 测试辅助 ───
 
@@ -107,7 +107,7 @@ describe("Confirmation → PermissionRule 端到端链路", () => {
     );
     const broker = new ConfirmationBroker();
     const exec = mockExecuteFactory();
-    const wrapped = createSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline,
       securityApproval,
       originalExecute: exec.fn,
@@ -167,7 +167,7 @@ describe("Confirmation → PermissionRule 端到端链路", () => {
     );
     const broker = new ConfirmationBroker();
     const exec = mockExecuteFactory();
-    const wrapped = createSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline,
       securityApproval,
       originalExecute: exec.fn,
@@ -224,7 +224,7 @@ describe("Confirmation → PermissionRule 端到端链路", () => {
     );
     const broker = new ConfirmationBroker();
     const exec = mockExecuteFactory();
-    const wrapped = createSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline,
       securityApproval,
       originalExecute: exec.fn,
@@ -313,7 +313,7 @@ describe("Confirmation → PermissionRule 端到端链路", () => {
     );
     const broker = new ConfirmationBroker();
     const exec = mockExecuteFactory();
-    const wrapped = createSecureExecuteTool({
+    const wrapped = invokeWithPolicy({
       pipeline,
       securityApproval,
       originalExecute: exec.fn,

@@ -82,6 +82,12 @@ export type ScheduleManagementCommand =
       readonly operation: ScheduleManagementOperation;
     }
   | {
+      readonly kind: "verify-writer-stop";
+      readonly runId: string;
+      readonly openFactDigest: string;
+      readonly operation: ScheduleManagementOperation;
+    }
+  | {
       readonly kind: "abort-run";
       readonly runId: string;
       readonly operation: ScheduleManagementOperation;
@@ -96,6 +102,7 @@ export type ScheduleManagementCommandResult =
   | { readonly kind: "updated"; readonly task: TaskView }
   | { readonly kind: "deleted"; readonly taskId: string }
   | { readonly kind: "ran"; readonly result: AgentTurnResult }
+  | { readonly kind: "writer-stopped"; readonly state: "uncertain"; readonly openFactDigest: string }
   | { readonly kind: "run-aborted"; readonly runId: string; readonly aborted: boolean };
 
 export interface ScheduleManagementApplication {
@@ -402,6 +409,7 @@ export interface ScheduleManualExecutionPort {
     readonly taskId: string;
     readonly operation: ScheduleManagementOperation;
   }): Promise<AgentTurnResult>;
+  verifyWriterStop?(input: Extract<ScheduleManagementCommand, { kind: "verify-writer-stop" }>): Promise<void>;
   abort(input: {
     readonly runId: string;
     readonly operation: ScheduleManagementOperation;
@@ -501,6 +509,15 @@ export class ScheduleManagementApplicationService
           throw mapRepositoryError(error);
         }
       }
+      case "verify-writer-stop": {
+        const operation = normalizeOperation(command.operation, false);
+        const runId = requireString(command.runId, "Schedule run id");
+        const { openFactDigest } = command;
+        if (!operation.surface || !this.execution.verifyWriterStop || !/^sha256:[a-f0-9]{64}$/u.test(openFactDigest))
+          throw invalid("Missing authorized job writer proof");
+        await this.execution.verifyWriterStop({ kind: command.kind, runId, openFactDigest, operation });
+        return { kind: "writer-stopped", state: "uncertain", openFactDigest };
+      }
       case "abort-run": {
         const runId = requireString(command.runId, "Schedule run id");
         const operation = normalizeOperation(command.operation, false);
@@ -569,6 +586,12 @@ export const SCHEDULE_MANUAL_RUN_COMMAND = defineProductApiCommand<
   never
 >("schedule-management.command.run", []);
 
+export const SCHEDULE_VERIFY_WRITER_STOP = defineProductApiCommand<
+  "schedule-management.command.verify-writer-stop",
+  Extract<ScheduleManagementCommand, { kind: "verify-writer-stop" }>,
+  Extract<ScheduleManagementCommandResult, { kind: "writer-stopped" }>,
+  never
+>("schedule-management.command.verify-writer-stop", []);
 export const SCHEDULE_MANUAL_ABORT_COMMAND = defineProductApiCommand<
   "schedule-management.command.abort-run",
   Extract<ScheduleManagementCommand, { readonly kind: "abort-run" }>,
@@ -584,6 +607,7 @@ export const SCHEDULE_MANAGEMENT_PRODUCT_API_EXACT_SET = defineProductApiExactSe
     SCHEDULE_MANAGEMENT_DELETE_COMMAND,
     SCHEDULE_MANUAL_RUN_COMMAND,
     SCHEDULE_MANUAL_ABORT_COMMAND,
+    SCHEDULE_VERIFY_WRITER_STOP,
   ],
   factEvents: [],
 });
@@ -628,6 +652,10 @@ export function createScheduleManagementProductApiContribution(
           ScheduleManagementCommandResult,
           { readonly kind: "ran" }
         >,
+        facts: [],
+      })),
+      bindProductApiOperation(SCHEDULE_VERIFY_WRITER_STOP, async command => ({
+        result: await application.execute(command) as Extract<ScheduleManagementCommandResult, { kind: "writer-stopped" }>,
         facts: [],
       })),
       bindProductApiOperation(SCHEDULE_MANUAL_ABORT_COMMAND, async (command) => ({

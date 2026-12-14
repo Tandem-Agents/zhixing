@@ -162,6 +162,9 @@ export interface ServerConfirmationBinding {
 
 /** Runtime status/history ports for server.info and session.statusHistory. */
 export interface ServerInfoRuntimeBinding {
+  readonly readToolOutput?: (
+    request: import("@zhixing-ai/core/contracts").ToolOutputRequest,
+  ) => Promise<import("@zhixing-ai/core/contracts").ToolOutputView>;
   readonly openFirstPartyFinality?: (input: {
     readonly lastSeen: readonly {
       readonly subject:
@@ -305,7 +308,7 @@ export interface ServerContext {
    * 轻推理通道(llm.complete 执行体,仅可信面)——/mcp 接入向导等管理流程
    * 的单发文本调用。装配方注入(如 ephemeral runtime 的 callText)。
    */
-  llmComplete?: (prompt: string, role?: "main" | "light") => Promise<string>;
+  llmComplete?: (prompt: string, role?: "main" | "light", options?: { abortSignal: AbortSignal }) => Promise<string>;
   /** 当前连接数(startServer 回填,server.info 用)。 */
   connectionCount?: () => number;
   /** Stable first-party RPC surface identity registry. */
@@ -411,7 +414,7 @@ export interface CreateContextOptions {
   recoveryBackupStatus?: ServerContext["recoveryBackupStatus"];
   mcpStatuses?: ServerContext["mcpStatuses"];
   mcpStatusesV2?: ServerContext["mcpStatusesV2"];
-  llmComplete?: (prompt: string, role?: "main" | "light") => Promise<string>;
+  llmComplete?: (prompt: string, role?: "main" | "light", options?: { abortSignal: AbortSignal }) => Promise<string>;
   channelStatuses?: () => readonly Readonly<ChannelStatus>[];
   channelHttpRoutes?: ReadonlyMap<string, HttpHandler>;
   confirmation?: ServerConfirmationBinding;

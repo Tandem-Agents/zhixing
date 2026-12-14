@@ -1,7 +1,10 @@
 export {
-  createSecureExecuteTool,
+  createToolSecurity,
   SecurityBlockError,
-  type SecureExecuteToolOptions,
+  type ToolSecurityOptions,
+  type ToolSecurity,
+  type ToolInspection,
+  type PromptIdentity,
   type OnBlockedFn,
   type OnUserDeniedFn,
 } from "./secure-executor.js";

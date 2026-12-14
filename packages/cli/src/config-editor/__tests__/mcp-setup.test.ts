@@ -1,3 +1,4 @@
+import { runTextActions } from "@zhixing-ai/runtime-host/text-actions";
 /**
  * MCP 接入引导编排测试 —— 事实驱动解析（预设 / URL / 命令确定性 + 裸包名查源 grounded）
  * + discovery（mock probe）。
@@ -42,6 +43,7 @@ const isServerIdValid = (serverId: string): boolean =>
 /** 组装注入依赖；缺省 search 返回 []、fetchSource 返回 not-found、llm 返回空对象。 */
 function makeDeps(over: Partial<McpResolveDeps> = {}): McpResolveDeps {
   return {
+    runTextActions: over.runTextActions ?? runTextActions,
     fetchSource: over.fetchSource ?? vi.fn(async (): Promise<McpManagementSourceResult> => ({ kind: "not-found" })),
     search: over.search ?? vi.fn(async () => []),
     isServerIdValid: over.isServerIdValid ?? isServerIdValid,

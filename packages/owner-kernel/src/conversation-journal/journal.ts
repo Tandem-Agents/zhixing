@@ -1,3 +1,4 @@
+import { publishedToolOutputs } from "@zhixing-ai/core/types";
 import { Buffer } from "node:buffer";
 import { userTurnInputFromMessages, type Message } from "@zhixing-ai/core";
 import {
@@ -84,7 +85,7 @@ import {
   type ConversationMessageStatus,
 } from "@zhixing-ai/core/conversation/application";
 import { registerDeliveryAuthorityProjection } from "@zhixing-ai/core/delivery";
-import type { RunInputPort } from "@zhixing-ai/core/loop";
+import type { RunInputPort } from "@zhixing-ai/core/types";
 import {
   applyValidatedAssignmentEntry,
   assignmentActivationDigest,
@@ -1390,7 +1391,7 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
   async receiveRunInput(
     runId: string,
     assignmentId: string,
-    input: { readonly boundary: number; readonly closing: boolean },
+    input: Parameters<RunInputPort["receive"]>[0],
   ): Promise<readonly Message[]> {
     if (!Number.isSafeInteger(input.boundary) || input.boundary < 1) {
       throw new TypeError("Invalid input boundary");
@@ -1403,6 +1404,7 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
           assignmentId,
           boundary: input.boundary,
           closing: input.closing,
+          seen: input.seen,
           facts,
         }),
       [],
@@ -2404,19 +2406,40 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
     }, conversationDecisionScope({}));
   }
 
-  async advancementEvidenceDispatch(
-    runId: string,
-  ): Promise<Pick<PendingConversationDispatch, "envelope"> | undefined> {
+  async #committedAssignment(runId: string) {
     assertIdentifier(runId, "Run id");
-    const assigned = await this.#coordinator.select((facts) => {
+    return this.#coordinator.select((facts) => {
       const committed = facts.commitPublish.findCommittedByRunId(runId);
       if (!committed) return undefined;
       const projection = facts.assignment.getAssigned(committed.assignmentId);
       if (!projection) {
         throw corruptRunJournal("Committed run has no durable assignment");
       }
-      return snapshot(projection, "Advancement evidence assignment");
+      return snapshot(projection, "Committed assignment");
     }, conversationDecisionScope({ runId }));
+  }
+
+  async assertOutputVisible(runId: string) {
+    const coverage = await this.#readIndex.clearCoverageForRun(this.#conversationId,runId);
+    if (coverage.deleted || coverage.clearCovered || await this.recoveryDeleted())
+      throw Error("该运行已不在当前可见历史中");
+  }
+
+  async publishedOutput(runId: string) {
+    await this.assertOutputVisible(runId);
+    const assigned = await this.#committedAssignment(runId);
+    if (!assigned) throw Error("当前会话没有可读的提交");
+    const committed = await this.committedRun(runId);
+    if (!committed || committed.assignmentId !== assigned.record.assignmentId)
+      throw Error("输出归属与已提交的会话不一致");
+    const dispatch = await this.#materializeDispatch(assigned);
+    return { dispatch, outputs: publishedToolOutputs(committed.runRecord.messages) };
+  }
+
+  async advancementEvidenceDispatch(
+    runId: string,
+  ): Promise<Pick<PendingConversationDispatch, "envelope"> | undefined> {
+    const assigned = await this.#committedAssignment(runId);
     if (!assigned) return;
     const envelope = await verifyProtocolStep(() =>
       this.#artifacts
@@ -2438,6 +2461,14 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
       );
     }
     return { envelope };
+  }
+
+  async assignedInvocation(runId: string, assignmentId: string): Promise<ConversationInvocation | undefined> {
+    return this.#coordinator.select((facts) => {
+      if (facts.assignment.getAssignmentIdForRun(runId) !== assignmentId) return undefined;
+      const record = facts.queueInput.getAdmitted(runId)?.record;
+      return record && snapshot(record.invocation as ConversationInvocation, "Assigned invocation");
+    }, conversationDecisionScope({ runId, assignmentId }));
   }
 
   async pendingInputs(): Promise<PendingConversationInput[]> {
@@ -2801,21 +2832,27 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
 
   async interactionOutcome(
     requestId: string,
+    assignmentId?: string,
   ): Promise<
     { t: "answered"; decisionDigest: string } | { t: "closed" } | undefined
   > {
     assertIdentifier(requestId, "Interaction request id");
+    if (assignmentId !== undefined) assertIdentifier(assignmentId, "Assignment id");
+    const mirrorDigests: string[] = [];
     if (this.#coordinator.readBaseGeneration === 0) {
-      return readConversationExactValue(
-        this.#log,
-        this.#conversationId,
-        "interactionOutcome",
-        requestId,
+      // Older projections store membership only. Require it before using their request index.
+      const marker = assignmentId === undefined ? true : await readConversationExactValue<string | true>(
+        this.#log, this.#conversationId, "mirrorRequests", `${assignmentId}\u0000${requestId}`,
       );
+      if (!marker) return undefined;
+      if (marker === true) {
+        return readConversationExactValue(this.#log, this.#conversationId, "interactionOutcome", requestId);
+      }
+      mirrorDigests.push(marker);
     }
     return this.#coordinator.select(
-      (facts) => facts.commitPublish.findAllowOnceInteractionOutcome(requestId),
-      conversationDecisionScope({ requestId }),
+      (facts) => facts.commitPublish.findAllowOnceInteractionOutcome(requestId, assignmentId),
+      conversationDecisionScope({ requestId, assignmentId }, { mirrorDigests }),
     );
   }
 
@@ -4039,7 +4076,7 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
               ) as import("@zhixing-ai/core/contracts").EnvironmentRequirement,
             };
           }, conversationDecisionScope({ assignmentId, batch })),
-        interactionOutcome: (requestId) => this.interactionOutcome(requestId),
+        interactionOutcome: (requestId) => this.interactionOutcome(requestId, assignmentId),
       });
     }
     const hitSession = await prepareTrustRuleHitMirrorSession({
@@ -5427,7 +5464,7 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
 
   async committedRun(
     runId: string,
-  ): Promise<ConversationCommitProjectionInput | undefined> {
+  ): Promise<(ConversationCommitProjectionInput & { readonly streamFinal: SealedBundle["streamFinal"] }) | undefined> {
     assertIdentifier(runId, "Run id");
     const committed = await this.#coordinator.select((facts) => {
       const record = facts.commitPublish.findCommittedByRunId(runId);
@@ -5457,6 +5494,7 @@ export class ConversationRunJournal implements AssignmentSubmissionPreflightPort
       conversationId: this.#conversationId,
       commitRevision: committed.commitRevision,
       digest: bundle.digest,
+      streamFinal: bundle.streamFinal,
       runRecord: closure.runRecord,
       ...(bundle.body.windowCompact
         ? { windowCompact: bundle.body.windowCompact }

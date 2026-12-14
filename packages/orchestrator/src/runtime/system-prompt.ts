@@ -30,7 +30,7 @@
  */
 
 import * as os from "node:os";
-import { COMMITMENT_SIGNAL } from "@zhixing-ai/core/loop";
+import { COMMITMENT_SIGNAL } from "@zhixing-ai/core/types";
 import { SYSTEM_META_PROMPT_SECTION } from "@zhixing-ai/core/context";
 import { type ToolDefinition } from "@zhixing-ai/core/types";
 import type { AgentRoleProfile } from "../profile/agent-role-profile.js";

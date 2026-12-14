@@ -1,3 +1,4 @@
+import { isToolOutputRef } from "@zhixing-ai/core/types";
 import { Buffer } from "node:buffer";
 import type { ArtifactStore } from "@zhixing-ai/core/authority";
 import {
@@ -223,7 +224,11 @@ type ArtifactRequest =
       readonly limit: number;
     };
 
+type WriterProof = Parameters<NonNullable<RunExecutorPort["verifyWriterStop"]>>[1];
+type OutputPage = Parameters<NonNullable<RunExecutorPort["readToolOutput"]>>[1];
 type ExecutorRequest =
+  | { readonly v: 1; readonly method: "readToolOutput"; readonly assignmentId: string; readonly page: OutputPage; readonly context: AuthorityCallContext }
+  | {readonly v:1;readonly method:"verifyWriterStop";readonly assignmentId:string;readonly proof:WriterProof;readonly context:AuthorityCallContext}
   | {
       readonly v: 1;
       readonly method: "dispatch";
@@ -582,6 +587,25 @@ export class MeshRunExecutorPort implements RunExecutorPort {
     )));
   }
 
+  async readToolOutput(assignmentId: string, page: OutputPage, context: AuthorityCallContext) {
+    // Committed assignments have already retired their live relay. Verify the
+    // original identity here, and the current signed page on the execution side.
+    assertCapabilityAssignment(validateAuthorityCapability(page.capability, this.options.verifier), assignmentId);
+    const origin = validateAssignmentActivationProof(page.activation, this.options.verifier);
+    if (origin.assignmentId !== assignmentId || origin.executorId !== page.capability.executorId ||
+      !origin.capIds.includes(page.capability.capId)) throw TypeError("Invalid tool output provenance");
+    const bytes = await this.options.client.request(RUN_EXECUTOR_SERVICE,
+      encode({ v: 1, method: "readToolOutput", assignmentId, page, context } satisfies ExecutorRequest));
+    if (bytes.byteLength !== Math.min(page.limit, page.ref.totalBytes - page.offset) || bytes.byteLength > 64 * 1024)
+      throw TypeError("Tool output page does not match requested range");
+    return bytes;
+  }
+
+  async verifyWriterStop(assignmentId:string, proof: WriterProof, context:AuthorityCallContext) {
+    assertNull(decode(await this.options.client.request(RUN_EXECUTOR_SERVICE,
+      encode({ v:1, method:"verifyWriterStop", assignmentId,proof,context } satisfies ExecutorRequest))));
+  }
+
   async supersede(
     assignmentId: string,
     fence: { fenceSeq: number; requestId: string },
@@ -669,6 +693,9 @@ export class MeshRunExecutorPort implements RunExecutorPort {
     const snapshot = validateLedgerSnapshot(value, this.options.verifier);
     if (snapshot.assignmentId !== assignmentId) {
       throw new TypeError("Ledger snapshot names a different assignment");
+    }
+    if (snapshot.rejection && snapshot.rejection.proof.executorId !== capability.executorId) {
+      throw new TypeError("Dispatch rejection names a different executor");
     }
     if (snapshot.sealedBundleRef) {
       if (!transferAuthorization) {
@@ -839,7 +866,16 @@ export function createRunExecutorMeshServiceHandler(
       );
       return encode(null);
     }
-    if (request.method === "supersede") {
+    if (request.method === "readToolOutput") {
+      if (!options.port.readToolOutput) throw Error("Execution authority cannot read tool output");
+      return options.port.readToolOutput(request.assignmentId, request.page, request.context);
+    }
+    if (request.method==="verifyWriterStop") {
+    if (!options.port.verifyWriterStop) throw Error("Execution authority does not accept stop proofs");
+    await options.port.verifyWriterStop(request.assignmentId,request.proof,request.context);
+    return encode(null);
+  }
+  if (request.method === "supersede") {
       return encode(await options.port.supersede(
         request.assignmentId,
         request.fence,
@@ -859,11 +895,10 @@ export function createRunExecutorMeshServiceHandler(
       options.artifacts,
       options.verifier,
     );
-    const authority = await options.artifactAuthorizationFor(request.assignmentId);
     const artifactGrant = refs.length === 0
       ? undefined
       : issueArtifactTransferAuthorization({
-          ...authority,
+          ...await options.artifactAuthorizationFor(request.assignmentId),
           refs,
           direction: "executor-to-owner",
           sourceDeviceId: options.localDeviceId,
@@ -1223,6 +1258,24 @@ function decodeExecutorRequest(payload: Uint8Array): ExecutorRequest {
     assertExactKeys(value.fence, ["fenceSeq", "requestId"]);
     assertPositiveInteger(value.fence.fenceSeq, "Executor request fence sequence");
     assertProtocolIdentifier(value.fence.requestId, "Executor request fence requestId");
+  } else if (value.method === "readToolOutput") {
+    assertExactKeys(value, ["assignmentId","context","method","page","v"]);
+    assertPlainObject(value.page, "Tool output page");
+    assertExactKeys(value.page, ["runId","ref","activation","capability","offset","limit"]);
+    assertProtocolIdentifier(value.page.runId, "Tool output run id");
+    assertPlainObject(value.page.capability, "Tool output capability");
+    assertPlainObject(value.page.activation, "Tool output activation");
+    assertNonNegativeInteger(value.page.offset, "Tool output offset");
+    assertPositiveInteger(value.page.limit, "Tool output limit");
+    if (!isToolOutputRef(value.page.ref) || value.page.limit > 64 * 1024 || value.page.offset >= value.page.ref.totalBytes)
+      throw TypeError("Invalid tool output range");
+  } else if (value.method==="verifyWriterStop") {
+    assertExactKeys(value,["assignmentId","context","method","proof","v"]);
+    assertPlainObject(value.proof,"Writer stop proof");
+    assertExactKeys(value.proof,["runId","openFactDigest"]);
+    assertProtocolIdentifier(value.proof.runId,"Writer stop run");
+    if(typeof value.proof.openFactDigest!=="string" || !/^sha256:[a-f0-9]{64}$/u.test(value.proof.openFactDigest))
+      throw TypeError("Invalid unresolved fact identity");
   } else if (value.method === "queryLedger") {
     assertExactKeys(
       value,
@@ -1403,6 +1456,14 @@ function executorRequestPreflight(request: ExecutorRequest): ExecutorControlPref
         ? { anchorEpoch: request.context.principal.grant.anchorEpoch } : {}),
     };
   }
+  if (request.method === "readToolOutput") return {
+    method: "executor.readToolOutput", assignmentId: request.assignmentId,
+    requestId: request.context.requestId, body: request.page,
+  };
+  if (request.method === "verifyWriterStop") return {
+    method:"executor.verifyWriterStop",assignmentId:request.assignmentId,
+    requestId:request.context.requestId,body:request.proof,
+  };
   if (request.method === "cancel" || request.method === "supersede") {
     return {
       method: request.method === "cancel" ? "executor.cancel" : "executor.supersede",

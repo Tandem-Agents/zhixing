@@ -316,6 +316,10 @@ export function decideControlEnvelope(input: {
       ),
     };
   }
+  if (body.decision === "user-verified-writer-stopped") {
+    // Authorize a proof against the still-open fact. It does not retire or retry the run.
+    return {result:{v:1,status:"ok",body:{t:"uncertain-resolve",state:"uncertain",factDigest:open.openFactDigest}}};
+  }
   const nextState =
     body.decision === "user-verified-side-effects"
       ? "failed"

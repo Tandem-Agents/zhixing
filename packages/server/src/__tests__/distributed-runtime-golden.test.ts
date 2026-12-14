@@ -22,7 +22,7 @@ import type {
 import type {
   AgentYield,
   RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import {
   FileArtifactStore,
   FileAuthorityCommitLog,

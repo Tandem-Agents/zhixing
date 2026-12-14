@@ -9,6 +9,19 @@ import {
 import type { AbortReason } from "../types.js";
 
 describe("createInterruptController", () => {
+  it("detaches every upstream listener after settlement or cancellation", () => {
+    const sources = [new AbortController(), new AbortController()];
+    for (let i=0;i<50;i++) {
+      using current = createInterruptController({ parent:sources[0]!.signal, externalSignals:[sources[1]!.signal] });
+      expect(getEventListeners(sources[0]!.signal,"abort")).toHaveLength(1);
+      if (i%2) current.abort();
+    }
+    for (const source of sources) expect(getEventListeners(source.signal,"abort")).toHaveLength(0);
+    using active = createInterruptController({ parent:sources[0]!.signal, externalSignals:[sources[1]!.signal] });
+    sources[1]!.abort();
+    expect(active.signal.aborted).toBe(true);
+    expect(getEventListeners(sources[0]!.signal,"abort")).toHaveLength(0);
+  });
   it("返回原生 AbortController(可被任何接 AbortSignal 的库消费)", () => {
     const c = createInterruptController();
     expect(c).toBeInstanceOf(AbortController);

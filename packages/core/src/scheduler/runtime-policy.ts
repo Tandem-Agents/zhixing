@@ -34,7 +34,7 @@ export interface ScheduleFailureFact {
 
 /** Product result projected from the committed bundle, separate from commit state. */
 export interface ScheduleOccurrence extends JobOccurrence {
-  readonly outcome?: { readonly status: "completed" | "failed"; readonly summary: string };
+  readonly outcome?: Readonly<import("../contracts/protocol.js").JobCommitBundle["outcome"]>;
 }
 
 export function isScheduleFailure(fact: Pick<ScheduleFailureFact, "state" | "outcome">): boolean {

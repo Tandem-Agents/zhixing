@@ -3,7 +3,7 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { userTurnInputFromText, type Message } from "@zhixing-ai/core";
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import { DeviceLifecycleJournal } from "@zhixing-ai/core/authority";
 import {
   parseAdmittedConversationRunSource,

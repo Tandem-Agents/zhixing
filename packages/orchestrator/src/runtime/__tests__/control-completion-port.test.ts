@@ -82,6 +82,26 @@ function textEvents(text: string, inputTokens = 10, outputTokens = 3): StreamEve
 }
 
 describe("ControlCompletionPort", () => {
+  it.each(["missing", "max_tokens", "content_filter", "late error", "unknown", "complete"])(
+    "accepts only closed model output, keeps the bound for missing accounting: %s", async mode => {
+      const { meter, calls } = fakeMeter();
+      const events = textEvents('{"action":"do"}', 3, 2);
+      if (mode === "missing") events.pop();
+      if (mode === "late error") events.push({ type:"error", error:Error("broken response") } as StreamEvent);
+      if (mode === "unknown") events[1] = { ...events[1]!, usageAuthoritative:false,
+        usage:{ inputTokens:0, outputTokens:0 } } as StreamEvent;
+      if (mode === "max_tokens" || mode === "content_filter")
+        events[1] = { ...events[1]!, stopReason:mode } as StreamEvent;
+      const port = createControlCompletionPort({
+        meter,roles:{main:roleWith(events),light:roleWith([])},defaultMaxOutputTokens:128,
+      });
+      const response = await port.complete({ role:"main",messages:[userMessage("step")],
+        lease:testLease(), abort:new AbortController().signal, deadlineAt:DEADLINE });
+      expect(response.ok).toBe(mode === "complete" || mode === "unknown");
+      expect(calls[0]!.usage.tokens).toBeGreaterThan(128);
+      if (mode === "missing" || mode === "unknown") expect(calls).toHaveLength(1);
+      else expect(calls[1]!.usage).toMatchObject({usageId:calls[0]!.usage.usageId,tokens:5});
+    });
   it("按角色档位路由并返回文本与用量", async () => {
     const { meter } = fakeMeter();
     const mainCapture: { request?: ChatRequest } = {};

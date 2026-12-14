@@ -64,6 +64,8 @@ export function createLogQueryTools(
         },
         additionalProperties: false,
       },
+      effectClass: "pure_read",
+      conflictDomain: "runtime-logs",
       isReadOnly: true,
       isParallelSafe: false,
       boundaries: [
@@ -98,6 +100,8 @@ export function createLogQueryTools(
         required: ["address"],
         additionalProperties: false,
       },
+      effectClass: "pure_read",
+      conflictDomain: "runtime-logs",
       isReadOnly: true,
       isParallelSafe: false,
       boundaries: [

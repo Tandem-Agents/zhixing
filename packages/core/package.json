@@ -68,13 +68,9 @@
       "types": "./dist/types/index.d.ts",
       "import": "./dist/types/index.js"
     },
-    "./tool-loop": {
-      "types": "./dist/tool-loop/index.d.ts",
-      "import": "./dist/tool-loop/index.js"
-    },
-    "./loop": {
-      "types": "./dist/loop/index.d.ts",
-      "import": "./dist/loop/index.js"
+    "./test-support/mock-provider": {
+      "types": "./dist/test-support/mock-provider.d.ts",
+      "import": "./dist/test-support/mock-provider.js"
     },
     "./resilience": {
       "types": "./dist/resilience/index.d.ts",

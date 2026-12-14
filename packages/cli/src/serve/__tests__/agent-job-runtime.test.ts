@@ -1,4 +1,4 @@
-import type { AgentYield } from "@zhixing-ai/core/loop";
+import type { AgentYield } from "@zhixing-ai/core/types";
 import type { IConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import type { ToolSideEffectObserver } from "@zhixing-ai/core";
 import type {
@@ -317,6 +317,29 @@ describe("agent job runtime structured lifecycle", () => {
     await handle.dispose();
 
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("backs up a slow job consumer and releases pending observations on disposal", async () => {
+    let sent = 0;
+    const dispose = vi.fn(async () => undefined);
+    const runtime = Object.assign({} as AgentRuntime, {
+      async run(envelope: KernelRunEnvelope) {
+        for (let i = 0; i < 64 && !envelope.control.abortSignal?.aborted; i++) {
+          sent++;
+          await envelope.observation.onEvent?.({type:"text_delta", text:"a".repeat(4096)});
+        }
+        return completedRunResult();
+      }, dispose,
+    });
+    const handle = await createHandle(runtime);
+    const stream = handle.run(instruction, runOptions());
+    expect((await stream.next()).done).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(sent).toBe(1);
+    await handle.dispose();
+    expect(sent).toBe(1);
+    expect(dispose).toHaveBeenCalledOnce();
+    await stream.return(completedRunResult() as never);
   });
 
   it("handle disposal joins a suspended generator without an unhandled rejection", async () => {

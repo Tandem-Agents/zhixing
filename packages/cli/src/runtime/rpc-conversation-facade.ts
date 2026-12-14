@@ -487,7 +487,7 @@ export class RpcConversationFacade {
 
   async resolveUncertain(
     notice: Extract<ConversationStatusNotice, { state: "uncertain" }>,
-    decision: "user-abandoned" | "user-verified-side-effects" | "user-retry-acknowledged",
+    decision: "user-verified-writer-stopped" | "user-abandoned" | "user-verified-side-effects" | "user-retry-acknowledged",
   ): Promise<ConversationUncertainResolutionResult> {
     return this.#requestWithReconnect("session.resolve", {
       requestId: `resolve:${generateTurnId()}`,

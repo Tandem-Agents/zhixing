@@ -121,6 +121,7 @@ async function fixture() {
               mcpServers: [...product.runtimeTools.executionMcpServers],
             };
             return {
+              artifacts: { runRecord: { timestamp: new Date(0).toISOString(), messages: [] }, durationMs: 0, newMessages: [] },
               terminal: {
                 reason: "completed",
                 message: {
@@ -200,7 +201,7 @@ describe("whole-module job capability probe", () => {
 
       const asked: unknown[] = [];
       const prepared = await f.authority.prepareJobAssignment({
-        instruction: { kind: "agent-turn", prompt: "查询并交付原任务", tools: ["web_fetch", "bash"] },
+        instruction: { kind: "agent-turn", prompt: "查询并交付原任务", tools: ["web_fetch"] },
         capabilities: f.schedulerCapabilities(),
         // 与锚点调度器同一组合：范围由清单工作区推导，内置规则随签发工具集合
         permissionRulesFor: ({ environment, tools }) => {
@@ -208,7 +209,7 @@ describe("whole-module job capability probe", () => {
           return anchor.executionRulesFor(jobRunTrustScopeInput(environment), hostToolPermissionRuleSets(tools));
         },
       });
-      expect(asked).toEqual([{ environment: {}, tools: ["bash", "web_fetch"] }]);
+      expect(asked).toEqual([{ environment: {}, tools: ["web_fetch"] }]);
       expect(prepared.environment).not.toHaveProperty("workspace");
       const frozen = prepared.policy.permissionSnapshot.rules;
 
@@ -247,9 +248,10 @@ describe("whole-module job capability probe", () => {
       await expect(f.prepare(["workmode_enter"])).rejects.toThrow(
         "no compatible executor",
       );
-      expect(
-        (await f.prepare(["read"])).policy.manifestCapabilities.tools,
-      ).toEqual(["read"]);
+      for (const name of ["read","bash","task_list"])
+        await expect(f.prepare([name])).rejects.toThrow("no compatible executor");
+      expect((await f.prepare(["web_fetch"])).policy.manifestCapabilities.tools).toEqual(["web_fetch"]);
+      expect((await f.prepare([])).policy.manifestCapabilities.tools).toEqual([]);
     } finally {
       await f.authority.startupCleanup.run();
     }

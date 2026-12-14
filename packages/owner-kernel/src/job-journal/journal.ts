@@ -873,11 +873,19 @@ export class JobJournal implements AssignmentSubmissionPreflightPort {
     if (
       current === undefined ||
       current.record.assignmentId !== unsigned.assignmentId ||
-      canonicalize(withoutSignature(current.envelope)) !== canonicalize(unsigned)
+      canonicalize(withoutSignature(current.envelope)) !== canonicalize({
+        ...(current.envelope.runtimeContract && { runtimeContract: current.envelope.runtimeContract }),
+        ...unsigned,
+      })
     ) {
       throw new Error("Durable job assignment does not match the replay request");
     }
     return materializeDispatch(current, this.#signer);
+  }
+
+  async nextAssignmentAttempt(jobRunId: string): Promise<number> {
+    assertIdentifier(jobRunId, "Job run id");
+    return this.#coordinator.select(facts => facts.task.nextAssignmentAttempt(jobRunId));
   }
 
   async pendingDispatches(): Promise<PendingJobDispatch[]> {
@@ -1043,6 +1051,9 @@ export class JobJournal implements AssignmentSubmissionPreflightPort {
     }
     let expectedSeq = 1;
     const validation = createAssignmentLedgerValidationState(assignmentId);
+    // A mirror acknowledgement removes an item from the pending set. It
+    // cannot remove the last finished item from this verified prefix.
+    let target: { recordSeq: number; ledgerDigest: string } | undefined;
     for await (const rawPage of pages) {
       const page = await verifyProtocolStep(() =>
         validateLedgerEvidencePage(rawPage, this.#verifier),
@@ -1118,7 +1129,10 @@ export class JobJournal implements AssignmentSubmissionPreflightPort {
           }
         }
         const entry: AssignmentEntry = { recordSeq: rawEntry.recordSeq, body };
-        applyValidatedAssignmentEntry(validation, entry);
+        const ledgerDigest = applyValidatedAssignmentEntry(validation, entry);
+        if (validation.unmirroredFinished.has(entry.recordSeq)) {
+          target = { recordSeq: entry.recordSeq, ledgerDigest };
+        }
         expectedSeq += 1;
       }
       if (page.chainDigest !== validation.chainDigest) {
@@ -1145,41 +1159,34 @@ export class JobJournal implements AssignmentSubmissionPreflightPort {
         { readonly via: "abort-ticket" }
       > => abort.via === "abort-ticket",
     );
-    if (!abortTicket || validation.unmirroredFinished.size === 0) {
+    if (!abortTicket || !target || (!validation.openSideEffects.size && !validation.unmirroredFinished.size)) {
       await this.markUncertain(assignmentId, "job-cancel-unknown");
       return true;
     }
-    const targetUpTo = Math.max(...validation.unmirroredFinished.keys());
-    const settlement =
-      validation.streamProjectionEnabledAfter !== undefined
-        ? {
-            v: 2 as const,
-            t: "interaction-settlement-fence" as const,
-            assignmentId,
-            executorId: assigned.record.executorId,
-            ticketDigest: abortTicket.refId,
-            sourceLastSeq: abortTicket.recordSeq,
-            sourceChainDigest: abortTicket.ledgerDigest,
-            targetUpTo,
-            targetOrdinal: validation.finishedInteractionCount,
-            targetMirrorDigest: validation.interactionMirrorDigest,
-            ...(interactionSettlementNeedsStreamProof(validation)
-              ? {
-                  targetInteractionRecordSeq:
-                    validation.lastFinishedInteractionRecordSeq,
-                }
-              : {}),
-          }
-        : {
-            t: "interaction-settlement-fence" as const,
-            assignmentId,
-            ticketDigest: abortTicket.refId,
-            sourceLastSeq: abortTicket.recordSeq,
-            sourceChainDigest: abortTicket.ledgerDigest,
-            targetUpTo,
-            targetOrdinal: validation.finishedInteractionCount,
-            targetMirrorDigest: validation.interactionMirrorDigest,
-          };
+    // V1 proves a prefix through the cancelled replies. V2 binds the original
+    // ticket and the projected reply separately.
+    const versioned = validation.streamProjectionEnabledAfter !== undefined;
+    const source = !versioned && target.recordSeq > abortTicket.recordSeq ? target : abortTicket;
+    const binding = {
+      t: "interaction-settlement-fence" as const,
+      assignmentId,
+      ticketDigest: abortTicket.refId,
+      sourceLastSeq: source.recordSeq,
+      sourceChainDigest: source.ledgerDigest,
+      targetUpTo: target.recordSeq,
+      targetOrdinal: validation.finishedInteractionCount,
+      targetMirrorDigest: validation.interactionMirrorDigest,
+    };
+    const settlement = versioned
+      ? {
+          ...binding,
+          v: 2 as const,
+          executorId: assigned.record.executorId,
+          ...(interactionSettlementNeedsStreamProof(validation)
+            ? { targetInteractionRecordSeq: validation.lastFinishedInteractionRecordSeq }
+            : {}),
+        }
+      : binding;
     await this.#coordinator.transact<void>((facts) =>
       decideOpenInteractionSettlementFence({
         taskId: this.#taskId,
@@ -1933,6 +1940,40 @@ export class JobJournal implements AssignmentSubmissionPreflightPort {
         )
         .filter((notice): notice is JobStatusNotice => notice !== undefined),
     );
+  }
+
+  /** Resolve again after admission, including when replaying an old control receipt. */
+  async unresolvedWriter(jobRunId: string, digest: string) {
+    return this.#coordinator.select(facts => {
+      const a = facts.assignment;
+      const open = a.getResolution(jobRunId);
+      const id = a.getAssignmentIdForJob(jobRunId);
+      const assigned = id && a.getAssigned(id);
+      if (!assigned || a.getRunState(jobRunId)?.state !== "uncertain" || open?.resolution ||
+        open?.openFactDigest !== digest || open.subject.assignmentId !== id)
+        throw Error("作业待核实事实已变化");
+      return { assignmentId: assigned.record.assignmentId, executorId: assigned.envelope.executorId };
+    });
+  }
+
+  async publishedOutput(jobRunId: string) {
+    assertIdentifier(jobRunId, "Job run id");
+    const { assigned, outputs } = await this.#coordinator.select(facts => {
+      const outcome = facts.task.getOutcome(jobRunId);
+      const id = outcome?.outputAssignmentId;
+      const assigned = id && facts.assignment.getAssigned(id);
+      const committed = id && facts.channel.getCommitted(id);
+      const definition = facts.task.definition;
+      if (!definition || definition.definition.kind !== "user" || definition.state === "deleted" ||
+          !assigned || !committed || committed.jobRunId !== jobRunId ||
+          facts.assignment.getRunState(jobRunId)?.state !== "committed")
+        throw Error("当前作业没有可读的提交");
+      return {
+        assigned: snapshot(assigned as unknown as AssignedJob),
+        outputs: snapshot(outcome?.toolOutputs ?? []),
+      };
+    });
+    return { dispatch: materializeDispatch(assigned, this.#signer), outputs };
   }
 
   async currentResolution(

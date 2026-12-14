@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./text-actions": {
+      "types": "./dist/text-actions.d.ts",
+      "import": "./dist/text-actions.js"
+    },
     "./session-adapter": {
       "types": "./dist/session-adapter.d.ts",
       "import": "./dist/session-adapter.js"
@@ -27,17 +31,21 @@
   ],
   "scripts": {
     "build": "tsup",
+    "test": "vitest run",
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@zhixing-ai/agent-engine": "workspace:*",
     "@zhixing-ai/core": "workspace:*",
     "@zhixing-ai/orchestrator": "workspace:*",
     "@zhixing-ai/owner-kernel": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@zhixing-ai/test-utils": "workspace:*",
     "tsup": "^8.4.0",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
   },
   "engines": {
     "node": ">=24.0.0"

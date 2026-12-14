@@ -863,6 +863,7 @@ function parseSessionResolve(params: Record<string, unknown>): {
   readonly ownerEpoch: number;
   readonly openFactDigest: string;
   readonly decision:
+    | "user-verified-writer-stopped"
     | "user-verified-side-effects"
     | "user-abandoned"
     | "user-retry-acknowledged";
@@ -876,6 +877,7 @@ function parseSessionResolve(params: Record<string, unknown>): {
     "decision",
   ];
   const decisions = new Set([
+    "user-verified-writer-stopped",
     "user-verified-side-effects",
     "user-abandoned",
     "user-retry-acknowledged",

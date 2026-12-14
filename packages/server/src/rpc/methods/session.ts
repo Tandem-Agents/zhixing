@@ -41,7 +41,7 @@ import {
 } from "@zhixing-ai/core/types";
 import type {
   AgentYield,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import type {
   RubricContractDraftSnapshot,
 } from "@zhixing-ai/core/advancement";
@@ -2341,6 +2341,7 @@ function parseSessionResolveParams(raw: unknown): {
   ownerEpoch: number;
   openFactDigest: string;
   decision:
+    | "user-verified-writer-stopped"
     | "user-verified-side-effects"
     | "user-abandoned"
     | "user-retry-acknowledged";
@@ -2369,6 +2370,7 @@ function parseSessionResolveParams(raw: unknown): {
     typeof value.openFactDigest !== "string" ||
     !/^sha256:[a-f0-9]{64}$/u.test(value.openFactDigest) ||
     !new Set([
+      "user-verified-writer-stopped",
       "user-verified-side-effects",
       "user-abandoned",
       "user-retry-acknowledged",

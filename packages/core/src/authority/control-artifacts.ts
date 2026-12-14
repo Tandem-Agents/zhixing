@@ -247,6 +247,7 @@ function assertAdmittedControlRequest(value: unknown): asserts value is ControlR
     }
     assertDigest(value.openFactDigest, "uncertain-resolve openFactDigest");
     if (
+      value.decision !== "user-verified-writer-stopped" &&
       value.decision !== "user-verified-side-effects" &&
       value.decision !== "user-abandoned" &&
       value.decision !== "user-retry-acknowledged"

@@ -1,3 +1,4 @@
+import { captureTurnContext } from "./owner-turn-context.js";
 /**
  * Concrete Host factories. Each factory receives only its construction inputs
  * and returns its products; command.ts connects the static graph and owns
@@ -77,7 +78,7 @@ import {
   type ExecutorDataPlaneRuntime,
 } from "./executor-data-plane-runtime.js";
 import { type ExecutorJobOwner, ExecutorJobOwnerAssembly } from "./executor-job-owner.js";
-import { governControlTextCall } from "./governed-control-llm.js";
+import { governControlTextCall, governManualCompact } from "./governed-control-llm.js";
 import type { JobRuntimePort } from "./job-assignment-worker.js";
 import { JobStatusDirectory } from "./job-status-directory.js";
 import { LocalConversationOwnerAssembly } from "./local-conversation-owner.js";
@@ -547,6 +548,7 @@ export interface CreateConversationServicesInput {
   };
   readonly conversationCommittedViewStorage: ConversationCommittedViewStorage;
   readonly taskListService: TaskListService;
+  readonly getSchedulerStatus?: () => import("@zhixing-ai/core/scheduler").TaskStatusSummary;
   /** 可选：每轮准入前检查本机配置/凭据修订差，补应用纯模型域更新。 */
   readonly beforeTurnAdmission?: () => Promise<void>;
 }
@@ -687,7 +689,7 @@ export async function createConversationServices(
   });
   inputLifecycleContributions.acquire("sessionProcess.dispose", () => processProjection.dispose());
   // 推进组合在协议运行时之后建成；推进执行材料在指派时才裁决，按那时已建成的控制器精确取会话
-  let advancementExecutionSessions: Pick<AdvancementController, "loadExactSession"> | undefined;
+  let advancementExecutionSessions: Pick<AdvancementController, "loadExactSession" | "loadActiveSession"> | undefined;
   const protocol = new ConversationProtocolRuntime({
     onFailure: input.onFailure,
     authority: inputAuthorityRuntime,
@@ -696,6 +698,14 @@ export async function createConversationServices(
     recoverAuxiliary: auxiliaryRecoveryAssembly.resolve,
     ...(input.foregroundActivity ? { foreground: input.foregroundActivity } : {}),
     ...(input.phaseRecords ? { phaseRecords: input.phaseRecords } : {}),
+    captureTurnContext: captureTurnContext({
+      advancement: () => advancementExecutionSessions,
+      scheduler: input.getSchedulerStatus,
+      tasks: async (id) => {
+        await inputTaskListService.prime(id);
+        return { items: inputTaskListService.getAllTasks(id) };
+      },
+    }),
     advancementExecution: {
       prepare: async ({ conversationId, turnId, binding }) => {
         if (!advancementExecutionSessions) throw new Error("推进组合尚未就绪，推进执行材料留待恢复时裁决");
@@ -891,6 +901,7 @@ export async function createConversationServices(
     onRelease: (conversationId) => protocol.releaseConversation(conversationId),
     ...(input.beforeTurnAdmission ? { beforeTurnAdmission: input.beforeTurnAdmission } : {}),
     ...input.conversationRuntimeStorage,
+    governCompact: governManualCompact(inputAuthorityRuntime.resourceGovernor),
     loadHistory: async (conversationId) => {
       if (isLocalConversationId(conversationId)) {
         for (;;) {
@@ -1331,6 +1342,7 @@ export async function createExecutorJobOwner(
   const jobRelays = input.jobRelayObligations;
   const authority = input.authorityRuntime;
   const assembly = new ExecutorJobOwnerAssembly({
+    currentExecutionDigest: authority.currentExecutionDigest,
     ledger: input.conversationExecutorLedger!,
     runtime: input.jobRuntime,
     submissionFor: (envelope, signal) => {

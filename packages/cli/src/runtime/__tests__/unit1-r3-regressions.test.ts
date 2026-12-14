@@ -1,3 +1,4 @@
+import { bindHostExecution } from "../engine-adapters.js";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -18,7 +19,7 @@ import {
 } from "@zhixing-ai/core/security";
 import { DeviceKey, enrollDeviceIdentity } from "@zhixing-ai/mesh/device-identity";
 import {
-  createAgentRuntime,
+  assembleSession,
   createControlCompletionPort,
   createKernelRuntimeEnvironment,
   createKernelWindowPromptProjection,
@@ -701,7 +702,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
     });
     // Created ONCE and held long-term — exact advancement-controller.ts lifecycle!
     const binding = factory.create({ resourceMeter: meter });
-    const fakeLease = { reservationId: "res-adv-1" } as never;
+    const fakeLease = { reservationId: "res-adv-1", budget: { maxTokens: 2_000_000, maxCalls: 20 } } as never;
     const deadlineAt = new Date(Date.now() + 60_000).toISOString();
 
     // 1. Call main -> real HTTP must send model="m-v1" and max_tokens=128 (NOT 4096!)
@@ -1172,7 +1173,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
       modelRuntimePort: port,
     });
     const dir = await createTempDir("force-compact-http");
-    const runtime = await createAgentRuntime({
+    const runtime = await assembleSession({ execution: bindHostExecution(),
       modelProvider: factory.create({
         primaryRole: "main",
         sessionOverride: {
@@ -1398,7 +1399,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
       credentials: projectedSecrets.providerCredentials,
       modelRuntimePort: port,
     });
-    const host = new RuntimeHost({
+    const host = new RuntimeHost({ execution: bindHostExecution(),
       modelProvider: modelFactory,
       runtimeEnvironment: {
         create: () =>
@@ -1536,7 +1537,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
       expect(bindingFlash.sessionPrimaryThinking).toBeUndefined();
       expect(bindingFlash.sessionPrimaryMaxOutputTokens).toBe(181);
 
-      const rtFlash = await createAgentRuntime({
+      const rtFlash = await assembleSession({ execution: bindHostExecution(),
         modelProvider: bindingFlash,
         runtimeEnvironment: createKernelRuntimeEnvironment({
           agentIdentity: resolveAgentIdentity(),
@@ -1631,7 +1632,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
       modelRuntimePort: port,
     });
     const advBinding = advFactory.create({ resourceMeter: meter });
-    const fakeLease = { reservationId: "res-r4-c1c" } as never;
+    const fakeLease = { reservationId: "res-r4-c1c", budget: { maxTokens: 2_000_000, maxCalls: 20 } } as never;
     const deadlineAt = new Date(Date.now() + 60_000).toISOString();
 
     const advResUnset = await advBinding.completion.complete({
@@ -1652,7 +1653,7 @@ describe("Unit 1 R3 Regressions (R2-A / R2-B / R2-C / R2-D / R2-E + forceCompact
       credentials: projectRuntimeSecrets(creds).providerCredentials,
       modelRuntimePort: port,
     });
-    const kernelRt = await createAgentRuntime({
+    const kernelRt = await assembleSession({ execution: bindHostExecution(),
       modelProvider: kernelFactory.create({ primaryRole: "main" }),
       runtimeEnvironment: createKernelRuntimeEnvironment({
         agentIdentity: resolveAgentIdentity(),

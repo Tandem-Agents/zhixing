@@ -1,3 +1,5 @@
+import { readCommittedToolOutput } from "../committed-tool-output.js";
+import type { ToolOutputRequest } from "@zhixing-ai/core/contracts";
 import { parseConversationId, parseLocalConversationId } from "@zhixing-ai/core/conversation";
 import type {
   AssignmentActivationProof,
@@ -541,7 +543,28 @@ export class ConversationAccess {
     }
   }
 
-  capturedAssignmentRouting(scopeState: AuthorityScopeState = this.#scope.current) {
+  async readToolOutput(request: ToolOutputRequest) {
+    const ref = request.run;
+    const scope = this.#scope.current;
+    if (ref.execution !== "conversation" || this.ownerEpochFor(ref.conversationId,scope) !== ref.ownerEpoch)
+      throw Error("当前会话不在签发代际");
+    const journal = this.journal(ref.conversationId,scope);
+    const { dispatch, outputs } = await journal.publishedOutput(ref.runId);
+    const current = () => this.#scope.isCurrent(scope) &&
+      this.ownerEpochFor(ref.conversationId,scope) === ref.ownerEpoch;
+    const result = await readCommittedToolOutput(request, outputs, dispatch, () => {
+      if (!current()) throw Error("会话归属已变更");
+      const routing = this.capturedAssignmentRouting(scope,dispatch);
+      const { executor } = this.#executorDispatch.recoveryDispatcher({journal,...routing});
+      return {executor,contexts:routing.contexts};
+    });
+    await journal.assertOutputVisible(ref.runId);
+    if (!current()) throw Error("会话不再可读");
+    return result;
+  }
+
+  capturedAssignmentRouting(scopeState: AuthorityScopeState = this.#scope.current,
+    committed?: Awaited<ReturnType<ConversationRunJournal["publishedOutput"]>>["dispatch"]) {
     const bindings = new Map<
       string,
       {
@@ -560,7 +583,14 @@ export class ConversationAccess {
       }
       return binding;
     };
-    for (const assignmentId of scopeState.assignmentRoutes.keys()) capture(assignmentId);
+    if (committed) {
+      const {envelope,activation} = committed;
+      const capability = envelope.capabilities[0];
+      if (!capability) throw Error("原指派缺少能力证明");
+      bindings.set(envelope.assignmentId, {
+        conversationId:envelope.work.conversationId,authority:{capability,activation},
+      });
+    } else for (const assignmentId of scopeState.assignmentRoutes.keys()) capture(assignmentId);
     return {
       contexts: createDispatchContexts({
         signer: this.#authority.signer,
@@ -876,7 +906,7 @@ export class ConversationAccess {
     await journal.assertInputExecutor(address.runId, address.assignmentId, executorId);
     return {
       open: () => journal.openRunInput(address.runId, address.assignmentId).then(() => undefined),
-      receive: (boundary: { boundary: number; closing: boolean }) =>
+      receive: (boundary: Parameters<import("@zhixing-ai/core/types").RunInputPort["receive"]>[0]) =>
         journal.receiveRunInput(address.runId, address.assignmentId, boundary),
       close: () => journal.closeRunInput(address.runId, address.assignmentId),
     };
@@ -920,9 +950,9 @@ export class ConversationAccess {
     return this.journal(conversationId).runByIngress(ingressId, source);
   }
 
-  async findInteractionOutcome(conversationId: string, requestId: string) {
+  async findInteractionOutcome(conversationId: string, requestId: string, assignmentId?: string) {
     await this.#adopt(conversationId);
-    return this.journal(conversationId).interactionOutcome(requestId);
+    return this.journal(conversationId).interactionOutcome(requestId, assignmentId);
   }
 
   async activeRunSecurityFacts(conversationId: string): Promise<

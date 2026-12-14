@@ -156,9 +156,8 @@ import { loadCredentials, ModelCatalogManager, ModelDiscoveryCache, resolveModel
 import chalk from "chalk";
 import { ExecutionStatusHub, FirstPartyFinalitySession } from "./first-party-finality-session.js";
 import { isProcessAlive } from "@zhixing-ai/server";
-import { RuntimeHost } from "@zhixing-ai/runtime-host";
+import { createSessionFeedback, createSessionHost } from "./session-host.js";
 import { createBuiltinExtraToolsAssembly } from "./builtin-extra-tools.js";
-import { createTransientSegmentDeps } from "./segment-deps.js";
 import {
   createConversationAgentTurnAdmissionPort,
 } from "@zhixing-ai/owner-kernel/conversation-agent-turn-admission";
@@ -173,19 +172,9 @@ import type {
   ServeTopologyPlan,
 } from "./role-topology.js";
 import { projectRuntimeSecrets } from "../runtime/runtime-secret-projections.js";
-import { createRunEventSubscribers } from "../render-events.js";
-import { createStdoutWriter } from "../screen/index.js";
-import {
-  createBlockedRenderer,
-} from "../security/index.js";
 import { resolveSystemProtectedSecretPaths } from "../security/secret-boundary.js";
 import { parseServerSpecs } from "../runtime/mcp-config.js";
 import { createHostMcpRuntime } from "../runtime/mcp-runtime-adapter.js";
-import { createCliTurnContextProviders } from "../runtime/turn-context-providers.js";
-import {
-  createHostKernelModelProviderFactory,
-  createHostKernelRuntimeEnvironmentFactory,
-} from "../runtime/kernel-runtime-bindings.js";
 import { ModelRuntimePort } from "../runtime/model-runtime-port.js";
 import {
   createHostModelDiskReconciler,
@@ -194,13 +183,13 @@ import {
 import { createHostAdvancementModelProviderFactory } from "../runtime/advancement-model-provider.js";
 import { createServeAdvancementApplications } from "./advancement-controller.js";
 import { AdvancementEvidenceHostBinding } from "./advancement-evidence-topology.js";
-import { createAdvancementAcceptanceLifecycle } from "./advancement-acceptance-lifecycle.js";
 import {
   createAnchorAdvancementConfirmedOriginalTaskAdmissionPort,
 } from "./advancement-original-task-application.js";
 import { createZhixingGuidanceLifecycle } from "./zhixing-guidance-lifecycle.js";
 import { readGuidanceFile } from "./read-guidance-file.js";
 import { createConversationStorageInfrastructure } from "./conversation-storage-infrastructure.js";
+import { explicitApprovalVerdict } from "@zhixing-ai/core/security";
 import { createPermissionStorageInfrastructure } from "./permission-storage-infrastructure.js";
 import { createAnchorConversationClearCommitPort } from "./conversation-clear-binding.js";
 import { createAnchorConversationResumePort } from "./conversation-resume-binding.js";
@@ -692,8 +681,6 @@ async function runServerProcess(
   // 写屏走 stdout writer（后台宿主无 chrome），retry/compact 等事件
   // 直接打到 stdout 日志。工厂结果在多个 runtime 之间共享:每次 runtime.run() 各自
   // 装配独立 listener,工厂自身无跨 run 状态,共享安全且节省一次函数创建开销。
-  const serveWriter = createStdoutWriter();
-  const renderDecorator = createRunEventSubscribers({ writer: serveWriter });
 
   // 带外事件与活动提示在任何长期消费者之前取得同一稳定 Host port；真实
   // Server transport 只在 inactive endpoint 的 activation gate 内安装。
@@ -704,19 +691,12 @@ async function runServerProcess(
     sessionBroadcast(conversationId, SESSION_NOTIFICATIONS.event, envelope),
   );
   // 单钩子双装饰:本地日志渲染 + 跨进程转发,各自管理自己的订阅与 dispose
-  const serveDecorateRunBus: typeof renderDecorator = (ctx) => {
-    const disposeRender = renderDecorator(ctx);
-    const disposeForward = runEventForwarder(ctx);
-    return () => {
-      disposeRender();
-      disposeForward();
-    };
-  };
+  const feedback = createSessionFeedback(runEventForwarder);
   const createConversationPerspectives: (manager: import("@zhixing-ai/owner-kernel/conversation-manager").ConversationManager) => import("@zhixing-ai/core/conversation/application").ConversationPerspectivesApplication = (manager) =>
     new ConversationPerspectivesApplicationService({
     correctness: createConversationPerspectivesCorrectnessPort({ manager }),
     createRunEventBus: () => createEventBus<AgentEventMap>(),
-    decorateRunBus: serveDecorateRunBus,
+    decorateRunBus: feedback.decorateRunBus,
     onDurableFinalPublicationDeferred: (error) => {
       console.warn(
         "[perspectives] durable result committed; final publication will be retried",
@@ -967,9 +947,6 @@ async function runServerProcess(
   //   注意力窗口的段保护对一切运行体生效。persistence 为 no-op（serve 未接
   //   ConversationRepository，segmentMeta 缺写无害）；taskListReader 复用同一
   //   TaskListService，in-progress 守卫与 REPL 同源。
-  const serveSegmentDeps = createTransientSegmentDeps({
-    taskListService: builtinExtraTools.taskListService,
-  });
 
   const durableInteractions = new DurableConversationInteractionObserver({
     ...(permissionStorage.explicitApprovals ? { explicitApprovals: permissionStorage.explicitApprovals } : {}),
@@ -1083,6 +1060,7 @@ async function runServerProcess(
   //   早已完成，故工厂装配可前置、不受 connectAll 时序约束（与 eager 的
   //   ephemeralRuntime 不同——后者须排在接入面之后，见下）。
   const executorRole = executor?.createExecutorRole({
+    get engineAuthority() { return runtimeHost.engineAuthority; },
     createAgentRuntime: createConversationAgentRuntime,
   });
   const runtimeFactory = executorRole && executor
@@ -1097,6 +1075,7 @@ async function runServerProcess(
     : runtimeFactory;
   const jobRuntime = executor
     ? createAgentJobRuntimePort({
+      get engineAuthority() { return runtimeHost.engineAuthority; },
         create: async (instruction, confirmationBroker, capabilities, workspaceBinding, modelSelection) => {
           await modelRuntimePort.ensureFreshBeforeAdmission();
           const projection = anchorRuntimeProjections.job(instruction, capabilities, workspaceBinding ?? null, modelSelection);
@@ -1198,6 +1177,7 @@ async function runServerProcess(
     conversationClearProjection: conversationDirectory,
     conversationDeleteProjection: conversationDirectory,
     conversationCommittedViewStorage: conversationStorage.committedViews,
+    getSchedulerStatus: () => schedulerApplication.readStatus().turnContext,
     taskListService: builtinExtraTools.taskListService,
   }, conversationLosslessDataPlane));
   activityUnsubscribes.push(
@@ -1244,38 +1224,26 @@ async function runServerProcess(
 
   // Runtime factories are dormant during Conversation construction. Close the
   // one RuntimeHost/Advancement cycle before any owner starts executing work.
-  const runtimeHost = new RuntimeHost({
+  const runtimeHost = createSessionHost({
+    zhixingHome,
     createLogRecords: bootstrap.bindLogs ? createKernelLogFactory(bootstrap.bindLogs, MCP_LOG_SOURCE) : undefined,
     subAgentSupplementalTools,
     subAgentSkillIndex,
-    modelProvider: createHostKernelModelProviderFactory({
-      configuration: modelConfiguration,
-      credentials: providerCredentials,
-      modelRuntimePort,
-    }),
-    runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({
-      zhixingHome,
-      configuration: kernelEnvironmentConfiguration,
-    }),
-    confirmationLifecycleObserver: durableInteractions,
+    modelConfiguration,
+    kernelEnvironmentConfiguration,
+    credentials: providerCredentials,
+    modelRuntimePort,
+    interactions: durableInteractions,
     systemProtectedPaths,
-    segmentDeps: serveSegmentDeps,
     deviceCapacity: {
       interactive: deviceCapacity.workload("workload-interactive"),
       scheduler: deviceCapacity.workload("workload-scheduler"),
       orchestration: deviceCapacity.workload("workload-orchestration"),
     },
-    lifecycle: [
-      createAdvancementAcceptanceLifecycle(advancementController),
-    ],
-    decorateRunBus: serveDecorateRunBus,
-    onSecurityBlocked: createBlockedRenderer(serveWriter),
-    turnContextProviders: () =>
-      createCliTurnContextProviders({
-        getSchedulerStatus: () => schedulerApplication.readStatus().turnContext,
-        taskListService: builtinExtraTools.taskListService,
-      }),
-  });
+  }, {
+    getSchedulerStatus: () => schedulerApplication.readStatus().turnContext,
+    taskListService: builtinExtraTools.taskListService,
+  }, feedback);
 
   const localExecutor = executor ? await observeLogPhase(startupRecords, "create-local-executor", async () => {
     const dataPlane = conversationServices.executorDataPlane;
@@ -1535,17 +1503,17 @@ async function runServerProcess(
         ? "accepted"
         : "unknown";
     }
-    const fromLedger = entry.assignmentId && boundConversationExecutorLedger
+    if (!entry.assignmentId) return "unknown";
+    const fromLedger = boundConversationExecutorLedger
       ? await boundConversationExecutorLedger
           .conversationInteractionOutcome(entry.assignmentId, entry.requestId)
           .catch(() => undefined)
       : undefined;
-    const outcome = fromLedger ?? (entry.conversationId && boundConversations
-      ? await boundConversations.findDurableInteractionOutcome(entry.conversationId, entry.requestId)
+    const outcome = fromLedger ?? (entry.conversationId && boundConversationProtocol
+      ? await boundConversationProtocol.findInteractionOutcome(entry.conversationId, entry.requestId, entry.assignmentId)
       : undefined);
     if (!outcome) return "unknown";
-    if (outcome.t !== "answered") return "rejected";
-    return outcome.decisionDigest === entry.decisionDigest ? "accepted" : "rejected";
+    return explicitApprovalVerdict(entry, outcome.t === "answered" ? outcome.decisionDigest : undefined);
   });
   const boundInboundRouter = delivery?.inboundRouter;
   const boundDeliveryStack = delivery?.deliveryStack;
@@ -3938,6 +3906,14 @@ async function runServerProcess(
         (await boundDeliveryStack?.subjectHistory(cursors)) ?? { notices: [], next: cursors },
       deliveryNotices: async (after) => boundDeliveryStack?.statusPage(after),
       deliveryUncertain: async (after) => boundDeliveryStack?.uncertainNotices(after),
+      readToolOutput: async request => {
+        if (request.run.execution === "job") return schedulerGenerationOwner.readToolOutput(request);
+        if (boundLocalConversationOwner && await boundLocalConversationOwner.ownsConversation(request.run.conversationId)) {
+          return boundLocalConversationOwner.readToolOutput(request);
+        }
+        if (!boundConversationProtocol) throw Error("Conversation owner is unavailable");
+        return boundConversationProtocol.readToolOutput(request);
+      },
       conversationStatus: (after) =>
         boundConversationProtocol?.statusHistory(after) ??
         Promise.resolve({ notices: [], next: [] }),

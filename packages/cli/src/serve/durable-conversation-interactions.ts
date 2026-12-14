@@ -18,6 +18,7 @@ import type {
 import {
   canonicalize,
   confirmationDecisionDigest,
+  surfaceTicketInteractionOutcome,
   type ConversationInteractionOutcome,
   type StreamFrameAppender,
 } from "@zhixing-ai/core/protocol";
@@ -28,6 +29,7 @@ import {
 } from "@zhixing-ai/executor";
 import {
   AssignmentInteractionProjector,
+  BoundConfirmation,
   finishAssignmentSideEffect,
   startAssignmentSideEffect,
 } from "./assignment-interaction-projection.js";
@@ -84,7 +86,7 @@ export class DurableConversationInteractionObserver
     ConversationInteractionAnswerPort
 {
   readonly #bindings = new AsyncLocalStorage<DurableInteractionBinding>();
-  readonly #requests = new Map<string, DurableInteractionBinding>();
+  readonly #requests = new Map<string, BoundConfirmation<DurableInteractionBinding>>();
   readonly #explicitApprovals: ExplicitApprovalEffects | undefined;
 
   /** explicitApprovals 只在持久规则权威所在的锚点宿主装配。 */
@@ -96,16 +98,6 @@ export class DurableConversationInteractionObserver
     return this.#bindings.getStore()?.broker;
   }
   readonly #projector = new AssignmentInteractionProjector();
-  readonly #surfaceAnswers = new Map<
-    string,
-    {
-      readonly assignmentId: string;
-      readonly ticketId: string;
-      readonly surfacePrincipal: string;
-      readonly decisionDigest: string;
-      readonly completion: Promise<boolean>;
-    }
-  >();
 
   withBinding<T>(
     binding: DurableInteractionBinding,
@@ -158,7 +150,7 @@ export class DurableConversationInteractionObserver
     if (!active.isProgramOrigin) {
       await this.drainAssignment(active);
     }
-    this.#requests.set(request.id, active);
+    this.#requests.set(request.id, new BoundConfirmation(active, request));
     if (active.isProgramOrigin) {
       return { accepted: true, delivery: "non-interactive" as const };
     }
@@ -176,65 +168,58 @@ export class DurableConversationInteractionObserver
     request: ConfirmationRequest,
     decision: ConfirmationDecision,
     source: ConfirmationResolutionSource,
-  ): Promise<void> {
-    const active = this.#requests.get(request.id);
-    if (!active) {
+  ): ReturnType<ConfirmationLifecycleObserver["afterResolved"]> {
+    const slot = this.#requests.get(request.id);
+    if (!slot || slot.request !== request) {
       throw new Error(`Confirmation interaction ${request.id} has no durable binding`);
     }
+    const active = slot.binding;
     const outcome = interactionOutcome(
       request,
       decision,
       source,
       active.surfacePrincipal,
-      this.#surfaceAnswers.get(request.id),
+      slot.answer,
     );
     const persistent =
       source.kind === "surface" &&
       (decision.kind === "allow-context" || decision.kind === "allow-global")
         ? decision
         : undefined;
-    if (persistent) {
-      if (!this.#explicitApprovals) {
-        throw new Error("当前执行端不支持持久授权，请改为仅本次允许");
-      }
-      await this.#explicitApprovals.prepare({
-        requestId: request.id,
-        ...(active.conversationId ? { conversationId: active.conversationId } : {}),
-        assignmentId: active.assignmentId,
-        contextId: request.contextId,
-        decision: persistent,
-        decisionDigest: confirmationDecisionDigest(request.id, decision),
-      });
-    }
-    try {
-      await active.submission.finishAndMirror(
-        active.assignmentId,
-        request.id,
-        outcome,
-        active.context,
-      );
-    } catch (error) {
-      const durable = await active.ledger.conversationInteractionOutcome(
-        active.assignmentId,
-        request.id,
-      );
-      if (!durableResolutionSupersedesRuntime(durable, outcome, source)) {
-        throw error;
-      }
-      await active.submission
-        .flushInteractionMirrors(active.assignmentId, active.context)
-        .catch(() => undefined);
-    }
-    if (persistent) {
-      await this.#explicitApprovals!.accept(request.id);
-    } else {
-      await this.#explicitApprovals?.discard(request.id);
-    }
+    const identity = {
+      requestId: request.id,
+      ...(active.conversationId ? { conversationId: active.conversationId } : {}),
+      assignmentId: active.assignmentId,
+      contextId: request.contextId,
+    };
+    const result = await slot.commit({
+      outcome,
+      source,
+      current: () => this.#requests.get(request.id) === slot,
+      prepare: persistent && (async () => {
+        if (!this.#explicitApprovals) throw new Error("当前执行端不支持持久授权，请改为仅本次允许");
+        await this.#explicitApprovals.prepare({
+          ...identity, decision: persistent, decisionDigest: confirmationDecisionDigest(request.id, decision),
+        });
+      }),
+      commit: () => active.submission.finishAndMirror(
+        active.assignmentId, request.id, outcome, active.context,
+        ...(outcome.t === "answered" && (decision.kind === "edit-then-allow" || decision.kind === "allow-session"
+          || decision.kind === "allow-context" || decision.kind === "allow-global") ? [decision] as const : []),
+      ),
+      read: () => active.ledger.conversationInteractionOutcome(active.assignmentId, request.id),
+      project: async (confirmed, recovered) => {
+        await this.#explicitApprovals?.settle(identity,
+          confirmed.t === "answered" && confirmed.decision.allowed ? confirmed.decisionDigest : undefined);
+        if (recovered) await active.submission.flushInteractionMirrors(active.assignmentId, active.context).catch(() => undefined);
+      },
+    });
+    if (this.#requests.get(request.id) !== slot) return result;
     if (!active.isProgramOrigin) {
       await this.drainAssignment(active).catch(() => undefined);
     }
-    this.#requests.delete(request.id);
-    this.#surfaceAnswers.delete(request.id);
+    if (this.#requests.get(request.id) === slot) this.#requests.delete(request.id);
+    return result;
   }
 
   /**
@@ -280,62 +265,11 @@ export class DurableConversationInteractionObserver
       >;
     },
   ): Promise<boolean> {
-    const binding = this.#requests.get(input.requestId);
-    if (!binding || binding.assignmentId !== input.assignmentId) return false;
-    const decisionDigest = confirmationDecisionDigest(
-      input.requestId,
-      input.decision,
-    );
-    const existing = this.#surfaceAnswers.get(input.requestId);
-    if (existing) {
-      if (
-        existing.assignmentId !== input.assignmentId ||
-        existing.ticketId !== input.ticketId ||
-        existing.surfacePrincipal !== input.surfacePrincipal ||
-        existing.decisionDigest !== decisionDigest
-      ) {
-        throw new Error("Confirmation interaction already has a different surface answer");
-      }
-      return existing.completion;
-    }
-    if (!broker.resolveDurably) {
-      throw new Error("Assignment confirmation broker lacks durable resolution");
-    }
-    let resolveCompletion!: (resolved: boolean) => void;
-    let rejectCompletion!: (error: unknown) => void;
-    const completion = new Promise<boolean>((resolve, reject) => {
-      resolveCompletion = resolve;
-      rejectCompletion = reject;
-    });
-    const answer = {
-      assignmentId: input.assignmentId,
-      ticketId: input.ticketId,
-      surfacePrincipal: input.surfacePrincipal,
-      decisionDigest,
-      completion,
-    };
-    this.#surfaceAnswers.set(input.requestId, answer);
-    void (async () => {
-      try {
-        const resolved = await broker.resolveDurably!(
-          input.requestId,
-          input.decision,
-        );
-        if (
-          !resolved &&
-          this.#surfaceAnswers.get(input.requestId) === answer
-        ) {
-          this.#surfaceAnswers.delete(input.requestId);
-        }
-        resolveCompletion(resolved);
-      } catch (error) {
-        if (this.#surfaceAnswers.get(input.requestId) === answer) {
-          this.#surfaceAnswers.delete(input.requestId);
-        }
-        rejectCompletion(error);
-      }
-    })();
-    return completion;
+    const slot = this.#requests.get(input.requestId);
+    if (!slot || slot.binding.assignmentId !== input.assignmentId) return false;
+    if (!broker.resolveDurably) throw new Error("Assignment confirmation broker lacks durable resolution");
+    return slot.deliver("authorized", surfaceTicketInteractionOutcome(input), () =>
+      this.#requests.get(input.requestId) === slot && broker.resolveDurably!(input.requestId, input.decision));
   }
 
   async answerInteractionWithTicket(
@@ -343,7 +277,8 @@ export class DurableConversationInteractionObserver
       ConversationInteractionAnswerPort["answerInteractionWithTicket"]
     >[0],
   ): Promise<void> {
-    const binding = this.#runtimeBinding(input);
+    const slot = this.#runtimeBinding(input);
+    const {binding} = slot;
     const broker = binding.broker;
     if (!broker) {
       throw new ConversationInteractionRuntimeUnavailableError(
@@ -352,14 +287,12 @@ export class DurableConversationInteractionObserver
     }
     const prepared =
       await binding.ledger.prepareInteractionAnswerFromSurface(input);
+    const ticket = prepared.kind === "replayed" ? input : prepared;
+    const outcome = surfaceTicketInteractionOutcome({requestId:input.requestId, ...ticket});
+    const resolved = await slot.deliver(prepared.kind, outcome, () =>
+      this.#requests.get(input.requestId) === slot && !!broker.resolveDurably &&
+      broker.resolveDurably(input.requestId, ticket.decision));
     if (prepared.kind === "replayed") return;
-    const resolved = await this.resolveWithSurfaceTicket(broker, {
-      assignmentId: input.assignmentId,
-      requestId: input.requestId,
-      ticketId: prepared.ticketId,
-      surfacePrincipal: prepared.surfacePrincipal,
-      decision: prepared.decision,
-    });
     if (!resolved) {
       throw new ConversationInteractionRuntimeUnavailableError(
         "Interaction request is not yet restored in the executor runtime",
@@ -378,7 +311,7 @@ export class DurableConversationInteractionObserver
     readonly assignmentId: string;
     readonly requestId: string;
   }): Promise<void> {
-    const binding = this.#runtimeBinding(input);
+    const {binding} = this.#runtimeBinding(input);
     const resolve = binding.broker?.resolveNonInteractiveDurably;
     if (!resolve) {
       throw new ConversationInteractionRuntimeUnavailableError(
@@ -436,7 +369,7 @@ export class DurableConversationInteractionObserver
       string,
       { readonly ledger: ConversationAssignmentLedger; readonly requestIds: Set<string> }
     >();
-    for (const [requestId, binding] of this.#requests) {
+    for (const [requestId, { binding }] of this.#requests) {
       if (binding.isProgramOrigin) continue;
       const existing = active.get(binding.assignmentId);
       if (existing) {
@@ -464,10 +397,9 @@ export class DurableConversationInteractionObserver
   }
 
   releaseAssignment(assignmentId: string): void {
-    for (const [requestId, binding] of this.#requests) {
+    for (const [requestId, { binding }] of this.#requests) {
       if (binding.assignmentId === assignmentId) {
         this.#requests.delete(requestId);
-        this.#surfaceAnswers.delete(requestId);
       }
     }
     this.#projector.release(assignmentId);
@@ -476,9 +408,9 @@ export class DurableConversationInteractionObserver
   #runtimeBinding(input: {
     readonly assignmentId: string;
     readonly requestId: string;
-  }): DurableInteractionBinding {
+  }): BoundConfirmation<DurableInteractionBinding> {
     const binding = this.#requests.get(input.requestId);
-    if (!binding || binding.assignmentId !== input.assignmentId) {
+    if (!binding || binding.binding.assignmentId !== input.assignmentId) {
       throw new ConversationInteractionRuntimeUnavailableError(
         "Interaction request is not yet restored in the executor runtime",
       );
@@ -514,13 +446,7 @@ function interactionOutcome(
   decision: ConfirmationDecision,
   source: ConfirmationResolutionSource,
   surfacePrincipal: string,
-  surfaceAnswer?: {
-    readonly assignmentId: string;
-    readonly ticketId: string;
-    readonly surfacePrincipal: string;
-    readonly decisionDigest: string;
-    readonly completion: Promise<boolean>;
-  },
+  surfaceAnswer?: import("@zhixing-ai/core/protocol").AssignmentInteractionOutcome,
 ): ConversationInteractionOutcome {
   if (source.kind === "expired" || decision.kind === "expired") {
     return { t: "expired" };
@@ -544,41 +470,16 @@ function interactionOutcome(
   if (source.kind !== "surface") {
     throw new Error("Confirmation resolution source is invalid");
   }
-  const allowed =
-    decision.kind === "allow-once" ||
-    decision.kind === "allow-session" ||
-    decision.kind === "allow-context" ||
-    decision.kind === "allow-global" ||
-    decision.kind === "edit-then-allow";
-  const reason = decision.kind === "deny"
-    ? decision.reason
-    : "note" in decision
-      ? decision.note
-      : undefined;
-  return {
-    t: "answered",
-    authority: {
-      via: "surface-ticket",
-      ticketId: surfaceAnswer?.ticketId ?? `ticket:${request.id}`,
-    },
-    decision: { allowed, ...(reason ? { reason } : {}) },
-    decisionDigest: confirmationDecisionDigest(request.id, decision),
-    by: surfaceAnswer?.surfacePrincipal ?? surfacePrincipal,
-  };
-}
-
-function durableResolutionSupersedesRuntime(
-  durable: ConversationInteractionOutcome | undefined,
-  runtime: ConversationInteractionOutcome,
-  source: ConfirmationResolutionSource,
-): boolean {
-  if (!durable) return false;
-  if (canonicalize(durable) === canonicalize(runtime)) return true;
-  return (
-    source.kind === "cancel" &&
-    runtime.t === "cancelled" &&
-    runtime.via === "run-end" &&
-    durable.t === "cancelled" &&
-    (durable.via === "cancel-fence" || durable.via === "abort-ticket")
-  );
+  if (surfaceAnswer?.t === "answered") {
+    if (surfaceAnswer.authority.via !== "surface-ticket" ||
+        surfaceAnswer.decisionDigest !== confirmationDecisionDigest(request.id,decision))
+      throw new Error("Confirmation decision does not match its ticket");
+    return { ...surfaceAnswer, authority:surfaceAnswer.authority };
+  }
+  return surfaceTicketInteractionOutcome({
+    requestId: request.id,
+    ticketId: `ticket:${request.id}`,
+    surfacePrincipal: surfacePrincipal,
+    decision,
+  });
 }

@@ -151,7 +151,7 @@ const dynamicBoundaryFiles = new Map([
     ["resolveSystemProtectedSecretPaths", "systemProtectedPaths"],
   ],
   ["packages/runtime-host/src/runtime-host.ts", ["systemProtectedPaths"]],
-  ["packages/orchestrator/src/runtime/create-agent-runtime.ts", ["systemProtectedPaths"]],
+  ["packages/orchestrator/src/runtime/session-services.ts", ["systemProtectedPaths"]],
   [
     "packages/core/src/security/security-pipeline.ts",
     ["systemProtectedPaths", "new PolicyEngine"],

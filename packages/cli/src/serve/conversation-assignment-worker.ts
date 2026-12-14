@@ -1,15 +1,15 @@
-import { Buffer } from "node:buffer";
+import { claimWorkerExecution, assignmentModelMeter } from "./assignment-execution.js";
 import { isProgramOrigin } from "@zhixing-ai/core/conversation";
-import { executionTurnContext } from "./execution-turn-context.js";
+import { executionTurnContext, loadWindowMessages } from "./execution-turn-context.js";
 import { type ArtifactStore } from "@zhixing-ai/core/authority";
 import { type Message } from "@zhixing-ai/core";
 import {
+  getTotalInputTokens,
   isV2OnlyMessageInputSource,
   stripV2OnlyInputIdentitiesForLegacyFullWindow,
   type RunResult,
-} from "@zhixing-ai/core/loop";
+} from "@zhixing-ai/core/types";
 import {
-  createLeaseBudgetTracker,
   type AuthorityCallContext,
   type DispatchEnvelope,
   type ExecutionAbortRequest,
@@ -33,6 +33,7 @@ import type {
 import {
   asError,
   assignmentSubmissionContext,
+  closeCancelledOutput,
   resumeSealedSubmission,
   retryRemoteObligation,
   submitBundleUntilAcknowledged,
@@ -46,7 +47,6 @@ import {
 import { retryDurableObligation } from "./durable-obligation-retry.js";
 import { shouldRetryRemoteObligation } from "./remote-obligation-failure.js";
 import { ConversationKernelExecution } from "./conversation-kernel-execution.js";
-import { retryResourceUsage } from "./conversation-admission-retry.js";
 import {
   assignmentGlobalCapability,
   createAssignmentMutationPort,
@@ -64,8 +64,9 @@ const V2_CAPABILITY_TOOLS = new Set([
 ]);
 
 export interface ConversationAssignmentWorkerOptions {
-  readonly inputFor?: (envelope: Extract<DispatchEnvelope, { execution: "conversation" }>) => Promise<import("@zhixing-ai/core/loop").RunInputPort>;
+  readonly inputFor?: (envelope: Extract<DispatchEnvelope, { execution: "conversation" }>, reattach?: boolean, signal?: AbortSignal) => Promise<import("@zhixing-ai/core/types").RunInputPort>;
   readonly ledger: ConversationAssignmentLedger;
+  readonly currentExecutionDigest?: () => import("@zhixing-ai/core/contracts").Digest;
   readonly runtimeFactory: RuntimeFactory;
   readonly preflightEnvironment?: (
     manifest: ConversationEnvelope["manifest"],
@@ -156,14 +157,17 @@ export class ConversationAssignmentWorker {
     return true;
   }
 
-  requestOwnerCancellation(assignmentId: string): boolean {
+  async requestOwnerCancellation(assignmentId: string): Promise<boolean> {
     this.abort(assignmentId, new Error("Conversation assignment was cancelled"));
-    return this.#kernels.get(assignmentId)?.stop() ?? true;
-  }
-
-  async #hasPendingCancellation(assignmentId: string): Promise<boolean> {
-    return await this.options.ledger.hasPendingTicketCancellation(assignmentId) ||
-      await this.options.ledger.hasPendingOwnerCancellation(assignmentId);
+    if (this.#kernels.get(assignmentId)?.stop()===false) return false;
+    const envelope=await this.options.ledger.conversationAssignmentForRecovery(assignmentId);
+    if (envelope) {
+      const submission=new this.options.InProcessAssignmentSubmission({
+        ledger:this.options.ledger,owner:this.options.submissionFor(envelope),
+      });
+      await submission.flushInteractionMirrors(assignmentId,assignmentContext(envelope));
+    }
+    return true;
   }
 
   async abortWithTicket(request: ExecutionAbortRequest): Promise<void> {
@@ -278,13 +282,14 @@ export class ConversationAssignmentWorker {
     if (environment.error) {
       throw new Error(environment.error.message);
     }
-    const started = await this.options.ledger.start(assignmentId);
-    if (!started.started) {
+    const claimed = await claimWorkerExecution(envelope, this.options.ledger,
+      this.options.runtimeFactory.engineAuthority, this.options.currentExecutionDigest);
+    if (!claimed) {
       await this.#resumeSealedSubmission(assignmentId, submission, context);
       return;
     }
     try {
-      await submission.reportStarted(assignmentId, context);
+      if (claimed.engineRun?.mode !== "deliver") await submission.reportStarted(assignmentId, context);
     } catch (error) {
       if (!shouldRetryRemoteObligation(error)) throw error;
     }
@@ -316,7 +321,7 @@ export class ConversationAssignmentWorker {
       | Parameters<DurableConversationInteractionObserver["drainAssignment"]>[0]
       | undefined;
     let executionError: Error | undefined;
-    let inputPort: import("@zhixing-ai/core/loop").RunInputPort | undefined;
+    let inputPort: import("@zhixing-ai/core/types").RunInputPort | undefined;
     try {
       const activeStream = this.options.createStream
         ? await this.options.createStream({ assignmentId, ref: streamRef })
@@ -411,15 +416,18 @@ export class ConversationAssignmentWorker {
           ? { ...message, inputIdentity: structuredClone(fallbackIdentity) }
           : message,
       );
-      inputPort = await this.options.inputFor?.(envelope);
+      const inputFor = this.options.inputFor;
+      if (inputFor) inputPort = await inputFor(envelope, !!claimed.engineRun && claimed.engineRun.mode !== "open", abortSignal);
       const kernel = new ConversationKernelExecution(runtime);
       this.#kernels.set(assignmentId, kernel);
       const generator = kernel.run(messages, {
+        ...(claimed.engineRun && { engineRun: claimed.engineRun }),
         runId: envelope.work.runId,
         assignmentId: envelope.assignmentId,
         ...(inputPort ? { inputPort } : {}),
         abortSignal,
         turnIndex: envelope.work.baseRevision,
+        surfacePrincipal: envelope.work.ingress.surfacePrincipal,
         source: envelope.work.ingress.kind === "channel" ? "channel" : "interactive",
         // 与本地执行同一规则：身份取耐久 ingress，委托与推进材料取指派投影；材料不可用时在这里失败
         turnContext: executionTurnContext(envelope.work),
@@ -432,7 +440,7 @@ export class ConversationAssignmentWorker {
               ...(meta.lineage ? { lineage: meta.lineage } : {}),
             },
             abortSignal,
-            `event:${protocolEventOrdinal}`,
+            claimed.engineRun?.mode === "resume" ? undefined : `event:${protocolEventOrdinal}`,
           );
         },
         authorizeToolExecution: () =>
@@ -471,35 +479,8 @@ export class ConversationAssignmentWorker {
           contextFor: (requestId: string) =>
             assignmentResourceContext(envelope, requestId),
         },
-        modelCallResourceMeter: (() => {
-          const tracker = createLeaseBudgetTracker(
-            envelope.resourceLease.budget,
-          );
-          return {
-            budgetSnapshot: () => tracker.snapshot(),
-            reserve: async ({ callIndex, tokenUpperBound }: {
-              callIndex: number;
-              tokenUpperBound: number;
-            }) => {
-              const usageId = `usage:${assignmentId}:model:${callIndex}`;
-              await retryResourceUsage(() => this.options.resources.reserveUsage(
-                envelope.resourceLease,
-                { usageId, tokens: tokenUpperBound, calls: 1 },
-                assignmentResourceContext(envelope, usageId),
-              ), abortSignal);
-              tracker.recordReserved(usageId, tokenUpperBound);
-              return { usageId };
-            },
-            consume: async ({ usageId, tokens }: { usageId: string; tokens: number }) => {
-              await retryResourceUsage(() => this.options.resources.consume(
-                envelope.resourceLease,
-                { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-                assignmentResourceContext(envelope, usageId),
-              ), abortSignal);
-              tracker.recordConsumed(usageId, tokens);
-            },
-          };
-        })(),
+        modelCallResourceMeter: assignmentModelMeter(envelope, () => this.options.resources, abortSignal,
+          id => assignmentResourceContext(envelope, id)),
       });
       try {
         while (true) {
@@ -517,7 +498,7 @@ export class ConversationAssignmentWorker {
             { kind: "agent-yield", yield: item.value },
             wireStreamMeta,
             abortSignal,
-            `yield:${yieldOrdinal}`,
+            claimed.engineRun?.mode === "resume" ? undefined : `yield:${yieldOrdinal}`,
           );
         }
       } finally {
@@ -529,7 +510,7 @@ export class ConversationAssignmentWorker {
     } catch (error) {
       executionError = asError(error);
     }
-    try { await inputPort?.close(); } catch (error) { executionError ??= asError(error); }
+    try { if (!claimed.engineRun || result) await inputPort?.close(); } catch (error) { executionError ??= asError(error); }
     if (runtime) {
       try {
         await runtime.dispose();
@@ -537,11 +518,25 @@ export class ConversationAssignmentWorker {
         executionError ??= asError(error);
       }
     }
-    if (executionError) {
-      const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope);
-      if (await this.#hasPendingCancellation(assignmentId)) {
-        return;
-      }
+    const cancelled = () => closeCancelledOutput(
+      this.options.ledger, assignmentId, stream,
+      async () => {
+        if (interactionBinding) await this.options.interactions.drainAssignment(interactionBinding);
+      },
+      this.#abort.signal,
+    );
+    if (claimed.engineRun && executionError) {
+      if (await cancelled()) return;
+      throw executionError;
+    }
+    const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope);
+    if (await cancelled()) return;
+    if (claimed.engineRun && (result?.engineTerminal?.uncertain || await this.options.ledger.hasOpenSideEffects(assignmentId))) {
+      await stream?.markTerminal?.();
+      return;
+    }
+    if (executionError || !result) {
+      executionError ??= new Error("Conversation runtime ended without a result");
       try {
         await this.#prepareRunEndUntilAvailable(
           assignmentId,
@@ -561,32 +556,8 @@ export class ConversationAssignmentWorker {
       throw executionError;
     }
 
-    if (!result) {
-      const error = new Error("Conversation runtime ended without a result");
-      const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope);
-      if (await this.#hasPendingCancellation(assignmentId)) {
-        return;
-      }
-      await this.#prepareRunEndUntilAvailable(
-        assignmentId,
-        durableSubmission,
-        context,
-        interactionBinding,
-      );
-      await stream?.final(wireStreamMeta);
-      await this.options.ledger.failExecution(assignmentId, {
-        reason: error.message,
-        usageFinal,
-      });
-      await stream?.markTerminal?.();
-      throw error;
-    }
     if (!stream) {
       throw new TypeError("Conversation runtime completed without a stream");
-    }
-    const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope);
-    if (await this.#hasPendingCancellation(assignmentId)) {
-      return;
     }
     if (result.agentResult.reason !== "completed") {
       try {
@@ -647,9 +618,9 @@ export class ConversationAssignmentWorker {
         contentAssets: [...envelope.work.contentAssets],
         streamFinal,
         usage: {
-          inputTokens: result.agentResult.usage.inputTokens,
+          inputTokens: getTotalInputTokens(result.agentResult.usage),
           outputTokens: result.agentResult.usage.outputTokens,
-          toolCalls,
+          toolCalls: result.engineTerminal?.toolCalls ?? toolCalls,
         },
         usageFinal,
       });
@@ -783,23 +754,6 @@ export class ConversationAssignmentWorker {
       this.#abort.signal,
     );
   }
-}
-
-async function loadWindowMessages(
-  envelope: ConversationEnvelope,
-  artifacts: ArtifactStore,
-): Promise<readonly Message[]> {
-  const input = envelope.work.windowInput;
-  if (input.t !== "full") {
-    throw new Error("Remote executor requires a full window after losing its local base");
-  }
-  if (Array.isArray(input.messages)) return input.messages;
-  const text = Buffer.from(await artifacts.get(input.messages.ref)).toString("utf8");
-  const value = JSON.parse(text) as unknown;
-  if (canonicalize(value) !== text || !Array.isArray(value)) {
-    throw new TypeError("Conversation window artifact is not a canonical message array");
-  }
-  return value as Message[];
 }
 
 function assignmentContext(envelope: ConversationEnvelope): AuthorityCallContext {

@@ -3,7 +3,7 @@ import type {
   AuthorityCallContext,
   ChannelInteractionGrant,
 } from "@zhixing-ai/core/contracts";
-import type { StreamFrameAppender } from "@zhixing-ai/core/protocol";
+import {confirmationDecisionDigest, type AssignmentInteractionOutcome, type StreamFrameAppender} from "@zhixing-ai/core/protocol";
 import type {
   ConversationAssignmentLedger,
   InProcessAssignmentSubmission,
@@ -55,6 +55,208 @@ describe("assignment worker remote obligations", () => {
 });
 
 describe("DurableJobInteractionCoordinator", () => {
+  it.each([
+    "retry",
+    "lost-ack",
+    "lost-readback",
+    "unavailable",
+    "expired",
+  ] as const)("keeps a surface answer only until the job resolves or requeues: %s", async (mode) => {
+    const requestId = REQUEST.id,
+      assignmentId = "job-answer";
+    const input = { assignmentId, requestId, ticketId: "ticket", surfacePrincipal: "surface:user" };
+    let outcome: AssignmentInteractionOutcome | undefined;
+    const lost = mode === "lost-ack" || mode === "lost-readback" || mode === "unavailable";
+    let fail = !lost;
+    let unseen = mode === "lost-readback" || mode === "unavailable";
+    let records = 0;
+    const writes = vi.fn(async (_id: string, _request: string, answer: AssignmentInteractionOutcome) => {
+      if (fail) {
+        fail = false;
+        throw Error("before commit");
+      }
+      if (outcome) {
+        expect(answer).toEqual(outcome);
+        return;
+      }
+      records++;
+      outcome = answer;
+      if (lost) throw Error("after commit");
+    });
+    const ledger = {
+      requestInteraction: async () => ({ accepted: true }),
+      prepareInteractionAnswerFromSurface: async (
+        request: typeof input & { decision: { kind: "deny"; reason: string } },
+      ) => {
+        if (!outcome) return { kind: "authorized", ...request };
+        if (
+          outcome.t !== "answered" ||
+          outcome.decisionDigest !== confirmationDecisionDigest(requestId, request.decision)
+        )
+          throw Error("different recorded decision");
+        return { kind: "replayed", result: { kind: "allow-once", outcome } };
+      },
+      jobInteractionOutcome: async () => {
+        if (unseen) {
+          unseen = false;
+          if (mode === "unavailable") throw new TypeError("inspection unavailable");
+          throw Error("lost first inspection");
+        }
+        return outcome;
+      },
+      finishInteraction: writes,
+    } as unknown as ConversationAssignmentLedger;
+    const coordinator = new DurableJobInteractionCoordinator(ledger);
+    const start = async () => {
+      const active = binding(assignmentId, ledger);
+      const broker = new ConfirmationBroker({
+        lifecycleObserver: coordinator.lifecycleObserverFor(active),
+      });
+      active.broker = broker;
+      const now = Date.now();
+      const pending = broker.requestConfirmation({
+        ...REQUEST,
+        createdAt: now,
+        expiresAt: now + (mode === "expired" ? 250 : 12000),
+      });
+      await vi.waitFor(() => expect(broker.listPending()).toHaveLength(1));
+      return { pending, broker };
+    };
+    const deny = (reason: string) =>
+      coordinator.answerInteractionWithTicket({ ...input, decision: { kind: "deny", reason } });
+    if (mode === "expired") vi.useFakeTimers();
+    try {
+      const first = await start();
+      const old = deny("first");
+      if (lost) {
+        if (mode === "unavailable") {
+          await expect(old).rejects.toThrow("after commit");
+          expect(first.broker.listPending()).toHaveLength(1);
+          await expect(deny("new")).rejects.toThrow("different recorded");
+          await deny("first");
+        } else {
+          await old;
+        }
+        expect(await first.pending).toEqual({ kind: "deny", reason: "first" });
+        await deny("first");
+        await expect(deny("new")).rejects.toThrow("different recorded");
+        expect(records).toBe(1);
+      } else {
+        await expect(old).rejects.toThrow("before commit");
+        expect(outcome).toBeUndefined();
+        expect(first.broker.listPending()).toHaveLength(1);
+        if (mode === "expired") {
+          await vi.advanceTimersByTimeAsync(1000);
+          expect((await first.pending).kind).toBe("expired");
+          expect(outcome).toEqual({ t: "expired" });
+        } else {
+          await Promise.all([deny("new"), deny("new")]);
+          expect(await first.pending).toEqual({ kind: "deny", reason: "new" });
+          expect(outcome).toMatchObject({ t: "answered", decision: { allowed: false, reason: "new" } });
+          expect(writes).toHaveBeenCalledTimes(2);
+        }
+      }
+      expect(first.broker.listPending()).toHaveLength(0);
+    } finally {
+      if (mode === "expired") vi.useRealTimers();
+      coordinator.releaseAssignment(assignmentId);
+    }
+  });
+
+  it.each(["retry", "expiry", "cancel"] as const)(
+    "delivers an already recorded automatic denial before %s can change it", async next => {
+      vi.useFakeTimers();
+      const id = { assignmentId: "unattended", requestId: REQUEST.id };
+      let stored: AssignmentInteractionOutcome | undefined;
+      const finish = vi.fn(async (_a: string, _r: string, outcome: AssignmentInteractionOutcome) => {
+        stored = outcome;
+        throw Error("lost receipt");
+      });
+      const ledger = {
+        requestInteraction: async () => ({ accepted: true }),
+        jobInteractionOutcome: vi.fn(async () => stored)
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new TypeError("initial lookup unavailable")),
+        finishInteraction: finish,
+      } as unknown as ConversationAssignmentLedger;
+      const coordinator = new DurableJobInteractionCoordinator(ledger);
+      const active = binding(id.assignmentId, ledger);
+      const broker = new ConfirmationBroker({ lifecycleObserver: coordinator.lifecycleObserverFor(active) });
+      active.broker = broker;
+      try {
+        const request = { ...REQUEST, createdAt: Date.now(), expiresAt: Date.now()+1000 };
+        const reply = broker.requestConfirmation(request);
+        await vi.waitFor(() => expect(broker.listPending()).toHaveLength(1));
+        await expect(coordinator.resolveNoInteractiveSurface(id)).rejects.toThrow("lost receipt");
+        expect(broker.listPending()).toHaveLength(1);
+        if (next === "retry") await coordinator.resolveNoInteractiveSurface(id);
+        if (next === "cancel") broker.cancel(request.id,"aborted");
+        await vi.advanceTimersByTimeAsync(1100);
+        expect((await reply).kind).toBe("deny");
+        expect(broker.listPending()).toHaveLength(0);
+        await coordinator.resolveNoInteractiveSurface(id);
+        expect(finish).toHaveBeenCalledOnce();
+        expect(stored).toEqual({t:"auto-resolved",decision:"denied",reason:"no-interactive-surface"});
+      } finally {
+        coordinator.releaseAssignment(id.assignmentId);
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("isolates pending job answers across releases and channels", async () => {
+    const requestId = REQUEST.id,
+      assignmentId = "running";
+    const surface = { assignmentId, requestId, ticketId: "one", surfacePrincipal: "surface:owner" };
+    const grant = {
+      assignmentId,
+      interactionRequestId: requestId,
+      decision: { allowed: false },
+    } as ChannelInteractionGrant;
+    const ledger = {
+      requestInteraction: async () => ({ accepted: true }),
+      prepareInteractionAnswerFromSurface: async (input: unknown) => ({
+        kind: "authorized",
+        ...(input as object),
+      }),
+      prepareInteractionAnswerFromChannel: async () => ({
+        kind: "authorized",
+        grant,
+        outcome: { t: "answered", authority: { via: "channel-grant", grant }, decision: grant.decision },
+      }),
+    } as unknown as ConversationAssignmentLedger;
+    const coordinator = new DurableJobInteractionCoordinator(ledger);
+    const install = async () => {
+      const active = binding(assignmentId, ledger);
+      let reject!: (error: Error) => void;
+      const done = new Promise<boolean>((_, fail) => {
+        reject = fail;
+      });
+      const resolve = vi.fn(() => done);
+      active.broker = { resolveDurably: resolve } as unknown as ConfirmationBroker;
+      await coordinator.lifecycleObserverFor(active).beforeRequest(REQUEST);
+      return { reject, resolve };
+    };
+    const deny = (reason: string) =>
+      coordinator.answerInteractionWithTicket({ ...surface, decision: { kind: "deny", reason } });
+    const first = await install();
+    const old = coordinator.deliverGrant(grant);
+    await vi.waitFor(() => expect(first.resolve).toHaveBeenCalledOnce());
+    await expect(deny("other")).rejects.toThrow(/different .*answer/u);
+    coordinator.releaseAssignment(assignmentId);
+    const next = await install();
+    const fresh = deny("corrected");
+    await vi.waitFor(() => expect(next.resolve).toHaveBeenCalledOnce());
+    first.reject(Error("old broker failed"));
+    await expect(old).rejects.toThrow("old broker failed");
+    await expect(deny("other")).rejects.toThrow(/different .*answer/u);
+    await expect(coordinator.deliverGrant(grant)).rejects.toThrow(/different .*answer/u);
+    next.reject(Error("new broker failed"));
+    await expect(fresh).rejects.toThrow("new broker failed");
+    expect(next.resolve).toHaveBeenCalledOnce();
+    coordinator.releaseAssignment(assignmentId);
+  });
+
   it("keeps only the bound job broker pending and durably denies when no surface exists", async () => {
     const finishInteraction = vi.fn(async () => undefined);
     const ledger = { requestInteraction: async () => ({ accepted: true }), finishInteraction,

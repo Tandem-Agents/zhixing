@@ -242,6 +242,13 @@ export class AnchorSchedulerProductPort
     );
   }
 
+  verifyWriterStop(input: Parameters<NonNullable<ScheduleManualExecutionPort["verifyWriterStop"]>>[0]) {
+    const caller = schedulerManagementSource(input.operation);
+    if (!caller) throw Error("作业证停需要已认证的用户");
+    return this.scheduler.verifyWriterStop(input.runId, input.openFactDigest,
+      requiredRequestId(input.operation.operationId, "schedule writer stop"), caller);
+  }
+
   abort(input: {
     readonly runId: string;
     readonly operation: ScheduleManagementOperation;

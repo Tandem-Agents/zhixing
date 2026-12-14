@@ -2,7 +2,7 @@
 import { StorageMaintenanceAdmissionError } from "@zhixing-ai/core/resources";
 import type { ConversationStatusNotice } from "@zhixing-ai/core/contracts";
 import { userMessageFromTurnInput, type Message } from "@zhixing-ai/core";
-import { type AgentYield, type RunResult } from "@zhixing-ai/core/loop";
+import { type AgentYield, type RunResult } from "@zhixing-ai/core/types";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { ConversationRunJournal } from "@zhixing-ai/owner-kernel/conversation-assignment";
 import { type RuntimeFactory, type SessionRuntime } from "@zhixing-ai/owner-kernel/types";
@@ -353,14 +353,18 @@ describe("ConversationProtocolRuntime", () => {
       afterStatusRevision: 0,
     }]);
     expect(snapshotRead).not.toHaveBeenCalled();
-    expect(history.notices.some((notice) => notice.state === "cancelled")).toBe(true);
-    // Authenticated imported-prefix status/tail coverage lives in
-    // owner-kernel conversation-base-integration.test.ts, using production transfer.
+    expect(history.notices.map(({ state, statusRevision }) => [state, statusRevision])).toEqual([
+      ["queued", 1], ["cancelled", 2],
+    ]);
     expect(history.next).toEqual([{
       conversationId: "conversation-cancel",
       runId: admitted.runId,
-      afterStatusRevision: 0,
+      afterStatusRevision: 2,
     }]);
+    const after = await protocol.statusHistory(history.next);
+    expect(after.notices).toEqual([]);
+    expect(after.next).toEqual(history.next);
+    expect(snapshotRead).not.toHaveBeenCalled();
   }, TEST_DURABLE_IO_TIMEOUT_MS);
 
   it("does not start a cancelled control after waiting for the terminal owner", async () => {

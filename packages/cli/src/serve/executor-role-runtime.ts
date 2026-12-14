@@ -1,3 +1,7 @@
+import type { RuntimeHost } from "@zhixing-ai/runtime-host";
+import { createSessionHost, type SessionHostInput } from "./session-host.js";
+import { createConversationRuntimeProjection, createRuntimeToolProjection } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
+import { resolveAgentIdentity } from "@zhixing-ai/core/identity";
 import { resolvePlatformProcessStartTime } from '../platform/secret-platform.js';
 import { createWorksceneRunToolApplication } from "./workscene-application-adapter.js";
 
@@ -8,12 +12,8 @@ import { handoffLogging } from "../logging/handoff.js";
 import { beginLogPhase } from "@zhixing-ai/core/logging";
 import { RUNTIME_LOG_SOURCE } from "../logging/runtime-source.js";
 import {
-  createAgentRuntime,
   createKernelLogFactory,
   type AgentRuntime,
-  type AgentRuntimeCapacityBinding,
-  type KernelModelProviderFactory,
-  type KernelRuntimeEnvironmentFactory,
 } from "@zhixing-ai/orchestrator/runtime";
 import type { RuntimeSecurityExecutionInfrastructure } from "./permission-storage-infrastructure.js";
 import { zhixingProfile } from "./zhixing-agent-profile.js";
@@ -26,7 +26,6 @@ import { createAdvancementProposalTool } from "./advancement-proposal-tool.js";
 import { ADVANCEMENT_PROPOSAL_TOOL } from "@zhixing-ai/core/advancement/proposal-identity";
 import { isLocalConversationId, parseConversationId } from "@zhixing-ai/core/conversation";
 import { jobRunTrustScopeInput } from "@zhixing-ai/core/trust-administration";
-import type { ProviderCredentialProjection } from "@zhixing-ai/providers";
 import { getGlobalConfigPath, mcpConfigurationRevision, ModelCatalogManager, ModelDiscoveryCache } from "@zhixing-ai/providers";
 import { ModelRuntimePort } from "../runtime/model-runtime-port.js";
 import {
@@ -54,10 +53,6 @@ import { McpManagementApplication } from "@zhixing-ai/core/mcp-management";
 import type { McpRuntimeToolProjectionPort } from "../runtime/mcp-runtime-ports.js";
 import type { HostKernelToolImplementationFactory } from "../runtime/kernel-tool-implementation.js";
 import { createSkillCatalogWindowPromptProjection } from "../runtime/skill-catalog-window-projection.js";
-import {
-  createHostKernelModelProviderFactory,
-  createHostKernelRuntimeEnvironmentFactory,
-} from "../runtime/kernel-runtime-bindings.js";
 import { createHostAdvancementModelProviderFactory } from "../runtime/advancement-model-provider.js";
 import { createStdoutWriter } from "../screen/index.js";
 import { resolveSystemProtectedSecretPaths } from "../security/secret-boundary.js";
@@ -167,11 +162,7 @@ import {
   throwExecutorRoleFailures,
 } from "./executor-role-lifecycle.js";
 import { ExecutorServerLifecycle } from "./executor-server-lifecycle.js";
-import type {
-  RuntimeKernelEnvironmentConfigurationProjection,
-  RuntimeModelConfigurationProjection,
-} from "../runtime/runtime-configuration-projections.js";
-import { selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
+import { jobProfile, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
 import { createPermissionStorageInfrastructure } from "./permission-storage-infrastructure.js";
 
 export async function runExecutorRole(
@@ -611,6 +602,7 @@ async function runExecutorProcess(
       },
       (dataPlaneAssembly) => {
         const ledger = createConversationExecutorLedger({
+          engineAuthority: runtime.engineAuthority,
           Constructor: executor.ConversationAssignmentLedger,
           authority: localOwnerRuntime,
           dataPlaneTickets: dataPlaneAssembly.assignmentTickets,
@@ -639,6 +631,7 @@ async function runExecutorProcess(
     );
     await dataPlane.start();
     const role = executor.createExecutorRole({
+      engineAuthority: runtime.engineAuthority,
       createAgentRuntime: (sessionId, environment) =>
         runtime.createConversationRuntime(
           environment?.workspaceRoot,
@@ -688,8 +681,10 @@ async function runExecutorProcess(
       () => localConversationOwner.close(),
     );
     const jobOwnerAssembly = new ExecutorJobOwnerAssembly({
+      currentExecutionDigest: authority.currentExecutionDigest,
       ledger,
       runtime: createAgentJobRuntimePort({
+        engineAuthority: runtime.engineAuthority,
         create: (instruction, confirmationBroker, capabilities, workspaceBinding, modelSelection) =>
           runtime.createJobRuntime(
             instruction,
@@ -1344,22 +1339,14 @@ async function runExecutorProcess(
 }
 
 export class ExecutorRuntimeSubstrate {
-  readonly #modelProvider: KernelModelProviderFactory;
-  readonly #runtimeEnvironment: KernelRuntimeEnvironmentFactory;
+  readonly #host: RuntimeHost;
+  get engineAuthority() { return this.#host.engineAuthority; }
 
-  constructor(private readonly options: {
-    readonly createLogRecords?: import("@zhixing-ai/orchestrator/runtime").KernelLogFactory;
+  constructor(private readonly options: SessionHostInput & {
     readonly communicationTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly extensionTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly logTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly runtimeInspectTool?: import("@zhixing-ai/core").ToolDefinition;
-    readonly subAgentSupplementalTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
-    readonly subAgentSkillIndex?: string | null;
-    readonly zhixingHome: string;
-    readonly modelConfiguration: RuntimeModelConfigurationProjection;
-    readonly kernelEnvironmentConfiguration: RuntimeKernelEnvironmentConfigurationProjection;
-    readonly credentials: ProviderCredentialProjection;
-    readonly modelRuntimePort?: ModelRuntimePort;
     readonly readLocalSessionModelSelection?: (
       sessionId: string,
     ) => Promise<import("@zhixing-ai/core/types").SessionModelSelection | undefined>;
@@ -1367,24 +1354,9 @@ export class ExecutorRuntimeSubstrate {
     readonly permissionStorage: RuntimeSecurityExecutionInfrastructure;
     readonly mcpTools: McpRuntimeToolProjectionPort;
     readonly mcpProductTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
-    readonly systemProtectedPaths: readonly string[];
-    readonly interactions: DurableConversationInteractionObserver;
     readonly artifactStore: () => ArtifactStore;
-    readonly deviceCapacity: {
-      readonly interactive: AgentRuntimeCapacityBinding;
-      readonly scheduler: AgentRuntimeCapacityBinding;
-      readonly orchestration: AgentRuntimeCapacityBinding;
-    };
   }) {
-    this.#modelProvider = createHostKernelModelProviderFactory({
-      configuration: options.modelConfiguration,
-      credentials: options.credentials,
-      ...(options.modelRuntimePort ? { modelRuntimePort: options.modelRuntimePort } : {}),
-    });
-    this.#runtimeEnvironment = createHostKernelRuntimeEnvironmentFactory({
-      zhixingHome: options.zhixingHome,
-      configuration: options.kernelEnvironmentConfiguration,
-    });
+    this.#host = createSessionHost(options);
   }
 
   async createConversationRuntime(
@@ -1397,9 +1369,7 @@ export class ExecutorRuntimeSubstrate {
     await this.options.modelRuntimePort?.ensureFreshBeforeAdmission();
     const mcp = this.options.mcpTools.snapshot();
     const scope = sessionId ? parseConversationId(sessionId).scope : undefined;
-    const runtimeEnvironment = this.#runtimeEnvironment.create({
-      ...(workspaceRoot === undefined ? {} : { workspace: workspaceRoot }),
-    });
+    const agentIdentity = resolveAgentIdentity(this.options.kernelEnvironmentConfiguration.agent);
     const workscene =
       scope?.kind === "workscene"
         ? {
@@ -1409,7 +1379,7 @@ export class ExecutorRuntimeSubstrate {
               name: scope.sceneId,
               hasWorkspace: workspaceRoot !== null,
               hasSceneControlTools: false,
-            }, { agentIdentity: runtimeEnvironment.agentIdentity }),
+            }, { agentIdentity }),
           }
         : undefined;
     const primaryRole =
@@ -1444,7 +1414,7 @@ export class ExecutorRuntimeSubstrate {
           ? await this.options.readLocalSessionModelSelection(sessionId).catch(() => undefined)
           : undefined;
     const artifacts = this.options.artifactStore();
-    const baseProfile = workscene?.profile ?? zhixingProfile({ agentIdentity: runtimeEnvironment.agentIdentity, hasWorkspace: workspaceRoot !== null });
+    const baseProfile = workscene?.profile ?? zhixingProfile({ agentIdentity, hasWorkspace: workspaceRoot !== null });
     const legacyV1Only = Boolean(
       executionProfile?.tools.includes("load_skill") && !executionProfile.tools.includes("skill_read"),
     );
@@ -1459,36 +1429,12 @@ export class ExecutorRuntimeSubstrate {
         }
       : baseProfile;
     const isLocalConv = Boolean(sessionId && isLocalConversationId(sessionId));
-    return createAgentRuntime({
-      deviceCapacity: this.options.deviceCapacity.interactive,
-      createLogRecords: this.options.createLogRecords,
-      orchestrationCapacity: this.options.deviceCapacity.orchestration,
-      modelProvider: this.#modelProvider.create({
-        primaryRole,
-        ...(sessionOverride ? { sessionOverride } : {}),
-        ...(primaryRoleOverrides ? { primaryRoleOverrides } : {}),
-      }),
-      runtimeEnvironment,
-      toolImplementation: this.options.createToolImplementation(Object.freeze({
-        kind: "assignment",
-        mode: workscene ? "work" : "main",
-        artifacts,
-      })),
-      windowPrompt: createSkillCatalogWindowPromptProjection(
-        workscene ? "work" : "main",
-        ...(legacyV1Only ? [{ legacyV1Only: true }] : []),
-      ),
-      securityExecution: this.options.permissionStorage.bind(
-        workscene
-          ? Object.freeze({ sceneId: workscene.sceneId })
-          : Object.freeze(workspaceBinding ? { workspace: workspaceBinding } : {}),
-      ),
-      profile: resolvedProfile,
-      lifecycle: [createZhixingGuidanceLifecycle({
-        zhixingHome: this.options.zhixingHome,
-        readGuidanceFile,
-        ...(workscene ? { resolveWorkspaceRoot: async () => runtimeEnvironment.workspace.path } : {}),
-      })],
+    return this.#host.createConversationRuntime(createConversationRuntimeProjection({
+      workspace: workspaceRoot, primaryRole, modelSelection: sessionOverride, primaryRoleOverrides,
+      runtimeTools: createRuntimeToolProjection({
+        implementation: this.options.createToolImplementation(Object.freeze({
+          kind: "assignment", mode: workscene ? "work" : "main", artifacts,
+        })),
         extraTools: [
           ...(this.options.logTools ?? []),
           ...(this.options.communicationTools ?? []),
@@ -1504,21 +1450,23 @@ export class ExecutorRuntimeSubstrate {
           : [createWorkmodeEnterTool(createAnchorWorksceneAssignmentToolApplication(), createWorksceneRunToolApplication(), { workspaceDirectoryHint: "none" }), createWorksceneListTool(createAnchorWorksceneAssignmentToolApplication())]),
       ].filter((tool) => !executionProfile || executionProfile.tools.includes(tool.name)),
       executionMcpServers: mcp.serverIds.filter((id) => !executionProfile || executionProfile.mcpServers.includes(id)),
-      ...(this.options.subAgentSupplementalTools
-        ? { subAgentSupplementalTools: this.options.subAgentSupplementalTools }
-        : {}),
-      ...(this.options.subAgentSkillIndex !== undefined
-        ? { subAgentSkillIndex: this.options.subAgentSkillIndex }
-        : {}),
-      confirmationLifecycleObserver: this.options.interactions,
-      systemProtectedPaths: this.options.systemProtectedPaths,
-      runtimeKind: "conversation",
-      ...(primaryRole !== "main"
-        ? {
-            primaryRole,
-          }
-        : {}),
-    });
+      }),
+      windowPrompt: createSkillCatalogWindowPromptProjection(
+        workscene ? "work" : "main",
+        ...(legacyV1Only ? [{ legacyV1Only: true }] : []),
+      ),
+      securityExecution: this.options.permissionStorage.bind(
+        workscene
+          ? Object.freeze({ sceneId: workscene.sceneId })
+          : Object.freeze(workspaceBinding ? { workspace: workspaceBinding } : {}),
+      ),
+      profile: resolvedProfile,
+      lifecycle: [createZhixingGuidanceLifecycle({
+        zhixingHome: this.options.zhixingHome,
+        readGuidanceFile,
+        ...(workscene ? { resolveWorkspaceRoot: async () => workspaceRoot ?? null } : {}),
+      })],
+    }));
   }
 
   createJobRuntime(
@@ -1529,21 +1477,13 @@ export class ExecutorRuntimeSubstrate {
     modelSelection?: import("@zhixing-ai/core/contracts").CrossDeviceModelSelectionIntent,
   ): Promise<AgentRuntime> {
     const mcp = this.options.mcpTools.snapshot();
-    const runtimeEnvironment = this.#runtimeEnvironment.create({});
-    const baseProfile = zhixingProfile({ agentIdentity: runtimeEnvironment.agentIdentity, hasWorkspace: Boolean(workspaceBinding) });
-    const jobExcludedSkills = new Set(["skill_save", "skill_admit", "save_skill", "admit_skill"]);
-    const filteredBaseProfile = {
-      ...baseProfile,
-      enabledTools: baseProfile.enabledTools.filter(
-        (name) => !jobExcludedSkills.has(name) || capabilities.tools.includes(name),
-      ),
-    };
+    const agentIdentity = resolveAgentIdentity(this.options.kernelEnvironmentConfiguration.agent);
     const isLegacyV1Job =
       capabilities.tools.includes("load_skill") && !capabilities.tools.includes("skill_read");
     const selection = selectJobRuntimeTools({
       instruction,
       capabilities,
-      baseProfile: filteredBaseProfile,
+      baseProfile: jobProfile(agentIdentity, workspaceBinding),
       extraTools: [
         ...(this.options.logTools ?? []),
         ...(this.options.mcpProductTools ?? []).filter((tool) => !["mcp_connect", "mcp_delegate"].includes(tool.name)),
@@ -1589,37 +1529,13 @@ export class ExecutorRuntimeSubstrate {
           : undefined;
     return (async () => {
       await this.options.modelRuntimePort?.ensureFreshBeforeAdmission();
-      return createAgentRuntime({
-        deviceCapacity: this.options.deviceCapacity.scheduler,
-        createLogRecords: this.options.createLogRecords,
-        orchestrationCapacity: this.options.deviceCapacity.orchestration,
-        modelProvider: this.#modelProvider.create({
-          primaryRole,
-          ...(sessionOverride ? { sessionOverride } : {}),
-          ...(primaryRoleOverrides ? { primaryRoleOverrides } : {}),
-          ...(effectiveSelection?.mode !== "connection" && selection.modelOverride !== undefined
-            ? { mainModelOverride: selection.modelOverride }
-            : {}),
-        }),
-        runtimeEnvironment,
-        toolImplementation: selection.runtimeTools.implementation,
+      return this.#host.createJobRuntime({
+        primaryRole, modelSelection: sessionOverride, primaryRoleOverrides, confirmationBroker,
+        ...(effectiveSelection?.mode !== "connection" && selection.modelOverride !== undefined
+          ? { modelOverride: selection.modelOverride } : {}),
+        runtimeTools: selection.runtimeTools, profile: selection.profile,
         windowPrompt: createSkillCatalogWindowPromptProjection("main", isLegacyV1Job ? { legacyV1Only: true } : {}),
-        securityExecution: this.options.permissionStorage.bind(
-          jobRunTrustScopeInput({ workspace: workspaceBinding }),
-        ),
-        profile: selection.profile,
-        extraTools: [...selection.runtimeTools.extraTools],
-        ...(this.options.subAgentSupplementalTools
-          ? { subAgentSupplementalTools: this.options.subAgentSupplementalTools }
-          : {}),
-        ...(this.options.subAgentSkillIndex !== undefined
-          ? { subAgentSkillIndex: this.options.subAgentSkillIndex }
-          : {}),
-        executionMcpServers: selection.runtimeTools.executionMcpServers,
-        confirmationBroker,
-        systemProtectedPaths: this.options.systemProtectedPaths,
-        runtimeKind: "ephemeral",
-        ...(primaryRole !== "main" ? { primaryRole } : {}),
+        securityExecution: this.options.permissionStorage.bind(jobRunTrustScopeInput({ workspace: workspaceBinding })),
       });
     })();
   }

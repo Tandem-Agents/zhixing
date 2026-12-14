@@ -29,9 +29,8 @@ const streamProof = {
   lastStreamSeq: 2,
   streamDigest: `sha256:${"3".repeat(64)}`,
   ledgerChainDigest: `sha256:${"4".repeat(64)}`,
-  issuedAt: "2026-07-29T00:00:00.000Z",
-  signature: "signature",
-} as InteractionSettlementStreamProof;
+  signature: { keyId: "recovery", alg: "test", sig: "stream-proof" },
+} satisfies InteractionSettlementStreamProof;
 
 const envelope = {
   assignmentId,
@@ -47,20 +46,21 @@ const envelope = {
       v: 1,
       capId: "cap-job-recovery",
       executorId: "executor:recovery",
-      scope: { execution: "job", jobId: "task:recovery" },
-      ownerEpoch: 1,
+      scope: { execution: "job", taskId: "task:recovery" },
+      anchorEpoch: 1,
       methods: ["global.read", "global.mutate"],
       resources: [],
       assignmentId,
       issuedAt: new Date().toISOString(),
       expiry: new Date(Date.now() + 60_000).toISOString(),
-      signature: { keyId: "key-test", algorithm: "ed25519", value: "signature" },
-    } as AuthorityCapability,
+      signature: { keyId: "key-test", alg: "test", sig: "job-authorization" },
+    } satisfies AuthorityCapability<"job">,
   ],
 } as unknown as Extract<DispatchEnvelope, { execution: "job" }>;
 
 describe("job assignment audit-only recovery", () => {
-  it("retires only after owner acceptance and the matching local record are durable", async () => {
+  it.each([false, true])("retires only after owner acceptance and the matching local record are durable (stream format %s)", async versioned => {
+    const request = versioned ? { settlementVersion: 2, streamProof } : { settlementVersion: 1 };
     const markAccepted = vi.fn(async () => true);
     const ledger = {
       recoverableJobObligations: vi.fn(async () => ({
@@ -77,11 +77,10 @@ describe("job assignment audit-only recovery", () => {
       recoverInteractions: vi.fn(async () => ({ pending: [] })),
       hasPendingTicketCancellation: vi.fn(async () => true),
       continueTicketCancellation: vi.fn(async () => undefined),
-      hasOpenSideEffects: vi.fn(async () => true),
-      interactionStreamProjectionEnabled: vi.fn(async () => true),
-      interactionSettlementRequest: vi.fn(async () => ({ settlementVersion: 2, streamProof })),
-      interactionStreamProjectedUpTo: vi.fn(async () => 3),
-      interactionStreamEvents: vi.fn(async () => []),
+      interactionStreamProjectionEnabled: vi.fn(async () => versioned),
+      interactionSettlementRequest: vi.fn(async () => request),
+      interactionStreamProjectedUpTo: vi.fn(async () => versioned ? 0 : undefined),
+      interactionStreamEvents: vi.fn(async () => [{ recordSeq: 3, payload: { kind: "interaction" } }]),
       markInteractionStreamProjected: vi.fn(async () => undefined),
       markInteractionSettlementOwnerAccepted: markAccepted,
       openExecutionScope: () => ({ close() {} }),
@@ -91,8 +90,10 @@ describe("job assignment audit-only recovery", () => {
       completeInteractionSettlement,
     } as unknown as JobSubmissionOwner;
     const markTerminal = vi.fn(async () => undefined);
+    const appendInteractionProjection = vi.fn(async () => ({ sourceId: "interaction:3" }));
     const stream = {
       append: vi.fn(async () => ({ seq: 1 })),
+      appendInteractionProjection,
       markTerminal,
     } as unknown as JobRunStream;
     class Submission {
@@ -103,6 +104,7 @@ describe("job assignment audit-only recovery", () => {
     });
     const worker = new JobAssignmentWorker({
       ledger,
+      get resources(): never { throw new Error("Recovery must not reserve execution resources"); },
       runtime: {
         create: createRuntime,
       },
@@ -118,18 +120,96 @@ describe("job assignment audit-only recovery", () => {
     await worker.recover();
     await worker.drain();
 
+    expect(appendInteractionProjection).toHaveBeenCalledTimes(1);
+    expect(ledger.markInteractionStreamProjected).toHaveBeenCalledTimes(versioned ? 1 : 0);
     expect(completeInteractionSettlement).toHaveBeenCalledWith(
       assignmentId,
-      streamProof,
+      versioned ? streamProof : undefined,
       expect.objectContaining({
         requestId: `submission:${assignmentId}`,
       }),
     );
     expect(markTerminal).toHaveBeenCalledTimes(1);
-    expect(markAccepted).toHaveBeenCalledWith(assignmentId, { settlementVersion: 2, streamProof });
+    expect(markAccepted).toHaveBeenCalledWith(assignmentId, request);
     expect(createRuntime).not.toHaveBeenCalled();
     await worker.close();
   });
+
+  it("delivers new approval requests while all four recovered executions wait on their own broker", async () => {
+    const jobs = Array.from({ length: 4 }, (_, index) => {
+      const id = "recovery-" + index;
+      return { ...envelope, assignmentId: id, work: { ...envelope.work, jobRunId: id },
+        capabilities: [{ ...envelope.capabilities[0], assignmentId: id }],
+        resourceLease: { expiry: new Date(Date.now() + 60000).toISOString(), budget: { maxCalls: 2, maxTokens: 200 } },
+      } as typeof envelope;
+    });
+    const brokers = new Map<string,import("@zhixing-ai/core/confirmation").IConfirmationBroker>();
+    const pending = new Set<string>(), mirrored = new Set<string>(), retired = new Set<string>();
+    const errors: Error[] = [];
+    let release!: () => void;
+    const allStarted = new Promise<void>(resolve => {release = resolve;});
+    const ledger = {
+      recoverableJobObligations: async () => ({entries:jobs.map(envelope => ({ envelope, execution:true }))}),
+      jobAssignmentForRecovery: async (id: string) => jobs.find(job => job.assignmentId === id),
+      openExecutionScope: () => ({close() {}}),
+      start: async () => ({started:true}),
+      requestInteraction: async (id: string) => { pending.add(id); return { accepted:true }; },
+      finishInteraction: async (id: string) => { retired.add(id); },
+      recoverInteractions: async () => ({pending:[]}),
+      interactionStreamProjectedUpTo: async () => 0,
+      interactionStreamEvents: async () => [],
+      hasPendingTicketCancellation: async () => false,
+      hasPendingOwnerCancellation: async () => false,
+      closePendingInteractionsForRunEnd: async () => {},
+      sealJobBundle: async (assignmentId: string) => ({ assignmentId }),
+      acknowledge:async () => undefined,
+    } as unknown as ConversationAssignmentLedger;
+    class Submission {
+      async flushInteractionMirrors(id:string) {
+        if (pending.has(id)) mirrored.add(id);
+      }
+    }
+    const worker = new JobAssignmentWorker({
+      ledger, resources:{} as never,
+      runtime: {
+        create: async ({jobRunId, confirmationBroker}) => {
+          brokers.set(jobRunId,confirmationBroker);
+          if (brokers.size === 4) release();
+          return {
+            async *run() {
+              await allStarted;
+              const now = Date.now();
+              await confirmationBroker.requestConfirmation({
+                id:jobRunId, tool:"read",toolInput:{},workingDirectory:".",
+                display:{title:"access",body:[]},options:[],sessionType:"interactive", contextId:"context",
+                createdAt:now, expiresAt:now+30000,
+              } as never);
+              return {status:"completed" as const, summary:"done",contentAssets:[],usage:{inputTokens:1,outputTokens:1}};
+            },
+            async dispose() {},
+          };
+        },
+      },
+      onError: (_id,error) => errors.push(error),
+      submissionFor: async () => ({reportStarted:async()=>{},submitBundle:async()=>({committed:true,commitRevision:1})}) as never,
+      finalizeUsage: async () => ({reportDigest:"sha256:"+"5".repeat(64),upToUsageSeq:0}),
+      InProcessAssignmentSubmission:Submission as never,
+      createStream:async()=>({ append:async()=>({seq:1}), final:async()=>({finalSeq:1,streamDigest:"sha256:"+"6".repeat(64)}) }) as never,
+    });
+    try {
+      expect(await worker.recover()).toBe(4);
+      await vi.waitFor(() => expect(mirrored.size).toBe(4), { timeout: 2500 });
+      expect(pending.size).toBe(4);
+      expect(retired.size).toBe(0);
+    } finally {
+      release();
+      for (const [id, broker] of brokers) broker.cancel(id, "session-end");
+      await worker.drain();
+      await worker.close();
+    }
+    expect(errors).toEqual([]);
+    expect(retired.size).toBe(4);
+  }, 8000);
 
   it("pulls recovery pages only after the fixed-capacity queue drains", async () => {
     const envelopes = Array.from({ length: 40 }, (_, index) => ({
@@ -182,6 +262,7 @@ describe("job assignment audit-only recovery", () => {
     } as unknown as ConversationAssignmentLedger;
     const worker = new JobAssignmentWorker({
       ledger,
+      get resources(): never { throw new Error("Recovery must not reserve execution resources"); },
       runtime: {
         create: vi.fn(async () => {
           throw new Error("interaction recovery must not restart runtime");
@@ -220,7 +301,7 @@ describe("job assignment audit-only recovery", () => {
 
   it.each([-30_000, 30_000])("keeps accepted execution independent and bounds resource calls when lease expiry differs by %i ms", async (leaseOffset) => {
     const capabilityExpiry = envelope.capabilities[0]!.expiry;
-    const resourceLease = { expiry: new Date(Date.parse(capabilityExpiry) + leaseOffset).toISOString() };
+    const resourceLease = { expiry: new Date(Date.parse(capabilityExpiry) + leaseOffset).toISOString(), budget: { maxCalls: 10, maxTokens: 10_000 } };
     const accepted = { ...envelope, resourceLease } as typeof envelope;
     const expectedDeadline = leaseOffset < 0 ? resourceLease.expiry : capabilityExpiry;
     const reserveUsage = vi.fn(async (_lease, _usage, context) => {
@@ -287,7 +368,7 @@ describe("job assignment audit-only recovery", () => {
               status: "completed" as const,
               summary: "done",
               contentAssets: [],
-              usage: { inputTokens: 1, outputTokens: 1 },
+              usage: { inputTokens: 0, totalInputTokens: 1, cacheReadTokens: 1, outputTokens: 1 },
             };
           },
           dispose: vi.fn(async () => undefined),
@@ -328,6 +409,9 @@ describe("job assignment audit-only recovery", () => {
 
     expect(runtimeSignal!.aborted).toBe(false);
     expect(sealJobBundle).toHaveBeenCalledTimes(1);
+    expect(sealJobBundle).toHaveBeenCalledWith(assignmentId, expect.objectContaining({
+      usage: expect.objectContaining({ inputTokens: 1, outputTokens: 1 }),
+    }));
     expect(reserveUsage).toHaveBeenCalledTimes(1);
     expect(consume).toHaveBeenCalledTimes(1);
     expect(frameOrder).toEqual(["open", "start", "seal", "close"]);
@@ -344,6 +428,7 @@ describe("job assignment audit-only recovery", () => {
     } as unknown as ConversationAssignmentLedger;
     const worker = new JobAssignmentWorker({
       ledger,
+      get resources(): never { throw new Error("Recovery must not reserve execution resources"); },
       runtime: {
         create: vi.fn(async () => {
           throw new Error("pre-start shutdown must not create a runtime");

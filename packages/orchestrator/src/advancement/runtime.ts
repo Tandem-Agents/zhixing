@@ -20,7 +20,6 @@ import {
   type ConfirmedRubricSnapshot,
   type ReviewEvidence,
 } from "@zhixing-ai/core/advancement";
-import { drainAgentLoop } from "@zhixing-ai/core/loop";
 import {
   copyProviderMetadata,
   extractText,
@@ -30,12 +29,12 @@ import {
   type Message,
   userMessage,
 } from "@zhixing-ai/core/types";
-import type { AgentResult } from "@zhixing-ai/core/loop";
+import type { AgentResult } from "@zhixing-ai/core/types";
 import type { TokenUsage } from "@zhixing-ai/core/types";
 import {
+  bindLeaseMeter,
   createLeaseBudgetTracker,
   type AuthorityCallContext,
-  type LeaseBudgetTracker,
   type ModelCallResourceMeter,
   type ResourceLease,
 } from "@zhixing-ai/core/contracts";
@@ -43,7 +42,7 @@ import type { EvidenceCapabilitySet } from "@zhixing-ai/core/advancement";
 import {
   coordinateContextWindowMaxTokens,
   meteredProviderCall,
-} from "../runtime/create-agent-runtime.js";
+} from "../runtime/session-services.js";
 import {
   completeMissingRequiredEvidence,
   summarizeRunRecord,
@@ -89,9 +88,9 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
     // permit;真正用本机资源的只有取证那一段,容量随之下沉到那里。
     const meterSession = this.#meterSession(input, lease);
     const judgeProvider = meterSession
-      ? this.#meteredProvider(this.options.provider, meterSession, "judge")
+      ? this.#meteredProvider(this.options.provider, meterSession("judge"))
       : this.options.provider;
-    const summarize = this.#summarizeFn(meterSession);
+    const summarize = this.#summarizeFn(meterSession?.("window"));
     return this.reviewRunWithCapacityAtEvidence(
       input,
       abort,
@@ -101,66 +100,22 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
   }
 
   /** 租约计量会话——裁判与窗口调用共用同一 review 根租约、身份与预算状态快照。 */
-  #meterSession(
-    input: AdvancementReviewRunInput,
-    lease: ResourceLease,
-  ):
-    | {
-        readonly lease: ResourceLease;
-        readonly ctx: AuthorityCallContext;
-        readonly tracker: LeaseBudgetTracker;
-      }
-    | undefined {
-    if (!this.options.resourceMeter) return undefined;
-    return {
-      lease,
-      tracker: createLeaseBudgetTracker(lease.budget),
-      ctx: {
-        principal: {
-          kind: "host",
-          component: this.options.hostComponent ?? "advancement-review",
-        },
-        requestId: `advancement-review:${input.sessionId}:${input.runIndex}`,
-        deadlineAt: lease.expiry,
-      },
+  #meterSession(input: AdvancementReviewRunInput, lease: ResourceLease) {
+    const resources = this.options.resourceMeter;
+    if (!resources) return;
+    const tracker = createLeaseBudgetTracker(lease.budget);
+    const ctx: AuthorityCallContext = {
+      principal: { kind: "host", component: this.options.hostComponent ?? "advancement-review" },
+      requestId: `advancement-review:${input.sessionId}:${input.runIndex}`,
+      deadlineAt: lease.expiry,
     };
+    return (role: "judge" | "window") => bindLeaseMeter(
+      lease, lease.reservationId + ":" + role,
+      (method, usage) => resources[method](lease, usage, ctx), tracker,
+    ).meter;
   }
 
-  /** 把裸 provider 的 chat 包成对租约计量的通道——真实 provider 调用沿稳定 usageId 预占/消费。 */
-  #meteredProvider(
-    provider: LLMProvider,
-    session: {
-      readonly lease: ResourceLease;
-      readonly ctx: AuthorityCallContext;
-      readonly tracker: LeaseBudgetTracker;
-    },
-    prefix: string,
-  ): LLMProvider {
-    const nextCallIndex = (() => {
-      let index = 0;
-      return () => ++index;
-    })();
-    const meter: ModelCallResourceMeter = {
-      budgetSnapshot: () => session.tracker.snapshot(),
-      reserve: async ({ callIndex, tokenUpperBound }) => {
-        const usageId = `usage:${session.lease.reservationId}:${prefix}:${callIndex}`;
-        await this.options.resourceMeter!.reserveUsage(
-          session.lease,
-          { usageId, tokens: tokenUpperBound, calls: 1 },
-          session.ctx,
-        );
-        session.tracker.recordReserved(usageId, tokenUpperBound);
-        return { usageId };
-      },
-      consume: async ({ usageId, tokens }) => {
-        await this.options.resourceMeter!.consume(
-          session.lease,
-          { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-          session.ctx,
-        );
-        session.tracker.recordConsumed(usageId, tokens);
-      },
-    };
+  #meteredProvider(provider: LLMProvider, meter: ModelCallResourceMeter): LLMProvider {
     return {
       id: provider.id,
       ...copyProviderMetadata(provider),
@@ -169,7 +124,6 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
         meteredProviderCall({
           call: (providerRequest) => provider.chat(providerRequest),
           meter,
-          nextCallIndex,
           defaultMaxOutputTokens:
             this.options.defaultMaxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
           ...(provider.protocol !== undefined
@@ -189,15 +143,7 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
   }
 
   /** 推进窗口摘要通道——与裁判同一租约计量；未装配 light 通道时返回 undefined。 */
-  #summarizeFn(
-    session:
-      | {
-          readonly lease: ResourceLease;
-          readonly ctx: AuthorityCallContext;
-          readonly tracker: LeaseBudgetTracker;
-        }
-      | undefined,
-  ): SegmentSummarizeLLMFn | undefined {
+  #summarizeFn(meter?: ModelCallResourceMeter): SegmentSummarizeLLMFn | undefined {
     const light = this.options.lightProvider;
     const model = this.options.lightModel;
     if (!light || !model) return undefined;
@@ -208,7 +154,7 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
     const lightContextWindow =
       this.options.lightContextWindow ??
       light.models.find((item) => item.id === model)?.contextWindow;
-    if (!session) {
+    if (!meter) {
       return createSegmentSummarizeFn(
         (request) => {
           const candidateMaxTokens = request.maxTokens ?? lightMaxOutput;
@@ -230,35 +176,9 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
         model,
       );
     }
-    const nextCallIndex = (() => {
-      let index = 0;
-      return () => ++index;
-    })();
-    const meter: ModelCallResourceMeter = {
-      budgetSnapshot: () => session.tracker.snapshot(),
-      reserve: async ({ callIndex, tokenUpperBound }) => {
-        const usageId = `usage:${session.lease.reservationId}:window:${callIndex}`;
-        await this.options.resourceMeter!.reserveUsage(
-          session.lease,
-          { usageId, tokens: tokenUpperBound, calls: 1 },
-          session.ctx,
-        );
-        session.tracker.recordReserved(usageId, tokenUpperBound);
-        return { usageId };
-      },
-      consume: async ({ usageId, tokens }) => {
-        await this.options.resourceMeter!.consume(
-          session.lease,
-          { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 },
-          session.ctx,
-        );
-        session.tracker.recordConsumed(usageId, tokens);
-      },
-    };
     const meteredChat = meteredProviderCall({
       call: (providerRequest) => light.chat(providerRequest),
       meter,
-      nextCallIndex,
       defaultMaxOutputTokens: lightMaxOutput,
       ...(light.protocol !== undefined ? { protocol: light.protocol } : {}),
       ...(lightContextWindow !== undefined
@@ -320,21 +240,23 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
     });
 
     try {
-      const { result } = await drainAgentLoop({
-        provider: judgeProvider,
-        model: this.options.model,
-        thinking: this.options.thinking,
-        ...(this.options.defaultMaxOutputTokens !== undefined
-          ? { maxTokens: this.options.defaultMaxOutputTokens }
-          : {}),
-        systemPrompt,
-        messages: [
-          userMessage(buildJudgePrompt(input, evidence, contextWindow.messages)),
-        ],
-        tools: [judgeTool.tool],
-        maxTurns: this.maxJudgeTurns,
-        workingDirectory: this.options.workingDirectory,
-        abortSignal: abort,
+      const messages = [userMessage(buildJudgePrompt(input, evidence, contextWindow.messages))];
+      // A prose-only convergence request cannot submit a review and has no lease to contact the judge.
+      const submitOnly: LLMProvider = {
+        ...copyProviderMetadata(judgeProvider), id: judgeProvider.id, models: judgeProvider.models,
+        chat(request) {
+          if (request.toolChoice === "none") throw new Error("本轮已用尽裁判提交机会");
+          return judgeProvider.chat(request);
+        },
+      };
+      const { agentResult: result, newMessages } = await this.options.execution.run({
+        envelope: { modelInput: { messages }, identity: { turnIndex: 0 }, control: { abortSignal: abort },
+          correctness: {}, observation: {} },
+        provider: submitOnly, model: this.options.model, thinking: this.options.thinking,
+        maxOutputTokens: this.options.defaultMaxOutputTokens, contextWindow: this.options.modelContextWindow,
+        systemPrompt: () => systemPrompt, messages, tools: [judgeTool.tool], maxTurns: this.maxJudgeTurns, maxRetries: 0,
+        ...(this.maxJudgeTurns === 1 && { finishOn: judgeTool.tool.name }),
+        toolContext: { workingDirectory: this.options.workingDirectory ?? process.cwd(), abortSignal: abort },
       });
 
       const submitted = judgeTool.getSubmittedReview();
@@ -349,7 +271,8 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
       // 无提交时按 AgentResult 层分流：基础设施错误 / 中止是 transient
       // 挂起，等补审重来；completed / max_turns 是模型拿到完整上下文却
       // 没给结论，重试大概率复现——按结论性僵持终局。
-      if (result.reason === "error") {
+      const rejected = newMessages.at(-1)?.content.some(block => block.type === "tool_result" && block.isError);
+      if (result.reason === "error" && !rejected) {
         return deferredOutcome(`推进侧裁判调用出错：${result.error.message}`);
       }
       if (result.reason === "aborted") {

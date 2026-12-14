@@ -1,3 +1,4 @@
+import {ConfirmationBroker} from "@zhixing-ai/core/confirmation";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
@@ -36,6 +37,9 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   buildConversationActivationPayload,
+  createSignedInteractionSettlementStreamProof,
+  validateInteractionSettlementStreamProof,
+  executorIdForDevice,
   assignmentMutationRequestId,
   assignmentActivationDigest,
   canonicalize,
@@ -47,7 +51,7 @@ import {
   createSignedTrustRuleSnapshot,
   dispatchEnvelopeArtifact,
   dispatchEnvelopeDigest,
-  interactionMirrorSeed,
+  validateConversationInteractionMirrorBatch,
   jobDeliveryPlanDigest,
   ownerControlRequestDigest,
   protocolBytes,
@@ -81,7 +85,6 @@ import {
 } from "@zhixing-ai/owner-kernel/conversation-assignment";
 import {
   createOwnerDeliveryParticipant,
-  OwnerDeliveryParticipant,
 } from "@zhixing-ai/owner-kernel/delivery";
 import {
   JobJournal,
@@ -101,6 +104,7 @@ import {
   createRunSubmissionMeshServiceHandler,
   registerRunExecutorMeshService,
 } from "./assignment-mesh-adapter.js";
+import { createTrustedDeviceProtocolVerifier } from "./trusted-device-protocol-verifier.js";
 import { createAssignmentMutationPort } from "./assignment-global-state-ports.js";
 import { createAssignmentSkillPorts } from "../runtime/assignment-skill-adapter.js";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
@@ -171,7 +175,7 @@ describe("assignment mesh adapters", () => {
         v: 1 as const,
         t: "received" as const,
         envelope: { ref: fixture.dispatchReferences[0]! },
-        activation: fixture.activation,
+        activation: { ...fixture.activation },
       },
     };
     const pagePayload = {
@@ -797,6 +801,31 @@ describe("assignment mesh adapters", () => {
     expect(started).toBe(1);
   });
 
+  it.each(["conversation", "job"])("queries a missing %s receipt without asking for artifact rights", async kind => {
+    const fixture = await createFixture();
+    const protocol = kind === "job"
+      ? await createRealJobProtocolFixture(fixture)
+      : await createRealProtocolFixture(fixture);
+    if ("deliveryAuthority" in protocol) installRealJobProtocolServices(fixture, protocol);
+    else installRealProtocolServices(fixture, protocol);
+    const authority = vi.spyOn(protocol.ledger, "assignmentArtifactAuthority");
+    const executor = realExecutorAdapter(fixture, protocol);
+    const assignmentId = protocol.dispatch.envelope.assignmentId;
+    const context = realOwnerContext({
+      dispatch: protocol.dispatch, method: "executor.queryLedger",
+      requestId: "check-receipt", body: { range: null },
+      ownerDeviceId: fixture.ownerDeviceId, identity: fixture.identity,
+    });
+    try {
+      await expect(executor.queryLedger(assignmentId, context)).resolves.toMatchObject({
+        assignmentId, phase: "unknown",
+      });
+      expect(authority).not.toHaveBeenCalled();
+    } finally {
+      await Promise.all([protocol.ownerLog.stopStorageMaintenance(), protocol.executorLog.stopStorageMaintenance()]);
+    }
+  }, TEST_DURABLE_IO_TIMEOUT_MS);
+
   it("preserves a real journal and ledger lifecycle across the mesh boundary", async () => {
     const fixture = await createFixture();
     const protocol = await createRealProtocolFixture(fixture);
@@ -871,7 +900,9 @@ describe("assignment mesh adapters", () => {
     );
     const ownerAfterMirror = await protocol.ownerLog.readAll();
     await expect(
-      protocol.journal.mirrorInteractions("assignment-1", batch, assignment),
+      protocol.journal.mirrorInteractions(
+        "assignment-1", validateConversationInteractionMirrorBatch(batch, fixture.identity), assignment,
+      ),
     ).resolves.toEqual(remoteMirror);
     expect(await protocol.ownerLog.readAll()).toEqual(ownerAfterMirror);
     await protocol.ledger.markInteractionsMirrored("assignment-1", remoteMirror);
@@ -954,6 +985,7 @@ describe("assignment mesh adapters", () => {
     const encoder = new TextEncoder();
     const runSave = async (
       draft: {
+        readonly expectedRevision?:number;
         readonly name: string;
         readonly description: string;
         readonly body: string;
@@ -1045,8 +1077,9 @@ describe("assignment mesh adapters", () => {
     expect(await protocol.ledger.readStagedMutationOverlay("assignment-1"))
       .toHaveLength(1);
 
+    await expect(runSave({...draft,body:"no baseline"},"no-baseline")).rejects.toMatchObject({code:"revision-conflict"});
     await expect(runSave(
-      { ...draft, body: "A later operation sees the first save." },
+      { ...draft, expectedRevision:1, body: "A later operation sees the first save." },
       "tool-next-save",
     )).resolves.toMatchObject({ outcome: "updated" });
     const overlay = await protocol.ledger.readStagedMutationOverlay("assignment-1");
@@ -1196,8 +1229,11 @@ describe("assignment mesh adapters", () => {
       execution: "conversation",
       anchorEpoch: 1,
     });
+    const broker=new ConfirmationBroker();
+    broker.onRequest(req=>queueMicrotask(()=>broker.resolve(req.id,{kind:"allow-once",note:"review-and-publish"})));
     const ports = createAssignmentSkillPorts(fixture.executorArtifacts, {
-      admissionLlm: async () => JSON.stringify({ decision: "safe", reason: "safe" }),
+      getConfirmationBroker:()=>broker,
+      admissionLlm: async () => JSON.stringify({decision:"safe",reason:"safe"}),
     });
     const tool = BUILTIN_TOOL_FACTORIES.admit_skill!({
       skillCatalogAdmission: ports.admissionApplication,
@@ -1228,7 +1264,7 @@ describe("assignment mesh adapters", () => {
     );
 
     const first = await runTool("tool-admit-replay");
-    expect(first).toMatchObject({ isError: false });
+    expect(first,first.content).toMatchObject({ isError: false });
     expect(await protocol.ledger.readStagedMutationOverlay("assignment-1"))
       .toHaveLength(1);
     await expect(runTool("tool-admit-replay")).resolves.toEqual(first);
@@ -1251,6 +1287,22 @@ describe("assignment mesh adapters", () => {
       "skill-admit",
     ]);
   }, TEST_DURABLE_IO_TIMEOUT_MS);
+
+  it("binds a settlement to the assigned device even if another trusted device signs it", async () => {
+    const [executor, other] = await Promise.all([createMeshDevice("executor"), createMeshDevice("other")]);
+    const verifier = createTrustedDeviceProtocolVerifier([executor.peer.identity, other.peer.identity]);
+    const payload = {
+      v: 2 as const, assignmentId: "job-1", executorId: executorIdForDevice(executor.key.deviceId),
+      ticketDigest: DIGEST, sourceLastSeq: 3, sourceChainDigest: DIGEST,
+      targetInteractionRecordSeq: 2, projectedRecordSeq: 4, upToRecordSeq: 2,
+      lastStreamSeq: 2, streamDigest: DIGEST, ledgerChainDigest: DIGEST,
+    };
+    const proof = createSignedInteractionSettlementStreamProof({ ...payload, signer: executor.key });
+    expect(validateInteractionSettlementStreamProof(proof, verifier)).toEqual(proof);
+    expect(() => createSignedInteractionSettlementStreamProof({ ...payload, signer: other.key })).toThrow(/signer/);
+    const signature = other.key.sign("InteractionSettlementStreamProof", 2, payload);
+    expect(() => validateInteractionSettlementStreamProof({ ...payload, signature }, verifier)).toThrow(/signer/);
+  });
 
   it("forwards interaction-settlement completion through the submission service", async () => {
     const fixture = await createFixture();
@@ -1936,7 +1988,7 @@ function fixtureAuthority(fixture: AssignmentMeshFixture): TestArtifactAuthority
 
 function executorServiceSecurity(
   fixture: AssignmentMeshFixture,
-  authorizationFor: (assignmentId: string) => TestArtifactAuthority = () =>
+  authorizationFor: (assignmentId: string) => TestArtifactAuthority | Promise<TestArtifactAuthority> = () =>
     fixtureAuthority(fixture),
 ) {
   return {
@@ -2087,7 +2139,7 @@ async function createRealProtocolFixture(
         const expectedDigest = ownerControlRequestDigest({
           method: request.method,
           assignmentId: request.assignmentId,
-          ...(request.authority === undefined ? {} : { authority: request.authority }),
+          authority: request.authority ?? grant.scope,
           requestId: request.requestId,
           body: request.body,
         });
@@ -2269,7 +2321,7 @@ async function createRealJobProtocolFixture(
         const expectedDigest = ownerControlRequestDigest({
           method: request.method,
           assignmentId: request.assignmentId,
-          ...(request.authority === undefined ? {} : { authority: request.authority }),
+          authority: request.authority ?? grant.scope,
           requestId: request.requestId,
           body: request.body,
         });

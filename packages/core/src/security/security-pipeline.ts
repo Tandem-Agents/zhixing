@@ -197,6 +197,7 @@ export interface SecurityPipelineOptions {
 }
 
 export interface SecurityEvaluationOptions {
+  readonly preview?: boolean;
   readonly permissionRules?: readonly PermissionRule[];
 }
 
@@ -321,6 +322,7 @@ export class SecurityPipeline {
       toolName,
       toolInput,
       workingDirectory,
+      preview: options.preview,
       ...(options.permissionRules === undefined
         ? {}
         : { permissionRules: options.permissionRules }),

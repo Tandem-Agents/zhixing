@@ -1,3 +1,5 @@
+import type { ToolOutputRequest } from "@zhixing-ai/core/contracts";
+import { readCommittedToolOutput } from "./committed-tool-output.js";
 import type { IEventBus } from "@zhixing-ai/core";
 import type { SchedulerFacade, SchedulerEventMap, SystemHandler } from "@zhixing-ai/core/scheduler";
 import type { PermissionRule } from "@zhixing-ai/core/security";
@@ -16,7 +18,6 @@ import {
 } from "@zhixing-ai/core/scheduler/application";
 import type {
   AuthorityCallContext,
-  AuthorityCapability,
   DataPlaneTicket,
   ExecutionRef,
   JobOccurrence,
@@ -27,6 +28,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   MAX_CONTROL_LEASE_TTL_MS,
+  hasCurrentRuntime,
   dispatchEnvelopeDigest,
   ownerControlRequestDigest,
   protocolDigest,
@@ -78,7 +80,6 @@ import type { ConversationProtocolRuntime } from "./conversation-protocol-runtim
 import type { ExecutorJobOwner } from "./executor-job-owner.js";
 import type { JobStatusDirectory } from "./job-status-directory.js";
 import type { MeshRuntimeAssembly } from "./mesh-runtime-assembly.js";
-import type { AssignmentArtifactAuthority } from "./assignment-mesh-adapter.js";
 import {
   ManualJobSurfaceLifecycle,
   type ManualJobSurfaceSession,
@@ -197,6 +198,7 @@ export class AnchorSchedulerHostLifecycle {
     const manualExecution: ScheduleManualExecutionPort = {
       run: (command) => this.#requireProduct().run(command),
       abort: (command) => this.#requireProduct().abort(command),
+      verifyWriterStop: (command) => this.#requireProduct().verifyWriterStop(command),
     };
     Object.freeze(manualExecution);
     this.management = new ScheduleManagementApplicationService(
@@ -272,6 +274,14 @@ export class AnchorSchedulerHostLifecycle {
       bindingRelease?.();
       await stopFailedGeneration(input.mechanism, error);
     }
+  }
+
+  async readToolOutput(request: ToolOutputRequest) {
+    const owner = this.#current;
+    if (!owner || this.#closed) throw Error("作业所有者不可用");
+    const result = await owner.readToolOutput(request);
+    if (owner !== this.#current || this.#closed) throw Error("作业所有者已换代");
+    return result;
   }
 
   /** 停机收束前兜底：执行端已到终态的指派在 owner 侧收尾，让其中继登记随退役解除。 */
@@ -503,11 +513,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
   readonly #mutationCoordinator: GlobalMutationCommitCoordinator;
   readonly #intentRepository: DeferredGlobalIntentRepository;
   readonly #journals = new Map<string, JobJournal>();
-  readonly #executorByAssignment = new Map<string, string>();
-  readonly #artifactAuthorityByAssignment = new Map<
-    string,
-    AssignmentArtifactAuthority
-  >();
   readonly #ownerDisposers = new Map<string, () => void>();
   readonly #statusDisposers = new Map<string, () => void>();
   readonly #journalLifecycleDisposers = new Map<string, () => void>();
@@ -562,6 +567,12 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       recoverUserJobs: (journal, acceptedJobRunIds) =>
         this.#recoverJournal(journal, acceptedJobRunIds),
       cancelUserJob: (input) => this.#cancel(input),
+      verifyWriterStop: async ({ taskId, assignmentId, executorId, requestId, proof }) => {
+        const { executor, contexts } = this.#executionControl(assignmentId, executorId, taskId);
+        if (!executor.verifyWriterStop) throw Error("目标执行端不支持作业证停");
+        await executor.verifyWriterStop(assignmentId, proof,
+          contexts.create(assignmentId, "executor.verifyWriterStop", { requestId, body: proof }));
+      },
       systemTasks: options.systemTasks,
       schedulerNotices: this.schedulerNotices,
       ...(options.now ? { now: options.now } : {}),
@@ -716,8 +727,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     this.#statusDisposers.clear();
     this.#journalLifecycleDisposers.clear();
     this.#journals.clear();
-    this.#executorByAssignment.clear();
-    this.#artifactAuthorityByAssignment.clear();
     await this.#intentRepository.recover();
     await this.#scheduler.recoverInstalledAuthority();
     await this.#mutationCoordinator.recoverDerivedState();
@@ -782,8 +791,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     this.#statusDisposers.clear();
     this.#journalLifecycleDisposers.clear();
     this.#dispatchers.clear();
-    this.#executorByAssignment.clear();
-    this.#artifactAuthorityByAssignment.clear();
     this.#schedulerNoticeDisposer?.();
     this.#schedulerNoticeDisposer = undefined;
     this.#mutationPublisherDisposer?.();
@@ -856,7 +863,7 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       }
       throw error;
     }
-    const attempt = 1;
+    const attempt = await input.journal.nextAssignmentAttempt(input.occurrence.jobRunId);
     const assignmentId = `assignment:${protocolDigest("JobAssignmentIdentity", 1, {
       taskId: input.occurrence.taskId,
       jobRunId: input.occurrence.jobRunId,
@@ -898,7 +905,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       resourceLease,
       policy: prepared.policy,
     });
-    this.#executorByAssignment.set(assignmentId, prepared.executorId);
     const pending = await input.journal.assign({
       taskId: input.occurrence.taskId,
       jobRunId: input.occurrence.jobRunId,
@@ -908,13 +914,26 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       manifest: unsigned.manifest,
       materialize: () => unsigned,
     });
-    await this.#rememberPending(input.journal, pending);
-    const dispatcher = this.#dispatcher(input.journal, pending);
-    await dispatcher.dispatchPending();
-    await this.#registerManualSurface(input.journal, pending);
-    // 与启动恢复的指派一样由恢复驱动负责：丢失的取消与终态通知都在有界时间内收敛。
-    // 指派若已在派发等待期间退役（调度器已移除），不再为它起驱动
-    if (this.#dispatchers.get(pending.assignmentId) === dispatcher) dispatcher.startRecoveryLoop();
+    await this.#driveAssignment(input.journal, pending, dispatcher => dispatcher.dispatchPending());
+  }
+
+  // The owner has already committed the assignment. Keep its existing driver
+  // responsible for lost responses even when the first transport call throws.
+  async #driveAssignment<T>(
+    journal: JobJournal,
+    pending: PendingJobDispatch,
+    operation: (dispatcher: InProcessJobDispatcher) => Promise<T>,
+  ): Promise<T> {
+    await this.#rememberPending(journal, pending);
+    const dispatcher = this.#dispatcher(journal, pending);
+    const id = pending.assignmentId;
+    try {
+      return await operation(dispatcher);
+    } finally {
+      if (this.#dispatchers.get(id) === dispatcher && !this.#retirementTasks.has(id)) {
+        dispatcher.startRecoveryLoop();
+      }
+    }
   }
 
   async #cancel(input: {
@@ -927,37 +946,17 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       (entry) => entry.dispatch.envelope.work.jobRunId === input.jobRunId,
     );
     if (!candidate) return input.journal.cancel(input);
-    await this.#rememberPending(input.journal, candidate.dispatch);
-    const dispatcher = this.#dispatcher(input.journal, candidate.dispatch);
-    const pendingFence = (await input.journal.pendingCancellations()).find(
-      (item) => item.assignmentId === candidate.assignmentId,
-    );
-    if (pendingFence && pendingFence.fence.requestId === input.requestId) {
+    return this.#driveAssignment(input.journal, candidate.dispatch, async dispatcher => {
+      const pending = (await input.journal.pendingCancellations()).find(
+        item => item.assignmentId === candidate.assignmentId,
+      );
+      if (pending?.fence.requestId !== input.requestId) return dispatcher.cancel(input);
       await dispatcher.recoverCancellations();
-      if (
-        this.#dispatchers.get(candidate.assignmentId) === dispatcher &&
-        !this.#retirementTasks.has(candidate.assignmentId)
-      ) {
-        dispatcher.startRecoveryLoop();
-      }
       const state = await input.journal.currentState(input.jobRunId);
       return state === "cancel-requested"
-        ? {
-            state: "cancel-requested" as const,
-            assignmentId: candidate.assignmentId,
-            fence: pendingFence.fence,
-          }
+        ? { state, assignmentId: candidate.assignmentId, fence: pending.fence } as const
         : { state: state ?? candidate.state };
-    }
-    const result = await dispatcher.cancel(input);
-    if (
-      result.state === "cancel-requested" &&
-      this.#dispatchers.get(candidate.assignmentId) === dispatcher &&
-      !this.#retirementTasks.has(candidate.assignmentId)
-    ) {
-      dispatcher.startRecoveryLoop();
-    }
-    return result;
+    });
   }
 
   async #recoverJournal(
@@ -973,20 +972,16 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
         continue;
       }
       try {
-        await this.#rememberPending(journal, candidate.dispatch);
-        const dispatcher = this.#dispatcher(journal, candidate.dispatch);
-        await dispatcher.dispatchPending();
-        await this.#registerManualSurface(journal, candidate.dispatch);
-        await dispatcher.recoverStarted();
-        // 执行端已到终态的指派在这里收尾，随后由生命周期事件退役，不再起恢复循环
-        if (await dispatcher.reconcileExecutorTerminal(candidate.dispatch.assignmentId)) continue;
-        await dispatcher.recoverCancellations();
-        if (
-          this.#dispatchers.get(candidate.dispatch.assignmentId) === dispatcher &&
-          !this.#retirementTasks.has(candidate.dispatch.assignmentId)
-        ) {
-          dispatcher.startRecoveryLoop();
-        }
+        await this.#driveAssignment(journal, candidate.dispatch, async dispatcher => {
+          await dispatcher.recoverCancellations();
+          const results = await dispatcher.dispatchPending();
+          if (results.some(result => !result.accepted)) return;
+          if (!results.length && hasCurrentRuntime(candidate.dispatch.envelope) &&
+              (candidate.state === "dispatched" || candidate.state === "running")) {
+            await this.#registerManualSurface(journal, candidate.dispatch);
+          }
+          await dispatcher.reconcileExecutorTerminal(candidate.assignmentId);
+        });
       } catch (error) {
         this.#options.onError?.(
           error instanceof Error ? error : new Error(String(error)),
@@ -999,29 +994,17 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     journal: JobJournal,
     pending: PendingJobDispatch,
   ): Promise<void> {
-    const capability = pending.envelope.capabilities[0] as
-      | AuthorityCapability<"job">
-      | undefined;
+    const { assignmentId, envelope, activation } = pending;
+    if (this.#ownerDisposers.has(assignmentId)) return;
+    const capability = envelope.capabilities[0];
     if (!capability) throw new Error("Job assignment has no authority capability");
-    this.#executorByAssignment.set(
-      pending.assignmentId,
-      pending.envelope.executorId,
-    );
-    this.#artifactAuthorityByAssignment.set(pending.assignmentId, {
-      capability,
-      activation: pending.activation,
-    });
-    const route = await journal.interactionRoute(pending.assignmentId);
+    const route = await journal.interactionRoute(assignmentId);
+    if (this.#ownerDisposers.has(assignmentId)) return;
+    const authority = { capability, activation };
     if (route.kind === "surface-ticket") {
-      // Submission ownership is required before local dispatch, independently
-      // of whether interaction flows through a channel relay or a terminal.
-      if (!this.#ownerDisposers.has(pending.assignmentId)) {
-        this.#ownerDisposers.set(pending.assignmentId,
-          this.#options.jobRelays.registerSubmission(pending.assignmentId, journal));
-      }
-      return;
-    }
-    if (!this.#ownerDisposers.has(pending.assignmentId)) {
+      this.#ownerDisposers.set(assignmentId,
+        this.#options.jobRelays.registerSubmission(assignmentId, journal, authority));
+    } else {
       const opening: JobRelayOpening = {
         assignmentId: pending.assignmentId,
         sourceRevision: dispatchEnvelopeDigest(pending.envelope),
@@ -1038,7 +1021,7 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       };
       this.#ownerDisposers.set(
         pending.assignmentId,
-        this.#options.jobRelays.register(opening),
+        this.#options.jobRelays.register(opening, authority),
       );
     }
   }
@@ -1121,6 +1104,37 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     });
   }
 
+  async readToolOutput(request: ToolOutputRequest) {
+    const ref = request.run;
+    if (ref.execution !== "job" || !this.#generationBound ||
+        ref.anchorEpoch !== this.#options.authority.anchorEpoch)
+      throw Error("当前作业不在签发代际");
+    const journal = this.#journals.get(ref.taskId);
+    if (!journal) throw Error("找不到原作业");
+    const { dispatch, outputs } = await journal.publishedOutput(ref.jobRunId);
+    const result = await readCommittedToolOutput(request, outputs, dispatch, () => {
+      if (!this.#generationBound) throw Error("作业控制已结束");
+      return this.#executionControl(dispatch.assignmentId, dispatch.envelope.executorId, ref.taskId);
+    });
+    const current = await journal.taskDefinition();
+    if (!this.#generationBound || !current || current.state === "deleted") throw Error("作业不再可读");
+    return result;
+  }
+
+  #executionControl(assignmentId: string, executorId: string, taskId: string) {
+    const local = executorId === this.#options.authority.executorId;
+    const executor = local ? this.#options.localExecutor : this.#requiredMesh().jobExecutorFor(executorId);
+    if (!executor) throw Error("Local executor role is not enabled on this device");
+    const contexts = jobDispatchContexts({
+      signer: this.#options.authority.signer,
+      ownerDeviceId: this.#options.authority.deviceId,
+      controlLease: () => this.#issuer.controlLeaseFor({
+        assignmentId, taskId, anchorEpoch: this.#options.authority.anchorEpoch, at: this.#clock(),
+      }),
+    });
+    return { local, executor, contexts };
+  }
+
   #dispatcher(
     journal: JobJournal,
     pending: PendingJobDispatch,
@@ -1128,25 +1142,7 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     const key = pending.assignmentId;
     const current = this.#dispatchers.get(key);
     if (current) return current;
-    const local = pending.envelope.executorId === this.#options.authority.executorId;
-    const executor = local
-      ? this.#options.localExecutor
-      : this.#requiredMesh().jobExecutorFor(
-          pending.envelope.executorId,
-          (assignmentId) => this.#artifactAuthority(assignmentId),
-        );
-    if (!executor) throw new Error("Local executor role is not enabled on this device");
-    const contexts = jobDispatchContexts({
-      signer: this.#options.authority.signer,
-      ownerDeviceId: this.#options.authority.deviceId,
-      pending,
-      controlLease: () => this.#issuer.controlLeaseFor({
-        assignmentId: pending.assignmentId,
-        taskId: pending.envelope.work.taskId,
-        anchorEpoch: this.#options.authority.anchorEpoch,
-        at: this.#clock(),
-      }),
-    });
+    const { local, executor, contexts } = this.#executionControl(key, pending.envelope.executorId, pending.envelope.work.taskId);
     const localCancellation =
       local && this.#options.createLocalCancellationSubmission
         ? this.#options.createLocalCancellationSubmission(journal)
@@ -1195,14 +1191,13 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
           throw new Error("Executor job owner retains sealed-bundle recovery");
         },
       },
-      ...(local
-        ? {
-            onDispatchAccepted: (envelope) =>
-              this.#requiredLocalOwner().accept(envelope),
-            onCancelAccepted: (assignmentId) =>
-              this.#requiredLocalOwner().cancelAccepted(assignmentId),
-          }
-        : {}),
+      onDispatchAccepted: async (envelope) => {
+        if (local) this.#requiredLocalOwner().accept(envelope);
+        await this.#registerManualSurface(journal, pending);
+      },
+      ...(local && {
+        onCancelAccepted: (assignmentId: string) => this.#requiredLocalOwner().cancelAccepted(assignmentId),
+      }),
       onRecoveryError: (error) => this.#options.onError?.(error),
       terminalReconciliation: { assignmentId: pending.assignmentId },
     });
@@ -1235,14 +1230,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
     return { targets: await mesh.jobExecutionTargets() };
   }
 
-  #artifactAuthority(assignmentId: string): Promise<AssignmentArtifactAuthority> {
-    const authority = this.#artifactAuthorityByAssignment.get(assignmentId);
-    if (!authority) {
-      return Promise.reject(new Error(`Unknown job assignment ${assignmentId}`));
-    }
-    return Promise.resolve(authority);
-  }
-
   async #handleJobLifecycle(event: JobLifecycleEvent): Promise<void> {
     if (event.kind === "job-state-changed") {
       if (TERMINAL_JOB_STATES.has(event.state as never)) {
@@ -1268,8 +1255,6 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       const disposeOwner = this.#ownerDisposers.get(assignmentId);
       disposeOwner?.();
       this.#ownerDisposers.delete(assignmentId);
-      this.#executorByAssignment.delete(assignmentId);
-      this.#artifactAuthorityByAssignment.delete(assignmentId);
     })().finally(() => {
       if (this.#retirementTasks.get(assignmentId) === retirement) {
         this.#retirementTasks.delete(assignmentId);
@@ -1306,7 +1291,7 @@ export class AnchorSchedulerRuntime implements AnchorScheduleLifecycleMechanism 
       snapshotFor: (executorId) =>
         this.#options.authority.executorCapabilities.snapshotFor(executorId),
       submission: submissionAuthorizer(
-        this.#executorByAssignment,
+        this.#options.jobRelays,
         this.#options.authority.verifier,
       ),
       ingress: schedulerIngressAuthorizer(),
@@ -1415,11 +1400,11 @@ function adaptSystemHandlers(
 }
 
 function submissionAuthorizer(
-  executorByAssignment: ReadonlyMap<string, string>,
+  jobRelays: JobRelayObligationDirectory,
   verifier: AnchorSchedulerRuntimeOptions["authority"]["verifier"],
 ): AssignmentSubmissionAuthorizer {
   return createAssignmentSubmissionAuthorizer({
-    executorIdFor: (assignmentId) => executorByAssignment.get(assignmentId),
+    executorIdFor: assignmentId => jobRelays.authorityFor(assignmentId)?.capability.executorId,
     verifier,
     missingPrincipalMessage: "Job submission requires an assignment capability",
     unauthorizedMessage: "Assignment capability does not authorize this job submission",
@@ -1452,7 +1437,6 @@ function schedulerIngressAuthorizer(): JobIngressAuthorizer {
 function jobDispatchContexts(input: {
   readonly signer: AnchorSchedulerRuntimeOptions["authority"]["signer"];
   readonly ownerDeviceId: string;
-  readonly pending: PendingJobDispatch;
   readonly controlLease: () => import("@zhixing-ai/core/contracts").ControlLease;
 }): InProcessDispatchContextFactory {
   return {

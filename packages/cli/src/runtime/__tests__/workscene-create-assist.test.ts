@@ -168,6 +168,24 @@ describe("runWorksceneCreateAssist", () => {
     expect(deps.create).toHaveBeenCalledWith("写作");
   });
 
+  it("确认返回时已取消，不发起写入", async () => {
+    const controller = new AbortController();
+    const deps = makeDeps({
+      complete: scripted('{"call":{"tool":"workscene_create","input":{"name":"写作"}}}'),
+      confirm: vi.fn(async () => { controller.abort(); return true; }),
+    });
+    expect((await runWorksceneCreateAssist("写作", deps, controller.signal)).kind).toBe("cancelled");
+    expect(deps.create).not.toHaveBeenCalled();
+  });
+
+  it("创建回执丢失，保留未决并阻止智能重试和手动重复创建", async () => {
+    const complete = vi.fn(async () => '{"call":{"tool":"workscene_create","input":{"name":"写作"}}}');
+    const deps = makeDeps({ complete, create: vi.fn(async () => { throw Error("connection lost"); }) });
+    await expect(runWorksceneCreateAssist("写作", deps)).rejects.toThrow("创建结果尚未确认");
+    expect(deps.create).toHaveBeenCalledOnce();
+    expect(complete).toHaveBeenCalledOnce();
+  });
+
   it("模型先声称已创建会被拒绝，真实创建成功后才可 created 收尾", async () => {
     const deps = makeDeps({
       complete: scripted(

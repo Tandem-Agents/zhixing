@@ -1,9 +1,11 @@
-import type { AgentYield, RunResult } from "@zhixing-ai/core/loop";
+import { randomUUID } from "node:crypto";
+import type { AgentYield, RunResult } from "@zhixing-ai/core/types";
 import { parseConversationId } from "@zhixing-ai/core/conversation";
 import { observeLogPhase, type LogRecordPort } from "@zhixing-ai/core/logging";
 import { isWorksceneSupportConversation } from "@zhixing-ai/core/workscene/application";
 import type { IConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import type {
+  AssignmentEngineBinding,
   AssignmentMutationPort,
   AuthorityCallContext,
   DispatchEnvelope,
@@ -17,6 +19,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   canonicalize,
+  dispatchEnvelopeDigest,
   MAX_CONTROL_LEASE_TTL_MS,
   StreamDigestChain,
   type ExecutorCapabilitySnapshot,
@@ -146,12 +149,19 @@ type PreparedAssignment = Awaited<
   ReturnType<ConversationOwnerRuntimeStack["prepareConversationAssignment"]>
 >;
 
+type ConversationEnvelope = Extract<DispatchEnvelope, { execution: "conversation" }>;
+
+export type RecoveredConversationExecution =
+  | "missing" | "active" | "unavailable"
+  | { readonly binding: AssignmentEngineBinding; readonly terminal: boolean; readonly effect: ConversationExecutorExecutionEffect; dispose(): Promise<void> };
+
 export interface ConversationExecutorExecutionEffect {
   readonly runtime: SessionRuntime;
   runKernel: SessionRuntime["run"];
   /** 本执行帧对该分配的执行作用域：startAndReport 之前打开，帧的最终出口关闭。 */
   openExecutionScope(): { close(): void };
-  startAndReport(context: AuthorityCallContext): Promise<void>;
+  startAndReport(context: AuthorityCallContext, envelope: ConversationEnvelope): Promise<AssignmentEngineBinding | undefined>;
+  readonly readApproval: import("@zhixing-ai/core/contracts").AssignmentEngineRun["readApproval"];
   createStream(input: {
     readonly assignmentId: string;
     readonly ref: import("@zhixing-ai/core/contracts").ExecutionRef;
@@ -264,6 +274,11 @@ export interface ConversationExecutorDispatchPlan {
 }
 
 export interface ConversationExecutorDispatchApplication {
+  recoverStarted(input: {
+    readonly envelope: ConversationEnvelope;
+    readonly journal: ConversationRunJournal;
+    readonly contexts: InProcessDispatchContextFactory;
+  }): Promise<RecoveredConversationExecution>;
   reconcileLocalReceipts(): Promise<number>;
   /** 取消已耐久后立即中止本机执行；远端执行仍只经执行器取消链。 */
   stopLocalExecution(assignmentId: string): void;
@@ -313,6 +328,7 @@ export interface ConversationExecutorHostBoundaryOptions {
 }
 
 interface LocalConversationExecutorMechanism {
+  lookupRun(envelope: ConversationEnvelope): Promise<AssignmentEngineBinding | "active" | undefined>;
   reconcileReceipts(): Promise<number>;
   readonly executor: RunExecutorPort;
   cancellationContinuationPending(assignmentId: string): boolean;
@@ -343,6 +359,7 @@ interface LocalConversationSubmission {
   startAndReport(
     assignmentId: string,
     context: AuthorityCallContext,
+    engine?: AssignmentEngineBinding,
   ): Promise<void>;
   createInteractionScope(input: {
     readonly assignmentId: string;
@@ -498,6 +515,43 @@ class DefaultConversationExecutorDispatchApplication
 
   stopLocalExecution(assignmentId: string): void {
     this.#topology.stopLocalExecution(assignmentId);
+  }
+
+  async recoverStarted({
+    envelope, journal, contexts,
+  }: Parameters<ConversationExecutorDispatchApplication["recoverStarted"]>[0]): Promise<RecoveredConversationExecution> {
+    const { executorId, assignmentId, manifest, work } = envelope;
+    if (executorId !== this.#authority.executorId || !this.#topology.hasLocal()) return "unavailable";
+    const target = this.#topology.resolve(executorId, executorId);
+    if (target.kind !== "local") return "unavailable";
+    const local = target.mechanism;
+    const address = await local.lookupRun(envelope);
+    if (address === "active") return address;
+    if (!address || address.v !== 1 || address.inputDigest !== dispatchEnvelopeDigest(envelope)) return "missing";
+    const binding = {
+      executionProfile: { tools: manifest.tools, mcpServers: manifest.mcpServers, providerIds: address.providerIds },
+      deviceDigest: address.deviceDigest,
+    };
+    const failure = await this.#authority.validateConversationRuntimeBinding({ assignmentId, manifest, binding });
+    if (failure) return failure.retryable ? "unavailable" : "missing";
+    const execution = await local.prepare({ conversationId: work.conversationId, assignmentId, manifest, binding });
+    const dispose = () => execution.dispose("assignment-dispose");
+    try {
+      const state = await execution.runtime.engineAuthority?.inspect(address);
+      if (!state || state === "missing" || state === "active") {
+        await dispose();
+        return state ?? "missing";
+      }
+      execution.bindRuntime(binding);
+      return {
+        binding: address, terminal: state !== "recoverable",
+        effect: execution.effect({ assignmentId, journal, contexts, submission: local.createSubmission(journal) }),
+        dispose,
+      };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
   }
 
   async plan(
@@ -789,12 +843,14 @@ class PlannedConversationExecutorDispatch implements ConversationExecutorDispatc
         const state = await journal.runState(
           this.#runId!,
         );
-        if (state === "failed" || state === "cancelled") {
+        if (state === "failed" || state === "cancelled" || state === "uncertain") {
+          input.onRemoteSettled();
           throw new Error(`Remote conversation run terminated in state ${state}`);
         }
         // 远端已开始运行：模型与工具在执行设备上，宿主这边只是等待，让出前台
         if (state === "running") input.foreground?.pause();
         try {
+          if (state==="cancel-requested") await dispatcher.recoverCancellations();
           await dispatcher.recoverStarted();
           await dispatcher.recoverAssignments();
         } catch (error) {
@@ -835,6 +891,7 @@ function createLocalConversationExecutorMechanism(
     throw new Error("Local executor ledger requires executor authority log and resources");
   }
   const ledger = local.ledger ?? createConversationExecutorLedger({
+    engineAuthority:local.runtimeFactory.engineAuthority,
     Constructor: local.ConversationAssignmentLedger,
     authority: executorAuthority!,
     assignmentRecordV2Writes: ASSIGNMENT_RECORD_V2_WRITES_ENABLED,
@@ -869,6 +926,11 @@ function createLocalConversationExecutorMechanism(
   return {
     ledger,
     mechanism: {
+      lookupRun: async envelope => {
+        if (executions.has(envelope.assignmentId)) return "active";
+        const prior = await ledger.executionForHandoff(envelope);
+        return prior?.kind === "started" ? prior.binding : undefined;
+      },
       reconcileReceipts: () => ledger.reconcileSupersededReceipts(),
       cancellationContinuationPending: (assignmentId) => pendingCancellations.has(assignmentId),
       // Owner 已耐久决定取消后的本机止损：只中止本进程执行，停止证明仍由 cancel 取得。
@@ -877,6 +939,8 @@ function createLocalConversationExecutorMechanism(
         dispatch: (...args) => (ledger as RunExecutorPort).dispatch(...args),
         queryLedger: (...args) => ledger.queryLedger(...args),
         supersede: (...args) => ledger.supersede(...args),
+        readToolOutput: (...args) => ledger.readToolOutput(...args),
+    verifyWriterStop:(...args)=>ledger.verifyWriterStop(...args),
         async cancel(assignmentId, fence, context) {
           await ledger.beginOwnerCancellation(assignmentId, fence, context);
           // Never hold the owner terminal operation while waiting for that same
@@ -901,8 +965,8 @@ function createLocalConversationExecutorMechanism(
           owner: journal,
         });
         return {
-          startAndReport: async (assignmentId, context) => {
-            await implementation.startAndReport(assignmentId, context);
+          startAndReport: async (assignmentId, context, engine) => {
+            await implementation.startAndReport(assignmentId, context, engine);
           },
           createInteractionScope(input) {
             const binding: DurableInteractionBinding = {
@@ -996,9 +1060,17 @@ function createLocalConversationExecutorMechanism(
               runtime: runtime!,
               runKernel: (...args) => execution.run(...args),
               openExecutionScope: () => ledger.openExecutionScope(input.assignmentId),
-              startAndReport: async (context) => {
-                await submission.startAndReport(input.assignmentId, context);
+              startAndReport: async (context, envelope) => {
+                const engine = runtime!.engineAuthority;
+                const address = engine && {
+                  v: 1 as const, runId: randomUUID(), inputDigest: dispatchEnvelopeDigest(envelope),
+                  authorityId: engine.id, deviceDigest: input.binding.deviceDigest,
+                  providerIds: input.binding.executionProfile.providerIds,
+                };
+                await submission.startAndReport(input.assignmentId, context, address);
+                return address;
               },
+              readApproval: requestId => ledger.approvalDecision(input.assignmentId, requestId),
               createStream,
               startHeartbeat: () =>
                 startControlHeartbeat(
@@ -1082,6 +1154,17 @@ class RoutedRunExecutorPort implements RunExecutorPort {
     context: AuthorityCallContext,
   ): Promise<void> {
     return this.forAssignment(assignmentId).cancel(assignmentId, fence, context);
+  }
+
+  async readToolOutput(...args: Parameters<NonNullable<RunExecutorPort["readToolOutput"]>>) {
+    const target = this.forAssignment(args[0]);
+    if (!target.readToolOutput) throw Error("目标设备不支持读取原件");
+    return target.readToolOutput(...args);
+  }
+  async verifyWriterStop(...args:Parameters<NonNullable<RunExecutorPort["verifyWriterStop"]>>) {
+    const target=this.forAssignment(args[0]);
+    if (!target.verifyWriterStop) throw Error("目标设备不支持证停");
+    return target.verifyWriterStop(...args);
   }
 
   supersede(

@@ -14,6 +14,7 @@ import { validateJobCommitFence } from "./job.js";
 import { validateCrossDeviceModelSelection } from "./manifest.js";
 import { assertProtocolIdentifier as assertIdentifier } from "./validation.js";
 import { validateMessages } from "./values.js";
+import { isToolOutputRef } from "../types/messages.js";
 
 import { validateWorksceneControl } from "../workscene/continuation.js";
 
@@ -967,7 +968,20 @@ function assertJobBody(
     throw new TypeError("Job commit fence does not bind its bundle");
   }
   assertPlainObject(value.outcome, "Job outcome");
-  assertExactKeys(value.outcome, ["status", "summary"], "Job outcome");
+  const outputs = value.outcome.toolOutputs;
+  assertExactKeys(value.outcome, ["status", "summary", ...(outputs === undefined ? [] : ["toolOutputs"])], "Job outcome");
+  if (outputs !== undefined) {
+    if (!Array.isArray(outputs) || !outputs.length) throw new TypeError("Expected published job outputs");
+    const calls = new Set<string>();
+    for (const output of outputs) {
+      assertPlainObject(output, "Job output");
+      assertExactKeys(output, ["toolUseId", "spillRef"], "Job output");
+      assertIdentifier(output.toolUseId, "Job tool result id");
+      if (!isToolOutputRef(output.spillRef) || calls.has(output.spillRef.callKey))
+        throw new TypeError("Invalid or duplicate job tool output");
+      calls.add(output.spillRef.callKey);
+    }
+  }
   if (value.outcome.status !== "completed" && value.outcome.status !== "failed") {
     throw new TypeError("Job outcome status is invalid");
   }

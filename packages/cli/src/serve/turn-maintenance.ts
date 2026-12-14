@@ -10,7 +10,7 @@
 
 import { buildConversationNamerPrompt, parseConversationId, sanitizeConversationName, type Conversation } from "@zhixing-ai/core/conversation";
 import { extractText } from "@zhixing-ai/core";
-import { userMessageOf } from "@zhixing-ai/core/loop";
+import { userMessageOf } from "@zhixing-ai/core/types";
 import type { TurnCommittedInfo } from "@zhixing-ai/owner-kernel/conversation-manager";
 
 /** 自动命名所需的 meta 仓窄面 */

@@ -5683,17 +5683,16 @@ test("Channel concrete runtime stays behind Host-owned demand ports", async () =
   );
 });
 
-test("Kernel run input has one finite Envelope owner and three production bindings", async () => {
+test("Kernel run input has one finite Envelope owner and both production bindings", async () => {
   const paths = [
     "packages/orchestrator/src/runtime/kernel-run-envelope.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/run-context.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/orchestrator/src/subagent/factory.ts",
     "packages/owner-kernel/src/types.ts",
     "packages/runtime-host/src/session-adapter.ts",
     "packages/runtime-host/src/runtime-host.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
     "packages/cli/src/serve/conversation-assignment-worker.ts",
     ...CONVERSATION_PROTOCOL_CLUSTER_PATHS,
@@ -5729,7 +5728,7 @@ test("Kernel run input has one finite Envelope owner and three production bindin
   );
   assert.deepEqual(
     inspectKernelRunEnvelopeOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => replaceExactlyOnce(
         text,
         /async run\(input: KernelRunEnvelope\): Promise<KernelRunCompletion> \{/u,
@@ -5754,14 +5753,14 @@ test("Kernel run input has one finite Envelope owner and three production bindin
   );
   assert.match(
     inspectKernelRunEnvelopeOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => `${text}\ninterface RunParams { messages: unknown[] }`,
     )).join("\n"),
     /retired RunParams contract remains/,
   );
   assert.match(
     inspectKernelRunEnvelopeOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "const envelope = captureKernelRunEnvelope(input);",
         "const envelope = input;",
@@ -5808,7 +5807,6 @@ test("Kernel run input has one finite Envelope owner and three production bindin
   );
   for (const relative of [
     "packages/runtime-host/src/session-adapter.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
   ]) {
     assert.match(
@@ -5822,7 +5820,7 @@ test("Kernel run input has one finite Envelope owner and three production bindin
   assert.match(
     inspectKernelRunEnvelopeOwnership(mutate(
       "packages/runtime-host/src/runtime-host.ts",
-      (text) => `${text}\nvoid createAgentRuntime({} as never);`,
+      (text) => `${text}\nvoid assembleSession({} as never);`,
     )).join("\n"),
     /second Kernel assembly path/,
   );
@@ -5832,10 +5830,9 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   const paths = [
     "packages/orchestrator/src/runtime/kernel-run-event.ts",
     "packages/orchestrator/src/runtime/kernel-run-envelope.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/runtime-host/src/host-execution.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/runtime-host/src/session-adapter.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
@@ -5849,11 +5846,11 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   assert.deepEqual(inspectKernelRunEventOwnership(records), []);
   assert.deepEqual(
     inspectKernelRunEventOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/runtime-host/src/host-execution.ts",
       (text) => replaceExactlyOnce(
         text,
-        /projectAgentYieldToKernelRunEvent\(value\)/u,
-        "projectAgentYieldToKernelRunEvent(\n              /* equivalent formatting */ value,\n            )",
+        /projectAgentYieldToKernelRunEvent\(event\)/u,
+        "projectAgentYieldToKernelRunEvent(\n              /* equivalent formatting */ event,\n            )",
         "equivalent-kernel-event-projector-format",
       ),
     )),
@@ -5871,9 +5868,9 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   );
   assert.match(
     inspectKernelRunEventOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/runtime-host/src/host-execution.ts",
       (text) => text.replace(
-        "projectAgentYieldToKernelRunEvent(value)",
+        "projectAgentYieldToKernelRunEvent(event)",
         "value",
       ),
     )).join("\n"),
@@ -5881,11 +5878,11 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   );
   assert.match(
     inspectKernelRunEventOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/runtime-host/src/host-execution.ts",
       (text) => replaceExactlyOnce(
         text,
-        /projectAgentYieldToKernelRunEvent\(value\)/u,
-        "value /* projectAgentYieldToKernelRunEvent(value) */",
+        /projectAgentYieldToKernelRunEvent\(event\)/u,
+        "value /* projectAgentYieldToKernelRunEvent(event) */",
         "comment-only-kernel-event-projector",
       ),
     )).join("\n"),
@@ -5893,11 +5890,11 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   );
   assert.match(
     inspectKernelRunEventOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/runtime-host/src/host-execution.ts",
       (text) => replaceExactlyOnce(
         text,
-        /await envelope\.observation\.onEvent\?\.\(\n\s*projectAgentYieldToKernelRunEvent\(value\),\n\s*\);/u,
-        "void projectAgentYieldToKernelRunEvent(value);\n          await envelope.observation.onEvent?.(value);",
+        /await envelope\.observation\.onEvent\(projectAgentYieldToKernelRunEvent\(event\)\);/u,
+        "void projectAgentYieldToKernelRunEvent(event);\n          await envelope.observation.onEvent(event);",
         "unrelated-kernel-event-projector",
       ),
     )).join("\n"),
@@ -5906,13 +5903,13 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   assert.match(
     inspectKernelRunEventOwnership(mutate(
       "packages/runtime-host/src/session-adapter.ts",
-      (text) => text.replace('    case "tool_end":', '    case "tool_finished":'),
+      (text) => text.replace("toRunEvent(event)", "event"),
     )).join("\n"),
     /product projection is not explicit and exhaustive/,
   );
   assert.match(
     inspectKernelRunEventOwnership(mutate(
-      "packages/cli/src/serve/ephemeral-executor.ts",
+      "packages/orchestrator/src/runtime/kernel-run-event.ts",
       (text) => text.replace("  assertKernelRunEvent(event);", ""),
     )).join("\n"),
     /product projection is not explicit and exhaustive/,
@@ -5936,10 +5933,9 @@ test("Kernel run events have one finite owner and explicit two-sided projections
 test("Kernel terminals have one finite owner, zero-copy artifact transfer and three product projections", async () => {
   const paths = [
     "packages/orchestrator/src/runtime/kernel-terminal.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/runtime-host/src/session-adapter.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
@@ -5963,9 +5959,9 @@ test("Kernel terminals have one finite owner, zero-copy artifact transfer and th
   );
   assert.match(
     inspectKernelTerminalOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
-        "projectAgentResultToKernelTerminal(value)",
+        "projectAgentResultToKernelTerminal(result.agentResult)",
         "value",
       ),
     )).join("\n"),
@@ -6000,7 +5996,7 @@ test("Kernel terminals have one finite owner, zero-copy artifact transfer and th
   );
   assert.match(
     inspectKernelTerminalOwnership(mutate(
-      "packages/cli/src/serve/ephemeral-executor.ts",
+      "packages/cli/src/serve/agent-job-runtime.ts",
       (text) => text.replace("  assertKernelTerminal(terminal);", ""),
     )).join("\n"),
     /product projection is not explicit and exhaustive/,
@@ -6016,10 +6012,9 @@ test("Kernel terminals have one finite owner, zero-copy artifact transfer and th
 
 test("Kernel Conformance covers four production bindings and freezes AgentRuntime API", async () => {
   const paths = [
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/runtime-host/src/session-adapter.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
     "packages/executor/src/runtime-role.ts",
     "packages/cli/src/serve/executor-role-runtime.ts",
@@ -6038,7 +6033,7 @@ test("Kernel Conformance covers four production bindings and freezes AgentRuntim
   assert.deepEqual(inspectKernelConformanceAndAgentRuntimeBudget(records), []);
   assert.match(
     inspectKernelConformanceAndAgentRuntimeBudget(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => replaceExactlyOnce(
         text,
         /runOrchestrationV1: \(/u,
@@ -6050,7 +6045,7 @@ test("Kernel Conformance covers four production bindings and freezes AgentRuntim
   );
   assert.match(
     inspectKernelConformanceAndAgentRuntimeBudget(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "export interface AgentRuntime {",
         "export interface AgentRuntime {\n  readonly metadata: unknown;",
@@ -6109,11 +6104,10 @@ test("Kernel Conformance covers four production bindings and freezes AgentRuntim
 
 test("AgentRuntime keeps one internal security chain behind finite public ports", async () => {
   const paths = [
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/runtime-host/src/session-adapter.ts",
     "packages/runtime-host/src/runtime-host.ts",
     "packages/cli/src/serve/agent-job-runtime.ts",
-    "packages/cli/src/serve/ephemeral-executor.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
     relative,
@@ -6126,7 +6120,7 @@ test("AgentRuntime keeps one internal security chain behind finite public ports"
   assert.deepEqual(inspectAgentRuntimeSecurityEncapsulation(records), []);
   assert.match(
     inspectAgentRuntimeSecurityEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "  readonly confirmationBroker: IConfirmationBroker;",
         "  readonly securityPipeline: SecurityPipeline;\n  readonly confirmationBroker: IConfirmationBroker;",
@@ -6136,7 +6130,7 @@ test("AgentRuntime keeps one internal security chain behind finite public ports"
   );
   assert.match(
     inspectAgentRuntimeSecurityEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "\n    confirmationBroker,",
         "\n    permissionStore: permissionStorage,\n    confirmationBroker,",
@@ -6146,7 +6140,7 @@ test("AgentRuntime keeps one internal security chain behind finite public ports"
   );
   assert.match(
     inspectAgentRuntimeSecurityEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "\n    confirmationBroker,",
         "\n    securityImplementation() { return securityPipeline; },\n    confirmationBroker,",
@@ -6163,7 +6157,7 @@ test("AgentRuntime keeps one internal security chain behind finite public ports"
   );
   assert.match(
     inspectAgentRuntimeSecurityEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace("      securityPipeline,", ""),
     )).join("\n"),
     /internal security chain is no longer single and shared/,
@@ -6172,7 +6166,7 @@ test("AgentRuntime keeps one internal security chain behind finite public ports"
 
 test("AgentRuntime keeps workspace resolution internal while Anchor shares one host projection", async () => {
   const paths = [
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/runtime-host/src/session-adapter.ts",
     "packages/runtime-host/src/runtime-host.ts",
     "packages/cli/src/serve/command.ts",
@@ -6189,7 +6183,7 @@ test("AgentRuntime keeps workspace resolution internal while Anchor shares one h
   assert.deepEqual(inspectAgentRuntimeWorkspaceEncapsulation(records), []);
   assert.match(
     inspectAgentRuntimeWorkspaceEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "  readonly confirmationBroker: IConfirmationBroker;",
         "  readonly resolvedWorkspace: ResolvedWorkspace;\n  readonly confirmationBroker: IConfirmationBroker;",
@@ -6199,7 +6193,7 @@ test("AgentRuntime keeps workspace resolution internal while Anchor shares one h
   );
   assert.match(
     inspectAgentRuntimeWorkspaceEncapsulation(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "\n    confirmationBroker,",
         "\n    workspaceMetadata: workspace,\n    confirmationBroker,",
@@ -6238,11 +6232,12 @@ test("AgentRuntime keeps workspace resolution internal while Anchor shares one h
 
 test("TurnContext providers are fixed assembly input before every RuntimeHost issuance", async () => {
   const paths = [
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/runtime-host/src/runtime-host.ts",
     "packages/cli/src/runtime/turn-context-providers.ts",
     "packages/cli/src/serve/command.ts",
     "packages/cli/src/serve/executor-role-runtime.ts",
+    "packages/cli/src/serve/session-host.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
     relative,
@@ -6255,7 +6250,7 @@ test("TurnContext providers are fixed assembly input before every RuntimeHost is
   assert.deepEqual(inspectTurnContextProviderAssembly(records), []);
   assert.match(
     inspectTurnContextProviderAssembly(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "  drainLifecycleDiagnostics(): readonly AgentEventMap[\"lifecycle:warning\"][];",
         "  drainLifecycleDiagnostics(): readonly AgentEventMap[\"lifecycle:warning\"][];\n  registerTurnContextProvider(provider: TurnContextProvider): void;",
@@ -6278,7 +6273,7 @@ test("TurnContext providers are fixed assembly input before every RuntimeHost is
       "packages/runtime-host/src/runtime-host.ts",
       (text) => text.replace(
         "return this.assemble({ runtimeKind: \"ephemeral\", product: projection });",
-        "return createAgentRuntime({} as never);",
+        "return assembleSession({} as never);",
       ),
     )).join("\n"),
     /every issuance path/,
@@ -6286,15 +6281,13 @@ test("TurnContext providers are fixed assembly input before every RuntimeHost is
   assert.match(
     inspectTurnContextProviderAssembly(mutate(
       "packages/cli/src/runtime/turn-context-providers.ts",
-      (text) => text
-        .replace("new SchedulerProvider(deps.getSchedulerStatus)", "new TaskListProvider(() => [])")
-        .replace("new TaskListProvider(() => {", "new SchedulerProvider(() => EMPTY_TASK_STATUS_SUMMARY),\n    new TaskListProvider(() => {"),
+      (text) => text.replace("new SessionSchedule(", "new SessionTasks("),
     )).join("\n"),
     /frozen scheduler\/task-list sequence/,
   );
   assert.match(
     inspectTurnContextProviderAssembly(mutate(
-      "packages/cli/src/serve/command.ts",
+      "packages/cli/src/serve/session-host.ts",
       (text) => text.replace("turnContextProviders: () =>", "providersAfterCreate: () =>"),
     )).join("\n"),
     /one CLI provider assembly factory/,
@@ -6306,18 +6299,32 @@ test("TurnContext providers are fixed assembly input before every RuntimeHost is
     )).join("\n"),
     /ExecutorRuntimeSubstrate/,
   );
+  for (const missing of [
+    "segmentDeps: createSessionSegmentDeps(live)",
+    "decorateRunBus: feedback.decorateRunBus",
+    "onSecurityBlocked: feedback.onSecurityBlocked",
+    "createBlockedRenderer(writer)",
+  ]) {
+    assert.match(inspectTurnContextProviderAssembly(mutate(
+      "packages/cli/src/serve/session-host.ts", text => {
+        assert.ok(text.includes(missing), missing);
+        return text.replace(missing, "skipped");
+      },
+    )).join("\n"), /ExecutorRuntimeSubstrate/);
+  }
 });
 
 test("Kernel model providers are concrete only at the Host edge", async () => {
   const paths = [
     "packages/orchestrator/src/runtime/kernel-model-provider.ts",
     "packages/orchestrator/src/runtime/kernel-runtime-environment.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/runtime-host/src/runtime-host.ts",
     "packages/cli/src/runtime/kernel-runtime-bindings.ts",
     "packages/cli/src/serve/command.ts",
     "packages/cli/src/serve/executor-role-runtime.ts",
+    "packages/cli/src/serve/session-host.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
     relative,
@@ -6330,7 +6337,7 @@ test("Kernel model providers are concrete only at the Host edge", async () => {
   assert.deepEqual(inspectKernelProviderDependencyInversion(records), []);
   assert.match(
     inspectKernelProviderDependencyInversion(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => `import { createProviderRoles } from "@zhixing-ai/providers";\n${text}`,
     )).join("\n"),
     /concrete Provider|concrete Provider\/configuration/,
@@ -6366,12 +6373,17 @@ test("Kernel model providers are concrete only at the Host edge", async () => {
     inspectKernelProviderDependencyInversion(mutate(
       "packages/cli/src/serve/executor-role-runtime.ts",
       (text) => text.replace(
-        "      modelProvider: this.#modelProvider.create({\n        primaryRole,\n        ...(sessionOverride ? { sessionOverride } : {}),\n        ...(primaryRoleOverrides ? { primaryRoleOverrides } : {}),\n      }),",
-        "      modelProvider: {} as never,",
+        "this.#host.createJobRuntime({",
+        "alternateRuntime.createJobRuntime({",
       ),
     )).join("\n"),
     /Executor production issuance/,
   );
+  for (const entry of ["new RuntimeHost(", "execution: bindHostExecution(", "configuration: options.modelConfiguration,"]) {
+    assert.match(inspectKernelProviderDependencyInversion(mutate(
+      "packages/cli/src/serve/session-host.ts", text => text.replace(entry, "bypass"),
+    )).join("\n"), /one concrete Kernel provider edge/);
+  }
   assert.match(
     inspectProductionManifest("packages/orchestrator/package.json", {
       dependencies: { "@zhixing-ai/providers": "workspace:*" },
@@ -6383,10 +6395,12 @@ test("Kernel model providers are concrete only at the Host edge", async () => {
 test("Kernel tool implementations are concrete only at the Host edge", async () => {
   const paths = [
     "packages/orchestrator/src/runtime/kernel-tool-implementation.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/index.ts",
     "packages/orchestrator/package.json",
     "packages/runtime-host/src/runtime-host.ts",
+    "packages/runtime-host/src/host-tools.ts",
+    "packages/runtime-host/src/foreground.ts",
     "packages/runtime-host/src/conversation-runtime-projection.ts",
     "packages/cli/src/runtime/kernel-tool-implementation.ts",
     "packages/cli/src/runtime/assignment-skill-adapter.ts",
@@ -6425,13 +6439,13 @@ test("Kernel tool implementations are concrete only at the Host edge", async () 
 
   assert.deepEqual(inspectKernelToolImplementationDependencyInversion(records), []);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     (text) => `import { BUILTIN_TOOL_FACTORIES } from "@zhixing-ai/tools-builtin";\n${text}`,
   )).join("\n"), /demand-owned Tool port|concrete Tool package/);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
     "packages/orchestrator/src/runtime/kernel-tool-implementation.ts",
     (text) => text.replace(
-      "readonly callText: (prompt: string) => Promise<string>;",
+      "readonly callText: (prompt: string, signal?: AbortSignal) => Promise<string>;",
       "readonly skillMode: SkillMode;",
     ),
   )).join("\n"), /finite, exact and concrete-free/);
@@ -6450,7 +6464,7 @@ test("Kernel tool implementations are concrete only at the Host edge", async () 
     ),
   )).join("\n"), /Executor runtime issuance/);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     (text) => `${text}\nconst leakedSkillTools = createAssignmentSkillPorts(artifactStore);`,
   )).join("\n"), /demand-owned Tool port/);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
@@ -6500,11 +6514,8 @@ test("Kernel tool implementations are concrete only at the Host edge", async () 
     (text) => `${text}\nthrow new Error("Job requested unavailable tools:");`,
   )).join("\n"), /requested-tool policy/);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
-    "packages/orchestrator/src/tools/task.ts",
-    (text) => text.replace(
-      "securityPipeline: env.securityPipeline,",
-      "securityPipeline: createIndependentSecurityPipeline(),",
-    ),
+    "packages/runtime-host/src/host-tools.ts",
+    (text) => text.replace("security!.inspect(", "independent.inspect("),
   )).join("\n"), /parent controlled-effect chain/);
   assert.match(inspectProductionManifest("packages/orchestrator/package.json", {
     dependencies: { "@zhixing-ai/tools-builtin": "workspace:*" },
@@ -6815,7 +6826,7 @@ test("Anchor tool and MCP projection is outside the one generic RuntimeHost issu
     "packages/cli/src/serve/workscene-agent-guidance.ts",
     "packages/runtime-host/src/runtime-host.ts",
     "packages/runtime-host/src/conversation-runtime-projection.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/cli/src/serve/builtin-extra-tools.ts",
     "packages/cli/src/serve/segment-deps.ts",
     "packages/cli/src/serve/workmode-tools.ts",
@@ -6892,7 +6903,7 @@ test("Anchor tool and MCP projection is outside the one generic RuntimeHost issu
   );
   assert.match(
     inspectWorksceneRuntimeProjectionBoundary(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => `${text}\nconst sceneId = "kernel-owned";`,
     )).join("\n"),
     /Kernel assembly still interprets Workscene product identity/,
@@ -7466,11 +7477,11 @@ test("Trust Administration management has one domain application and Product API
     "packages/cli/src/security/commands.ts",
     "packages/cli/src/security/trust-rule-arg-provider.ts",
     "packages/orchestrator/src/security/secure-executor.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/orchestrator/src/runtime/kernel-security-execution.ts",
     "packages/orchestrator/src/tools/task.ts",
     "packages/orchestrator/src/subagent/factory.ts",
-    "packages/orchestrator/src/subagent/loop-runner.ts",
+    "packages/orchestrator/src/subagent/child-run.ts",
     "packages/orchestrator/src/orchestration/agent-node-executor.ts",
   ];
   const records = await Promise.all(paths.map(async (relative) => ({
@@ -7479,7 +7490,7 @@ test("Trust Administration management has one domain application and Product API
   })));
   assert.deepEqual(inspectTrustAdministrationOwnership(records), []);
   // Agent runtime 只从组合出的 securityExecution 取规则；权限物理机制只有一份持久存储，内存视图都接它
-  const agentRuntimeSource = "packages/orchestrator/src/runtime/create-agent-runtime.ts";
+  const agentRuntimeSource = "packages/orchestrator/src/runtime/session-services.ts";
   const permissionInfrastructureSource = "packages/cli/src/serve/permission-storage-infrastructure.ts";
   const permissionFailure = /Permission file mechanism is not confined to the one Host infrastructure adapter/;
   assertMutationTable(inspectTrustAdministrationOwnership, records, [
@@ -7543,7 +7554,7 @@ test("Trust Administration management has one domain application and Product API
   );
   assert.match(
     inspectTrustAdministrationOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => `${text}\nconst fallbackStore = new PermissionStore();`,
     )).join("\n"),
     /internal security chain|not confined to the one Host infrastructure adapter/,
@@ -7598,7 +7609,7 @@ test("Trust Administration management has one domain application and Product API
   );
   assert.match(
     inspectTrustAdministrationOwnership(mutate(
-      "packages/orchestrator/src/subagent/loop-runner.ts",
+      "packages/orchestrator/src/subagent/child-run.ts",
       (text) => text.replace(
         "securityApproval: opts.securityApproval,",
         "",
@@ -8597,7 +8608,7 @@ test("Skill Catalog management, load, save, admission and Kernel projection have
     "packages/cli/src/runtime/kernel-tool-implementation.ts",
     "packages/core/src/protocol/assignment-mutation.ts",
     "packages/cli/src/serve/assignment-global-state-ports.ts",
-    "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+    "packages/orchestrator/src/runtime/session-services.ts",
     "packages/core/src/protocol/execution-asset-snapshot.ts",
     "packages/cli/src/serve/execution-asset-cache.ts",
     "packages/tools-builtin/src/skill.ts",
@@ -9778,7 +9789,7 @@ test("Skill Catalog management, load, save, admission and Kernel projection have
   );
   assert.match(
     inspectSkillCatalogApplicationOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "entryInstanceEpoch === instanceEpoch",
         "true",
@@ -9788,7 +9799,7 @@ test("Skill Catalog management, load, save, admission and Kernel projection have
   );
   assert.match(
     inspectSkillCatalogApplicationOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => `${text}\nimport { SkillCatalogKernelProjectionApplicationService } from "@zhixing-ai/core/skills/catalog";`,
     )).join("\n"),
     /reconstructs Skill projection/,
@@ -9805,7 +9816,7 @@ test("Skill Catalog management, load, save, admission and Kernel projection have
   );
   assert.match(
     inspectSkillCatalogApplicationOwnership(mutate(
-      "packages/orchestrator/src/runtime/create-agent-runtime.ts",
+      "packages/orchestrator/src/runtime/session-services.ts",
       (text) => text.replace(
         "target[projection.segment] = projection.content;",
         "for (const contribution of projection.contributions) target[contribution.segment] = contribution.content;",
@@ -10342,7 +10353,7 @@ test("Skill Catalog management, load, save, admission and Kernel projection have
     inspectSkillCatalogApplicationOwnership(mutate(
       "packages/core/src/skills/catalog-admission-service.ts",
       (text) => text.replace(
-        "candidate.digest !== pending.digest",
+        "candidate.digest !== pending.report.candidateDigest",
         "false",
       ),
     )).join("\n"),

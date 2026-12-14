@@ -1,3 +1,5 @@
+import { bindHostExecution } from "../runtime/engine-adapters.js";
+import { invokeWithPolicy } from "../../../orchestrator/src/security/__tests__/exercise-policy.js";
 import { TerminalInformationCommands } from "../terminal/information-commands.js";
 import { RpcManagementFacade } from "../runtime/rpc-management-facade.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -41,9 +43,9 @@ import {
   LOCAL_LOG_OWNER,
 } from "./access.js";
 import { configureLogs } from "./configuration.js";
-import { createTaskTool } from "../../../orchestrator/src/tools/task.js";
+import { createTaskTool, bindTask } from "../../../orchestrator/src/tools/task.js";
+import { createToolSecurity } from "../../../orchestrator/src/security/secure-executor.js";
 import { runContextStorage } from "../../../orchestrator/src/runtime/run-context.js";
-import { createSecureExecuteTool } from "../../../orchestrator/src/security/secure-executor.js";
 import {
   BoundaryRegistry,
   SecurityPipeline,
@@ -51,7 +53,7 @@ import {
 } from "@zhixing-ai/core/security";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { createEventBus } from "@zhixing-ai/core/events";
-import { MockLLMProvider } from "@zhixing-ai/core/loop";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { declaredPeer } from "./__tests__/declared-peer.js";
 import type { AgentEventMap, ToolDefinition } from "@zhixing-ai/core/types";
 
@@ -310,7 +312,7 @@ describe("unified native log access", () => {
         ),
       );
     const tools = createLogQueryTools(f.access.api, () => LOCAL_LOG_OWNER);
-    const execute = createSecureExecuteTool({
+    const execute = invokeWithPolicy({
       pipeline: new SecurityPipeline({
         sessionType: "ci",
         toolBoundaryRegistry: BoundaryRegistry.fromTools(tools),
@@ -372,55 +374,39 @@ describe("unified native log access", () => {
       },
     };
     const provider = new MockLLMProvider([
+      { toolCalls: [{ id: "delegation-one", name: "Task", input: { description: "trace", prompt: "Read evidence", logOnly: true } }] },
       { toolCalls: [{ id: "query", name: "log_search", input: {} }] },
       { toolCalls: [{ id: "escape", name: "read", input: { path: f.home } }] },
-      { text: "finished" },
+      { text: "finished" }, { text: "main done" },
     ]);
-    const role = {
-      provider,
-      model: "mock-model",
-      chat: provider.chat.bind(provider),
-    };
+
     const securityApproval = {
       contextId: { kind: "main" as const },
       recordApproval: () => ({ kind: "recorded" as const }),
     };
-    const task = createTaskTool({
-      provider,
-      model: "mock-model",
-      llmRoles: { main: role, light: role, power: role },
-      securityPipeline: new SecurityPipeline({
-        sessionType: "ci",
-        toolBoundaryRegistry: BoundaryRegistry.fromTools(parentTools),
-      }),
-      securityApproval,
-      workspace: f.home,
-      parentBroker: new ConfirmationBroker(),
-      parentTools: [...parentTools, dangerous],
-      childToolNames: ["read", "log_search", "log_read"],
-      riskMaxTokens: 1_000_000,
+    const env = { workspace: f.home, childToolNames: ["read", "log_search", "log_read"], riskMaxTokens: 1_000_000 };
+    const task = createTaskTool(env);
+    const security = createToolSecurity({
+      pipeline: new SecurityPipeline({ sessionType: "ci", toolBoundaryRegistry: BoundaryRegistry.fromTools([...parentTools,task]) }),
+      securityApproval, broker: new ConfirmationBroker(), originalExecute: (tool,args,ctx) => tool.call(args,ctx),
     });
     const run = {
       bus: createEventBus<AgentEventMap>({ lineage: "main" }),
       lineage: "main",
       conversationId: "a",
     };
-    const result = await runContextStorage.run(run, () =>
-      task.call(
-        { description: "trace", prompt: "Read evidence", logOnly: true },
-        {
-          workingDirectory: f.home,
-          abortSignal: new AbortController().signal,
-          toolCallId: "delegation-one",
-        },
-      ),
-    );
-    expect(result.isError).toBe(false);
-    expect(provider.calls[0]!.tools.map((tool) => tool.name).sort()).toEqual([
+    const messages = [{role: "user" as const, content: [{type:"text" as const, text:"trace"}]}];
+    const result = await runContextStorage.run(run, () => bindHostExecution().run({
+      envelope: { modelInput: {messages}, identity:{turnIndex:0}, control:{}, observation:{}, correctness:{} },
+      messages, provider, model:"mock-model", systemPrompt: () => "test", toolContext: {workingDirectory: f.home},
+      tools:[task, ...parentTools, dangerous], security, task:bindTask(env, [...parentTools,dangerous], run),
+    }));
+    expect(result.agentResult.reason).toBe("completed");
+    expect(provider.calls[1]!.tools.map((tool) => tool.name).sort()).toEqual([
       "log_read",
       "log_search",
     ]);
-    const history = JSON.stringify(provider.calls.at(-1)!.messages);
+    const history = JSON.stringify(provider.calls.at(-2)!.messages);
     expect(history).toContain("conversation:a");
     expect(history).not.toContain("conversation:b");
     expect(history).toContain("read");
@@ -446,7 +432,7 @@ describe("unified native log access", () => {
     let executed = 0,
       active = true,
       admissionCount = 0;
-    const execute = createSecureExecuteTool({
+    const execute = invokeWithPolicy({
       pipeline: new SecurityPipeline({
         sessionType: "ci",
         toolBoundaryRegistry: BoundaryRegistry.fromTools(tools),

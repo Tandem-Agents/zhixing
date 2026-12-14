@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { buildWorksceneChangeSummary, normalizeSceneName, normalizeWorkdir, probeWorkdir } from "@zhixing-ai/core/workscene";
-import { runToolLoop, type ToolLoopProgress, type ToolLoopSpec, type ToolLoopTool } from "@zhixing-ai/core/tool-loop";
+import { runTextActions } from "@zhixing-ai/runtime-host/text-actions";
+import type { TextAction, TextActionProgress, TextActionRequest } from "@zhixing-ai/core/types";
 import type { WorksceneSummary } from "@zhixing-ai/rpc";
 import type { SelectionRequest } from "../tui/selection/types.js";
 
@@ -41,7 +42,7 @@ export interface WorksceneCreateAssistDeps {
     signal?: AbortSignal,
   ) => Promise<boolean>;
   readonly askUser: (question: string, signal?: AbortSignal) => Promise<string | null>;
-  readonly onProgress?: (message: string, progress: ToolLoopProgress) => void;
+  readonly onProgress?: (message: string, progress: TextActionProgress) => void;
 }
 
 type AssistFinal =
@@ -79,6 +80,15 @@ export async function runWorksceneCreateAssist(
       exchanges,
       getCreatedScene: () => createdScene,
       isCancelled: () => cancelled,
+      confirm: async (input, sig) => {
+        if (createdScene) return true;
+        const proposal = await prepareCreateProposal(input);
+        sig.throwIfAborted();
+        if (await deps.confirm(proposal, sig)) return true;
+        cancelled = true;
+        interaction.abort();
+        return false;
+      },
       create: async (input, sig) => {
         if (cancelled) return { ok: false, cancelled: true, message: '用户取消了本次创建' };
         if (createdScene) {
@@ -91,17 +101,7 @@ export async function runWorksceneCreateAssist(
         }
 
         const proposal = await prepareCreateProposal(input);
-        const confirmed = await deps.confirm(proposal, sig);
-        if (!confirmed) {
-          cancelled = true;
-          interaction.abort();
-          return {
-            ok: false,
-            cancelled: true,
-            message: "用户取消了本次创建",
-          };
-        }
-
+        sig?.throwIfAborted();
         const scene = proposal.workdir
           ? await deps.createWithLocalWorkspace(proposal.name, proposal.workdir)
           : await deps.create(proposal.name);
@@ -116,7 +116,7 @@ export async function runWorksceneCreateAssist(
       },
     });
 
-    const result = await runToolLoop(spec, {
+    const result = await runTextActions(spec, {
       complete: deps.complete,
       ...(deps.onProgress
         ? {
@@ -128,6 +128,7 @@ export async function runWorksceneCreateAssist(
 
     if (createdScene) return { kind: "created", scene: createdScene };
     if (cancelled) return { kind: "cancelled" };
+    if (result.kind === "error" && result.uncertain) throw new Error("创建结果尚未确认，请先在工作场景列表核实。");
 
     if (result.kind === "error") {
       if (signal?.aborted || result.reason === "aborted") return { kind: "cancelled" };
@@ -187,7 +188,7 @@ export function createWorksceneCreateSelectionRequest(
 }
 
 export function worksceneCreateAssistProgressText(
-  progress: ToolLoopProgress,
+  progress: TextActionProgress,
 ): string {
   if (progress.phase === "deciding") return "正在理解新场景需求...";
   if (progress.tool === "workscene_create") {
@@ -203,14 +204,15 @@ interface CreateAssistSpecOptions {
   readonly exchanges: readonly Exchange[];
   readonly getCreatedScene: () => WorksceneSummary | null;
   readonly isCancelled: () => boolean;
+  readonly confirm: NonNullable<TextAction["confirm"]>;
   readonly create: (
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ) => Promise<Record<string, unknown>>;
 }
 
-function createAssistSpec(opts: CreateAssistSpecOptions): ToolLoopSpec<AssistFinal> {
-  const createTool: ToolLoopTool<Record<string, unknown>, Record<string, unknown>> = {
+function createAssistSpec(opts: CreateAssistSpecOptions): TextActionRequest<AssistFinal> {
+  const createTool: TextAction<Record<string, unknown>, Record<string, unknown>> = {
     name: "workscene_create",
     description:
       "创建一个新的工作场景。信息足够时才调用；name 必填，workdir 可选且必须是本机绝对路径。",
@@ -222,6 +224,7 @@ function createAssistSpec(opts: CreateAssistSpecOptions): ToolLoopSpec<AssistFin
       },
       required: ["name"],
     },
+    confirm: opts.confirm,
     run: opts.create,
   };
 

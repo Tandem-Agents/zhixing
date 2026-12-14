@@ -2307,7 +2307,7 @@ function assertJobRunState(value: unknown, label: string): void {
 }
 
 function assertUncertainResolutionTargetState(value: unknown, label: string): void {
-  if (value !== "queued" && value !== "cancelled" && value !== "failed") {
+  if (value !== "uncertain" && value !== "queued" && value !== "cancelled" && value !== "failed") {
     throw new TypeError(`${label} is invalid`);
   }
 }

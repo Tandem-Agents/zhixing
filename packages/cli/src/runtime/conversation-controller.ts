@@ -19,7 +19,7 @@ import { PendingInputReceiptError } from "./rpc-conversation-facade.js";
  *   模式视图由对话全域键纯函数派生。
  */
 
-import { finalAssistantMessageOf, type AgentYield } from "@zhixing-ai/core/loop";
+import { finalAssistantMessageOf, type AgentYield } from "@zhixing-ai/core/types";
 import { advancementExecutionTurnId } from "@zhixing-ai/core/advancement/proposal-identity";
 import { validateSessionProcessProjection, type SessionProcessProjection, type SessionProcessSource, type SessionPresentationProfile } from "@zhixing-ai/rpc/session-wire";
 import { resolveWorksceneMainReturn } from "@zhixing-ai/core/workscene/application";

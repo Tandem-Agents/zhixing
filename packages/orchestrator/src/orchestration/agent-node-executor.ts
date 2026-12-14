@@ -30,6 +30,7 @@ export type RunChildAgentForOrchestrationV1 = (
 ) => Promise<ChildAgentResult>;
 
 export interface AgentNodeExecutorOptionsV1 {
+  readonly execution: import("../runtime/invocation.js").RuntimeExecution;
   readonly provider: LLMProvider;
   readonly model: string;
   readonly loopThinking?: ThinkingConfig;
@@ -87,6 +88,7 @@ export class ChildAgentNodeExecutorV1 implements AgentNodeExecutorV1 {
     const selectedModel = selectNodeModel(this.options, node.policy.modelRole);
     const selectedRole = node.policy.modelRole ?? this.options.effectivePrimaryRoleName;
     const result = await this.runChildAgent({
+      execution: this.options.execution,
       provider: selectedModel.provider,
       model: selectedModel.model,
       loopThinking: selectedModel.loopThinking,

@@ -55,7 +55,7 @@ import {
  * 与 OpenClaw 的 DEFAULT_EXEC_APPROVAL_TIMEOUT_MS 对齐,
  * 给用户足够的时间切到其它终端处理事情再回来。
  */
-const DEFAULT_CONFIRMATION_TIMEOUT_MS = 30 * 60 * 1000;
+export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 30 * 60 * 1000;
 
 // ─── ANSI 剥离(独立于 tui 层,避免跨目录依赖) ───
 

@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 /**
  * SessionRuntime 适配器测试 — 用 mock AgentRuntime 验证 callback → AsyncGenerator 桥接。
  *
@@ -15,12 +16,12 @@ import { describe, it, expect, vi } from "vitest";
 import { AgentError, type AgentEventMap, type Message } from "@zhixing-ai/core";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { getAbortReason, type AbortReason } from "@zhixing-ai/core/interrupt";
-import { type AgentResult, type AgentYield } from "@zhixing-ai/core/loop";
+import { type AgentResult, type AgentYield } from "@zhixing-ai/core/types";
 import {
   createAssignmentRuntimeAdapter,
   createOwnerRuntimeAdapter,
 } from "@zhixing-ai/runtime-host/session-adapter";
-import type { RunResult } from "@zhixing-ai/core/loop";
+import type { RunResult } from "@zhixing-ai/core/types";
 import type {
   AgentRuntime,
   KernelRunEnvelope,
@@ -606,6 +607,21 @@ describe("createOwnerRuntimeAdapter", () => {
       contextId: { kind: "main" },
       workspacePath: null,
     });
+  });
+
+  it("releases a shared cancellation source on normal return and on synchronous producer failure", async () => {
+    const parent = new AbortController();
+    const agent = createMockAgentRuntime();
+    const adapter = createOwnerRuntimeAdapter("controller", agent);
+    const consume = async () => {
+      for await (const event of adapter.run([um("work")], { abortSignal: parent.signal })) expect(event.type).toBeTruthy();
+    };
+    for (let i=0;i<12;i++) await consume();
+    expect(getEventListeners(parent.signal, "abort")).toHaveLength(0);
+    agent.run=()=>{throw Error("synchronous");};
+    await expect(consume()).rejects.toThrow("synchronous");
+    expect(getEventListeners(parent.signal, "abort")).toHaveLength(0);
+    await adapter.dispose();
   });
 
   it("bounds slow-consumer text and preserves semantic barriers without losing or mutating deltas", async () => {

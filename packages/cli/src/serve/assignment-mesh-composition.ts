@@ -142,7 +142,6 @@ export class AssignmentMeshComposition {
     peerDeviceId: string,
     input: Omit<
       ConstructorParameters<typeof MeshRunExecutorPort>[0],
-      | "client"
       | "artifacts"
       | "receiver"
       | "signer"
@@ -158,7 +157,6 @@ export class AssignmentMeshComposition {
       localDeviceId: this.options.identity.localDeviceId,
       peerDeviceId,
       ...(this.options.identity.clock ? { clock: this.options.identity.clock } : {}),
-      client: this.options.connections.client(peerDeviceId),
     });
   }
 

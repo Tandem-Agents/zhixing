@@ -1,3 +1,8 @@
+import { readTurnContext } from "./owner-turn-context.js";
+import { Buffer } from "node:buffer";
+import type { Message } from "@zhixing-ai/core";
+import type { ArtifactStore } from "@zhixing-ai/core/authority";
+import { canonicalize } from "@zhixing-ai/core/protocol";
 import type { ConversationDispatch, IngressContext } from "@zhixing-ai/core/contracts";
 import { isProgramOrigin } from "@zhixing-ai/core/conversation";
 import type { TurnContext } from "@zhixing-ai/core/types";
@@ -29,7 +34,8 @@ export function executionTurnContext(
   caller?: TurnContext,
 ): TurnContext {
   const ingress = work.ingress;
-  const { turnOrigin: callerOrigin, ...rest } = caller ?? {};
+  const { turnOrigin: callerOrigin, ownerContext: _owner, requiredUserContext: _required, ...rest } = caller ?? {};
+  const ownerContext = readTurnContext(work);
   const durable = ingress.turnOrigin;
   const programOrigin = isProgramOrigin(ingress);
   const reduced =
@@ -56,7 +62,10 @@ export function executionTurnContext(
     ...(ingress.kind === "channel" ? { emissionTarget: ingress.replyTarget } : {}),
     ...(effectiveOrigin ? { turnOrigin: effectiveOrigin } : {}),
     worksceneTasks: readWorksceneTaskContext(work.controlContext),
-    ...(requiredUserContext ? { requiredUserContext } : {}),
+    ...(ownerContext ? { ownerContext } : {}),
+    ...(requiredUserContext ? { requiredUserContext } :
+      !programOrigin && !effectiveOrigin?.advancementExecution && ownerContext?.acceptance
+        ? { requiredUserContext: [{ text: ownerContext.acceptance }] } : {}),
   };
 }
 
@@ -75,4 +84,21 @@ export function withoutRecoveredSurfaceCapabilities(
       },
     },
   };
+}
+
+export async function loadWindowMessages(
+  envelope: { readonly work: ConversationDispatch },
+  artifacts: ArtifactStore,
+): Promise<readonly Message[]> {
+  const input = envelope.work.windowInput;
+  if (input.t !== "full") {
+    throw new Error("Executor requires a full window after losing its local base");
+  }
+  if (Array.isArray(input.messages)) return input.messages;
+  const text = Buffer.from(await artifacts.get(input.messages.ref)).toString("utf8");
+  const value = JSON.parse(text) as unknown;
+  if (canonicalize(value) !== text || !Array.isArray(value)) {
+    throw new TypeError("Conversation window artifact is not a canonical message array");
+  }
+  return value as Message[];
 }

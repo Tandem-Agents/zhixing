@@ -11,7 +11,15 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
-import { SchedulerProvider, TaskListProvider } from "@zhixing-ai/core/context";
+import { SchedulerProvider, TaskListProvider, TurnContextInjector, createAppendOnlyTurnContextState } from "@zhixing-ai/core/context";
+import { createEventBus } from "@zhixing-ai/core/events";
+import { type AgentEventMap, userMessage } from "@zhixing-ai/core/types";
+import type { AssignmentMutationOverlayRecord, AssignmentMutationPort } from "@zhixing-ai/core/contracts";
+import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
+import { createTaskListTool } from "@zhixing-ai/tools-builtin";
+import { createAnchorConversationTaskListToolApplication } from "../../serve/conversation-task-list-application.js";
+import { createTaskListReaderFromService } from "../../serve/segment-deps.js";
+import { exerciseSession } from "./engine-probe.js";
 import { type TaskStatusSummary } from "@zhixing-ai/core/scheduler";
 import { TaskListService } from "@zhixing-ai/core/conversation/application";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
@@ -65,6 +73,66 @@ describe("createCliTurnContextProviders — 装配契约", () => {
         new TaskListService(new InMemoryTaskListStore()),
     };
   }
+
+  it.each(["inline", "append"] as const)("reads only this assignment's active tasks before every %s send", async mode => {
+    const id = "current";
+    const service = new TaskListService(new InMemoryTaskListStore());
+    await service.set(id, [{ id: "local", content: "stale host cache", status: "pending" }]);
+    const rows: AssignmentMutationOverlayRecord[] = [];
+    const mutations: AssignmentMutationPort = {
+      execution: "conversation", assignmentId: "assignment-one",
+      async stage({ mutation, operationId, domain }) {
+        const receipt = { requestId: operationId, recordSeq: rows.length + 1, mutationDigest: "sha256:" + "0".repeat(64) };
+        rows.push({ ...receipt, mutation, domain });
+        return { kind: "assignment-mutation-staged", ...receipt };
+      },
+      async readOverlay() { return structuredClone(rows); },
+    };
+    const scope = {
+      conversationId: id, lineage: "main", bus: createEventBus<AgentEventMap>(), assignmentMutations: mutations,
+      ownerContext: { tasks: { title: "任务", body: "owner task" }, scheduler: { title: "日程", body: "owner schedule" }, inProgress: false },
+    };
+    const provider = new MockLLMProvider([
+      { toolCalls: [{ id: "set", name: "task_list", input: { items: [{ content: "new step", status: "in_progress" }] } }] },
+      { toolCalls: [{ id: "clear", name: "task_list", input: { items: [] } }] },
+      { text: "done" },
+    ]);
+    const messages = [userMessage("update")];
+    const fresh = () => createCliTurnContextProviders(makeDeps({ taskListService: service }))
+      .reduce((injector, next) => injector.register(next), new TurnContextInjector());
+    const { result } = await runContextStorage.run(scope, () => exerciseSession({
+      provider, model: "mock-model", messages, conversationId: id, turnContextInjector: fresh(),
+      prefixProjectionState: mode === "append" ? createAppendOnlyTurnContextState(messages) : undefined,
+      tools: [createTaskListTool(() => id, createAnchorConversationTaskListToolApplication())],
+    }));
+    expect(result.reason).toBe("completed");
+    expect(rows).toHaveLength(2);
+    // Inspect the injected block, not the tool output or historical prompts.
+    const blocks = provider.calls.map(call => call.messages.at(-1)?.content
+      .find(part => part.type === "text")?.text.split("</turn-context>")[0]);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]).toContain("owner task");
+    expect(blocks[1]).toContain("[~] new step");
+    expect(blocks[1]).not.toContain("owner task");
+    expect(blocks[2]).not.toMatch(/new step|owner task/);
+    for (const block of blocks) {
+      expect(block).toContain("owner schedule");
+      expect(block).not.toContain("stale host cache");
+    }
+    const reader = createTaskListReaderFromService(service);
+    await runContextStorage.run(scope, async () => {
+      expect(await reader.hasInProgress(id)).toBe(false);
+      expect(await fresh().capture()).not.toMatch(/new step|owner task/);
+    });
+    const previous = { ...mutations, readOverlay: async () => rows.slice(0, 1) };
+    await runContextStorage.run({ ...scope, assignmentMutations: previous }, async () => {
+      expect(await reader.hasInProgress(id)).toBe(true);
+      expect(await fresh().capture()).toContain("[~] new step");
+    });
+    expect(scope.ownerContext.tasks.body).toBe("owner task");
+    expect(service.getAllTasks(id)[0]?.content).toBe("stale host cache");
+    expect(messages).toEqual([userMessage("update")]);
+  });
 
   it("创建 frozen SchedulerProvider + TaskListProvider exact-set", () => {
     const providers = createCliTurnContextProviders(makeDeps());

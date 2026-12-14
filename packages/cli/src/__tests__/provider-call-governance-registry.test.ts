@@ -22,13 +22,13 @@ const GOVERNED_CALL_SITES: ReadonlyArray<{
 }> = [
   {
     file: "cli/src/serve/conversation-protocol/turn-execution.ts",
-    marker: "modelCallResourceMeter: {",
+    marker: "modelCallResourceMeter: assignmentModelMeter(",
     governance: "assignment 根租约 meter——正常 durable run（reserveUsage/consume，失败先 flush）",
   },
   {
     file: "cli/src/serve/conversation-protocol/recovery-scheduler.ts",
     marker: "sessionId: `recovered-perspectives:${conversationId}`",
-    governance: "assignment meter 经恢复 synthetic runtime 透传（modelCallMetering 共享序列）",
+    governance: "assignment meter 经恢复 synthetic runtime 透传（新请求独立计量）",
   },
   {
     file: "cli/src/serve/conversation-perspectives-correctness.ts",
@@ -122,6 +122,7 @@ describe("provider call governance registry", () => {
       readonly expected: number;
       readonly nature: string;
     }> = [
+      { file: "cli/src/runtime/model-runtime-port.ts", expected: 1, nature: "已准入调用的实际连接代理，按当前连接代际拦截撤权并传递取消" },
       { file: "cli/src/runtime/configuration-application.ts", expected: 2, nature: "配置应用的依赖端口类型与调用；由管理 RPC llmComplete 注入" },
       { file: "cli/src/terminal/application.ts", expected: 3, nature: "N 向治理宿主的 llmComplete 转发：配置应用与场景创建；无本地 Provider" },
       {

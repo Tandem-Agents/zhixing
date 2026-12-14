@@ -17,7 +17,7 @@
  *      `DEFAULT_SUB_*` 常量(zhixing.config.json 覆盖配置时锚点)
  *
  * **不导出**(internal,仅同包消费):
- *   - `runSubAgentLoop` / `SubAgentLoopResult` / `RunSubAgentLoopOptions`
+ *   - `executeChild` / `ChildOutcome` / `RunSubAgentLoopOptions`
  *     (factory 内部驱动,使用门槛高 — 调用方需自备 system prompt / tools /
  *     messages / broker / bus,绕过 runChildAgent 的 cleanup discipline。
  *     未来若 background agent 等场景真正需要,在此处显式追加导出 +

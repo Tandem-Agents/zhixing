@@ -4,6 +4,7 @@ import {
   isTextProtocolState,
   isThinkingProtocolState,
   isToolResultDisposition,
+  isToolOutputRef,
   type ContentBlock,
   type ImageSource,
   type Message,
@@ -271,7 +272,7 @@ function validateContentBlock(value: unknown, label: string): ContentBlock {
       }
       return value as unknown as ContentBlock;
     case "tool_result":
-      assertAllowedKeys(value, ["content", "disposition", "isError", "toolUseId", "type"], label);
+      assertAllowedKeys(value, ["content", "disposition", "isError", "spillRef", "toolUseId", "type"], label);
       if (!("content" in value) || !("toolUseId" in value)) {
         throw new TypeError(`${label} is incomplete`);
       }
@@ -280,6 +281,8 @@ function validateContentBlock(value: unknown, label: string): ContentBlock {
       if (value.isError !== undefined && typeof value.isError !== "boolean") {
         throw new TypeError(`${label} isError must be boolean`);
       }
+      if (value.spillRef !== undefined && !isToolOutputRef(value.spillRef))
+        throw new TypeError(`${label} spillRef is invalid`);
       if (value.disposition !== undefined && !isToolResultDisposition(value.disposition)) {
         throw new TypeError(`${label} disposition is invalid`);
       }
