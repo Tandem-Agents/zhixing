@@ -35,6 +35,7 @@ import {
   buildAnchorUninstallPreflightMethod,
   buildAnchorUninstallStatusMethod,
   buildLlmCompleteMethod,
+  buildLlmCancelMethod,
 } from "../server.js";
 import type { HandlerContext } from "../../handlers.js";
 import { HandlerRegistry, RpcAppError } from "../../handlers.js";
@@ -1601,13 +1602,37 @@ describe("Device Administration read Product API binding", () => {
 });
 
 describe("llm.complete", () => {
+  it("同一连接才能取消，断开连接也会取消供给并释放登记", async () => {
+    let close!: () => void;
+    const disconnect = vi.fn();
+    const ctx = {
+      ...mkCtx({ llmComplete: async (_prompt, _role, options) => new Promise<string>((_, reject) => {
+        options!.abortSignal.addEventListener("abort", () => reject(Error("stopped")));
+      }) }),
+      connection: { authenticated: true, loopback: true, onClose: (fn: () => void) => {
+        close = fn;
+        return disconnect;
+      } } as any,
+    };
+    const start = () => buildLlmCompleteMethod().handler({ prompt: "x", callId: "a" }, ctx);
+    const cancel = (other = ctx) => buildLlmCancelMethod().handler({ callId: "a" }, other);
+    const first = start();
+    expect(cancel({ ...ctx, connection: { ...ctx.connection } })).toEqual({ cancelled: false });
+    expect(cancel()).toEqual({ cancelled: true });
+    await expect(first).rejects.toThrow("stopped");
+    expect(cancel()).toEqual({ cancelled: false });
+    const second = start();
+    close();
+    await expect(second).rejects.toThrow("stopped");
+    expect(disconnect).toHaveBeenCalledTimes(2);
+  });
   it("仅可信 loopback 面可调用,并转发 prompt / role", async () => {
     const complete = vi.fn(async (prompt: string, role?: "main" | "light") =>
       `${role ?? "default"}:${prompt}`,
     );
     const ctx = {
       ...mkCtx({ llmComplete: complete }),
-      connection: { authenticated: true, loopback: true } as any,
+      connection: { authenticated: true, loopback: true, onClose: () => () => {} } as any,
     };
     const entry = buildLlmCompleteMethod();
     expect(entry.requiresAuth).toBe(true);
@@ -1615,7 +1640,7 @@ describe("llm.complete", () => {
     await expect(
       entry.handler({ prompt: "整理 MCP 配置", role: "main" }, ctx),
     ).resolves.toEqual({ text: "main:整理 MCP 配置" });
-    expect(complete).toHaveBeenCalledWith("整理 MCP 配置", "main");
+    expect(complete).toHaveBeenCalledWith("整理 MCP 配置", "main", { abortSignal: expect.any(AbortSignal) });
   });
 
   it("拒绝非 loopback / 空 prompt / 非法 role / 未装配执行体", async () => {

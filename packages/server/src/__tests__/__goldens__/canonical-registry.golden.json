@@ -95,6 +95,10 @@
         "requiresAuth": false
       },
       {
+        "name": "llm.cancel",
+        "requiresAuth": true
+      },
+      {
         "name": "llm.complete",
         "requiresAuth": true
       },
@@ -144,6 +148,10 @@
       },
       {
         "name": "schedule.update",
+        "requiresAuth": true
+      },
+      {
+        "name": "schedule.verifyWriterStop",
         "requiresAuth": true
       },
       {
@@ -284,6 +292,10 @@
       },
       {
         "name": "session.taskListUpdate",
+        "requiresAuth": true
+      },
+      {
+        "name": "session.toolOutput",
         "requiresAuth": true
       },
       {
@@ -453,6 +465,10 @@
         "requiresAuth": false
       },
       {
+        "name": "llm.cancel",
+        "requiresAuth": true
+      },
+      {
         "name": "llm.complete",
         "requiresAuth": true
       },
@@ -502,6 +518,10 @@
       },
       {
         "name": "schedule.update",
+        "requiresAuth": true
+      },
+      {
+        "name": "schedule.verifyWriterStop",
         "requiresAuth": true
       },
       {
@@ -642,6 +662,10 @@
       },
       {
         "name": "session.taskListUpdate",
+        "requiresAuth": true
+      },
+      {
+        "name": "session.toolOutput",
         "requiresAuth": true
       },
       {
@@ -811,6 +835,10 @@
         "requiresAuth": false
       },
       {
+        "name": "llm.cancel",
+        "requiresAuth": true
+      },
+      {
         "name": "llm.complete",
         "requiresAuth": true
       },
@@ -860,6 +888,10 @@
       },
       {
         "name": "schedule.update",
+        "requiresAuth": true
+      },
+      {
+        "name": "schedule.verifyWriterStop",
         "requiresAuth": true
       },
       {
@@ -1000,6 +1032,10 @@
       },
       {
         "name": "session.taskListUpdate",
+        "requiresAuth": true
+      },
+      {
+        "name": "session.toolOutput",
         "requiresAuth": true
       },
       {
@@ -1169,6 +1205,10 @@
         "requiresAuth": false
       },
       {
+        "name": "llm.cancel",
+        "requiresAuth": true
+      },
+      {
         "name": "llm.complete",
         "requiresAuth": true
       },
@@ -1218,6 +1258,10 @@
       },
       {
         "name": "schedule.update",
+        "requiresAuth": true
+      },
+      {
+        "name": "schedule.verifyWriterStop",
         "requiresAuth": true
       },
       {
@@ -1358,6 +1402,10 @@
       },
       {
         "name": "session.taskListUpdate",
+        "requiresAuth": true
+      },
+      {
+        "name": "session.toolOutput",
         "requiresAuth": true
       },
       {
@@ -1654,6 +1702,7 @@
           "rpc:extensions.refresh",
           "rpc:extensions.set-enabled",
           "rpc:health",
+          "rpc:llm.cancel",
           "rpc:llm.complete",
           "rpc:logs.apply-policy",
           "rpc:logs.read",
@@ -1667,6 +1716,7 @@
           "rpc:schedule.list",
           "rpc:schedule.run",
           "rpc:schedule.update",
+          "rpc:schedule.verifyWriterStop",
           "rpc:server.apply-model-configuration",
           "rpc:server.info",
           "rpc:server.model-catalog",
@@ -1702,6 +1752,7 @@
           "rpc:session.subscribe",
           "rpc:session.taskList",
           "rpc:session.taskListUpdate",
+          "rpc:session.toolOutput",
           "rpc:session.unsubscribe",
           "rpc:session.usage",
           "rpc:skill.archive",
@@ -1888,6 +1939,7 @@
           "rpc:extensions.refresh",
           "rpc:extensions.set-enabled",
           "rpc:health",
+          "rpc:llm.cancel",
           "rpc:llm.complete",
           "rpc:logs.apply-policy",
           "rpc:logs.read",
@@ -1901,6 +1953,7 @@
           "rpc:schedule.list",
           "rpc:schedule.run",
           "rpc:schedule.update",
+          "rpc:schedule.verifyWriterStop",
           "rpc:server.apply-model-configuration",
           "rpc:server.info",
           "rpc:server.model-catalog",
@@ -1936,6 +1989,7 @@
           "rpc:session.subscribe",
           "rpc:session.taskList",
           "rpc:session.taskListUpdate",
+          "rpc:session.toolOutput",
           "rpc:session.unsubscribe",
           "rpc:session.usage",
           "rpc:skill.archive",
@@ -2107,6 +2161,7 @@
           "rpc:extensions.refresh",
           "rpc:extensions.set-enabled",
           "rpc:health",
+          "rpc:llm.cancel",
           "rpc:llm.complete",
           "rpc:logs.apply-policy",
           "rpc:logs.read",
@@ -2120,6 +2175,7 @@
           "rpc:schedule.list",
           "rpc:schedule.run",
           "rpc:schedule.update",
+          "rpc:schedule.verifyWriterStop",
           "rpc:server.apply-model-configuration",
           "rpc:server.info",
           "rpc:server.model-catalog",
@@ -2155,6 +2211,7 @@
           "rpc:session.subscribe",
           "rpc:session.taskList",
           "rpc:session.taskListUpdate",
+          "rpc:session.toolOutput",
           "rpc:session.unsubscribe",
           "rpc:session.usage",
           "rpc:skill.archive",
@@ -2311,6 +2368,7 @@
           "rpc:extensions.refresh",
           "rpc:extensions.set-enabled",
           "rpc:health",
+          "rpc:llm.cancel",
           "rpc:llm.complete",
           "rpc:logs.apply-policy",
           "rpc:logs.read",
@@ -2324,6 +2382,7 @@
           "rpc:schedule.list",
           "rpc:schedule.run",
           "rpc:schedule.update",
+          "rpc:schedule.verifyWriterStop",
           "rpc:server.apply-model-configuration",
           "rpc:server.info",
           "rpc:server.model-catalog",
@@ -2359,6 +2418,7 @@
           "rpc:session.subscribe",
           "rpc:session.taskList",
           "rpc:session.taskListUpdate",
+          "rpc:session.toolOutput",
           "rpc:session.unsubscribe",
           "rpc:session.usage",
           "rpc:skill.archive",
@@ -3957,6 +4017,15 @@
         }
       },
       {
+        "name": "llm.cancel",
+        "requiresAuth": true,
+        "key": "rpc:llm.cancel",
+        "category": "rpc",
+        "target": {
+          "rowId": "light-inference"
+        }
+      },
+      {
         "name": "llm.complete",
         "requiresAuth": true,
         "key": "rpc:llm.complete",
@@ -4075,6 +4144,15 @@
         "category": "rpc",
         "target": {
           "rowId": "schedule-manage"
+        }
+      },
+      {
+        "name": "schedule.verifyWriterStop",
+        "requiresAuth": true,
+        "key": "rpc:schedule.verifyWriterStop",
+        "category": "rpc",
+        "target": {
+          "rowId": "schedule-run"
         }
       },
       {
@@ -4390,6 +4468,15 @@
         "category": "rpc",
         "target": {
           "rowId": "task-list"
+        }
+      },
+      {
+        "name": "session.toolOutput",
+        "requiresAuth": true,
+        "key": "rpc:session.toolOutput",
+        "category": "rpc",
+        "target": {
+          "rowId": "conversation-read"
         }
       },
       {

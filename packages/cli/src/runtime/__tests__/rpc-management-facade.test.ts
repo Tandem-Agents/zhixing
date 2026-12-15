@@ -19,6 +19,27 @@ function linkWithRequest(
 }
 
 describe("RpcManagementFacade", () => {
+  it("notifies only the original producer when the caller backs out",async()=>{
+    const stop = new AbortController();
+    const calls: {method:string;id:string}[] = [];
+    let entered!:()=>void;
+    const ready=new Promise<void>(resolve=>{entered=resolve;});
+    const request = (async (method:string,body:{callId:string})=>{
+      calls.push({method,id:body.callId});
+      if(method==="llm.complete") {
+        entered();
+        return new Promise(()=>{});
+      }
+      return {cancelled:true};
+    }) as RpcClient["request"];
+    const pending=new RpcManagementFacade(linkWithRequest(request)).llmComplete("test","light",stop.signal);
+    await ready;
+    stop.abort(Error("cancelled"));
+    await expect(pending).rejects.toThrow("cancelled");
+    expect(calls.map(c=>c.method)).toEqual(["llm.complete","llm.cancel"]);
+    expect(calls[0]!.id).toBeTruthy();
+    expect(calls[1]!.id).toBe(calls[0]!.id);
+  });
   it('consumes model semantics before releasing the response and rejects an oversized retained decision', async () => {
     let inside = false;
     const client = { consume: async (_method: string, _params: unknown, consume: (result: { text: string }) => unknown) => {
@@ -28,6 +49,7 @@ describe("RpcManagementFacade", () => {
     expect(await facade.llmConsume('fixture', raw => { expect(inside).toBe(true); return JSON.parse(raw); })).toEqual({ input: 'small' });
     expect(inside).toBe(false); expect(client.request).not.toHaveBeenCalled();
     await expect(facade.llmConsume('fixture', () => ({ input: '\\'.repeat(256 * 1024) }))).rejects.toThrow('展示容量');
+    expect(client.request).not.toHaveBeenCalled();
   });
   it.each([undefined, "test-stop", { reason: "config-reload", strategy: "drain" as const }, { reason: "user-stop", strategy: "cancel" as const, timeoutMs: 30_000 }])("sends a durable stop accepted by the actual server contract: %j", async input => {
     const target = { pid: 123, startedAt: "2026-09-24T10:00:00.000Z" };

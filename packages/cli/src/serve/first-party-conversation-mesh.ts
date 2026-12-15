@@ -1,3 +1,4 @@
+import { assertLocalConversationIdForDevice, isLocalConversationId } from "@zhixing-ai/core/conversation";
 import { canonicalize } from "@zhixing-ai/core/protocol";
 import { SessionPresentationState } from '@zhixing-ai/rpc/connection';
 import type { SessionPresentationProfile } from '@zhixing-ai/rpc/session-wire';
@@ -8,6 +9,8 @@ import type {
 } from "@zhixing-ai/mesh/service-registry";
 import {
   captureCurrentAnchorRelayMethods,
+  parseToolOutputRequest,
+  readSessionToolOutput,
   RPC_ERROR_CODES,
   RpcAppError,
   RpcErrors,
@@ -136,7 +139,7 @@ export class FirstPartyConversationMeshTarget {
     const key = surfaceKey(identity);
     const existing = this.#relays.get(key);
     if (existing) return existing;
-    const relay = new RelayConnection(identity);
+    const relay = new RelayConnection(identity, link => this.#currentByPrincipal.get(link.principalKey) === link);
     const principalKey = `${identity.deviceId}:${identity.surfacePrincipal}`;
     const prior = this.#currentByPrincipal.get(principalKey);
     if (prior && identity.generation < prior.surfaceGeneration) {
@@ -216,6 +219,16 @@ export interface FirstPartyIngressConnection {
   onClose(handler: () => void): () => void;
 }
 
+type LocalReader = Pick<import("./local-conversation-owner.js").LocalConversationOwnerPort, "currentAuthority" | "readToolOutput">;
+
+function fromThisDevice(conversationId: string, deviceId: string): boolean {
+  if (!isLocalConversationId(conversationId)) return false;
+  try {
+    assertLocalConversationIdForDevice(conversationId,deviceId);
+    return true;
+  } catch { return false; }
+}
+
 /** Routes the finite first-party authority surface to the current duty device. */
 export class CurrentAnchorFirstPartyRpcRouter
   implements FirstPartyConversationRpcRouter
@@ -224,6 +237,7 @@ export class CurrentAnchorFirstPartyRpcRouter
 
   constructor(private readonly input: {
     readonly deviceId: string;
+    readonly localOwner?: LocalReader;
     readonly currentAnchorDeviceId: () => string;
     readonly currentOwnerReady?: () => boolean;
     readonly remoteFor: (deviceId: string) => FirstPartyConversationMeshClient;
@@ -238,7 +252,24 @@ export class CurrentAnchorFirstPartyRpcRouter
     | { readonly handled: true; readonly result: unknown }
   > {
     if (!METHODS.has(input.method)) return { handled: false };
-    const current = this.input.currentAnchorDeviceId();
+    const {localOwner,deviceId} = this.input;
+    let destination: string | undefined;
+    if (input.method === "session.toolOutput" && localOwner) {
+      const request = parseToolOutputRequest(input.params);
+      const {run} = request;
+      if (run.execution === "conversation" && fromThisDevice(run.conversationId, deviceId)) {
+        const authority = await localOwner.currentAuthority(run.conversationId);
+        if (authority.state === "frozen" || authority.state === "importing")
+          throw RpcErrors.busy("这个对话正在安全接管中，请稍后重试。");
+        if (authority.state === "current" && authority.deviceId === deviceId) {
+          const result = await readSessionToolOutput(request, page => localOwner.readToolOutput(page));
+          return {handled:true,result};
+        }
+        // An adopted conversation belongs to the duty role even on its original device.
+        destination = authority.deviceId;
+      }
+    }
+    const current = destination ?? this.input.currentAnchorDeviceId();
     if (current === this.input.deviceId) {
       if (this.input.currentOwnerReady?.() === false) {
         throw RpcErrors.busy(
@@ -433,7 +464,9 @@ class RelayConnection implements RpcConnection {
   #closeHandlers = new Set<() => void>();
   #tail: Promise<void> = Promise.resolve();
 
-  constructor(identity: SurfaceIdentity) {
+  isCurrentRelay(): boolean { return !this.#closed && this.current(this); }
+
+  constructor(identity: SurfaceIdentity, private readonly current: (link: RelayConnection) => boolean) {
     this.loopback = identity.loopback;
     this.clientInfo = identity.client;
     this.surfacePrincipal = identity.surfacePrincipal;

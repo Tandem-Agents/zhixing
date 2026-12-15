@@ -34,6 +34,8 @@ export interface MethodEntry {
   name: string;
   /** 是否需要认证（默认 true） */
   requiresAuth?: boolean;
+  /** Require the same authenticated, loopback first-party binding through the reply. */
+  requiresCurrentSurface?: boolean;
   /** 处理器实现 */
   handler: RpcHandler;
 }
@@ -101,43 +103,16 @@ export class HandlerRegistry {
    * 分发一次 RPC 请求，返回结果或抛出 RpcAppError。
    * 路由层根据返回/异常生成响应消息。
    */
-  async dispatch(
-    method: string,
-    params: unknown,
-    ctx: HandlerContext,
-  ): Promise<unknown> {
-    const entry = this.entries.get(method);
-    if (!entry) {
-      throw new RpcAppError(
-        RPC_ERROR_CODES.METHOD_NOT_FOUND,
-        `Method not found: ${method}`,
-      );
-    }
-
-    const requiresAuth = entry.requiresAuth ?? true;
-    if (requiresAuth && !ctx.connection.authenticated) {
-      throw RpcErrors.unauthorized(`Method requires authentication: ${method}`);
-    }
-
-    // 经这次请求发起的存储工作按方法名归属（只取已注册方法，标签集合有限；内层产品接口的标签照旧覆盖）；只记录
-    return runWithLogAttribution(`rpc:${method}`, async () => {
-      const routed = await ctx.server.conversationRpc?.dispatch({
-        method,
-        params,
-        connection: ctx.connection,
-        dispatchCanonical: () => this.dispatchCanonical(method, params, ctx),
-      });
-      if (routed?.handled) return routed.result;
-      return this.dispatchCanonical(method, params, ctx);
-    });
+  async dispatch(method: string, params: unknown, ctx: HandlerContext): Promise<unknown> {
+    return this.#invoke(method, params, ctx, true);
   }
 
   /** Dispatches the registered method without re-entering an ingress router. */
-  async dispatchCanonical(
-    method: string,
-    params: unknown,
-    ctx: HandlerContext,
-  ): Promise<unknown> {
+  async dispatchCanonical(method: string, params: unknown, ctx: HandlerContext): Promise<unknown> {
+    return this.#invoke(method, params, ctx, false);
+  }
+
+  async #invoke(method: string, params: unknown, ctx: HandlerContext, ingress: boolean) {
     const entry = this.entries.get(method);
     if (!entry) {
       throw new RpcAppError(
@@ -147,11 +122,35 @@ export class HandlerRegistry {
     }
 
     const requiresAuth = entry.requiresAuth ?? true;
-    if (requiresAuth && !ctx.connection.authenticated) {
-      throw RpcErrors.unauthorized(`Method requires authentication: ${method}`);
-    }
 
-    return await entry.handler(params, ctx);
+    const {connection} = ctx;
+    const {surfacePrincipal, surfaceGeneration} = connection;
+    const requireCurrent = () => {
+      if (requiresAuth && !connection.authenticated)
+        throw RpcErrors.unauthorized(`Method requires authentication: ${method}`);
+      if (!entry.requiresCurrentSurface) return;
+      const binding = !connection.isCurrentRelay && surfacePrincipal && ctx.server.rpcSurfaces?.current(surfacePrincipal);
+      const current = connection.isCurrentRelay
+        ? !ingress && connection.isCurrentRelay()
+        : binding && binding.connection === connection && binding.generation === surfaceGeneration;
+      if (!current || !connection.authenticated || connection.closed || !connection.loopback ||
+          !surfacePrincipal || !surfaceGeneration || connection.surfacePrincipal !== surfacePrincipal ||
+          connection.surfaceGeneration !== surfaceGeneration)
+        throw RpcErrors.unauthorized("第一方连接已失效或不允许读取");
+    };
+    const canonical = async () => {
+      requireCurrent();
+      return entry.handler(params, ctx);
+    };
+    const result = ingress ? await runWithLogAttribution(`rpc:${method}`, async () => {
+      requireCurrent();
+      const routed = await ctx.server.conversationRpc?.dispatch({
+        method, params, connection, dispatchCanonical: canonical,
+      });
+      return routed?.handled ? routed.result : canonical();
+    }) : await canonical();
+    if (entry.requiresCurrentSurface) requireCurrent();
+    return result;
   }
 }
 

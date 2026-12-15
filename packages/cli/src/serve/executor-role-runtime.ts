@@ -1154,6 +1154,7 @@ async function runExecutorProcess(
       local: localConversationRpc,
       currentAnchor: new CurrentAnchorFirstPartyRpcRouter({
         deviceId: authority.deviceId,
+        localOwner: localConversationOwner.port(),
         currentAnchorDeviceId: () => mesh!.currentAnchorDeviceId(),
         currentOwnerReady: () => mesh!.plannedCurrentOwnerReady(),
         remoteFor: (deviceId) => mesh!.firstPartyConversationFor(deviceId),

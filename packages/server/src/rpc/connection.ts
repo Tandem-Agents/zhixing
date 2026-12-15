@@ -41,6 +41,8 @@ export interface RpcConnection {
   surfacePrincipal?: string;
   /** Monotonic connection generation for the stable surface identity. */
   surfaceGeneration?: number;
+  /** Only the receiving Mesh service can attest a live relayed connection. */
+  isCurrentRelay?(): boolean;
   /** 发送 RPC 成功响应 */
   sendSuccess(id: string | number | null, result: unknown): void;
   /** 发送 RPC 错误响应 */

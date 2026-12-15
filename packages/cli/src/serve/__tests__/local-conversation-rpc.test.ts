@@ -9,6 +9,10 @@ import {
   ExecutorFirstPartyRpcRouter,
   LocalConversationRpcRouter,
 } from "../local-conversation-rpc.js";
+import { assignedNote,mockReadiness,noteTool } from "./engine-issuance.js";
+import { createLocalOwnerAssemblyFixture, FIXTURE_EXECUTOR_READINESS } from "./local-owner-assembly-fixture.js";
+import { checkPublishedPages } from "./tool-output-proof.js";
+import { CurrentAnchorFirstPartyRpcRouter } from "../first-party-conversation-mesh.js";
 import type { LocalConversationOwnerPort } from "../local-conversation-owner.js";
 
 const DEVICE_ID = "device-abcdef";
@@ -18,6 +22,45 @@ const CONVERSATION_ID = localConversationId(
 );
 
 describe("LocalConversationRpcRouter", () => {
+  it.each(["executor-only","anchor-executor"] as const)("pages a signed %s device-local result with the anchor offline",async profile=>{
+    let note!:ReturnType<typeof assignedNote>;
+    let runId: string | undefined;
+    const fixture = await createLocalOwnerAssemblyFixture({
+      profile, execution:{
+        onRunStatus(notice) {runId=notice.ref.runId;},
+        readiness:{...FIXTURE_EXECUTOR_READINESS,...mockReadiness,tools:[noteTool]},
+        create(home,interactions){
+          note=assignedNote(home,"uninterrupted",interactions);
+          return note.conversation;
+        },
+      },
+    });
+    const { port:owner,assembly,authority } = fixture;
+    const {deviceId} = authority;
+    const remoteFor=vi.fn(():never=>{throw new Error("offline");});
+    const anchor= new CurrentAnchorFirstPartyRpcRouter({deviceId,
+      currentAnchorDeviceId:()=> "standby-elsewhere",remoteFor,
+      localOwner:owner,
+    });
+    const router = profile==="anchor-executor"?anchor:new ExecutorFirstPartyRpcRouter({
+      local:new LocalConversationRpcRouter({ deviceId,owner,remoteFor }),currentAnchor:anchor,
+    });
+    try {
+      await assembly.start();
+      const conversationId=await owner.createConversation();
+      const turn=await fixture.runTurn({conversationId,text:"write the note",turnId:"publish-one"});
+      if(turn.kind==="error") throw turn.error;
+      if(turn.kind!=="settled") throw Error("Local conversation did not commit");
+      if (!runId) throw Error("Missing signed local run");
+      const page=await owner.statusHistory([{conversationId,runId,afterStatusRevision:0}]);
+      const ref=page.notices[0]?.ref;
+      if(!ref || ref.execution!=="conversation")throw Error("Missing device-local run");
+      await checkPublishedPages(ref,undefined,note.expire,router);
+      expect(remoteFor).not.toHaveBeenCalled();
+      expect(await note.inspect()).toEqual({writes:1,confirmations:1,models:2,cutCount:0,note:"checked"});
+    }finally{await assembly.close();await authority.stopStorageMaintenance();}
+  },60000);
+
   it('negotiates real connection presentation and projects owner notifications through the shared egress', async () => {
     const port = ownerPort();
     const router = new LocalConversationRpcRouter({ deviceId: DEVICE_ID, owner: port, remoteFor: () => { throw new Error('not remote'); } });
@@ -1066,6 +1109,7 @@ function ownerPort(): LocalConversationOwnerPort {
       readTaskList: vi.fn(async () => ({ items: [] })),
       readAdvancementState: vi.fn(async () => null),
     },
+    readToolOutput: vi.fn(async () => {throw Error("no submitted output");}),
     statusHistory: vi.fn(async (after) => ({ notices: [], next: after })),
     finalHistory: vi.fn(async () => []),
     pendingInteractions: vi.fn(() => []),

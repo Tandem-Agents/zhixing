@@ -589,6 +589,19 @@
     },
     {
       "emptyRequest": {},
+      "method": "llm.cancel",
+      "outcome": {
+        "code": -32602,
+        "kind": "error",
+        "shape": {
+          "code": "number",
+          "message": "string"
+        }
+      },
+      "requiresAuth": true
+    },
+    {
+      "emptyRequest": {},
       "method": "llm.complete",
       "outcome": {
         "code": -32602,
@@ -744,6 +757,19 @@
     {
       "emptyRequest": {},
       "method": "schedule.update",
+      "outcome": {
+        "code": -32602,
+        "kind": "error",
+        "shape": {
+          "code": "number",
+          "message": "string"
+        }
+      },
+      "requiresAuth": true
+    },
+    {
+      "emptyRequest": {},
+      "method": "schedule.verifyWriterStop",
       "outcome": {
         "code": -32602,
         "kind": "error",
@@ -1241,6 +1267,19 @@
       "method": "session.taskListUpdate",
       "outcome": {
         "code": -32602,
+        "kind": "error",
+        "shape": {
+          "code": "number",
+          "message": "string"
+        }
+      },
+      "requiresAuth": true
+    },
+    {
+      "emptyRequest": {},
+      "method": "session.toolOutput",
+      "outcome": {
+        "code": -32001,
         "kind": "error",
         "shape": {
           "code": "number",

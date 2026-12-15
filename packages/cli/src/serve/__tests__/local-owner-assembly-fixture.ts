@@ -177,6 +177,11 @@ export interface CreateLocalOwnerAssemblyFixtureOptions {
   readonly home?: string;
   /** 脚本性 run 行为;默认立即完成。 */
   readonly run?: SessionRuntime["run"];
+  readonly execution?: {
+    onRunStatus?: import("../local-conversation-owner.js").LocalConversationOwnerAssemblyOptions["onRunStatus"];
+    readiness: NonNullable<Parameters<typeof setupAuthorityRuntime>[0]["executorReadiness"]>;
+    create(home: string, interactions: DurableConversationInteractionObserver): RuntimeFactory;
+  };
   /** 关闭 drain 预算;默认 30s 的生产值,测试收束失败路径时传小值。 */
   readonly closeDrainBudgetMs?: number;
   /** 为生产 conformance 安装一个真实本机 workspace binding。 */
@@ -196,7 +201,7 @@ export async function createLocalOwnerAssemblyFixture(
   const authority = await setupAuthorityRuntime({
     zhixingHome: home,
     secretStore,
-    executorReadiness: FIXTURE_EXECUTOR_READINESS,
+    executorReadiness: options.execution?.readiness ?? FIXTURE_EXECUTOR_READINESS,
     enableAnchor: options.profile === "anchor-executor",
     enableLocalExecutor: true,
     deviceCapacity: capacity.arbiter,
@@ -312,10 +317,11 @@ export async function createLocalOwnerAssemblyFixture(
     },
     dispose: async () => {},
   };
-  const runtimeFactory: RuntimeFactory = { create: async () => runtime };
+  const runtimeFactory: RuntimeFactory = options.execution?.create(home, interactions) ?? { create: async () => runtime };
   const owner = fixtureLocalOwnerRuntime(authority);
   const ledger = options.profile === "executor-only"
     ? createConversationExecutorLedger({
+        engineAuthority: runtimeFactory.engineAuthority,
         Constructor: ConversationAssignmentLedger,
         authority: owner,
         assignmentRecordV2Writes: ASSIGNMENT_RECORD_V2_WRITES_ENABLED,
@@ -339,6 +345,7 @@ export async function createLocalOwnerAssemblyFixture(
     },
   });
   const assembly = await LocalConversationOwnerAssembly.create({
+    onRunStatus:options.execution?.onRunStatus,
     owner,
     executorDispatch: executorBoundary.application,
     assignmentStaging: executorBoundary.staging!,

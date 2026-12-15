@@ -24,6 +24,7 @@ import {
   ScheduleManagementApplicationService,
   ScheduleRuntimeApplicationService,
   type ScheduleManagementRepository,
+  type ScheduleManualExecutionPort,
   type ScheduleRuntimeApplication,
   type ScheduleRuntimeProjectionPort,
 } from "@zhixing-ai/core/scheduler/application";
@@ -123,6 +124,7 @@ function createScheduleBoundary(input: {
   readonly scheduler: Scheduler;
   readonly eventBus: IEventBus<SchedulerEventMap>;
   readonly abort?: (runId: string) => Promise<boolean>;
+  readonly verifyWriterStop?: ScheduleManualExecutionPort["verifyWriterStop"];
 }): {
   readonly productApi: ProductApiDispatcher;
   readonly runtime: ScheduleRuntimeApplication;
@@ -131,6 +133,7 @@ function createScheduleBoundary(input: {
     createManagementRepository(input.scheduler),
     {
       run: ({ taskId }) => input.scheduler.runTask(taskId),
+      verifyWriterStop:input.verifyWriterStop,
       abort: ({ runId }) =>
         input.abort?.(runId) ?? Promise.reject(new Error("Schedule run abort is unavailable")),
     },
@@ -514,6 +517,7 @@ describe("schedule.* RPC + event bridge (S2.E)", () => {
     let serverWithReg: ZhixingServerInstance;
     let schedulerWithReg: Scheduler;
     let abortRun: (runId: string) => Promise<boolean>;
+    const stops: unknown[]=[];
 
     beforeEach(async () => {
       const eventBus = createEventBus<SchedulerEventMap>();
@@ -530,6 +534,7 @@ describe("schedule.* RPC + event bridge (S2.E)", () => {
         scheduler: schedulerWithReg,
         eventBus,
         abort: abortRun,
+        verifyWriterStop:async input=>{stops.push(input);},
       });
 
       const ctx = createServerContext({
@@ -548,6 +553,24 @@ describe("schedule.* RPC + event bridge (S2.E)", () => {
     afterEach(async () => {
       await serverWithReg.close();
       await schedulerWithReg.stop();
+    });
+
+    it("schedule.verifyWriterStop requires the unresolved digest and explicit verified exclusion, leaves history open", async () => {
+      const client = await connect(serverWithReg.port);
+      const method = "schedule.verifyWriterStop";
+      const openFactDigest = "sha256:"+"e".repeat(64);
+      const valid={runId:"run-42",openFactDigest,decision:"user-verified-writer-stopped"};
+      try {
+        expect(isErrorResponse(await client.request(method,valid))).toBe(true);
+        await client.request("auth",{token:TEST_TOKEN});
+        for (const input of [{...valid, openFactDigest:"invalid"}, {...valid,decision:"user-abandoned"}])
+          expect(isErrorResponse(await client.request(method,input))).toBe(true);
+        expect(stops).toHaveLength(0);
+        const result=await client.request(method,valid);
+        expect(result).toMatchObject({result:{kind:"writer-stopped",state:"uncertain",openFactDigest}});
+        expect(stops).toMatchObject([{kind:"verify-writer-stop",runId:"run-42",openFactDigest,
+          operation:{surface:{surfacePrincipal:expect.any(String)}}}]);
+      } finally {client.close();}
     });
 
     it("缺 runId → INVALID_PARAMS", async () => {

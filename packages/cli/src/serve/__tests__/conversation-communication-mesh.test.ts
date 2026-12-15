@@ -1,3 +1,4 @@
+import { MeshProtocolError } from "@zhixing-ai/mesh/errors";
 import { describe, expect, it, vi } from "vitest";
 import type { MeshServiceClient } from "@zhixing-ai/mesh";
 import type { MeshServiceDefinition, MeshServiceRegistry } from "@zhixing-ai/mesh/service-registry";
@@ -16,7 +17,7 @@ describe("conversation communication mesh binding", () => {
         return () => {};
       },
     } as MeshServiceRegistry;
-    const message = {
+    const message: import("@zhixing-ai/core/types").Message = {
       role: "user",
       content: [{ type: "text", text: "来自 A" }],
       inputIdentity: { id: "msg-a", source: { kind: "conversation", conversationId: "a" } },
@@ -32,7 +33,7 @@ describe("conversation communication mesh binding", () => {
       runId: "b-run",
       conversationId: "b",
     }));
-    const inputFor = vi.fn(async () => port);
+    const inputFor = vi.fn(async (_address: import("../conversation-communication-mesh.js").ConversationInputAddress) => port);
     registerConversationCommunicationMesh({
       registry,
       communication: { invoke },
@@ -52,6 +53,31 @@ describe("conversation communication mesh binding", () => {
       message,
     };
   }
+
+  it("redrives the original input after an offline handoff, without reopening closed input", async () => {
+    const h = harness();
+    const stop = new AbortController();
+    const address = { conversationId: "b", runId: "original", assignmentId: "signed" };
+    const request = vi.mocked(h.client.request);
+    for (const reattach of [false, true]) {
+      const offline = () => request.mockRejectedValueOnce(new MeshProtocolError("service-unavailable", "offline"));
+      if (!reattach) offline();
+      const input = await createMeshRunInput(() => h.client, address, reattach, stop.signal);
+      offline();
+      expect(await input.receive({ boundary: 2, closing: false })).toEqual([h.message]);
+      offline();
+      await input.close();
+    }
+    expect(h.port.open).toHaveBeenCalledOnce();
+    expect(h.port.receive).toHaveBeenCalledTimes(2);
+    expect(h.port.close).toHaveBeenCalledTimes(2);
+    expect(h.inputFor.mock.calls.every(([a]) => a.assignmentId === address.assignmentId)).toBe(true);
+    request.mockRejectedValueOnce(new MeshProtocolError("service-unavailable", "offline"));
+    const blocked = createMeshRunInput(() => h.client, address, false, stop.signal);
+    stop.abort(Error("shutdown"));
+    await expect(blocked).rejects.toThrow("shutdown");
+    expect(h.port.open).toHaveBeenCalledOnce();
+  });
 
   it("carries stable communication identities and next-Turn inputs through the transport", async () => {
     const h = harness();

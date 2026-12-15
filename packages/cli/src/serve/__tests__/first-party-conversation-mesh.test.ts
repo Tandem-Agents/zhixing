@@ -15,6 +15,8 @@ import {
 } from "@zhixing-ai/mesh";
 import { MeshServiceRegistry } from "@zhixing-ai/mesh/service-registry";
 import {
+  buildBuiltinRegistry,
+  RpcSurfaceRegistry,
   captureCurrentAnchorRelayMethods,
   DEVICE_LOCAL_RPC_METHODS,
   RPC_ERROR_CODES,
@@ -31,6 +33,46 @@ import {
 } from "../first-party-conversation-mesh.js";
 
 describe("first-party conversation mesh", () => {
+  it("returns a page through the registered Mesh surface and suppresses a reply after replacement", async () => {
+    const registry = buildBuiltinRegistry();
+    const run = {execution:"job", taskId:"task",jobRunId:"job",anchorEpoch:1} as const;
+    const ref={callKey:"call",sha256:"b".repeat(64),totalBytes:131072,inlineBytes:1024};
+    const request={run,index:0,page:{ref,offset:65536,limit:65536}};
+    let release!: () => void;
+    const done = new Promise<void>(resolve => {release=resolve;});
+    const fetch = vi.fn(async(input:unknown)=>{
+      expect(input).toEqual(request);
+      await done;
+      return {count:1,spillRef:ref,toolUseId:"call",bytes:Buffer.alloc(65536,42)};
+    });
+    const server = {rpcSurfaces:new RpcSurfaceRegistry(),serverInfoRuntime:{readToolOutput:fetch}};
+    const target = new FirstPartyConversationMeshTarget({surface:{
+      dispatch:({method,params,connection})=>registry.dispatchCanonical(method,params,{connection,server} as never),
+    }});
+    const channel = await relayChannel(target);
+    const read = (surface:ReturnType<typeof identity>)=>channel.request({
+      v:1,op:"dispatch",surface,method:"session.toolOutput",params:request,
+    });
+    try{
+      const first=identity(1,"first");
+      const second=identity(2,"second");
+      const pending=read(first);
+      await waitUntil(()=>fetch.mock.calls.length===1);
+      const replacement=read(second);
+      await waitUntil(()=>fetch.mock.calls.length===2);
+      release();
+      const result=await replacement;
+      expect((await pending).ok).toBe(false);
+      expect(result.ok).toBe(true);
+      const page=result.result as { base64:string;offset:number };
+      expect(page.offset).toBe(65536);
+      expect(Buffer.from(page.base64,"base64").equals(Buffer.alloc(65536,42))).toBe(true);
+      expect((await read(first)).ok).toBe(false);
+      expect((await read({...identity(3,"not-local"),loopback:false})).ok).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }finally{release();target.close();await channel.close();}
+  },15000);
+
   it('sends a valid artifact burst and mixed controls through the real Mesh cap without losing the tail', async () => {
     const harness = presentationRelayHarness(), surface = identity(1, 'large-burst');
     const channel = await relayChannel(harness.target);

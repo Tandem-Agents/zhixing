@@ -12,8 +12,8 @@ import { buildExtensionMethods } from "./extensions.js";
 import { buildLogMethods } from "./logs.js";
 import { buildAuthMethod } from "./auth.js";
 import { buildHealthMethod } from "./health.js";
-import { buildSessionStatusHistoryMethod } from "./conversation-status.js";
-export { parseConversationStatusRequest, parseConversationRecoveryRequest } from "./conversation-status.js";
+import { buildSessionStatusHistoryMethod, buildSessionToolOutputMethod } from "./conversation-status.js";
+export { parseConversationStatusRequest, parseConversationRecoveryRequest, parseToolOutputRequest, readSessionToolOutput } from "./conversation-status.js";
 import {
   buildSessionSendMethod,
   buildSessionInputReceiptMethod,
@@ -61,6 +61,7 @@ import {
   buildScheduleDeleteMethod,
   buildScheduleRunMethod,
   buildScheduleAbortRunMethod,
+  buildScheduleVerifyWriterStopMethod,
 } from "./schedule.js";
 import {
   buildServerShutdownMethod,
@@ -80,6 +81,7 @@ import {
   buildAnchorUninstallCancelMethod,
   buildAnchorUninstallStatusMethod,
   buildLlmCompleteMethod,
+  buildLlmCancelMethod,
   buildServerApplyModelConfigurationMethod,
   buildServerModelCatalogMethod,
 } from "./server.js";
@@ -129,6 +131,7 @@ export function buildBuiltinRegistry(_opts: BuiltinMethodsOptions = {}): Handler
     buildSessionListMethod(),
     buildSessionHistoryMethod(),
     buildSessionStatusHistoryMethod(),
+    buildSessionToolOutputMethod(),
     buildSessionAbortMethod(),
     buildSessionResolveMethod(),
     buildSessionDeleteMethod(),
@@ -165,6 +168,7 @@ export function buildBuiltinRegistry(_opts: BuiltinMethodsOptions = {}): Handler
     buildScheduleDeleteMethod(),
     buildScheduleRunMethod(),
     buildScheduleAbortRunMethod(),
+    buildScheduleVerifyWriterStopMethod(),
     // server.*（控制面：shutdown / info）+ llm 轻推理通道(可信面)
     buildServerShutdownMethod(),
     buildServerInfoMethod(),
@@ -183,6 +187,7 @@ export function buildBuiltinRegistry(_opts: BuiltinMethodsOptions = {}): Handler
     buildAnchorUninstallCancelMethod(),
     buildAnchorUninstallStatusMethod(),
     buildLlmCompleteMethod(),
+    buildLlmCancelMethod(),
     buildServerApplyModelConfigurationMethod(),
     buildServerModelCatalogMethod(),
     // trust.*（信任规则管理面）

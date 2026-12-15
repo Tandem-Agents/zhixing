@@ -1,3 +1,6 @@
+import { Buffer } from "node:buffer";
+import type { ToolOutputRequest } from "@zhixing-ai/core/contracts";
+import { isToolOutputRef } from "@zhixing-ai/core/types";
 import { isProtocolIdentifier } from "@zhixing-ai/core/protocol";
 import type { ConversationRecoveryRequest } from '@zhixing-ai/core/contracts';
 import { RpcErrors, type MethodEntry } from "../handlers.js";
@@ -110,6 +113,49 @@ export function parseConversationStatusRequest(raw: unknown): {
     seen.add(cursor.runId);
     return { conversationId, runId: cursor.runId, afterStatusRevision: cursor.afterStatusRevision };
   });
+}
+
+function validOutputRequest(raw: unknown): raw is ToolOutputRequest {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const {run, index, page} = raw as ToolOutputRequest;
+  if (!Number.isSafeInteger(index) || index < 0 || !run ||
+      Object.keys(raw).some(key => !["run","index","page"].includes(key))) return false;
+  if (run.execution === "conversation") {
+    if (!isProtocolIdentifier(run.conversationId) || !isProtocolIdentifier(run.runId) ||
+        !Number.isSafeInteger(run.ownerEpoch) || run.ownerEpoch < 1) return false;
+  } else if (run.execution === "job") {
+    if (!isProtocolIdentifier(run.taskId) || !isProtocolIdentifier(run.jobRunId) ||
+        !Number.isSafeInteger(run.anchorEpoch) || run.anchorEpoch < 1) return false;
+  } else return false;
+  if (Object.keys(run).length !== 4) return false;
+  return page === undefined || (!!page && Object.keys(page).length === 3 && isToolOutputRef(page.ref) &&
+    Number.isSafeInteger(page.offset) && page.offset >= 0 && page.offset < page.ref.totalBytes &&
+    Number.isSafeInteger(page.limit) && page.limit > 0 && page.limit <= 64 * 1024);
+}
+
+export function parseToolOutputRequest(raw: unknown): ToolOutputRequest {
+  if (!validOutputRequest(raw)) throw RpcErrors.invalidParams("需要原运行和有效的输出页");
+  return raw;
+}
+
+export async function readSessionToolOutput(
+  request: ToolOutputRequest,
+  read: import("../../context.js").ServerInfoRuntimeBinding["readToolOutput"],
+) {
+  if (!read) throw RpcErrors.unauthorized("当前连接无权读取原件");
+  try {
+    const {bytes, ...entry} = await read(request);
+    return {...entry, ...(bytes && {offset:request.page!.offset,base64:Buffer.from(bytes).toString("base64")})};
+  } catch {
+    throw RpcErrors.notFound("当前主体不能读取该原件，或原件已不可用");
+  }
+}
+
+export function buildSessionToolOutputMethod(): MethodEntry {
+  return {
+    name:"session.toolOutput", requiresAuth:true, requiresCurrentSurface:true,
+    handler: (raw,ctx) => readSessionToolOutput(parseToolOutputRequest(raw), ctx.server.serverInfoRuntime?.readToolOutput),
+  };
 }
 
 export function buildSessionStatusHistoryMethod(): MethodEntry {

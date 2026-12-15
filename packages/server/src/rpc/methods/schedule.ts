@@ -23,6 +23,7 @@ import {
   SCHEDULE_MANAGEMENT_LIST_QUERY,
   SCHEDULE_MANAGEMENT_UPDATE_COMMAND,
   SCHEDULE_MANUAL_ABORT_COMMAND,
+  SCHEDULE_VERIFY_WRITER_STOP,
   SCHEDULE_MANUAL_RUN_COMMAND,
   ScheduleManagementApplicationError,
   type ScheduleManagementOperation,
@@ -233,6 +234,28 @@ export function buildScheduleRunMethod(): MethodEntry {
 interface ScheduleAbortRunParams {
   requestId?: string;
   runId?: string;
+}
+
+/** Only attests that no pending write can still commit. The effect remains unresolved. */
+export function buildScheduleVerifyWriterStopMethod(): MethodEntry {
+  const name = "schedule.verifyWriterStop";
+  return {
+    name,
+    requiresAuth: true,
+    async handler(rawParams, ctx) {
+      const { requestId, runId, openFactDigest, decision } = strictParams<{
+        requestId?: string; runId?: string; openFactDigest?: string; decision?: string;
+      }>(rawParams, ["requestId", "runId", "openFactDigest", "decision"], name);
+      if (typeof runId !== "string" || !runId || typeof openFactDigest !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/u.test(openFactDigest) || decision !== "user-verified-writer-stopped")
+        throw RpcErrors.invalidParams("需要原作业、未决事实摘要和已排除在途写入的明确确认");
+      const operation = scheduleManagementOperation(ctx, requiredRequestId(requestId, name));
+      const { result } = await requireScheduleManagement(ctx.server).command(SCHEDULE_VERIFY_WRITER_STOP, {
+        kind: "verify-writer-stop", runId, openFactDigest, operation,
+      });
+      return result;
+    },
+  };
 }
 
 export function buildScheduleAbortRunMethod(): MethodEntry {

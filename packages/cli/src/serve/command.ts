@@ -3682,6 +3682,7 @@ async function runServerProcess(
       ? {
           conversationRpc: new CurrentAnchorFirstPartyRpcRouter({
             deviceId: boundAuthorityRuntime.deviceId,
+            localOwner: boundLocalConversationOwner?.port(),
             currentAnchorDeviceId: () => meshRuntime!.currentAnchorDeviceId(),
             currentOwnerReady: () => meshRuntime!.plannedCurrentOwnerReady(),
             remoteFor: (deviceId) => meshRuntime!.firstPartyConversationFor(deviceId),

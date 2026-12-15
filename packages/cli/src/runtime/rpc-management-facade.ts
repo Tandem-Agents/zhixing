@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 /**
  * RpcManagementFacade —— cli 管理面命令(/trust /host)
  * 的 RPC 方法收口。
@@ -419,36 +420,39 @@ export class RpcManagementFacade {
   // ─── llm(可信面轻推理通道) ───
 
   /** 单发文本调用(无对话历史)——管理流程(/mcp 接入向导等)的小段推理。 */
-  async llmComplete(
-    prompt: string,
-    role?: "main" | "light",
-    signal?: AbortSignal,
-  ): Promise<string> {
-    if (signal?.aborted) throw abortError(signal);
-    const client = signal
-      ? await abortable(this.link.getClient(), signal)
-      : await this.link.getClient();
-    const request = client.request<{ text: string }>("llm.complete", {
-      prompt,
-      role,
-    });
-    const result = signal ? await abortable(request, signal) : await request;
-    return result.text;
+  llmComplete(prompt: string, role?: "main" | "light", signal?: AbortSignal): Promise<string> {
+    return this.#completion(prompt, result => result.text, role, signal);
   }
 
-  /** The caller owns the semantics; the receiver owns the large response until
-   * synchronous parsing and the finite control projection have completed. */
-  async llmConsume<T>(prompt: string, consume: (text: string) => T,
-    role?: 'main' | 'light', signal?: AbortSignal): Promise<T> {
+  llmConsume<T>(prompt: string, consume: (text: string) => T,
+    role?: "main" | "light", signal?: AbortSignal): Promise<T> {
+    return this.#completion(prompt, ({ text }) => boundedControlProjection(consume(text), 256 * 1024), role, signal);
+  }
+
+  async #completion<T>(prompt: string, read: (result: { text: string }) => T,
+    role?: "main" | "light", signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     const client = signal ? await abortable(this.link.getClient(), signal) : await this.link.getClient();
-    const project = (result: { text: string }): T => {
+    signal?.throwIfAborted();
+    const request = { prompt, role, callId: randomUUID() };
+    let received = false;
+    const project = (result: { text: string }) => {
+      received = true;
       signal?.throwIfAborted();
-      return boundedControlProjection(consume(result.text), 256 * 1024);
+      return read(result);
     };
-    const request = client.consume ? client.consume<{ text: string }, T>('llm.complete', { prompt, role }, project)
-      : client.request<{ text: string }>('llm.complete', { prompt, role }).then(project);
-    return signal ? abortable(request, signal) : request;
+    try {
+      const result = client.consume
+        ? client.consume<{ text: string }, T>("llm.complete", request, project, { signal })
+        : client.request<{ text: string }>("llm.complete", request, { signal }).then(project);
+      return await (signal ? abortable(result, signal) : result);
+    } catch (error) {
+      // RPC transport interruption retires its local request. Stop the original
+      // producer on that connection too, including a lost or timed-out reply.
+      if (!received && !(error instanceof RpcClientError))
+        void Promise.resolve().then(() => client.request("llm.cancel", { callId: request.callId })).catch(() => {});
+      throw error;
+    }
   }
 }
 

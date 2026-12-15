@@ -88,7 +88,8 @@ describe("governControlTextCall", () => {
     ).outputText;
     const call = runInNewContext(emitted, {
       boundAuthorityRuntime: authority,
-      ephemeralRuntime: { callText: async (prompt: string) => prompt },
+      modelRuntimePort: { ensureFreshBeforeAdmission:async () => undefined },
+      activeEphemeralSlot: { runtime: { callText: async (prompt: string) => prompt },inFlight:0,retireOnIdle:false },
       governControlTextCall,
     });
     await expect(call("first")).resolves.toBe("first");
@@ -107,7 +108,7 @@ describe("governControlTextCall", () => {
         const metering = opts?.modelCallMetering;
         expect(metering).toBeDefined();
         const reservation = await metering!.meter.reserve({
-          callIndex: metering!.nextCallIndex(),
+          callIndex: metering!.nextCallIndex!(),
           tokenUpperBound: 1_000,
         });
         await metering!.meter.consume({ usageId: reservation.usageId, tokens: 42 });
@@ -135,7 +136,7 @@ describe("governControlTextCall", () => {
       async (_prompt, _role, opts) => {
         const metering = opts!.modelCallMetering!;
         await metering.meter.reserve({
-          callIndex: metering.nextCallIndex(),
+          callIndex: metering.nextCallIndex!(),
           tokenUpperBound: 777,
         });
         throw new Error("provider interrupted");

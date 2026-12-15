@@ -77,6 +77,18 @@ logTools: readonly import("@zhixing-ai/core").ToolDefinition[] = []) {
 }
 
 describe("Workscene product runtime projection", () => {
+  const jobWorkspace = { deviceId: "device-1", bindingRef: "binding-1", workspaceBindingRevision: 3 };
+
+  it("signs only runnable job defaults without a workspace, keeps explicit empty and refuses incompatible grants", () => {
+    const assembly = fixture();
+    const job = { kind: "agent-turn", prompt: "task" } as const;
+    const frozen = assembly.jobCapabilities();
+    expect(frozen.tools).not.toContain("read");
+    expect(assembly.job(job, frozen, null).profile.enabledTools).toContain("web_fetch");
+    expect(assembly.job({ ...job, tools: [] }, { tools: [], mcpServers: [] }, null).profile.enabledTools).toEqual([]);
+    for (const workspace of [null, undefined])
+      expect(() => assembly.job(job, { tools: ["read"], mcpServers: [] }, workspace)).toThrow("unavailable tools");
+  });
   it("projects logs into applicable local/remote runtimes while respecting frozen job grants", () => {
     const tools = ["log_search", "log_read"].map(name => ({ name }) as import("@zhixing-ai/core").ToolDefinition);
     const assembly = fixture(undefined, [], [], tools);
@@ -84,7 +96,7 @@ describe("Workscene product runtime projection", () => {
     for (const projection of [assembly.main(), assembly.scene({ scene: scene().scene, absolutePath: null }), assembly.ephemeral(), assembly.job({ kind: "agent-turn", prompt: "trace" }, manifest)]) {
       for (const tool of tools) expect(projection.runtimeTools.extraTools).toContainEqual(tool);
     }
-    const denied = assembly.job({ kind: "agent-turn", prompt: "trace", tools: ["read"] }, { tools: ["read"], mcpServers: [] });
+    const denied = assembly.job({ kind: "agent-turn", prompt: "trace", tools: ["read"] }, { tools: ["read"], mcpServers: [] }, jobWorkspace);
     expect(denied.runtimeTools.extraTools).toEqual([]);
     const names = tools.map(tool => tool.name);
     expect(projectConversationCapabilitiesForDevice({ profile: { tools: names, mcpServers: [], providerIds: [] }, ownerDeviceId: "anchor", executorDeviceId: "executor", capabilities: { tools: names, mcpServers: [] } }).tools).toEqual([...names].sort());
@@ -126,7 +138,7 @@ describe("Workscene product runtime projection", () => {
     const frozen = assembly.job({ kind: "agent-turn", prompt: "task" }, old);
     expect(frozen.runtimeTools.extraTools.map(t => t.name)).not.toContain("mcp__beta__tool");
     expect(frozen.runtimeTools.executionMcpServers).toEqual(["alpha"]);
-    const explicit = assembly.job({ kind: "agent-turn", prompt: "task", tools: ["read"] }, { tools: ["read"], mcpServers: [] });
+    const explicit = assembly.job({ kind: "agent-turn", prompt: "task", tools: ["read"] }, { tools: ["read"], mcpServers: [] }, jobWorkspace);
     expect(explicit.runtimeTools.extraTools).toEqual([]);
     expect(explicit.runtimeTools.executionMcpServers).toEqual([]);
     expect(() => assembly.job({ kind: "agent-turn", prompt: "task", tools: ["read"] }, old)).toThrow("frozen manifest");
@@ -296,7 +308,7 @@ describe("Workscene product runtime projection", () => {
     const restrictedJob = assembly.job({
       tools: ["read", "schedule", "mcp__alpha__tool"],
       model: "job-model",
-    } as never, { tools: ["read", "schedule", "mcp__alpha__tool"], mcpServers: ["alpha", "beta"] });
+    } as never, { tools: ["read", "schedule", "mcp__alpha__tool"], mcpServers: ["alpha", "beta"] }, jobWorkspace);
 
     expect(ephemeral.runtimeTools.extraTools.map((tool) => tool.name)).toEqual([
       "schedule",
@@ -310,9 +322,8 @@ describe("Workscene product runtime projection", () => {
     }
     expect((ephemeral.runtimeTools.implementation as never as { binding: unknown }).binding)
       .toMatchObject({ kind: "assignment", mode: "main" });
-    expect(allJob.runtimeTools.extraTools.map((tool) => tool.name)).toEqual(
-      ephemeral.runtimeTools.extraTools.map((tool) => tool.name),
-    );
+    expect(allJob.runtimeTools.extraTools.map(tool => tool.name)).toEqual(["schedule","mcp__alpha__tool"]);
+    expect(assembly.jobCapabilities().tools).not.toContain("task_list");
     expect(restrictedJob.profile.enabledTools).toEqual(["read"]);
     expect(restrictedJob.profile.instructions).toContain(ZHIXING_IDENTITY);
     expect(allJob.profile.instructions).toContain(ZHIXING_IDENTITY);

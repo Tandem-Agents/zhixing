@@ -317,6 +317,8 @@ export function createRuntimeInspectTool(deps: RuntimeInspectDeps): ToolDefiniti
       },
       additionalProperties: false,
     },
+    effectClass: "pure_read",
+    conflictDomain: "runtime-inspection",
     isReadOnly: true,
     isParallelSafe: true,
     needsPermission: false,

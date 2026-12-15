@@ -1290,7 +1290,24 @@ function sumCounts(items: readonly ServerInfoWorkItem[]): number {
 
 // ─── llm.complete ───
 
+const completions = new WeakMap<object, Map<string, AbortController>>();
+
+export function buildLlmCancelMethod(): MethodEntry {
+  return {
+    name: "llm.cancel", requiresAuth: true,
+    handler(raw, { connection }) {
+      const id = (raw as { callId?: unknown } | null)?.callId;
+      if (!connection.authenticated || !connection.loopback || typeof id !== "string")
+        throw RpcErrors.invalidParams("需要同一受信连接上的调用标识");
+      const pending = completions.get(connection)?.get(id);
+      pending?.abort();
+      return { cancelled: !!pending };
+    },
+  };
+}
+
 interface LlmCompleteParams {
+  callId?: string;
   prompt?: string;
   role?: unknown;
 }
@@ -1332,7 +1349,22 @@ export function buildLlmCompleteMethod(): MethodEntry {
           "LLM completion channel not configured on server",
         );
       }
-      return { text: await complete(params.prompt, params.role) };
+      const { callId } = params;
+      const calls = completions.get(ctx.connection) ?? new Map<string, AbortController>();
+      if (callId !== undefined && (typeof callId !== "string" || !callId || callId.length > 128 || calls.has(callId)))
+        throw RpcErrors.invalidParams("无效或重复的调用标识");
+      const controller = new AbortController();
+      const remove = ctx.connection.onClose(() => controller.abort());
+      if (callId) calls.set(callId, controller);
+      completions.set(ctx.connection, calls);
+      try {
+        const text = await complete(params.prompt, params.role, { abortSignal: controller.signal });
+        controller.signal.throwIfAborted();
+        return { text };
+      } finally {
+        if (callId) calls.delete(callId);
+        remove();
+      }
     },
   };
 }
