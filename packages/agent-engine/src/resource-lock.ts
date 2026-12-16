@@ -22,6 +22,11 @@ export interface ResourceLockLease {
 // name alone must not keep old journals, engines or their recovery state alive.
 interface JournalResources {
   authorityId?: string;
+  /** Route a committed control to its in-process driver even while an acknowledgement is pending. */
+  controls?: Map<string, {
+    commit(state: import("./journal-state-reducer.js").ReducedRunJournalState): void;
+    retire(epoch: number): void;
+  }>;
   locks?: ResourceLockCoordinator;
   /** Readers of live policy bindings; the ledger remains the epoch authority. */
   policies?: Set<WeakRef<(id: string) => import("./run-spec.js").ParentAuthority | undefined>>;

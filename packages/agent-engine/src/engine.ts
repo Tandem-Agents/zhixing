@@ -1,3 +1,4 @@
+import { driverAdmission } from "./start-admission.js";
 import { effectiveLimits, narrowLimits, RUN_LIMITS, scheduleDeadline } from "./run-limits.js";
 import { releaseForeground } from "./foreground.js";
 import { recordedVisibility, restoreVisibility, textActionBinding } from "./strategy-binding.js";
@@ -17,7 +18,6 @@ import {
   StaleWriterEpochError,
   VersionConflictError,
   IdempotencyConflictError,
-  ExecutionStartRefusedError,
   emptyNormalizedUsage,
   assistantTurnText,
   resolveTerminalStatus,
@@ -82,38 +82,8 @@ const DEFAULT_MAX_RETAINED_CLOSED_RUNS = 256;
 function driverControl(journal: JournalPort, channel: RunCommitChannel): Pick<ActiveRunContext,
   "onRevocation" | "notifyRevocation" | "admitStart" | "tryAcquireExecutionSlot"> {
   let checks: Set<() => void> | undefined;
-  // A hot claim can overtake a pending slot probe or the interval between an
-  // intent and its start. Only a local claim keeps this driver authoritative.
-  const hotClaim = async (err: unknown) => {
-    if (!(err instanceof StaleWriterEpochError)) throw err;
-    await channel.flushPendingOutcomes();
-    if (channel.writerEpoch !== err.currentEpoch || err.suppliedEpoch >= err.currentEpoch) throw err;
-  };
   return {
-    admitStart: journal.admitStart && ((request, begin) => {
-      const rejected = async (err: unknown) => {
-        if (request.kind === "model" && request.attemptId &&
-            !(err instanceof ExecutionStartRefusedError || err instanceof StaleWriterEpochError)) {
-          // A lost acknowledgment cannot undo a pull that entered at this cut.
-          const state = await channel.snapshot();
-          if (state?.writerEpoch === request.writerEpoch && state.modelAdmission?.attemptId === request.attemptId) return;
-        }
-        await hotClaim(err);
-        throw new ExecutionStartRefusedError(
-          "writer_replaced_before_dispatch", "cancelled", "The original dispatch permit was superseded before startup.");
-      };
-      // A synchronous adapter returning without a start closes the permit immediately.
-      try { return journal.admitStart!(request, begin)?.catch(rejected); }
-      catch (err) { if (!(err instanceof StaleWriterEpochError)) throw err; return rejected(err); }
-    }),
-    tryAcquireExecutionSlot: journal.tryAcquireExecutionSlot && (async request => {
-      try { return await journal.tryAcquireExecutionSlot!(request); }
-      catch (err) {
-        await hotClaim(err);
-        throw new ExecutionStartRefusedError(
-          "writer_replaced_before_dispatch", "cancelled", "The original slot request was superseded before startup.");
-      }
-    }),
+    ...driverAdmission(journal, channel),
     onRevocation(check: () => void) {
       (checks ??= new Set()).add(check);
       return () => checks!.delete(check);
@@ -710,7 +680,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     hasPendingWriter: (id) => writerLiveness.hasActiveHolders(id),
     controlBusy: id => runControlQueues.has(id),
     journal,
-    modelPort: options.modelPort,
     activeRuns,
     parkedWaiters,
     closedRunOrder,
@@ -1574,7 +1543,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         });
         if (claim.authorityId !== undefined) bindAuthority(claim.authorityId);
         const claimedEpoch = claim.writerEpoch;
-        if (current) durableControlPlane.retireSuperseded(current, claimedEpoch);
+        // A replacement must retire the former live driver even across engine instances.
+        journalResources(journal).controls?.get(runId)?.retire(claimedEpoch);
         if (waiter && !claim.closed) handoff = { waiter, epoch: claimedEpoch };
         if (claim.closed) {
           const sealed = await journal.snapshot(runId);

@@ -6,6 +6,24 @@ import {
 import { computeRetryDelayMs } from "./retry-and-budget.js";
 import { ModelStreamLimitError } from "./run-limits.js";
 import type { ModelAttemptStreamResult } from "./stream-consumer.js";
+import type { QueuedInput } from "./run-inbox.js";
+
+/** A handoff only ceases to fence this attempt when its input has been consumed. */
+export function pendingSteer(inputs: readonly QueuedInput[], attemptId: string, through = Infinity) {
+  return inputs.findLast(q => q.kind === "steer" && q.activeAttemptId === attemptId && q.seq <= through);
+}
+
+export function closedResponse(turn: DurableTurnHeader): boolean {
+  return turn.stopReason !== "interrupted" || ("closedThroughSeq" in turn && turn.closedThroughSeq !== undefined);
+}
+
+/** A terminal usage report remains payable even if the response lost its authority to act. */
+export function resolveTurnControl(turn: DurableInFlightTurnState, inputs: readonly QueuedInput[]) {
+  if (turn.closedThroughSeq === undefined ||
+      (turn.stopReason !== "interrupted" && !pendingSteer(inputs, turn.attemptId, turn.closedThroughSeq))) return turn;
+  return { ...turn, stopReason: "interrupted" as const, continuationToken: undefined, mutationsUnlocked: false,
+    assistantBlocks: turn.assistantBlocks.filter(block => block.type === "tool_call"), turnText: undefined, lastAssistantText: "" };
+}
 
 /** Decide the model result before awaiting a payer or a slow reader. */
 export function decideAttempt(input: {
@@ -88,6 +106,7 @@ export function projectAttempts(input: {
   readonly facts: readonly FactEvent[];
   readonly holds: readonly PersistedBudgetIntentRecord[];
   readonly checkpoint?: DurableTurnHeader | null;
+  readonly pendingInputs?: readonly QueuedInput[];
   readonly modelAdmission?: import("./contracts.js").JournalRunSnapshot["modelAdmission"];
 }) {
   let currentStep = 0;
@@ -115,10 +134,9 @@ export function projectAttempts(input: {
   const checkpoint = input.checkpoint;
   if (checkpoint) {
     results.set(checkpoint.attemptId, results.get(checkpoint.attemptId) ?? checkpoint.usage);
-    if (checkpoint.stopReason !== "interrupted") {
+    if (closedResponse(checkpoint))
       currentStep = Math.max(currentStep, checkpoint.step);
-      lastAssistantText = checkpoint.lastAssistantText || lastAssistantText;
-    }
+    if (checkpoint.stopReason !== "interrupted") lastAssistantText = checkpoint.lastAssistantText || lastAssistantText;
     if (checkpoint.requiresFullReplay !== undefined) requiresFullReplay = checkpoint.requiresFullReplay;
   }
   let retry = reported?.retry?.step === currentStep + 1 && reported.retry.preemptedBy === undefined ? reported.retry : undefined;
@@ -126,9 +144,10 @@ export function projectAttempts(input: {
     if (!hold.contact || hold.undelivered || hold.status === "released" || results.has(hold.attemptId)) continue;
     const usage = hold.paymentBasis?.usage ?? emptyNormalizedUsage();
     results.set(hold.attemptId, { ...usage, authoritative: false });
-    if (dispatched.has(hold.attemptId)) {
-      // A call crossed the dispatch boundary before the stream ended. Its original
-      // attempt needs pairing; it cannot be replayed as an untouched model request.
+    // Both an admitted steer and an actual early call spend this step, not a retry.
+    const steer = input.pendingInputs && pendingSteer(input.pendingInputs, hold.attemptId);
+    if (steer || dispatched.has(hold.attemptId)) {
+      if (steer) requiresFullReplay = true;
       interruptedAttemptId = hold.attemptId;
       currentStep = Math.max(currentStep, hold.contact.step);
       if (retry && retry.step <= currentStep) retry = undefined;

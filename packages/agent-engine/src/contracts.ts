@@ -1778,6 +1778,8 @@ export interface DurableTurnHeader {
 }
 
 export interface DurableInFlightTurnState extends DurableTurnHeader {
+  /** Input sequence at closure when control intervened. Later inputs belong to the next step. */
+  readonly closedThroughSeq?: number;
   readonly reconcileDeadlineMs?: number;
   readonly turnText?: string;
   readonly budgetSettled?: boolean;

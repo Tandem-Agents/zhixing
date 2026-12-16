@@ -1,5 +1,5 @@
 import { admitExecutionStart, backgroundPromotion } from "./start-admission.js";
-import { nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
+import { journalResources, nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
 import { RUN_LIMITS } from "./run-limits.js";
 import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -1241,6 +1241,11 @@ export class FileTransactionalJournal implements JournalPort {
       ...(stampedRunnableIndex ? { runnableIndex: stampedRunnableIndex } : {}),
     };
     await atomicWriteJson(markerPath, { ...markerDoc, checksum: hashKey(JSON.stringify(markerDoc)) });
+
+    const controls = journalResources(this).controls;
+    if (controls) for (const { doc } of payload.runUpdates) {
+      if (!doc.coordination) controls.get(doc.runId)?.commit(doc);
+    }
 
     if (onAfterMarker) {
       await onAfterMarker(txId);

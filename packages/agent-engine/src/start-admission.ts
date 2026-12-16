@@ -1,6 +1,7 @@
-import { JournalOperationFailure, recordedParent } from "./journal-state-reducer.js";
+import type { RunCommitChannel } from "./commit-channel.js";
+import { isCurrentWriter, JournalOperationFailure, recordedParent } from "./journal-state-reducer.js";
 import { sharedBudgetExceeded } from "./retry-and-budget.js";
-import { StaleWriterEpochError, VersionConflictError, ExecutionStartRefusedError, type ExecutionStartRequest, type JournalAddress, type JournalRunSnapshot, type AdmitStart } from "./contracts.js";
+import { StaleWriterEpochError, VersionConflictError, ExecutionStartRefusedError, type ExecutionStartRequest, type JournalAddress, type JournalPort, type JournalRunSnapshot, type AdmitStart } from "./contracts.js";
 
 export function rootBudgetCoordStreamId(rootLeaseId: string): string {
   return `__coord__:root:${rootLeaseId}`;
@@ -14,62 +15,100 @@ export function assertStartDeadline(deadlineAtMs?: number, approvalDeadlineMs?: 
     throw new ExecutionStartRefusedError("approval_expired", "cancelled", "The approval expired before execution.");
 }
 
+const owner = Symbol("startOwner");
+type StartAuthority = AdmitStart & { readonly [owner]?: RunCommitChannel };
+
+/** A slot and a start can both be overtaken by a claim. Only the same live
+ * driver can retry a superseded permit. A peer takes over the run instead. */
+async function startFailure(error: unknown, channel?: RunCommitChannel): Promise<unknown> {
+  if (channel && error instanceof StaleWriterEpochError && error.runId === channel.runId) {
+    await channel.flushPendingOutcomes();
+    if (channel.writerEpoch === error.currentEpoch && error.suppliedEpoch < error.currentEpoch)
+      return new ExecutionStartRefusedError("writer_replaced_before_dispatch", "cancelled", "The dispatch permit was superseded before startup.");
+  }
+  return error;
+}
+
+export function driverAdmission(journal: JournalPort, channel: RunCommitChannel): Pick<JournalPort, "admitStart" | "tryAcquireExecutionSlot"> {
+  return {
+    admitStart: journal.admitStart && Object.assign(journal.admitStart.bind(journal), { [owner]: channel }),
+    tryAcquireExecutionSlot: journal.tryAcquireExecutionSlot && (async request => {
+      try { return await journal.tryAcquireExecutionSlot!(request); }
+      catch (error) { throw await startFailure(error, channel); }
+    }),
+  };
+}
+
 export function beginAtAuthority<T>(
-  admit: AdmitStart | undefined, request: ExecutionStartRequest, signal: AbortSignal, begin: (deadlineAtMs?: number) => Promise<T>,
+  admit: StartAuthority | undefined, request: ExecutionStartRequest, signal: AbortSignal, begin: (deadlineAtMs?: number) => Promise<T>,
 ): Promise<T> {
   if (!admit) return Promise.reject(ExecutionStartRefusedError.unavailable());
   return new Promise<T>((resolve, reject) => {
-    let waiting = true;
-    let firstPull: Promise<T> | undefined;
+    // A tool owns its result on entry. Only a model pull waits for the journal's ordering cut.
+    let pending: "unspent" | Promise<T> | undefined = "unspent";
     const cancelled = () => new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before execution.");
-    const deny = (err: unknown) => {
-      if (!waiting && !firstPull) return;
-      waiting = false;
-      signal.removeEventListener("abort", cancel);
-      reject(err instanceof ExecutionStartRefusedError || err instanceof StaleWriterEpochError || err instanceof VersionConflictError
-        ? err : new JournalOperationFailure(err));
+    const finish = () => {
+      pending = undefined;
+      signal.removeEventListener("abort", release);
     };
-    const cancel = () => firstPull ? resolve(firstPull) : deny(cancelled());
-    signal.addEventListener("abort", cancel, { once: true });
-    if (signal.aborted) { cancel(); return; }
+    const release = () => {
+      if (pending === "unspent") reject(signal.aborted ? cancelled() :
+        new JournalOperationFailure(new Error("Admission completed without a start or a refusal.")));
+      else if (pending) resolve(pending);
+      finish();
+    };
+    const failed = async (error: unknown) => {
+      const entry = pending;
+      if (!entry) return;
+      try {
+        const channel = admit[owner];
+        if (entry === "unspent") {
+          finish(); // Revoke the callback before any asynchronous claim check.
+          error = await startFailure(error, channel);
+        } else if (channel && request.kind === "model") {
+          // A local claim can advance the live driver. A peer's epoch cannot confirm this pull.
+          const state = await channel.runSerialized(() => channel.snapshot());
+          const cut = state?.modelAdmission;
+          if (state?.runId === request.runId && request.writerEpoch <= channel.writerEpoch && isCurrentWriter(state, channel.writerEpoch) &&
+              request.attemptId && cut?.attemptId === request.attemptId && cut.appendCommandId === request.appendCommandId &&
+              cut.throughVersion >= (request.inputVersion ?? 0) && cut.throughVersion <= state.version) return resolve(entry);
+        }
+      } catch (cause) { error = cause; }
+      finally { finish(); }
+      reject(entry === "unspent" && (error instanceof ExecutionStartRefusedError || error instanceof StaleWriterEpochError ||
+        error instanceof VersionConflictError) ? error : new JournalOperationFailure(error));
+    };
+    if (signal.aborted) { release(); return; }
+    signal.addEventListener("abort", release, { once: true });
     try {
       const ack = admit(request, (deadline = request.deadlineAtMs) => {
         if (signal.aborted) throw cancelled();
-        if (!waiting) return;
-        assertStartDeadline(deadline, request.approvalDeadlineMs);
-        waiting = false;
+        if (pending !== "unspent") return;
+        pending = undefined;
         try {
+          assertStartDeadline(deadline, request.approvalDeadlineMs);
           const result = begin(deadline);
-          if (request.kind === "model") {
-            // The initial pull has already started. Do not expose its frames until
-            // the admission record is safe. Never hold the store waiting for I/O.
-            firstPull = result;
+          if (request.kind === "model" && !signal.aborted) {
+            pending = result;
             void result.catch(() => undefined);
           } else {
-            signal.removeEventListener("abort", cancel);
+            finish();
             resolve(result);
           }
         } catch (error) {
-          signal.removeEventListener("abort", cancel);
+          finish();
           reject(error);
           throw error;
         }
       });
-      const checkAck = () => {
-        if (waiting) deny(new Error("Admission completed without a start or a refusal."));
-        if (firstPull) {
-          signal.removeEventListener("abort", cancel);
-          resolve(firstPull);
-        }
-      };
-      if (ack === undefined) checkAck();
-      else void ack.then(checkAck, deny);
-    } catch (err) { deny(err); }
+      if (ack === undefined) release();
+      else void ack.then(release, failed);
+    } catch (error) { void failed(error); }
   });
 }
 
 type StartScope = Pick<JournalRunSnapshot, "writerEpoch" | "closed" | "runDeadlineAtMs" | "cancelAccepted" | "allToolsRevoked" | "coordinationState" |
-  "revokedTools" | "facts" | "parentRunId" | "persistedSpec" | "detachedTransferIds"> & {
+  "revokedTools" | "facts" | "parentRunId" | "persistedSpec" | "detachedTransferIds" | "modelAdmission" | "inFlightTurn" | "parked"> & {
     readonly intentStates?: Readonly<Record<string, { readonly dispatchPermit?: string; readonly settledSnapshot?: unknown }>>;
   };
 
@@ -107,13 +146,19 @@ export function* admitExecutionStart(
     if (state.cancelAccepted) {
       throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancellation is committed.");
     }
-    if (id === request.runId && request.kind === "model" && request.inputVersion !== undefined) {
-      // Inspect only facts after projection. Ordinary follow-ups wait for a turn boundary.
+    // A projected request must include every steer. During its stream only
+    // proven native absorption can admit a new early read past a steer.
+    const through = request.kind === "model" ? request.inputVersion :
+      !state.inFlightTurn && !state.parked ? state.modelAdmission?.throughVersion : undefined;
+    if (id === request.runId && through !== undefined) {
+      let absorbed: Set<string> | undefined;
       for (let i = state.facts.length - 1; i >= 0; i--) {
         const fact = state.facts[i]!;
-        if (fact.version <= request.inputVersion) break;
-        if (fact.type === "input_accepted" && fact.kind === "steer")
-          throw new ExecutionStartRefusedError("steer_pending", "cancelled", "The model request predates an accepted steer.");
+        if (fact.version <= through) break;
+        if (request.kind === "tool" && fact.type === "steer_absorbed" && fact.deliveryMode === "native_in_flight")
+          (absorbed ??= new Set()).add(fact.commandId);
+        if (fact.type === "input_accepted" && fact.kind === "steer" && !absorbed?.has(fact.commandId))
+          throw new ExecutionStartRefusedError("steer_pending", "cancelled", "The request predates an accepted steer.");
       }
     }
     if (id === request.runId && request.kind === "tool" && request.callKey !== undefined && request.dispatchPermit !== undefined) {

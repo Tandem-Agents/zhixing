@@ -116,8 +116,11 @@ async function observeJob(
     let due = Infinity;
     let cancel: (() => void) | undefined;
     const schedule = (state?: JournalRunSnapshot) => {
+      const dispatch = state?.revokedTools?.length && state.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
+      const name = dispatch && dispatch.type === "tool_dispatched" && dispatch.toolName;
+      const interrupted = state?.cancelAccepted || state?.allToolsRevoked || (name && state?.revokedTools?.includes(name));
       const deadline = Math.min(local.deadlineMs, state?.runDeadlineAtMs ?? Infinity,
-        state?.cancelAccepted ? Date.now() + JOB_QUERY_LIMIT_MS : Infinity);
+        interrupted ? Date.now() + JOB_QUERY_LIMIT_MS : Infinity);
       if (deadline >= due) return;
       cancel?.();
       due = deadline;

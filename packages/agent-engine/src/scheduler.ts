@@ -130,7 +130,7 @@ export class StepEffects {
     for (const check of this.waiting) check();
   }
 
-  /** Withdraw only pre-start work. Once invoked the tool owns its outcome and stop proof. */
+  /** At entry, drop the pending-start conditions but retain live permission cancellation. */
   watch(control: ToolStartControl, parent: AbortSignal, name: string, blockedByPredecessor: () => boolean) {
     const controller = new AbortController();
     let expire: (() => void) | undefined;
@@ -150,9 +150,18 @@ export class StepEffects {
       const stop = withdrawnStart(control, name, blockedByPredecessor);
       if (stop) controller.abort(new ExecutionStartRefusedError(stop.notStartedReason, stop.status, stop.text));
     };
-    const unsubscribe = this.onChange(control, check);
+    let unsubscribe = this.onChange(control, check);
     check();
-    return { signal: AbortSignal.any([parent, controller.signal]), limitApproval, release() { expire?.(); unsubscribe(); } };
+    const release = () => { expire?.(); unsubscribe(); };
+    const entered = () => {
+      release();
+      const stop = () => {
+        if (control.isToolRevoked?.(name)) controller.abort(new DOMException("Tool permission revoked", "AbortError"));
+      };
+      unsubscribe = control.onRevocation?.(stop) ?? (() => {});
+      stop();
+    };
+    return { signal: AbortSignal.any([parent, controller.signal]), limitApproval, entered, release };
   }
 
   onChange(control: ToolStartControl, check: () => void) {
@@ -563,8 +572,8 @@ export class CausalToolScheduler {
       conflictDomain: slot.conflictDomain,
       targetResources: [],
     };
-    if (slot.repairedFromText) {
-      // A recovered repair is first decoded into a checkpoint. Only its live queue resolves resources.
+    if (slot.repairedFromText || this.ctx.isDispatchFenced?.()) {
+      // Wait for repair acceptance or in-flight steer proof before resolving targets.
       slot.status = "ready";
       return;
     }
@@ -766,17 +775,17 @@ export class CausalToolScheduler {
       for (const slot of this.orderedSlots()) {
         if (slot.status === "placeholder" && !slot.identity) {
           slot.status = "skipped";
-        } else if (slot.status === "ready" && slot.repairedFromText && !slot.resourcesResolved) {
+        } else if (slot.status === "ready" && slot.readyInvocation && !slot.resourcesResolved && !slot.slotAbort) {
           this.resolveSlotResources(slot, false);
         }
       }
       await this.evaluateDispatchableSlots();
     } else {
       for (const slot of this.orderedSlots()) {
-        if (slot.status === "placeholder" || slot.status === "ready") {
-          slot.status = "skipped";
-          slot.slotAbort?.abort();
-        }
+        if (slot.status === "placeholder" || slot.status === "ready") slot.status = "skipped";
+        // A scheduled read can still be waiting on a target, permission or
+        // capacity. Only a real entry or a prior dispatch owns a result.
+        if (!slot.executionStarted && !slot.resume) slot.slotAbort?.abort();
       }
     }
 
@@ -862,7 +871,7 @@ export class CausalToolScheduler {
       if (slot.status === "parked_external_job" && slot.parkedExternalJobRecord) {
         const jobRec = slot.parkedExternalJobRecord;
         if (
-          (jobRec.foregroundChildId === undefined && shouldStopJob(jobRec, Date.now(), false)) ||
+          (jobRec.foregroundChildId === undefined && shouldStopJob(jobRec, Date.now(), !!this.ctx.isToolRevoked?.(jobRec.toolName))) ||
           !cleanCompletion ||
           this.fatalDispatchError ||
           slot.fatalError !== undefined ||
@@ -1677,7 +1686,7 @@ export class CausalToolScheduler {
       return await this.runInvocation(invocation, {
         ...mode,
         abortSignal: sibling ? AbortSignal.any([wait.signal, sibling.signal]) : wait.signal,
-        onExecutionStarted: () => { wait.release(); mode.onExecutionStarted?.(); },
+        onExecutionStarted: () => { wait.entered(); mode.onExecutionStarted?.(); },
       }, next => { targets = next; }, wait.limitApproval, requestedOnAcquire);
     } finally {
       unfollow?.();

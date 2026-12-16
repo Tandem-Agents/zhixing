@@ -448,6 +448,7 @@ export class MemoryJournal implements JournalPort {
     state.writerEpoch = writerEpoch;
     applyJournalEntriesToState(state, writerEpoch, entries);
     const released = this.finishAppend(state, wasClosed, entries);
+    if (!state.coordination) journalResources(this).controls?.get(runId)?.commit(state);
     return { version: state.version, ...(released !== undefined && { released }) };
   }
 
@@ -520,6 +521,7 @@ export class MemoryJournal implements JournalPort {
       applyJournalEntriesToState(state, op.writerEpoch, op.entries);
       this.finishAppend(state, wasClosed, op.entries, releases);
     }
+    for (const state of states.values()) if (!state.coordination) journalResources(this).controls?.get(state.runId)?.commit(state);
     // A later operation in this commit can still replace the coordination document.
     for (const root of releases) this.releaseEphemeral(root);
     if (this.closedRunIds.size > closedBefore) this.pruneClosedRuns(this.maxClosedRuns);
@@ -599,7 +601,13 @@ export function serializeObservation(
   };
 }
 
+interface ProgressCut {
+  readonly batch: number;
+  readonly window: { batch: number; visible: number; closed: boolean };
+}
+
 interface BufferedProgressEntry {
+  readonly cut?: ProgressCut;
   readonly event: ProgressEvent;
   readonly bytes: number;
 }
@@ -632,6 +640,33 @@ export class DualSpeedEventHub {
   private readonly publishedVersionedFactKeys = new Set<string>();
   private readonly subscribers = new Set<SubscriberQueue>();
   private nextSubscriberId = 1;
+  private modelProgress?: { window: ProgressCut["window"]; hold: boolean; allowed: () => boolean };
+
+  /** Keep speculative deltas in the existing bounded queues. A watcher can release
+   * only the prefix already present when its authority read began. */
+  beginModelProgress(hold: boolean, allowed: () => boolean) {
+    const window = { batch: 1, visible: 0, closed: false };
+    this.modelProgress = { window, hold, allowed };
+    return () => {
+      if (this.modelProgress?.window === window) this.modelProgress = undefined;
+      window.closed = true;
+      if (allowed()) window.visible = window.batch;
+      for (const sub of this.subscribers) sub.notify?.();
+    };
+  }
+
+  progressCut() {
+    const progress = this.modelProgress;
+    if (!progress || !this.subscribers.size) return;
+    const { window, allowed } = progress;
+    const batch = window.batch++;
+    return () => {
+      if (!window.closed && allowed()) {
+        window.visible = batch;
+        for (const sub of this.subscribers) sub.notify?.();
+      }
+    };
+  }
   private finished = false;
   private maxProgressBufferSize: number;
   private maxProgressEventBytes: number;
@@ -722,6 +757,7 @@ export class DualSpeedEventHub {
     }
     this.facts.push(deepCloneAndFreeze(fact));
     if (fact.type === "run_terminal") {
+      this.modelProgress = undefined;
       this.finished = true;
     }
     for (const sub of this.subscribers) {
@@ -730,6 +766,9 @@ export class DualSpeedEventHub {
   }
 
   publishProgress(rawEvent: ProgressEvent): void {
+    const progress = rawEvent.type !== "tool_progress" && this.modelProgress;
+    const cut = progress && (progress.hold || !progress.allowed())
+      ? { window: progress.window, batch: progress.window.batch } : undefined;
     const { event, bytes, clipped } = clipProgressEventToBytes(
       rawEvent,
       this.maxProgressEventBytes,
@@ -743,6 +782,7 @@ export class DualSpeedEventHub {
       const last = buf[buf.length - 1];
       if (
         last &&
+        last.cut?.window === cut?.window && last.cut?.batch === cut?.batch &&
         canCoalesceProgress(last.event, event) &&
         last.bytes + bytes <= this.maxProgressEventBytes &&
         sub.totalBufferedBytes + bytes <= this.maxProgressBufferBytes
@@ -750,7 +790,7 @@ export class DualSpeedEventHub {
         const merged = mergeProgress(last.event, event);
         const mergedBytes = measureProgressPayloadBytes(merged);
         sub.totalBufferedBytes += mergedBytes - last.bytes;
-        buf[buf.length - 1] = { event: merged, bytes: mergedBytes };
+        buf[buf.length - 1] = { event: merged, bytes: mergedBytes, cut };
       } else {
         while (
           buf.length > 0 &&
@@ -761,7 +801,7 @@ export class DualSpeedEventHub {
           sub.totalBufferedBytes -= evicted.bytes;
           sub.droppedProgress = true;
         }
-        buf.push({ event, bytes });
+        buf.push({ event, bytes, cut });
         sub.totalBufferedBytes += bytes;
       }
       sub.notify?.();
@@ -803,6 +843,13 @@ export class DualSpeedEventHub {
                 };
               }
               if (sub.progressBuffer.length > 0) {
+                const cut = sub.progressBuffer[0]!.cut;
+                if (cut && cut.batch > cut.window.visible) {
+                  if (!cut.window.closed && !hub.finished) { await waitForSignal(); continue; }
+                  sub.totalBufferedBytes -= sub.progressBuffer.shift()!.bytes;
+                  sub.droppedProgress = true;
+                  continue;
+                }
                 const nextEntry = sub.progressBuffer.shift()!;
                 sub.totalBufferedBytes = Math.max(0, sub.totalBufferedBytes - nextEntry.bytes);
                 const flagged = sub.droppedProgress

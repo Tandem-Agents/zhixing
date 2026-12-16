@@ -497,3 +497,285 @@ it.each([5, 8])("meters %i before a blocked payer and slow read can let another 
   }
   expect(charges).toHaveLength(amount === 8 ? 1 : 2);
 });
+
+it.each(["confirmed", "prefix", "refused", "closed", "trailer", "expired", "cancel"])(
+  "orders native delivery, replay and receipts within one attempt (%s)", async cut => {
+    const journal = new MemoryJournal(), ready = gate(), frame = gate(), finish = gate(), ack = gate();
+    const offered: string[] = [], attempts: string[] = [], seen: string[][] = [];
+    const command = (id: string) => ({ type: "steer", parts: [{ type: "text", text: "direction-" + id }] } as const);
+    const labels = (value: unknown) => JSON.stringify(value).match(/direction-[PAB]/g)?.map(s => s.slice(-1)) ?? [];
+    const prefix = cut === "prefix", trailer = gate();
+    const modelPort: ModelPort = { ...done,
+      async steerInFlight(id, parts) {
+        attempts.push(id);
+        if (offered.push(...labels(parts)) === 1) await ack.wait;
+        return cut !== "refused";
+      },
+      async *stream(req) {
+        if (seen.push(labels(req.messages)) > 1) { yield end; return; }
+        if (prefix) { ready.release(); await frame.wait; }
+        yield { type: "turn_start", responseId: "first" };
+        ready.release();
+        await finish.wait;
+        yield* call("observe", 0, true);
+        yield close;
+        if (cut === "trailer") { trailer.release(); await ack.wait; }
+      },
+    };
+    const owner = createAgentEngine({ journal, modelPort }), peer = createAgentEngine({ journal, modelPort });
+    const execute = vi.fn(async () => "ok");
+    const handle = await owner.open("r", {
+      ...spec, tools: [{ ...base, name: "observe", effectClass: "pure_read", execute }],
+      limits: { steerHandoffGraceMs: cut === "expired" ? 20 : 1500 },
+      contextTransform: { id: "ordered-input", async beforeModelStep({ step }) {
+        if (prefix && step === 1) await owner.submit("r", "P", command("P"));
+      } },
+    }, "i");
+    const terminal = handle.waitForTerminal();
+    try {
+      await ready.wait;
+      const a = await peer.submit("r", "A", command("A"));
+      if (cut === "trailer") { finish.release(); await trailer.wait; }
+      const b = await peer.submit("r", "B", command("B"));
+      expect(a.acceptedSeq).toBeLessThan(b.acceptedSeq!);
+      expect(offered).toEqual(prefix ? [] : ["A"]);
+      expect((await owner.submit("r", "B", command("B"))).status).toBe("accepted_in_run");
+      frame.release();
+      if (cut === "cancel") await peer.submit("r", "stop", { type: "cancel" });
+      const closed = cut === "closed" || cut === "trailer";
+      if (closed || cut === "expired") {
+        finish.release();
+        if (closed) await vi.waitFor(async () =>
+          expect((await journal.snapshot("r"))?.inFlightTurn?.budgetSettled).toBe(true));
+      }
+      if (cut !== "expired" && cut !== "cancel") ack.release();
+      const both = cut === "confirmed" || prefix;
+      if (both) await vi.waitFor(async () =>
+        expect((await journal.snapshot("r"))?.facts.some(f => f.type === "steer_absorbed" && f.commandId === "B")).toBe(true));
+      if (cut !== "refused") finish.release();
+      const result = await terminal;
+      ack.release();
+      expect(offered).toEqual(both ? ["A", "B"] : ["A"]);
+      expect(new Set(attempts).size).toBe(1);
+      expect(execute).toHaveBeenCalledTimes(both ? 1 : 0);
+      if (cut === "cancel") {
+        expect(result.unconsumedInputs.map(i => i.commandId)).toEqual(["A", "B"]);
+        return;
+      }
+      const order = prefix ? ["P", "A", "B"] : ["A", "B"];
+      expect(result.status).toBe("completed");
+      expect(seen).toEqual([prefix ? ["P"] : [], order]);
+      const snap = (await journal.snapshot("r"))!;
+      expect(snap.facts.flatMap(f => f.type === "steer_absorbed" ? [f.commandId] : [])).toEqual(order);
+      for (const id of ["A", "B"]) {
+        const native = both || (closed && id === "A");
+        expect(await peer.submit("r", id, command(id))).toMatchObject({
+          status: "consumed", deliveryMode: native ? "native_in_flight" : "step_replay", seenAtStep: native ? 1 : 2,
+        });
+      }
+    } finally { ack.release(); frame.release(); finish.release(); await terminal; }
+  },
+);
+
+it.each(["pull", "cancel", "partial", "early", "tail", "accepted", "rejected", "cold", "paid", "ordinary"] as const)(
+  "orders the old stream against an admitted peer command at %s", async cut => {
+    const journal = new MemoryJournal(), reached = gate(), release = gate(), ack = gate();
+    const requests: string[] = [], shown: string[] = [], effects: string[] = [];
+    const native = cut === "accepted" || cut === "rejected";
+    const tools: EngineToolSpec[] = ["read", "write"].map(name => ({
+      ...base, name, effectClass: name === "read" ? "pure_read" : "stateful_local",
+      resolveResources: () => ["test:" + name],
+      async execute() { effects.push(name); return "ok"; },
+    }));
+    const modelPort: ModelPort = { ...done, countInputTokensUpperBound: () => 3,
+      ...(native && { steerInFlight: async () => { await ack.wait; return cut === "accepted"; } }),
+      async *stream(req) {
+        if (requests.push(req.attemptId) > 1) { yield end; return; }
+        if (cut === "early") {
+          yield* call("read");
+          await vi.waitFor(() => expect(effects).toEqual(["read"]));
+        }
+        if (cut !== "tail" && cut !== "paid" && cut !== "partial") { reached.release(); await release.wait; }
+        if (req.abortSignal.aborted) return;
+        yield { type: "text_delta", text: "old" };
+        for (const frame of call("write", cut === "early" ? 1 : 0, true)) {
+          yield frame;
+          if (cut === "partial" && frame.type === "tool_call_start") { reached.release(); await release.wait; }
+        }
+        yield close;
+        if (cut === "tail") { reached.release(); await release.wait; }
+      },
+    };
+    const commit = journal.append.bind(journal);
+    if (cut === "paid") vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      const result = await commit(...args);
+      if (args[3].some(e => e.kind === "in_flight_turn" && e.state?.budgetSettled)) {
+        reached.release(); await release.wait;
+      }
+      return result;
+    });
+    const owner = createAgentEngine({ journal, modelPort }), peer = createAgentEngine({ journal, modelPort });
+    const handle = await owner.open("r", { ...spec, tools, limits: { maxModelRetriesPerStep: 0 } }, "i");
+    const observed = (async () => {
+      for await (const { event } of owner.observe(handle)) if (event.type === "text_delta") shown.push(event.text);
+    })();
+    void observed.catch(() => undefined);
+    const terminal = handle.waitForTerminal();
+    void terminal.catch(() => undefined);
+    const command = cut === "cancel" ? { type: "cancel" } as const :
+      cut === "ordinary" ? append : { ...append, type: "steer" } as const;
+    try {
+      await Promise.race([reached.wait, terminal.then(() => { throw Error("control cut missed"); })]);
+      expect((await journal.snapshot("r"))?.modelAdmission?.attemptId).toBe(requests[0]);
+      await peer.submit("r", "change", command);
+      const claimant = cut === "cold" ? await peer.resume("r", { tools }) : handle;
+      release.release();
+      if (native) await vi.waitFor(async () =>
+        expect((await journal.snapshot("r"))?.inFlightTurn?.budgetSettled).toBe(true));
+      ack.release();
+      const result = await claimant.waitForTerminal();
+      await observed;
+      const continues = cut === "accepted" || cut === "ordinary" || cut === "paid";
+      expect(effects).toEqual(continues ? ["write"] : cut === "early" ? ["read"] : []);
+      expect(result.status).toBe(cut === "cancel" ? "cancelled" : "completed");
+      expect(result.finalOutputText).toBe(continues ? "old" : "");
+      if (cut === "pull" || cut === "cancel" || cut === "rejected") expect(shown).toEqual([]);
+      if (cut === "early") expect(result.settlements).toMatchObject([{ status: "ok", executionStarted: true }]);
+      if (cut === "cancel") { expect(requests).toHaveLength(1); expect(result.settlements).toHaveLength(0); }
+      else {
+        expect(requests[1]).toContain(":step-2:try-0");
+        expect(await peer.submit("r", "change", command)).toMatchObject({
+          status: "consumed", seenAtStep: cut === "accepted" ? 1 : cut === "ordinary" ? 3 : 2,
+        });
+      }
+      expect(result.usage.totalInputTokens).toBe((requests.length -
+        (continues || cut === "tail" || cut === "rejected" ? 0 : 1)) * 3);
+    } finally { release.release(); ack.release(); }
+  },
+);
+
+it("withdraws authorization of a queued early read when a peer steers", async () => {
+  const journal = new MemoryJournal(), pending = gate(), release = gate(), execute = vi.fn(async () => "forbidden");
+  const policyGate: import("../durable.js").PolicyGate = new DefaultPolicyGate({ allowedTools: ["read"] });
+  const authorize = policyGate.authorize.bind(policyGate);
+  vi.spyOn(policyGate, "authorize").mockImplementation(async req => {
+    pending.release(); await release.wait; return authorize(req);
+  });
+  let attempts = 0;
+  const modelPort: ModelPort = { ...done, async *stream() {
+    if (!attempts++) { yield* call("read"); await release.wait; }
+    yield end;
+  } };
+  const owner = createAgentEngine({ journal, modelPort }), peer = createAgentEngine({ journal, modelPort });
+  const run = await owner.open("r", { ...spec, governance: { policyGate }, limits: { deadlineMs: 2000 },
+    tools: [{ ...base, effectClass: "pure_read", name: "read", resolveResources: () => ["test:r"], execute }],
+  }, "i");
+  try {
+    await pending.wait;
+    await peer.submit(run, "change", { ...append, type: "steer" });
+    const result = await run.waitForTerminal();
+    expect(result.status).toBe("completed");
+    expect(result.settlements).toMatchObject([{ status: "cancelled" }]);
+    expect(attempts).toBe(2);
+    expect(execute).not.toHaveBeenCalled();
+  } finally { release.release(); }
+});
+
+it.each(["work", "other"])("forwards a committed revocation only to an active %s tool", async name => {
+  const journal = new MemoryJournal(), entered = gate(), leave = gate();
+  let calls = 0, signal: AbortSignal | undefined;
+  const modelPort: ModelPort = { ...done, async *stream() {
+    if (!calls++) { yield* call("work"); yield close; } else yield end;
+  } };
+  const owner = createAgentEngine({ journal, modelPort }), peer = createAgentEngine({ journal, modelPort });
+  const handle = await owner.open("r", { ...spec, tools: [{
+    ...base, name: "work", resolveResources: () => ["test:a"],
+    async execute(_, ctx) { signal = ctx.abortSignal; entered.release(); await leave.wait; return "ok"; },
+  }] }, "i");
+  try {
+    await entered.wait;
+    await peer.submit("r", "revoke", { type: "revoke_permission", toolName: name });
+    expect(signal?.aborted).toBe(name === "work");
+  } finally { leave.release(); await handle.waitForTerminal(); }
+});
+
+it.each(["save", "all", "later", "other-before", "other-after"])(
+  "scans a permission fence against the outstanding work across parking and compaction (%s)", async target => {
+    const rootDir = await createTempDir("permission-cut"), journal = new FileTransactionalJournal({ rootDir });
+    const reader = new FileTransactionalJournal({ rootDir }), execute = vi.fn(async () => "unexpected");
+    const names = target === "later" ? ["save", "later"] : ["save"];
+    let turns = 0;
+    const modelPort: ModelPort = { ...done, async *stream() {
+      if (turns++) { yield end; return; }
+      for (const [index, name] of names.entries()) yield* call(name, index);
+      yield close;
+    } };
+    const bindings = {
+      tools: names.map(name => ({ ...base, name, resolveResources: () => ["test:a"], execute })),
+      governance: { policyGate: new DefaultPolicyGate({ allowedTools: names, approvalRequiredTools: ["save"] }) },
+    };
+    const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+    const peer = createAgentEngine({ modelPort, journal: reader, autoResumeParked: false });
+    const unrelated = target.startsWith("other");
+    const revoke = () => peer.submit("r", "revoke", {
+      type: "revoke_permission", ...(target !== "all" && { toolName: unrelated ? "other" : target }),
+    });
+    const write = journal.append.bind(journal);
+    let first = true;
+    vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      if (first && args[3].some(e => e.kind === "parked_state" && e.state)) {
+        first = false;
+        if (target !== "other-after") await revoke();
+      }
+      return write(...args);
+    });
+    await owner.open("r", { ...spec, ...bindings, limits: { deadlineMs: 15000 } }, "i");
+    await vi.waitFor(async () => expect((await reader.snapshot("r"))?.parked).toBe(true), { timeout: 5000 });
+    if (target === "other-after") await revoke();
+    const expected = unrelated ? [] : ["r"];
+    expect((await reader.scanRunnable()).runIds).toEqual(expected);
+    await reader.compactRun("r");
+    expect((await reader.scanRunnable()).runIds).toEqual(expected);
+    if (target === "later") {
+      await peer.resume("r", bindings);
+      await vi.waitFor(async () => {
+        const s = (await reader.snapshot("r"))!;
+        expect(s.facts.filter(f => f.type === "run_parked")).toHaveLength(2);
+        expect(s.pendingApprovals?.map(p => p.toolName)).toEqual(["save"]);
+      }, { timeout: 5000 });
+      expect((await reader.scanRunnable()).runIds).toEqual([]);
+    }
+    if (unrelated || target === "later") await peer.submit("r", "second", { type: "revoke_permission", toolName: "save" });
+    const result = await (await peer.resume("r", bindings)).waitForTerminal();
+    expect(result.settlements).toMatchObject(names.map(toolName => ({ toolName, status: "denied", notStartedReason: "permission_revoked" })));
+    expect(execute).not.toHaveBeenCalled();
+  }, 12000,
+);
+
+it("stops a revoked parked job after checking its original receipt", async () => {
+  const rootDir = await createTempDir("revoked-job"), journal = new FileTransactionalJournal({ rootDir });
+  const stop = vi.fn(async () => ({ writerStopped: true }));
+  const calls: string[] = [];
+  const modelPort: ModelPort = { ...done, async *stream(req) {
+    if (calls.push(req.attemptId) === 1) { yield* call("job"); yield close; } else yield end;
+  } };
+  const tools: EngineToolSpec[] = [{
+    ...base, executionMode: "background_job", name: "job", resolveResources: () => ["test:a"],
+    async execute(_, ctx) {
+      return { kind: "accepted", ownerEpoch: ctx.writerEpoch, jobId: "j", targetResources: ["test:a"],
+        deadlineMs: Date.now() + 30000, controlHandle: { cancel: stop } };
+    },
+    async reconcile(id) {
+      expect(id).toBe("j");
+      return { state: "running", jobId: "j", controlHandle: { cancel: stop } };
+    },
+  }];
+  const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+  await owner.open("r", { ...spec, tools }, "i");
+  await vi.waitFor(async () => expect((await journal.snapshot("r"))?.parked).toBe(true), { timeout: 5000 });
+  const peer = createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false });
+  await peer.submit("r", "revoke", { type: "revoke_permission", toolName: "job" });
+  const result = (await peer.resume("r", { tools })).waitForTerminal();
+  await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1), { timeout: 3000 });
+  expect((await result).status).toBe("uncertain");
+}, 12000);

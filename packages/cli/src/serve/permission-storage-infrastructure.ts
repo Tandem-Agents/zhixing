@@ -140,49 +140,6 @@ function trustRuleHitDigest(entry: TrustRuleHitMirrorEntry): string {
   }), "utf8"));
 }
 
-/** Read-triggered reconciliation. Only the store decides which entries still need an answer. */
-function pendingChecks<Verify>(
-  pending: (bucket: string) => boolean,
-  apply: (bucket: string, verify: Verify, current: () => boolean) => Promise<void>,
-) {
-  let source: { verify: Verify } | undefined;
-  const outstanding = new Set<string>();
-  const running = new Map<string, boolean>();
-  const check = (bucket: string) => {
-    if (!pending(bucket)) {
-      outstanding.delete(bucket);
-      return;
-    }
-    const owner = source;
-    if (!owner) {
-      outstanding.add(bucket);
-      return;
-    }
-    if (running.has(bucket)) {
-      running.set(bucket, true);
-      return;
-    }
-    running.set(bucket, false);
-    void apply(bucket, owner.verify, () => source === owner).catch(() => undefined).finally(() => {
-      const again = running.get(bucket);
-      running.delete(bucket);
-      if (!pending(bucket)) outstanding.delete(bucket);
-      else {
-        outstanding.add(bucket);
-        if (again || source !== owner) check(bucket);
-      }
-    });
-  };
-  const retry = () => { for (const bucket of outstanding) check(bucket); };
-  return {
-    check, retry,
-    bind(verify: Verify) {
-      source = { verify };
-      retry();
-    },
-  };
-}
-
 /**
  * The single Host infrastructure owner for the P04 permission file mechanism.
  *
@@ -197,33 +154,20 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
   persistentApprovals?: boolean;
 }>): PermissionStorageInfrastructure {
   const hostPersistentApprovals = input.persistentApprovals === true;
+  let verifyApproval: ExplicitApprovalVerifier | undefined;
+  let verifyHit: TrustRuleHitVerifier | undefined;
+  function check(bucket: string) {
+    if (verifyApproval) void effects?.reconcile(bucket, verifyApproval);
+    if (verifyHit) void durable.reconcileHits(bucket, verifyHit);
+  }
   const durable: DurablePermissionRuleStore = new DurablePermissionRuleStore(
     path.join(input.zhixingHome, "permissions"),
-    { onPendingLoaded: (bucket) => queueMicrotask(() => { approvals.check(bucket); hits.check(bucket); }) },
+    { onPendingLoaded: check, onPendingRead: check },
   );
   const effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;
-  const approvals = pendingChecks<ExplicitApprovalVerifier>(
-    bucket => !!effects && durable.unacceptedApprovals(bucket).length > 0,
-    async (bucket, verify, current) => {
-      await effects?.reconcile(bucket, async entry => {
-        const answer = await verify(entry);
-        return current() ? answer : "unknown";
-      });
-    },
-  );
-  const hits = pendingChecks<TrustRuleHitVerifier>(
-    bucket => hostPersistentApprovals && durable.unacceptedHits(bucket).length > 0,
-    async (bucket, verify, current) => {
-      for (const hit of durable.unacceptedHits(bucket)) {
-        const state = hit.batchDigest ? await verify(hit).catch(() => "unknown" as const) : "unknown";
-        if (!current()) return;
-        const claim = { id: hit.id, digest: hit.digest, ...(hit.batchDigest ? { batchDigest: hit.batchDigest } : {}) };
-        if (state === "committed") await durable.acceptHits(bucket, [claim]);
-        else if (state === "rejected") await durable.discardHits(bucket, [claim]);
-      }
-    },
-  );
-  const retryUnresolved = () => { approvals.retry(); hits.retry(); };
+  const retryUnresolved = () => {
+    for (const bucket of durable.pendingBuckets()) check(bucket);
+  };
   const managementBase = createPermissionStoreTrustAdministrationRepository(() => new PermissionStore({ durable }));
   const management: TrustAdministrationRepository = Object.freeze({
     ...managementBase,
@@ -234,8 +178,9 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
     },
     // 管理面按页列范围：按存储键排序取页，只加载该页的范围文件
     async listScopes(input: { readonly after?: string; readonly limit: number }) {
-      retryUnresolved();
       const keys = (await durable.bucketKeys()).filter((key) => input.after === undefined || key > input.after);
+      // 同一次分页的已加载范围和本页读取一起发查，避免在目录 I/O 两侧各触发一次。
+      retryUnresolved();
       const scopes: { cursor: string; context: TrustAdministrationRepositoryRule["contextId"] & object; rules: TrustAdministrationRepositoryRule[] }[] = [];
       let examined = 0;
       for (const key of keys) {
@@ -356,8 +301,16 @@ export function createPermissionStorageInfrastructure(input: Readonly<{
       if (hitRecorders.includes(source)) throw new Error("Trust rule hit recorder is already added");
       hitRecorders.push(source);
     },
-    bindTrustRuleHitVerifier: hits.bind,
-    bindExplicitApprovalVerifier: approvals.bind,
+    bindTrustRuleHitVerifier(verify: TrustRuleHitVerifier) {
+      if (!hostPersistentApprovals) return;
+      verifyHit = verify;
+      for (const bucket of durable.pendingBuckets()) void durable.reconcileHits(bucket, verify);
+    },
+    bindExplicitApprovalVerifier(verify: ExplicitApprovalVerifier) {
+      if (!effects) return;
+      verifyApproval = verify;
+      for (const bucket of durable.pendingBuckets()) void effects.reconcile(bucket, verify);
+    },
     addTrustSedimentRecorder(source: TrustSedimentRecorder) {
       if (recorders.includes(source)) throw new Error("Trust sediment recorder is already added");
       recorders.push(source);
@@ -505,12 +458,16 @@ function createTrustRuleHitAcceptance(
     }));
   return Object.freeze({
     async prepare(input: TrustRuleHitBatchInput) {
-      const candidates = buckets(input);
+      // 一批只读一次各候选范围，避免每条命中都重新唤醒同一组待项。
+      const wanted = new Set(input.entries.map(entry => entry.hit.ruleId));
+      const owners = new Map<string, string>();
+      for (const key of buckets(input)) {
+        if (!wanted.size) break;
+        for (const { id } of durable.context(key)) if (wanted.delete(id)) owners.set(id, key);
+      }
       const byBucket = new Map<string, PendingRuleHit[]>();
       for (const entry of input.entries) {
-        const bucket = candidates.find((key) =>
-          (key === GLOBAL_PERMISSION_BUCKET ? durable.global() : durable.context(key))
-            .some((rule) => rule.id === entry.hit.ruleId));
+        const bucket = owners.get(entry.hit.ruleId);
         // 规则不在指派范围内或已撤销：不计，不堵镜像通道
         if (!bucket) continue;
         const list = byBucket.get(bucket) ?? [];

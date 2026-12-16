@@ -1598,12 +1598,13 @@ export function waitingChildren(state?: DurableParkedRunState | null): string[] 
   return state?.pendingExternalJobs.flatMap(job => job.foregroundChildId !== undefined ? [job.foregroundChildId] : []) ?? [];
 }
 
-/** A queued input can outlive a wake. Only events after this parking cut can wake it again.
+/** New inputs wake once. A permission fence applies until the affected work is resolved.
  * Zero means runnable now; null waits for an external decision without a timer. */
 export function checkpointWakeAt(
   state: DurableParkedRunState,
   boundary: number,
-  run: Pick<JournalRunSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs">,
+  run: Pick<JournalRunSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs" | "allToolsRevoked"> &
+    { readonly revokedTools?: Iterable<string> },
   lookup: DecisionLookup,
   ownerCount: (jobId: string) => number,
 ): number | null {
@@ -1613,10 +1614,18 @@ export function checkpointWakeAt(
     const roles = childMembership(run.facts);
     if (children.some(id => roles.get(id) === "detached")) return 0;
   }
+  const revoked = new Set(run.revokedTools);
+  if (run.allToolsRevoked || revoked.size) {
+    const withdrawn = (call: { readonly toolName: string }) => run.allToolsRevoked || revoked.has(call.toolName);
+    // A suspended batch is governed by its current leaf. A foreground wait
+    // is owned by the child journal, not a cancellable job of the parent.
+    if (state.pendingApprovals.some(withdrawn) || state.deferredCalls.some(withdrawn) ||
+        state.pendingExternalJobs.some(job => job.foregroundChildId === undefined && withdrawn(job))) return 0;
+  }
   for (let i = run.facts.length - 1; i >= 0; i--) {
     const f = run.facts[i]!;
     if (f.version <= boundary) break;
-    if (f.type === "input_accepted" || f.type === "permission_revoked") return 0;
+    if (f.type === "input_accepted") return 0;
   }
   let at = run.runDeadlineAtMs ?? Infinity;
   for (const { ticket } of state.pendingApprovals) {

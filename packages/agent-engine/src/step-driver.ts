@@ -83,6 +83,7 @@ import {
 import { consumeModelAttemptStream, racePromiseWithAbortSignal, readWhileActive } from "./stream-consumer.js";
 
 import { RUN_LIMITS, scheduleDeadline, usageLimit } from "./run-limits.js";
+import { isDirectMemoryJournal } from "./memory-journal.js";
 import { releaseProjection } from "./strategy-binding.js";
 import { stepPolicy, verifiedPricing } from "./run-spec.js";
 
@@ -598,7 +599,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       getLiveToolSpec: (toolName) => ctx.spec.tools?.find((t) => t.name === toolName),
       isToolRevoked: (toolName) => ctx.allToolsRevoked || ctx.revokedTools.has(toolName),
       isDispatchFenced: () =>
-        ctx.cancelAccepted || ctx.deadlineExceeded || ctx.closingTerminalParams !== undefined,
+        ctx.cancelAccepted || ctx.deadlineExceeded || ctx.closingTerminalParams !== undefined || !!ctx.inbox.pendingSteer(attemptId),
       isHardBudgetExceeded: () =>
         !ctx.budgetAuthorityMissing && isHardBudgetExceeded(ctx.budgetLease.snapshot()),
       isCancelPending: () => ctx.cancelPendingCount > 0,
@@ -761,6 +762,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     }
 
     const stopExternalControlPoller = durableControlPlane.startExternalControlPoller(ctx);
+    // A different process cannot signal this JS isolate. Check each complete
+    // proposal and the stream cut, never each text or argument fragment.
+    const checkControl = sharedJournal && !isDirectMemoryJournal(journal) ? async () => {
+      const hint = await journal.peekRunVersionHint?.(ctx.runId);
+      if (hint === undefined || hint > ctx.commitChannel.version)
+        await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
+    } : undefined;
 
     let lastAssistantText = resumedFrom?.lastAssistantText ?? "";
     let step = resumedFrom?.currentStep ?? 0;
@@ -1303,8 +1311,9 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             metaBatchWrapperNames,
           );
           ctx.activeScheduler = scheduler;
-          const { tracker: attemptTracker, attemptAbort, onStart, detach: detachAttemptAbort } =
-            ctx.inbox.beginAttempt(attemptId, step, ctx.abortController.signal);
+          const { tracker: attemptTracker, attemptAbort, onStart, finish } =
+            ctx.inbox.beginAttempt(attemptId, step, attemptStagedInputs, modelPort, ctx.abortController.signal,
+              () => isRunAborted(ctx) || !!ctx.closingTerminalParams);
           let itemsLenBeforeAttempt = ctx.items.length;
 
           const { preparedInput } = budgetRes;
@@ -1314,7 +1323,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           const continuationToken = candidate && (preparedInput
             ? preparedInput.canContinue && isDeepStrictEqual(projected.messages, projected.fullProjectedMessages.slice(candidate.projectedItemCount))
             : !candidate.inputDigest) ? candidate : undefined;
+          const finishProgress = checkControl || modelPort.steerInFlight
+            ? ctx.eventHub.beginModelProgress(!!checkControl, () =>
+              !attemptAbort.signal.aborted && !ctx.abortController.signal.aborted && !ctx.inbox.pendingSteer(attemptId))
+            : undefined;
           const streamResult = await consumeModelAttemptStream({
+            checkControl,
             admitStart: ctx.admitStart, inputVersion, onStart,
             appendCommandId: attemptStagedInputs.find(entry => entry.kind === "append_input")?.commandId,
             deadlineAtMs: getEffectiveDeadlineAtMs(),
@@ -1342,38 +1356,27 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             scheduler,
             eventHub: ctx.eventHub,
             onPositiveRemoteDelivery: () =>
-              ctx.inbox.commitStagedInputsOnDelivery({
-                attemptStagedInputs,
-                step,
-                onAfterCommit: () => {
-                  itemsLenBeforeAttempt = ctx.items.length;
-                  if (!isRunAborted(ctx) && !attemptAbort.signal.aborted) {
-                    ctx.projector.project({
-                      branchId: ctx.branchId,
-                      items: ctx.items,
-                      target: ctx.spec.target,
-                      catalogRev: visibilityPlan.catalogRev,
-                      policyRev,
-                      modelPort,
-                      lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-                      systemPrompt: ctx.spec.systemPrompt,
-                      disableContinuation: ctx.inbox.forceFullReplay,
-                    });
-                  }
-                },
+              ctx.inbox.commitStagedInputsOnDelivery(attemptTracker, () => {
+                itemsLenBeforeAttempt = ctx.items.length;
+                if (!isRunAborted(ctx) && !attemptAbort.signal.aborted) {
+                  ctx.projector.project({
+                    branchId: ctx.branchId,
+                    items: ctx.items,
+                    target: ctx.spec.target,
+                    catalogRev: visibilityPlan.catalogRev,
+                    policyRev,
+                    modelPort,
+                    lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
+                    systemPrompt: ctx.spec.systemPrompt,
+                    disableContinuation: ctx.inbox.forceFullReplay,
+                  });
+                }
               }),
           });
 
-          ctx.inbox.finishAttemptStream(
-            attemptId,
-            attemptTracker,
-            Boolean(
-              streamResult.streamErrorFrame ||
-                !streamResult.receivedTurnEnd ||
-                attemptAbort.signal.aborted,
-            ),
-            detachAttemptAbort,
-          );
+          if (streamResult.streamStarted && checkControl) await checkControl();
+          const steer = finish(!!streamResult.streamErrorFrame || !streamResult.receivedTurnEnd);
+          if (!steer) finishProgress?.();
 
           const startRefusal = !streamResult.streamStarted && streamResult.streamErrorFrame?.error instanceof ExecutionStartRefusedError
             ? streamResult.streamErrorFrame.error : undefined;
@@ -1388,23 +1391,23 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           if (startRefusal?.reason === "cancelled_before_dispatch" && !isRunAborted(ctx)) {
             await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
           }
-          const hasPendingNativeSteer = attemptTracker.pendingHandoffs.size > 0 ||
-            (attemptTracker.hadInFlightSteerAttempt && attemptTracker.unconfirmedSteerCount > 0);
           const { ended, disposition, retry, requiresFullReplay } = decideAttempt({
             stream: streamResult, startRefusal, step, retryIndex, nowMs: Date.now(), deadlineAtMs: getEffectiveDeadlineAtMs(),
             retryBaseDelayMs: limits.retryBaseDelayMs, retryMaxDelayMs: limits.retryMaxDelayMs,
             maxModelRetriesPerStep: limits.maxModelRetriesPerStep, cancelled: isRunAborted(ctx),
             canRepairOverflow: !!ctx.spec.contextTransform?.onContextOverflow, repaired: stepOverflowRetried,
-            hasCalls: scheduler.hasActiveSlots, preemptedBy: attemptTracker.preemptedBy,
-            pendingSteer: hasPendingNativeSteer, fullReplay: ctx.inbox.forceFullReplay,
+            hasCalls: scheduler.hasActiveSlots, preemptedBy: steer?.commandId,
+            pendingSteer: !!steer, fullReplay: ctx.inbox.forceFullReplay,
             usedContinuationToken: !!continuationToken,
           });
           const mayRepair = !scheduler.hasActiveSlots && streamResult.turnText.length > 0 &&
             ctx.spec.contextTransform?.afterTextOnlyTurn !== undefined;
           let turn: DurableInFlightTurnState = {
             attemptId, step, origin: pickModelOrigin(ctx.spec.target), requiresFullReplay,
-            stopReason: ended ? streamResult.stopReason : "interrupted",
-            assistantBlocks: streamResult.assistantBlocks,
+            ...(ended && (steer || ctx.cancelAccepted) && { closedThroughSeq: steer?.seq ?? ctx.commitChannel.nextSeqValue }),
+            stopReason: ended && !ctx.cancelAccepted ? streamResult.stopReason : "interrupted",
+            assistantBlocks: !ended && (steer || ctx.cancelAccepted)
+              ? streamResult.assistantBlocks.filter(block => block.type === "tool_call") : streamResult.assistantBlocks,
             lastAssistantText: streamResult.turnText || lastAssistantText,
             ...(mayRepair ? { turnText: streamResult.turnText } : {}),
             ...(streamResult.attemptUsage ? { usage: streamResult.attemptUsage } : {}),
@@ -1458,7 +1461,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           };
 
           const prefixLength = ctx.items.length;
-          if (!hasPendingNativeSteer && streamResult.responseId && ended) {
+          if (!steer && streamResult.responseId && ended) {
             turn = { ...turn, continuationToken: computeTurnContinuationToken() };
           }
 
@@ -1495,6 +1498,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               persistBudgetIntents: sharedJournal,
             });
           } catch (settleErr) {
+            attemptTracker.windowAbort.abort();
+            if (steer) finishProgress?.();
             if (settleErr instanceof StaleWriterEpochError) throw settleErr;
             if (!ended) {
               if (!interrupted) throw settleErr;
@@ -1509,7 +1514,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             const outcome = await finishCalls(scheduler, turn, "dispatch_failed");
             if (outcome.fatalDispatchError instanceof StaleWriterEpochError) throw outcome.fatalDispatchError;
             const known = new Map(outcome.settlements.map(s => [s.callKey, s]));
-            const failed = turnFailure(turn, isRunAborted(ctx) ? undefined : settleErr,
+            const failed = turnFailure(ctx.inbox.resolveControl(turn), isRunAborted(ctx) ? undefined : settleErr,
               key => known.get(key), outcome.unconfirmedEffects);
             await finishTurn(failed);
             return;
@@ -1520,16 +1525,15 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           }
           const { exceeded: hardBudgetExceededAfterSettle, limit } = settlementRes;
 
-          const { unconfirmedSteerHandoff } = await ctx.inbox.convergeAttemptHandoffs({
-            attemptId,
+          await ctx.inbox.convergeAttemptHandoffs({
             tracker: attemptTracker,
             canWait: !isRunAborted(ctx),
             deadlineAtMs: getEffectiveDeadlineAtMs(),
             steerHandoffGraceMs: limits.steerHandoffGraceMs,
-            runAbortSignal: ctx.abortController.signal,
           });
 
-          ctx.inbox.finishReplay(requiresFullReplay || unconfirmedSteerHandoff);
+          if (steer) finishProgress?.();
+          ctx.inbox.finishReplay(requiresFullReplay);
 
           if (interrupted && retry) {
             if (await finishTurn({ outcome: { ...interrupted, hardBudgetExceeded: hardBudgetExceededAfterSettle } }, limit)) return;
@@ -1539,12 +1543,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             return;
           }
 
-          lastAssistantText = turn.lastAssistantText;
-          turn = settlementRes.turn ?? turn;
-          if (unconfirmedSteerHandoff) {
-            const { continuationToken: _token, ...withoutToken } = turn;
-            turn = withoutToken;
-          } else if (streamResult.responseId && (hasPendingNativeSteer || ctx.items.length !== prefixLength)) {
+          turn = ctx.inbox.resolveControl(settlementRes.turn ?? turn);
+          if (turn.stopReason !== "interrupted" && streamResult.responseId && (steer || ctx.items.length !== prefixLength)) {
             turn = { ...turn, continuationToken: computeTurnContinuationToken() };
           }
           const unlocked = limit ? turn : await unlockTurn(ctx, turn, catalogByName, () => scheduler, prepare);

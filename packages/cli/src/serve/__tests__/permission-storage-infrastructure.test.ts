@@ -1,13 +1,26 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PermissionRule } from "@zhixing-ai/core/security";
+import {
+  DurablePermissionRuleStore,
+  explicitApprovalBucket,
+  explicitApprovalVerdict,
+  GLOBAL_PERMISSION_BUCKET,
+  type PendingPermissionApproval,
+  type PermissionRule,
+} from "@zhixing-ai/core/security";
 import { workspaceTrustIdentity } from "@zhixing-ai/core/trust-administration";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { createPermissionStorageInfrastructure } from "../permission-storage-infrastructure.js";
 import { createTrustAdministrationApplication } from "../trust-administration-adapter.js";
 
 const cleanup: string[] = [];
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 afterEach(async () => {
   await Promise.all(
@@ -31,6 +44,15 @@ function rule(
     lastMatchedAt: 0,
     matchCount: 0,
     ...(scope === "context" ? { contextId: { kind: "main" } } : {}),
+  };
+}
+
+function storedChoice(kind: "allow-global" | "allow-context") {
+  return {
+    requestId: "original", assignmentId: "attempt", conversationId: "conversation",
+    contextId: { kind: "main" } as const,
+    decision: { kind, pattern: { pattern: { tool: "bash", argument: "npm test" }, label: "npm test" } },
+    decisionDigest: "digest:original",
   };
 }
 
@@ -433,6 +455,92 @@ describe("Host permission storage infrastructure", () => {
     });
   });
 
+  it.each([
+    ["allow-context", "same host", "runtime"],
+    ["allow-global", "same host", "management"],
+    ["allow-context", "reopened", "scope list"],
+    ["allow-global", "reopened", "snapshot"],
+    ["allow-context", "reopened", "rebind"],
+  ] as const)("rechecks %s on %s after an unavailable lookup through %s", async (kind, mode, trigger) => {
+    const home = await createTempDir("explicit-retry");
+    cleanup.push(home);
+    const create = () => createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+    const original = create();
+    const input = storedChoice(kind);
+    const bucket = explicitApprovalBucket(input.contextId, kind);
+    const pending = () => new DurablePermissionRuleStore(path.join(home, "permissions")).unacceptedApprovals(bucket);
+    await original.explicitApprovals!.prepare(input);
+    const host = mode === "same host" ? original : create();
+    let available = false;
+    const gate = deferred();
+    const verify = vi.fn(async (entry: PendingPermissionApproval) => {
+      if (!available) {
+        if (kind === "allow-global") throw new Error("temporarily offline");
+        return "unknown" as const;
+      }
+      await gate.promise;
+      return explicitApprovalVerdict(entry, input.decisionDigest);
+    });
+    host.bindExplicitApprovalVerifier(verify);
+    expect(host.executionRulesFor({})).toEqual([]);
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(pending()).toMatchObject([{ requestId: input.requestId, assignmentId: input.assignmentId }]);
+
+    available = true;
+    if (trigger === "runtime") {
+      const runtime = host.runtime.bind({}).create(runtimeRequest());
+      expect(runtime.executionPermissionRules().filter(r => r.id.startsWith("explicit-"))).toEqual([]);
+    } else if (trigger === "management") {
+      expect(await host.management.list(input.contextId)).toEqual([]);
+    } else if (trigger === "scope list") {
+      await host.management.listScopes!({ limit: 2 });
+    } else if (trigger === "rebind") {
+      host.bindExplicitApprovalVerifier(verify);
+    } else expect(host.executionRulesFor({})).toEqual([]);
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+    for (let i = 0; i < 6; i++) {
+      expect(host.executionRulesFor({})).toEqual([]);
+      expect(await host.management.list(input.contextId)).toEqual([]);
+    }
+    expect(verify).toHaveBeenCalledTimes(2);
+    gate.resolve();
+    await vi.waitFor(() => expect(pending()).toEqual([]));
+    const rules = await host.management.list(input.contextId);
+    expect(rules.map(r => r.pattern.argument)).toEqual(["npm test"]);
+    expect(await create().management.list(input.contextId)).toHaveLength(1);
+    expect(await host.management.revoke(input.contextId, rules[0]!.id)).toBe(true);
+    host.bindExplicitApprovalVerifier(verify);
+    expect(host.executionRulesFor({})).toEqual([]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(verify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["accepted", "rejected"] as const)("a new verifier resolves the original choice despite a late %s", async stale => {
+    const home = await createTempDir("explicit-rebind");
+    cleanup.push(home);
+    const host = createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+    const input = storedChoice("allow-context");
+    const bucket = explicitApprovalBucket(input.contextId, input.decision.kind);
+    const delayed = deferred<typeof stale>();
+    const old = vi.fn(() => delayed.promise);
+    const fresh = vi.fn(async () => stale === "accepted" ? "rejected" as const : "accepted" as const);
+    host.bindExplicitApprovalVerifier(old);
+    await host.explicitApprovals!.prepare(input);
+    expect(await host.management.list(input.contextId)).toEqual([]);
+    await vi.waitFor(() => expect(old).toHaveBeenCalledOnce());
+    host.bindExplicitApprovalVerifier(fresh);
+    const stored = () => new DurablePermissionRuleStore(path.join(home, "permissions"));
+    await vi.waitFor(() => expect(stored().unacceptedApprovals(bucket)).toEqual([]));
+    delayed.resolve(stale);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const count = Number(stale === "rejected");
+    expect(await host.management.list(input.contextId)).toHaveLength(count);
+    expect(stored().context(bucket)).toHaveLength(count);
+    expect(fresh).toHaveBeenCalledOnce();
+    expect(old).toHaveBeenCalledOnce();
+  });
+
   it("verifies pending explicit approvals found on reload only once the host binds its durable decision lookup", async () => {
     const home = await createTempDir("permission-storage-reload");
     cleanup.push(home);
@@ -477,6 +585,169 @@ describe("规则命中在规则权威侧累计", () => {
   const batch = (n: number, batchDigest: string) => ({
     origin: { conversationId: "conversation-1" }, assignmentId: "assignment-1", environment: {}, batchDigest, entries: [entry(n)],
   });
+
+  it.each([
+    ["live", "list", "a"],
+    ["reopened", "rebind", "a"],
+    ["live", "snapshot", "b"],
+    ["reopened", "owner", "b"],
+    ["live", "scopes", "a"],
+  ] as const)("同范围另一项仍在等待，%s 的 %s 让已回未知的 %s 独立核清", async (mode, trigger, retry) => {
+    const home = await createTempDir("permission-independent");
+    cleanup.push(home);
+    const create = () => createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+    const setup = create();
+    const original = storedChoice("allow-context");
+    const context = original.contextId;
+    const bucket = explicitApprovalBucket(context, original.decision.kind);
+    const seed = await setup.explicitApprovals!.publishDirect({ ...original, requestId: "seed" });
+    if (seed.kind !== "effective") throw new Error("missing seed rule");
+    for (const [index, id] of ["a", "b"].entries()) {
+      const assignmentId = `assignment-${id}`;
+      await setup.explicitApprovals!.prepare({
+        ...original, requestId: id, assignmentId, decisionDigest: `choice-${id}`,
+        decision: { ...original.decision, pattern: { pattern: { tool: "bash", argument: id }, label: id } },
+      });
+      await setup.trustRuleHits!.prepare({
+        ...batch(index + 1, id), assignmentId,
+        entries: [{ ...entry(index + 1), hit: { ruleId: seed.rule.id } }],
+      });
+    }
+    const host = mode === "live" ? setup : create();
+    const stored = () => {
+      const disk = new DurablePermissionRuleStore(path.join(home, "permissions"));
+      const rules = disk.context(bucket);
+      return {
+        choices: rules.filter(r => r.id !== seed.rule.id).map(r => r.pattern.argument).sort(),
+        count: rules.find(r => r.id === seed.rule.id)?.matchCount,
+        approvals: disk.unacceptedApprovals(bucket).map(item => item.requestId),
+        hits: disk.unacceptedHits(bucket).map(item => item.batchDigest),
+      };
+    };
+    const slow = deferred();
+    let online = false;
+    const approvals: string[] = [], hits: string[] = [];
+    const available = async (id: string, calls: string[]) => {
+      calls.push(id);
+      if (id === retry) return online;
+      await slow.promise;
+      return true;
+    };
+    const verifyChoice = async (item: PendingPermissionApproval) =>
+      await available(item.requestId, approvals) ? explicitApprovalVerdict(item, `choice-${item.requestId}`) : "unknown" as const;
+    const verifyHit = async (item: { readonly batchDigest?: string }) =>
+      await available(item.batchDigest!, hits) ? "committed" as const : "unknown" as const;
+    const bind = () => {
+      host.bindExplicitApprovalVerifier(verifyChoice);
+      host.bindTrustRuleHitVerifier(verifyHit);
+    };
+    bind();
+    await host.management.list(context);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    try {
+      expect([approvals, hits]).toEqual([["a", "b"], ["a", "b"]]);
+      expect(stored()).toEqual({ choices: [], count: 0, approvals: ["a", "b"], hits: ["a", "b"] });
+      online = true;
+      if (trigger === "rebind") bind();
+      else if (trigger === "owner") await host.trustRuleHits!.accept(batch(3, "other"));
+      else if (trigger === "snapshot") host.executionRulesFor({});
+      else if (trigger === "scopes") await host.management.listScopes!({ limit: 1 });
+      else await host.management.list(context);
+      const waiting = retry === "a" ? ["b"] : ["a"];
+      // 只从磁盘旁观，不能用下一次管理读取把漏掉的触发补回来。
+      await vi.waitFor(() => expect(stored()).toEqual({
+        choices: [retry], count: 1, approvals: waiting, hits: waiting,
+      }));
+    } finally {
+      slow.resolve();
+    }
+    await vi.waitFor(() => expect(stored()).toEqual({ choices: ["a", "b"], count: 2, approvals: [], hits: [] }));
+    const visible = await host.management.list(context);
+    expect(visible.find(r => r.id === seed.rule.id)?.matchCount).toBe(2);
+    expect(visible.filter(r => r.id !== seed.rule.id).map(r => r.pattern.argument).sort()).toEqual(["a", "b"]);
+    expect([approvals, hits]).toEqual([["a", "b", retry], ["a", "b", retry]]);
+  });
+
+  it("一次范围分页对仍未知的原件只发起一次查证", async () => {
+    const home = await createTempDir("permission-scope");
+    cleanup.push(home);
+    const host = createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+    await host.explicitApprovals!.prepare(storedChoice("allow-context"));
+    const verify = vi.fn(async () => "unknown" as const);
+    host.bindExplicitApprovalVerifier(verify);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect((await host.management.listScopes!({ limit: 10 })).scopes).toEqual([]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(verify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["pending", "settled", "replaced", "rebound"] as const)(
+    "查证槽已满时后项状态变化，只向当前来源核对仍待核的批准与命中 (%s)", async mode => {
+      const home = await homeWithGlobalRule("permission-pending");
+      const create = () => createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+      const host = create();
+      const choice = (id: string, digest = id) => ({
+        ...storedChoice("allow-global"), requestId: id, decisionDigest: digest,
+      });
+      const occupied = ["1", "4", "5", "6"];
+      for (const n of [1, 4, 5, 6, 2, 3]) {
+        await host.explicitApprovals!.prepare(choice(String(n)));
+        await host.trustRuleHits!.prepare(batch(n, String(n)));
+      }
+      const first = deferred();
+      const approvals: string[] = [], hits: string[] = [];
+      const verify = async (digest: string, calls: string[]) => {
+        calls.push(digest);
+        if (occupied.includes(digest)) await first.promise;
+      };
+      host.bindExplicitApprovalVerifier(async item => {
+        await verify(item.decisionDigest, approvals);
+        return "accepted";
+      });
+      host.bindTrustRuleHitVerifier(async hit => {
+        await verify(hit.batchDigest!, hits);
+        return "committed";
+      });
+      const checkCalls = (wanted: string[]) => {
+        expect(approvals).toEqual(wanted);
+        expect(hits).toEqual(wanted);
+      };
+      const remaining = () => {
+        const stored = new DurablePermissionRuleStore(path.join(home, "permissions"));
+        return [
+          stored.unacceptedApprovals(GLOBAL_PERMISSION_BUCKET).map(item => item.decisionDigest),
+          stored.unacceptedHits(GLOBAL_PERMISSION_BUCKET).map(item => item.batchDigest),
+        ];
+      };
+      await host.management.list({ kind: "main" });
+      checkCalls(occupied);
+      if (mode === "settled") {
+        await host.explicitApprovals!.settle(choice("2"), "2");
+        await host.trustRuleHits!.discard(batch(2, "2"));
+      } else if (mode === "replaced") {
+        await host.trustRuleHits!.prepare(batch(2, "next"));
+        await host.explicitApprovals!.prepare(choice("2", "next"));
+      } else if (mode === "rebound") {
+        host.bindExplicitApprovalVerifier(async () => "rejected");
+        host.bindTrustRuleHitVerifier(async () => "rejected");
+        await vi.waitFor(() => expect(remaining()).toEqual([[], []]));
+      }
+      first.resolve();
+      const left = mode === "replaced" ? ["next"] : [];
+      await vi.waitFor(() => expect(remaining()).toEqual([left, left]));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      checkCalls(mode === "pending" ? [...occupied, "2", "3"] : mode === "rebound" ? occupied : [...occupied, "3"]);
+      if (mode === "replaced") {
+        await host.management.list({ kind: "main" });
+        await vi.waitFor(() => expect(remaining()).toEqual([[], []]));
+        checkCalls([...occupied, "3", "next"]);
+      }
+      const rules = await create().management.list({ kind: "main" });
+      expect(rules.filter(item => item.id.startsWith("explicit-"))).toHaveLength(mode === "rebound" ? 0 : 6);
+      expect(rules.find(item => item.id === "rule-global")?.matchCount).toBe(mode === "rebound" ? 0 : mode === "settled" ? 5 : 6);
+    },
+  );
 
   it("运行的命中经回程交 owner 累计；无回程时只有规则权威直接记账；执行端宿主不记", async () => {
     const home = await homeWithGlobalRule("rule-hit-runtime");
@@ -527,17 +798,25 @@ describe("规则命中在规则权威侧累计", () => {
     await before.management.list({ kind: "main" });
     await before.trustRuleHits!.prepare(batch(1, "sha256:committed"));
     const reopened = createPermissionStorageInfrastructure({ zhixingHome: home, persistentApprovals: true });
+    const first = deferred();
     let available = false;
     let calls = 0;
     const verify = async () => {
       calls += 1;
-      if (!available) throw new Error("temporary owner query unavailable");
+      if (!available) {
+        await first.promise;
+        throw new Error("temporary owner query unavailable");
+      }
       return "committed" as const;
     };
     reopened.bindTrustRuleHitVerifier(verify);
     await reopened.management.list({ kind: "main" });
     await vi.waitFor(() => expect(calls).toBe(1));
+    // 这次读取须发生在首查仍在途时。首查失败后，每次新读取都能再次发查。
     expect(await matchCount(reopened)).toBe(0);
+    expect(calls).toBe(1);
+    first.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
     // 故障解除后的下一次管理读取触发再核对，随后的读取看到计入
     available = true;
     await reopened.management.list({ kind: "main" });

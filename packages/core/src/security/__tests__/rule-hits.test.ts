@@ -101,6 +101,62 @@ describe("规则命中累计", () => {
     expect(store.unacceptedHits(GLOBAL_PERMISSION_BUCKET).map((entry) => entry.batchDigest)).toEqual(["sha256:batch-b"]);
   });
 
+  it("同一批的每次命中独立查证，失效原件及时让槽，迟到的结果不能改写新批", async () => {
+    const { store, rootDir } = await storeWithRule();
+    const bucket = GLOBAL_PERMISSION_BUCKET;
+    const originals = Array.from({ length: 10 }, (_, index) => hit(index, { batchDigest: "batch" }));
+    await store.prepareHits(bucket, originals);
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const seen: number[] = [];
+    const verify = async (item: PendingRuleHit) => {
+      seen.push(item.at);
+      if (item.batchDigest === "batch") await slow;
+      return item.batchDigest === "next" ? "rejected" as const : "committed" as const;
+    };
+    const read = () => store.reconcileHits(bucket, verify);
+    const initial = Array.from({ length: 8 }, read);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(seen).toEqual([1000, 1001, 1002, 1003]);
+    await store.discardHits(bucket, [originals[4]!]);
+    await store.acceptHits(bucket, [originals[0]!]);
+    expect(seen).toEqual([1000, 1001, 1002, 1003, 1005]);
+    await store.prepareHits(bucket, [{ ...originals[1]!, batchDigest: "next" }]);
+    expect(seen).toEqual([1000, 1001, 1002, 1003, 1005, 1006]);
+    const replacement = read();
+    release();
+    await Promise.all([...initial, replacement]);
+    const disk = new DurablePermissionRuleStore(rootDir);
+    expect(disk.unacceptedHits(bucket)).toEqual([]);
+    expect(count(disk)).toBe(8);
+    expect(seen.sort()).toEqual([1000, 1001, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009]);
+  });
+
+  it("撤销终结即退出查证，未发项不再发，已发项回报也不能复活规则", async () => {
+    const { store, rootDir } = await storeWithRule();
+    const batch = Array.from({ length: 8 }, (_, index) => hit(index, { batchDigest: "batch" }));
+    await store.prepareHits(GLOBAL_PERMISSION_BUCKET, batch);
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    let started = 0;
+    const checked = store.reconcileHits(GLOBAL_PERMISSION_BUCKET, async () => {
+      started++;
+      await slow;
+      return "committed";
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(started).toBeGreaterThan(0);
+    expect(started).toBeLessThan(batch.length);
+    const before = started;
+    expect(await store.revoke(RULE.id)).toBe(true);
+    await checked;
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(started).toBe(before);
+    expect(new DurablePermissionRuleStore(rootDir).global()).toEqual([]);
+    expect(globalFile(rootDir).hits).toBeUndefined();
+  });
+
   it("重复接纳（回执丢失后的重放）不重复计数", async () => {
     const { store } = await storeWithRule();
     await store.prepareHits(GLOBAL_PERMISSION_BUCKET, [hit(1)]);

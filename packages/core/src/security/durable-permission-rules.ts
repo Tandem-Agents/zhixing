@@ -94,6 +94,89 @@ export type PendingApprovalAcceptance =
 export interface DurablePermissionRuleStoreOptions {
   /** 某个桶首次加载时发现待生效记录：交宿主按耐久决定核对（异步，不阻塞读取）。 */
   readonly onPendingLoaded?: (bucket: string, pending: readonly PendingPermissionApproval[]) => void;
+  /** 本次读取遇到待核的批准或命中，包括本宿主准备的记录。 */
+  readonly onPendingRead?: (bucket: string) => void;
+}
+
+const MAX_ACTIVE_CHECKS = 4;
+
+interface PendingLookup<Entry> {
+  readonly verify: (entry: Entry) => Promise<unknown>;
+  readonly run: () => Promise<void>;
+  readonly done: Promise<void>;
+  readonly finish: (result?: Promise<void>) => void;
+}
+
+/** 每种来源独立限流。只有原件在排队或在途时合并，未知和失败都归还查证机会。 */
+class PendingChecks<Entry extends object> {
+  readonly #waiting = new Map<Entry, PendingLookup<Entry>>();
+  readonly #running = new Map<Entry, PendingLookup<Entry>>();
+
+  check<Verdict>(
+    entries: readonly Entry[],
+    verify: (entry: Entry) => Promise<Verdict>,
+    apply: (entry: Entry, verdict: Verdict, current: () => boolean) => Promise<unknown>,
+  ): Promise<void> {
+    if (!entries.length) return Promise.resolve();
+    const checks = entries.map(entry => {
+      const previous = this.#running.get(entry) ?? this.#waiting.get(entry);
+      if (previous?.verify === verify) return previous.done;
+      if (previous) this.#retire(entry);
+      let finish!: PendingLookup<Entry>["finish"];
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      const current = (): boolean => this.#running.get(entry) === check;
+      const check: PendingLookup<Entry> = {
+        verify, done, finish,
+        run: async () => {
+          if (!current()) return;
+          try {
+            const verdict = await verify(entry);
+            if (!current() || verdict === "unknown") return;
+            // 生效可能先于写盘。原件退出即让槽，显式等待核对的调用者仍等本次写回。
+            const written = apply(entry, verdict, current).then(() => undefined, () => undefined);
+            finish(written);
+            await written;
+          } catch {
+            // 查证暂不可用，保留待项，等下次读取或重新绑定。
+          } finally {
+            if (current()) {
+              this.#retire(entry);
+              this.#drain();
+            }
+          }
+        },
+      };
+      this.#waiting.set(entry, check);
+      return done;
+    });
+    this.#drain();
+    return checks.length === 1 ? checks[0]! : Promise.all(checks).then(() => undefined);
+  }
+
+  /** 存储发布新状态时归还已失效原件的槽，不等旧来源返回。 */
+  retain(previous: readonly Entry[], read: () => readonly Entry[]): void {
+    if (!previous.length || (!this.#running.size && !this.#waiting.size)) return;
+    const live = new Set(read());
+    for (const entry of previous) if (!live.has(entry)) this.#retire(entry);
+    this.#drain();
+  }
+
+  #retire(entry: Entry): void {
+    const check = this.#running.get(entry) ?? this.#waiting.get(entry);
+    if (!check) return;
+    this.#running.delete(entry);
+    this.#waiting.delete(entry);
+    check.finish();
+  }
+
+  #drain(): void {
+    for (const [entry, check] of this.#waiting) {
+      if (this.#running.size >= MAX_ACTIVE_CHECKS) break;
+      this.#waiting.delete(entry);
+      this.#running.set(entry, check);
+      queueMicrotask(check.run);
+    }
+  }
 }
 
 /**
@@ -135,28 +218,39 @@ interface Bucket {
 export class DurablePermissionRuleStore {
   readonly rootDir: string | null;
   readonly #buckets = new Map<string, Bucket>();
-  readonly #onPendingLoaded: DurablePermissionRuleStoreOptions["onPendingLoaded"];
+  readonly #approvalChecks = new PendingChecks<PendingPermissionApproval>();
+  readonly #hitChecks = new PendingChecks<PendingRuleHit>();
+  readonly #options: DurablePermissionRuleStoreOptions;
   #revoked: ReadonlySet<string> | undefined;
   // 同一所有者的写入串行执行：每次写都基于上一次已发布的状态
   #writes: Promise<unknown> = Promise.resolve();
 
   constructor(rootDir: string | null, options: DurablePermissionRuleStoreOptions = {}) {
     this.rootDir = rootDir;
-    this.#onPendingLoaded = options.onPendingLoaded;
+    this.#options = options;
   }
 
   /** 某范围生效的落盘规则（首次使用时同步读文件）。 */
   context(storageKey: string): readonly PermissionRule[] {
-    return this.#bucket(storageKey).effective;
+    const bucket = this.#bucket(storageKey);
+    if (bucket.pending.length || bucket.hits.length) this.#options.onPendingRead?.(storageKey);
+    return bucket.effective;
   }
 
   global(): readonly PermissionRule[] {
-    return this.#bucket(GLOBAL_PERMISSION_BUCKET).effective;
+    return this.context(GLOBAL_PERMISSION_BUCKET);
   }
 
   /** 已加载的范围（撤销只在已读过的范围里找；管理面先 list 再撤销）。 */
   loadedContexts(): readonly string[] {
     return [...this.#buckets.keys()].filter((key) => key !== GLOBAL_PERMISSION_BUCKET);
+  }
+
+  /** 只重查已加载的桶，不为重新绑定打开其他范围。 */
+  *pendingBuckets(): Iterable<string> {
+    for (const [key, bucket] of this.#buckets) {
+      if (bucket.pending.length || bucket.hits.length) yield key;
+    }
   }
 
   /**
@@ -182,7 +276,15 @@ export class DurablePermissionRuleStore {
   /** 某桶里尚未接纳的待生效记录（宿主重开后核对用）。 */
   unacceptedApprovals(bucket: string): readonly PendingPermissionApproval[] {
     const current = this.#bucket(bucket);
-    return current.pending.filter((entry) => !current.accepted.has(entry.requestId));
+    return current.pending.filter((entry) => !current.accepted.has(entry.requestId) && !this.isRevoked(entry.rule.id));
+  }
+
+  reconcileApprovals<Verdict>(
+    bucket: string,
+    verify: (entry: PendingPermissionApproval) => Promise<Verdict>,
+    apply: (entry: PendingPermissionApproval, verdict: Verdict, current: () => boolean) => Promise<unknown>,
+  ): Promise<void> {
+    return this.#approvalChecks.check(this.unacceptedApprovals(bucket), verify, apply);
   }
 
   addContextRule(storageKey: string, rule: PermissionRule): Promise<void> {
@@ -246,8 +348,11 @@ export class DurablePermissionRuleStore {
    * 耐久决定已提交：接纳并立即生效，再尝试物化。物化写失败不上抛（决定已固定），
    * 返回 "accepted"，由该范围文件的下一次写入补做。
    */
-  acceptPending(bucket: string, requestId: string, expected?: PendingPermissionApproval): Promise<PendingApprovalAcceptance> {
+  acceptPending(
+    bucket: string, requestId: string, expected?: PendingPermissionApproval, valid?: () => boolean,
+  ): Promise<PendingApprovalAcceptance> {
     return this.#serialize(async () => {
+      if (valid && !valid()) return "missing";
       const current = this.#bucket(bucket);
       const entry = current.pending.find((item) => item.requestId === requestId);
       // A verification may have awaited a remote owner while the user changed scope or pattern.
@@ -258,7 +363,7 @@ export class DurablePermissionRuleStore {
         return "revoked";
       }
       const accepted = new Set(current.accepted).add(requestId);
-      this.#buckets.set(bucket, this.#bucketView(current.rules, current.pending, accepted, current.hits));
+      this.#publish(bucket, this.#bucketView(current.rules, current.pending, accepted, current.hits));
       try {
         await this.#write(bucket, this.#buckets.get(bucket)!);
         return "materialized";
@@ -269,8 +374,11 @@ export class DurablePermissionRuleStore {
   }
 
   /** 删掉某请求尚未接纳的待生效记录（决定改为别的、取消或过期）。 */
-  discardPending(bucket: string, requestId: string, expected?: PendingPermissionApproval): Promise<void> {
+  discardPending(
+    bucket: string, requestId: string, expected?: PendingPermissionApproval, valid?: () => boolean,
+  ): Promise<void> {
     return this.#serialize(async () => {
+      if (valid && !valid()) return;
       const current = this.#bucket(bucket);
       if (current.accepted.has(requestId)) return;
       if (!current.pending.some((item) => item.requestId === requestId && (!expected || item === expected))) return;
@@ -284,7 +392,20 @@ export class DurablePermissionRuleStore {
   /** 某桶里尚未接纳的待计数命中（宿主核对用）。 */
   unacceptedHits(bucket: string): readonly PendingRuleHit[] {
     const current = this.#bucket(bucket);
-    return current.hits.filter((entry) => !current.accepted.has(entry.id));
+    if (!current.hits.length) return [];
+    const effective = new Set(current.effective.map(rule => rule.id));
+    return current.hits.filter(entry => !current.accepted.has(entry.id) && effective.has(entry.ruleId));
+  }
+
+  /** 只向日志查有原批次摘要的命中，按同一条记录认领。 */
+  reconcileHits(
+    bucket: string, verify: (hit: PendingRuleHit) => Promise<"committed" | "rejected" | "unknown">,
+  ): Promise<void> {
+    return this.#hitChecks.check(this.unacceptedHits(bucket).filter(hit => hit.batchDigest), verify,
+      async (hit, state, current) => {
+        if (state === "committed") await this.acceptHits(bucket, [hit], current);
+        else if (state === "rejected") await this.discardHits(bucket, [hit], current);
+      });
   }
 
   /**
@@ -326,15 +447,16 @@ export class DurablePermissionRuleStore {
    * 已不存在（已折叠或从未准备）的不计。写失败不上抛（接纳已由 owner 提交固定）：
    * 已接纳项照常计入，由该文件的下一次写入补做。
    */
-  acceptHits(bucket: string, claims: readonly RuleHitClaim[]): Promise<number> {
+  acceptHits(bucket: string, claims: readonly RuleHitClaim[], valid?: () => boolean): Promise<number> {
     return this.#serialize(async () => {
+      if (valid && !valid()) return 0;
       const current = this.#bucket(bucket);
       const fresh = current.hits.filter((entry) => !current.accepted.has(entry.id) && claimsHit(claims, entry));
       if (fresh.length === 0) return 0;
       const accepted = new Set(current.accepted);
       for (const entry of fresh) accepted.add(entry.id);
       const view = this.#bucketView(current.rules, current.pending, accepted, current.hits);
-      this.#buckets.set(bucket, view);
+      this.#publish(bucket, view);
       await this.#write(bucket, view).catch(() => undefined);
       const revoked = this.#revokedSet();
       return fresh.filter((entry) => !revoked.has(entry.ruleId) &&
@@ -346,8 +468,9 @@ export class DurablePermissionRuleStore {
    * 删掉确定不会接纳的待计数命中（本批被明确拒绝、指派已关闭）。与接纳同样只认领 id、内容与
    * 批次都相同的记录：被拒绝的新批次不能删掉另一批次（例如已提交批次）的恢复记录；已接纳的不动。
    */
-  discardHits(bucket: string, claims: readonly RuleHitClaim[]): Promise<void> {
+  discardHits(bucket: string, claims: readonly RuleHitClaim[], valid?: () => boolean): Promise<void> {
     return this.#serialize(async () => {
+      if (valid && !valid()) return;
       const current = this.#bucket(bucket);
       const dropped = current.hits.filter((entry) => !current.accepted.has(entry.id) && claimsHit(claims, entry));
       if (dropped.length === 0) return;
@@ -404,7 +527,7 @@ export class DurablePermissionRuleStore {
       await this.#writeRevoked(revoked);
       this.#revoked = revoked;
       for (const [key, bucket] of this.#buckets) {
-        this.#buckets.set(key, this.#bucketView(bucket.rules, bucket.pending, bucket.accepted, bucket.hits));
+        this.#publish(key, this.#bucketView(bucket.rules, bucket.pending, bucket.accepted, bucket.hits));
       }
       await this.#write(owner, this.#buckets.get(owner)!).catch(() => undefined);
       return true;
@@ -429,8 +552,10 @@ export class DurablePermissionRuleStore {
         }
         await syncDirectory(this.rootDir);
       }
+      const empty = this.#bucketView([], [], new Set(), []);
+      for (const key of this.#buckets.keys()) this.#publish(key, empty);
       this.#buckets.clear();
-      this.#buckets.set(GLOBAL_PERMISSION_BUCKET, this.#bucketView([], [], new Set(), []));
+      this.#buckets.set(GLOBAL_PERMISSION_BUCKET, empty);
     });
   }
 
@@ -449,10 +574,18 @@ export class DurablePermissionRuleStore {
       const pending = data ? sanitizePendingApprovals(data.pending, scope) : [];
       const hits = data ? sanitizePendingHits(data.hits) : [];
       bucket = this.#bucketView(rules, pending, new Set(), hits);
-      this.#buckets.set(key, bucket);
-      if (pending.length > 0 || hits.length > 0) this.#onPendingLoaded?.(key, pending);
+      this.#publish(key, bucket);
+      if (pending.length > 0 || hits.length > 0) this.#options.onPendingLoaded?.(key, pending);
     }
     return bucket;
+  }
+
+  #publish(key: string, next: Bucket): void {
+    const previous = this.#buckets.get(key);
+    this.#buckets.set(key, next);
+    if (!previous) return;
+    this.#approvalChecks.retain(previous.pending, () => this.unacceptedApprovals(key));
+    this.#hitChecks.retain(previous.hits, () => this.unacceptedHits(key));
   }
 
   #bucketView(
@@ -531,7 +664,7 @@ export class DurablePermissionRuleStore {
         });
       }
     }
-    this.#buckets.set(key, this.#bucketView(rules, pending, new Set(), hits));
+    this.#publish(key, this.#bucketView(rules, pending, new Set(), hits));
   }
 
   async #writeRevoked(revoked: ReadonlySet<string>): Promise<void> {

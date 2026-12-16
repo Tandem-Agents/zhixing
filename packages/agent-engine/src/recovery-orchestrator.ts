@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { permitsTurnCalls, priorToolActivity } from "./attempt-actions.js";
-import { projectAttempts } from "./attempt-state.js";
+import { pendingSteer, projectAttempts, resolveTurnControl } from "./attempt-state.js";
 import { storedCallOrigin } from "./journal-legacy.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import { acceptedJobBinding, jobInspector, jobReceipt, JOB_QUERY_LIMIT_MS, parkJob, queryEffect, shouldStopJob } from "./job-actions.js";
@@ -698,7 +698,30 @@ export class DurableRecoveryOrchestrator {
     }
 
     const parkedState = reduced.parkedState;
-    const inFlightTurn = reduced.inFlightTurn ?? null;
+    const bufferedNotifications = new Map<
+      string,
+      { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
+    >();
+    for (const [sk, entry] of Object.entries(reduced.bufferedNotifications)) {
+      if (!reduced.consumedNotifications[sk]) {
+        bufferedNotifications.set(sk, {
+          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
+          payload: entry.payload,
+        });
+      }
+    }
+    const consumedNotificationIds = new Set<string>(Object.keys(reduced.consumedNotifications));
+
+    const unconsumedAcceptedInputs: QueuedInput[] = [];
+    if (!snap.closed) {
+      for (const fact of facts) {
+        if (fact.type !== "input_accepted" || seenUserInputCommandIds.has(fact.commandId)) continue;
+        const inputSlot = encodeNotificationSlotKey({ kind: "input", commandId: fact.commandId });
+        unconsumedAcceptedInputs.push(readQueuedInput(fact, bufferedNotifications.get(inputSlot), snap.modelAdmission));
+      }
+    }
+
+    const inFlightTurn = reduced.inFlightTurn ? resolveTurnControl(reduced.inFlightTurn, unconsumedAcceptedInputs) : null;
     let pendingTerminalAfterTurn = reduced.pendingTerminalAfterTurn ?? null;
 
     if (parkedState) {
@@ -720,7 +743,7 @@ export class DurableRecoveryOrchestrator {
     const budgetIntents = Object.values(snap.budgetIntents ?? reduced.budgetIntents);
     const attempts = projectAttempts({
       items: itemsAfterOpening(items, openingIndex), facts, holds: budgetIntents, checkpoint: parkedState ?? inFlightTurn,
-      modelAdmission: snap.modelAdmission,
+      modelAdmission: snap.modelAdmission, pendingInputs: unconsumedAcceptedInputs,
     });
 
     for (const block of (parkedState ?? inFlightTurn)?.assistantBlocks ?? []) {
@@ -846,29 +869,6 @@ export class DurableRecoveryOrchestrator {
       if (settledCallKeys.has(intent.callKey)) continue;
       if (!intent.foreground && parkedJobCallKeys.has(intent.callKey)) continue;
       unsettledIntents.push(intent);
-    }
-
-    const bufferedNotifications = new Map<
-      string,
-      { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
-    >();
-    for (const [sk, entry] of Object.entries(reduced.bufferedNotifications)) {
-      if (!reduced.consumedNotifications[sk]) {
-        bufferedNotifications.set(sk, {
-          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
-          payload: entry.payload,
-        });
-      }
-    }
-    const consumedNotificationIds = new Set<string>(Object.keys(reduced.consumedNotifications));
-
-    const unconsumedAcceptedInputs: QueuedInput[] = [];
-    if (!snap.closed) {
-      for (const fact of facts) {
-        if (fact.type !== "input_accepted" || seenUserInputCommandIds.has(fact.commandId)) continue;
-        const inputSlot = encodeNotificationSlotKey({ kind: "input", commandId: fact.commandId });
-        unconsumedAcceptedInputs.push(readQueuedInput(fact, bufferedNotifications.get(inputSlot), snap.modelAdmission));
-      }
     }
 
     const historicalJobCallKeys = new Map<string, Set<string>>();
@@ -1184,6 +1184,8 @@ export class DurableRecoveryOrchestrator {
     };
     const checkCancelled = (): boolean => cancelAccepted || isCancelAccepted?.() === true;
     const checkDeadline = (): boolean => deadlineExceeded || isDeadlineExceeded?.() === true;
+    const interruptJob = () => !!(checkCancelled() || checkDeadline() || input.isTerminating?.() ||
+      executionScope?.ordinaryChild || input.isToolRevoked?.(intent.toolName));
     const prior = intent.settledSnapshot;
     const knownOutcome = prior && prior.status !== "uncertain" &&
       (intent.effectOutcome === "committed" || intent.effectOutcome === "failed");
@@ -1209,7 +1211,7 @@ export class DurableRecoveryOrchestrator {
     }
     // A failed reattachment cannot revoke control of the original job.
     if (rec.state === "unknown" && intent.acceptedJob && intent.jobId !== undefined && intent.dispatchPermit &&
-        (checkCancelled() || checkDeadline() || input.isTerminating?.() || intent.acceptedJob.deadlineMs <= getNowMs()) &&
+        shouldStopJob(intent.acceptedJob, getNowMs(), interruptJob()) &&
         this.writerLiveness.acceptedJobForPermit(runId, intent.callKey, intent.dispatchPermit) === intent.jobId)
       rec = { ...rec, state: "running", jobId: intent.jobId };
     const isFencedOrStopped = writerStopped || rec.writerStopped === true || rec.finalCommitEpochFenced === true;
@@ -1288,8 +1290,7 @@ export class DurableRecoveryOrchestrator {
         targetResources: original?.targetResources ?? intent.targetResources, controlHandle: rec.controlHandle,
       };
       const { callKey, dispatchPermit, dispatchVersion } = intent;
-      const shouldStop = shouldStopJob(job, Math.max(Date.now(), currentNowMs),
-        !!(checkCancelled() || input.isTerminating?.() || executionScope?.ordinaryChild || checkDeadline()));
+      const shouldStop = shouldStopJob(job, Math.max(Date.now(), currentNowMs), interruptJob());
       const controllerEpoch = job.controlHandle?.cancel ? input.writerEpoch : original?.controllerEpoch;
       const acceptedJob = acceptedJobBinding({ ...job, controllerEpoch });
       if (controllerEpoch === input.writerEpoch && controllerEpoch !== original?.controllerEpoch && input.save) {
@@ -1320,7 +1321,7 @@ export class DurableRecoveryOrchestrator {
 
       effectiveIntent = { ...effectiveIntent, jobId, acceptedJob };
       this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-      const reason = checkCancelled() || input.isTerminating?.() || executionScope?.ordinaryChild
+      const reason = interruptJob()
         ? `External job "${jobId}" stopped/interrupted after cancel; outcome unconfirmed.`
         : `External job "${jobId}" reached deadline (${jobDeadline}); outcome unconfirmed.`;
       return withTerminateStamp({
@@ -1484,7 +1485,7 @@ export class DurableRecoveryOrchestrator {
             const outcome = await admission.start({
               parentDelegation: executionScope?.bindParent?.(), dataLease,
               onAboutToInvoke: deadline => {
-                wait.release();
+                wait.entered();
                 replay.deadline = deadline;
                 invoked = true;
               },
@@ -1552,7 +1553,7 @@ export class DurableRecoveryOrchestrator {
             writerEpoch, targetResources: intent.targetResources,
             priorEffectUnknown: !noPriorMutation,
             aborted: abortSignal.aborted, peerTerminated: input.isTerminating?.() && !effectiveIntent.terminateAfterCall,
-            tryCancel: () => !!executionScope?.ordinaryChild || abortSignal.aborted || checkCancelled() || checkDeadline() || !!input.isTerminating?.(),
+            tryCancel: () => abortSignal.aborted || interruptJob(),
             onLateStop,
           });
           const { callKey, providerCallId, toolName, effectIdempotencyKey, targetResources } = intent;
@@ -1802,7 +1803,7 @@ export async function resumeDurableCheckpoint(input: {
     const verified = await writerLivenessGuard.retainOrReleaseAcceptedJobLock({
       callKey: base.callKey, dispatchPermit, outcome,
       controllerEpoch: job.controllerEpoch, inspectJob: input.replayChannel && jobInspector(input.replayChannel),
-      tryCancel: shouldStopJob(outcome, getNowMs(), isCancelAccepted() || isDeadlineExceeded()),
+      tryCancel: shouldStopJob(outcome, getNowMs(), isCancelAccepted() || isDeadlineExceeded() || isToolRevoked(base.toolName)),
     });
 
     await recordWriterUpdate({
@@ -2163,6 +2164,9 @@ export async function resumeDurableCheckpoint(input: {
     priorToolActivity: priorToolActivity(reconstructed.settlements),
     closedCalls: turn.assistantBlocks.flatMap(block => block.type === "tool_call" ? [{ callKey: block.callKey, name: block.name }] : []),
   };
+  const lost = reconstructed.interruptedAttemptId;
+  const superseded = (turn?.stopReason === "interrupted" && inFlight?.closedThroughSeq !== undefined) ||
+    (lost !== undefined && !!pendingSteer(reconstructed.unconsumedAcceptedInputs, lost));
   const startControl = effects.control({
     attemptView: () => attemptView ?? undefined,
     policyGate,
@@ -2175,7 +2179,7 @@ export async function resumeDurableCheckpoint(input: {
       (!!inFlight && !inFlight.mutationsUnlocked))); },
     admitStart: input.admitStart ?? orchestrator.admitStart, isToolRevoked,
     onRevocation: input.onRevocation, isGovernanceAuthorityMissing, getNowMs,
-    isDispatchFenced: () => isCancelAccepted() || isDeadlineExceeded() || !!input.isDispatchFenced?.(),
+    isDispatchFenced: () => superseded || isCancelAccepted() || isDeadlineExceeded() || !!input.isDispatchFenced?.(),
     getDeadlineAtMs: input.getDeadlineAtMs ?? (() => reconstructed.runDeadlineAtMs),
     isHardBudgetExceeded: checkHardBudgetExceeded, getLiveToolSpec: input.getLiveToolSpec,
   });
@@ -2683,7 +2687,7 @@ export async function resumeDurableCheckpoint(input: {
         runId, writerEpoch, callKey: w.callKey, args: w.args,
         effectIdempotencyKey: w.effectIdempotencyKey, dispatchPermit,
         expectedResourceVersion: w.expectedResourceVersion,
-        onAboutToInvoke: deadline => { wait.release(); wrapperDeadline = deadline; }, spillPort,
+        onAboutToInvoke: deadline => { wait.entered(); wrapperDeadline = deadline; }, spillPort,
         nestedPlan: batchPlans.get(w.callKey),
         incrementalBatchPlan: w.incrementalBatchPlan,
         persistPlan: async (calls, incremental) => {

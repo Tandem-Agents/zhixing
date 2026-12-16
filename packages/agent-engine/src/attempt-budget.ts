@@ -1,6 +1,6 @@
 import { permitsTurnCalls } from "./attempt-actions.js";
 import { verifiedPricing } from "./run-spec.js";
-import { completedStep, paymentAction } from "./attempt-state.js";
+import { closedResponse, completedStep, paymentAction } from "./attempt-state.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import type { MemoryJournal } from "./memory-journal.js";
 import {
@@ -806,7 +806,7 @@ async function recordPayment(
   }
   const snapshot = await paymentSnapshot(lease, channel.runId);
   const exceeded = !!turn?.hardBudgetExceededAfterSettle || isHardBudgetExceeded(snapshot);
-  const closed = turn.stopReason !== "interrupted";
+  const closed = closedResponse(turn);
   const state = closed ? {
     ...turn, budgetSettled: true, ...(exceeded && { hardBudgetExceededAfterSettle: true }),
     mutationsUnlocked: !exceeded && !limit && permitsTurnCalls(turn) &&

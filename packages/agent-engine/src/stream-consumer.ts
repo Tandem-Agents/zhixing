@@ -232,7 +232,7 @@ export interface ConsumeModelAttemptStreamInput {
   readonly writerEpoch: number;
   readonly inputVersion: number;
   readonly appendCommandId?: string;
-  readonly onStart: () => void;
+  readonly onStart: () => () => void;
   readonly runId: string;
   readonly attemptId: string;
   readonly target: ModelTargetDescriptor;
@@ -257,6 +257,7 @@ export interface ConsumeModelAttemptStreamInput {
   readonly scheduler: ToolCallStreamSink;
   readonly eventHub: DualSpeedEventHub;
   readonly onPositiveRemoteDelivery: () => Promise<void>;
+  readonly checkControl?: () => Promise<void>;
 }
 
 export interface ModelAttemptStreamResult {
@@ -298,6 +299,7 @@ export async function consumeModelAttemptStream(
   const bySequence = new Map<number, ModelStreamFrame>();
   let conflicting = false;
   let streamStarted = false;
+  let closeOffers: (() => void) | undefined;
   let remoteDelivered = false;
   let provenUndelivered = false;
 
@@ -387,7 +389,7 @@ export async function consumeModelAttemptStream(
         input.attemptAbort.signal, deadlineAtMs => {
           if (input.isRunAborted()) throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before model startup.");
           assertStartDeadline(deadlineAtMs);
-          input.onStart();
+          closeOffers = input.onStart();
           streamStarted = true;
           iterator = stream(request)[Symbol.asyncIterator]();
           return pull(deadlineAtMs);
@@ -436,6 +438,8 @@ export async function consumeModelAttemptStream(
           if (!overflow) bySequence.set(frame.frameSeq, frame);
         }
 
+        if (frame.type === "turn_end" || frame.type === "stream_error") closeOffers?.();
+
         // Positive-remote-delivery reconciliation:
         //   1. Preserve explicit `stream_error(undelivered: true)` even if racing with abort;
         //   2. Reconcile positive remote delivery evidence BEFORE checking cancel/deadline;
@@ -453,6 +457,7 @@ export async function consumeModelAttemptStream(
           await input.onPositiveRemoteDelivery();
         }
 
+        if (frame.type === "tool_call_end" && input.checkControl) await input.checkControl();
         if (receivedTurnEnd) {
           // Wire adapters have already consumed terminal usage trailers.
           conflicting = true;
@@ -604,6 +609,7 @@ export async function consumeModelAttemptStream(
       ...(zeroConsumption ? { undelivered: true } : {}),
     };
   } finally {
+    closeOffers?.();
     resetIdle();
     closeIterator();
     // A replacement driver may proceed immediately. Account for the old

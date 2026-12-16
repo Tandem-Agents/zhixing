@@ -105,17 +105,20 @@ export class ExplicitApprovalEffects {
     }
   }
 
-  async #apply(bucket: string, entry: PendingPermissionApproval, verdict: ExplicitApprovalVerdict): Promise<ExplicitApprovalState | undefined> {
+  async #apply(
+    bucket: string, entry: PendingPermissionApproval, verdict: ExplicitApprovalVerdict, current?: () => boolean,
+  ): Promise<ExplicitApprovalState | undefined> {
     const { requestId } = entry;
     const prior = this.#requests.get(requestId);
-    if (verdict === "unknown") return;
     if (verdict === "rejected") {
-      await this.#store.discardPending(bucket, requestId, entry).catch(() => undefined);
-      if (prior?.bucket === bucket && !prior.state && prior === this.#requests.get(requestId)) this.#requests.delete(requestId);
+      await this.#store.discardPending(bucket, requestId, entry, current).catch(() => undefined);
+      if (prior?.bucket === bucket && !prior.state && prior === this.#requests.get(requestId) &&
+          !this.#store.unacceptedApprovals(bucket).includes(entry)) this.#requests.delete(requestId);
       return;
     }
-    const accepted = await this.#store.acceptPending(bucket, requestId, entry).catch(() => "missing" as const);
-    if (accepted === "missing") return this.#effectiveState(bucket, requestId);
+    if (verdict !== "accepted") return;
+    const accepted = await this.#store.acceptPending(bucket, requestId, entry, current).catch(() => "missing" as const);
+    if (accepted === "missing") return current ? undefined : this.#effectiveState(bucket, requestId);
     const state: ExplicitApprovalState = accepted === "revoked"
       ? { kind: "revoked" }
       : { kind: "effective", rule: entry.rule, materialized: accepted === "materialized" };
@@ -157,19 +160,11 @@ export class ExplicitApprovalEffects {
    * 重开后核对某桶里尚未接纳的待生效记录：耐久决定一致才接纳；决定不同、取消或
    * 过期则删除；暂时查不到的保留（不生效），等下次加载或该请求的决定再处理。
    */
-  async reconcile(
-    bucket: string,
-    verify: (entry: PendingPermissionApproval) => Promise<ExplicitApprovalVerdict>,
+  reconcile(
+    bucket: string, verify: (entry: PendingPermissionApproval) => Promise<ExplicitApprovalVerdict>,
   ): Promise<void> {
-    for (const entry of this.#store.unacceptedApprovals(bucket)) {
-      let verdict: ExplicitApprovalVerdict;
-      try {
-        verdict = await verify(entry);
-      } catch {
-        verdict = "unknown";
-      }
-      await this.#apply(bucket, entry, verdict);
-    }
+    return this.#store.reconcileApprovals(bucket, verify,
+      (entry, verdict, current) => this.#apply(bucket, entry, verdict, current));
   }
 
   #effectiveState(bucket: string, requestId: string): ExplicitApprovalState | undefined {
