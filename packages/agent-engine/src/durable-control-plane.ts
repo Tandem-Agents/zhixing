@@ -1,7 +1,7 @@
 import {
-  childMembership, recordedParent, checkpointWakeAt, inspectOutcome, JournalOperationFailure, UnconfirmedJournalAppend,
+  childMembership, recordedParent, readParkedWake, inspectOutcome, JournalOperationFailure, UnconfirmedJournalAppend,
   definitiveAppendError, appendCommandBatch, isCurrentWriter, deliveredUserInputs, readJournalCommandReceipt,
-  snapshotOnlyNotifications, createInitialReducedRunState, applyJournalEntriesToState, matchingParkedDecision, approvalOutcome,
+  reduceNotifications, matchingParkedDecision, approvalOutcome, applyRevocation, projectRunControls, readDecisionSnapshot,
 } from "./journal-state-reducer.js";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import type { RunCommitChannel } from "./commit-channel.js";
@@ -221,7 +221,7 @@ export interface DurableControlPlaneDeps {
     parentDetachedLease: BudgetLease,
     transferId?: string,
   ) => void;
-  readonly resumeRun: (runId: string, parkedEpoch: number) => Promise<unknown>;
+  readonly resumeRun: (runId: string, parkedEpoch: number, version: number) => Promise<unknown>;
 }
 
 type ApprovalCommand = Extract<EngineCommand, { type: "approval_decision" }>;
@@ -297,14 +297,7 @@ function nextControlSeq(snap: JournalRunSnapshot): number {
 
 
 function applyCommittedRevocation(target: ActiveRunContext | ParkedRunWaiter, name?: string): void {
-  if (name) {
-    if (target.revokedTools.has(name)) return;
-    target.revokedTools.add(name);
-  } else {
-    if (target.allToolsRevoked) return;
-    target.allToolsRevoked = true;
-  }
-  if ("notifyRevocation" in target) target.notifyRevocation();
+  if (applyRevocation(target, name) && "notifyRevocation" in target) target.notifyRevocation();
 }
 
 type RunResultReader = Pick<ActiveRunContext, "eventHub" | "resolveTerminal">;
@@ -627,24 +620,25 @@ export class DurableControlPlane {
       const live = active && !active.commitChannel.closed ? active : undefined;
       const release = live?.eventHub.progressCut();
       const liveVersion = live ? controlCursor(live) : Infinity;
-      const waiter = this.deps.autoResumeParked ? this.deps.parkedWaiters.get(runId) : undefined;
+      const waiter = this.deps.autoResumeParked && !this.deps.activeRuns.has(runId) ? this.deps.parkedWaiters.get(runId) : undefined;
       if (waiter !== parkCheck?.waiter) parkCheck = waiter ? { waiter, through: -1, checkAt: null } : undefined;
       const wake = parkCheck;
       let known = Math.min(linkVersion, liveVersion, hasPendingWriter(runId) ? proofVersion : Infinity, wake?.through ?? Infinity);
       for (const item of readers.values()) known = Math.min(known, item.version);
-      let childReady = false;
+      let completedChild: string | undefined;
       for (const id of waiter?.waitingFor ?? []) {
         const hint = await journal.peekRunVersionHint?.(id);
         if (hint !== undefined && hint === childVersions.get(id)) continue;
         const child = await journal.snapshot(id);
-        if (child?.terminal) { childReady = true; break; }
+        if (child?.terminal) { completedChild = id; break; }
         if (child) childVersions.set(id, child.version);
       }
-      const expired = childReady || (wake?.checkAt != null && wake.checkAt > 0 && wake.checkAt <= Date.now());
+      const expired = completedChild !== undefined || (wake?.checkAt != null && wake.checkAt > 0 && wake.checkAt <= Date.now());
       if (expired) known = -1;
       const hint = expired ? undefined : await journal.peekRunVersionHint?.(runId);
       if (hint !== undefined && hint <= known) return release?.();
-      const snap = await journal.snapshot(runId);
+      const head = await journal.snapshot(runId, wake ? { checkpoint: true } : undefined);
+      const snap = head && links.size ? await readDecisionSnapshot(journal, runId, head) : head;
       if (!snap) for (const end of links) end();
       if (!snap || disposed || !needed()) return;
       if (snap.version <= known) return release?.();
@@ -692,10 +686,15 @@ export class DurableControlPlane {
         await this.deps.recoveryOrchestrator.refreshWriterProofs(snap);
         if (!rescanRequested) proofVersion = snap.version;
       }
-      if (wake && (expired || snap.version > wake.through)) {
-        wake.checkAt = snap.parked && this.deps.parkedWaiters.get(runId) === wake.waiter
-          ? await this.wakeParkedIfReady(snap, childReady)
-          : null;
+      if (wake && parkCheck === wake && (expired || snap.version > wake.through)) {
+        const current = await readParkedWake(journal, wake.waiter, snap);
+        wake.checkAt = current?.at ?? null;
+        if (current && this.deps.parkedWaiters.get(runId) === wake.waiter &&
+            ((current.at !== null && current.at <= Date.now()) ||
+             (completedChild !== undefined && current.children.includes(completedChild)))) {
+          await this.deps.resumeRun(runId, wake.waiter.writerEpoch, current.version);
+          wake.checkAt = null;
+        }
         // Only a completed check retires this version. An in-flight call cannot retire a newer request.
         wake.through = snap.version;
       }
@@ -761,17 +760,7 @@ export class DurableControlPlane {
     snap: JournalRunSnapshot,
     previousVersion = targetCtx.commitChannel.version,
   ): void {
-    const reduced = createInitialReducedRunState({
-      runId: snap.runId, inputId: snap.openInputId ?? "", payloadDigest: "", writerEpoch: snap.writerEpoch,
-    });
-    Object.assign(reduced.notificationSlotByCommandId, snap.notificationSlotByCommandId);
-    for (const { key, slotKey, entry } of snapshotOnlyNotifications(snap, records))
-      reduced.bufferedNotifications[slotKey] = { ...entry, requestId: key, version: entry.version ?? 0 };
-    for (const { entry, version, writerEpoch } of records) {
-      if (entry.kind !== "buffered_notification" && entry.kind !== "notification_consumed") continue;
-      reduced.version = version - 1;
-      applyJournalEntriesToState(reduced, writerEpoch, [entry], { storeRecords: false, cloneAndFreezeEntries: false });
-    }
+    const reduced = reduceNotifications(snap, records);
     const bufferedBySlotKey = new Map(Object.entries(reduced.bufferedNotifications));
 
     if (snap.cancelAccepted && !targetCtx.cancelAccepted) {
@@ -782,8 +771,9 @@ export class DurableControlPlane {
         );
       this.applyCancel(targetCtx, cancelFact?.reason);
     }
-    if (snap.allToolsRevoked) applyCommittedRevocation(targetCtx);
-    for (const name of snap.revokedTools ?? []) applyCommittedRevocation(targetCtx, name);
+    const controls = projectRunControls(snap);
+    if (controls.allToolsRevoked) applyCommittedRevocation(targetCtx);
+    for (const name of controls.revokedTools) applyCommittedRevocation(targetCtx, name);
     syncCommittedDeadline(targetCtx, snap);
 
     this.restoreApprovals(targetCtx, bufferedBySlotKey, Object.keys(reduced.consumedNotifications));
@@ -918,42 +908,6 @@ export class DurableControlPlane {
     if (this.deps.autoResumeParked && waiter?.writerEpoch === expectedEpoch) this.runWatcher(runId).wake(waiter);
   }
 
-  async parkedWakeAt(snap: JournalRunSnapshot, waiter: ParkedRunWaiter): Promise<number | null> {
-    if (!snap.parked || !isCurrentWriter(snap, waiter.writerEpoch)) return null;
-    const buffers = snap.bufferedNotifications;
-    if (!buffers || (!snap.historicalJobCallKeys && Object.keys(buffers).some(k => parseNotificationSlotKey(k)?.kind === "extjob_bare"))) {
-      const view = await this.deps.recoveryOrchestrator.reconstructRunState(snap.runId);
-      if (!view) throw new Error("Cannot read the parked run for wake confirmation.");
-      if (view.closed || view.writerEpoch !== waiter.writerEpoch) return null;
-      if (!view.parkedState) {
-        if (view.version !== snap.version) return null;
-        throw new Error("The current parked checkpoint is unavailable.");
-      }
-      return checkpointWakeAt(view.parkedState, waiter.parkedStateVersion, view,
-        key => view.bufferedNotifications.get(key), id => view.historicalJobCallKeys.get(id)?.size ?? 0);
-    } else {
-      const rows = await this.deps.journal.read(snap.runId, waiter.parkedStateVersion - 1);
-      const entry = rows.find(row => row.version === waiter.parkedStateVersion)?.entry;
-      if (entry?.kind !== "parked_state" || !entry.state) throw new Error("The current parked checkpoint is unavailable.");
-      return checkpointWakeAt(entry.state, waiter.parkedStateVersion, snap,
-        key => buffers[key], id => snap.historicalJobCallKeys?.[id]?.length ?? 0);
-    }
-  }
-
-  private async wakeParkedIfReady(snap: JournalRunSnapshot, childReady: boolean): Promise<number | null> {
-    const waiter = this.deps.parkedWaiters.get(snap.runId);
-    if (!this.deps.autoResumeParked || !waiter || !isCurrentWriter(snap, waiter.writerEpoch)) return null;
-    const at = await this.parkedWakeAt(snap, waiter);
-    if (!childReady && (at === null || at > Date.now())) return at;
-    if (this.deps.parkedWaiters.get(snap.runId) === waiter) await this.deps.resumeRun(snap.runId, waiter.writerEpoch);
-    return null;
-  }
-
-  private wakeForControl(snap: JournalRunSnapshot, cmd: EngineCommand, receipt: CommandReceipt): void {
-    if (!snap.parked || (cmd.type === "cancel" || cmd.type === "revoke_permission" ? receipt.status !== "consumed" : receipt.status !== "accepted_in_run")) return;
-    this.scheduleParkWake(snap.runId, snap.writerEpoch);
-  }
-
   async cancelForegroundChild(parentId: string, childId: string, reason: string, parentEpoch: number):
       Promise<RunTerminal | "detached" | "cancelled"> {
     const result = await this.deps.runTree.cancelForegroundChild(parentId, childId, reason, parentEpoch);
@@ -1001,8 +955,9 @@ export class DurableControlPlane {
     family.delete(root.runId);
     for (const [id, child] of family) {
       const target = activeRuns.get(id) ?? parkedWaiters.get(id);
-      if (target) applyCommittedRevocation(target, fact.toolName);
-      if (child.parked) this.scheduleParkWake(id, child.writerEpoch);
+      if (target && ("commitChannel" in target ? target.commitChannel.writerEpoch : target.writerEpoch) === child.writerEpoch)
+        applyCommittedRevocation(target, fact.toolName);
+      this.scheduleParkWake(id, child.writerEpoch);
     }
   }
 
@@ -1022,6 +977,7 @@ export class DurableControlPlane {
     } = this.deps;
 
     const priority = frozenCommand.type === "cancel" || frozenCommand.type === "revoke_permission";
+    const revokedTool = frozenCommand.type === "revoke_permission" ? frozenCommand.toolName || undefined : undefined;
     const admit = () => this.deps.withRunControlLock(
       runId,
       async (): Promise<CommandReceipt> => {
@@ -1055,14 +1011,10 @@ export class DurableControlPlane {
             await prepareColdControl(snap);
           }
           if (ctx && prev.receipt.status === "consumed") {
-            if (frozenCommand.type === "revoke_permission") applyCommittedRevocation(ctx, frozenCommand.toolName);
+            if (frozenCommand.type === "revoke_permission") applyCommittedRevocation(ctx, revokedTool);
             if (frozenCommand.type === "approval_decision" && ctx.approvalWaiters.get(frozenCommand.requestId)?.pending) {
               await this.syncActiveRunWithExternalJournalAlreadyLocked(ctx);
             }
-          } else if (!ctx && this.deps.autoResumeParked && parkedWaiters.has(runId) &&
-              (prev.receipt.status === "accepted_in_run" || ((frozenCommand.type === "cancel" || frozenCommand.type === "revoke_permission") && prev.receipt.status === "consumed"))) {
-            const current = await this.deps.budgetCoordinator.readLineageSnapshot(runId, true);
-            if (current) this.wakeForControl(current, frozenCommand, prev.receipt);
           }
           // Observe the current committed ownership, never reapply a prior command to a new holder.
           await refreshCommittedStop();
@@ -1213,7 +1165,7 @@ export class DurableControlPlane {
             if (snap && prepareColdControl) await prepareColdControl(snap);
             if (snap && !snap.closed) {
               const waiter = parkedWaiters.get(runId);
-              const parkedWaiter = snap.parked && waiter?.writerEpoch === snap.writerEpoch ? waiter : undefined;
+              const parkedWaiter = waiter?.writerEpoch === snap.writerEpoch ? waiter : undefined;
               const nextSeq = nextControlSeq(snap);
 
               try {
@@ -1226,7 +1178,6 @@ export class DurableControlPlane {
                     this.deps.recoveryOrchestrator.releaseVerifiedWriterLock(runId, frozenCommand.callKey, frozenCommand.jobId);
                   }
                   receipts.set(runId, commandId, digest, receipt);
-                  this.wakeForControl(snap, frozenCommand, receipt);
                   return receipt;
                 }
 
@@ -1258,15 +1209,13 @@ export class DurableControlPlane {
                       .catch(() => undefined);
                   }
                   receipts.set(runId, commandId, digest, receipt);
-                  this.wakeForControl(snap, frozenCommand, receipt);
                   return receipt;
                 }
 
                 if (frozenCommand.type === "revoke_permission") {
                   // An active driver may be waiting on a dispatch write. Control commits use the journal's own CAS.
-                  const name = frozenCommand.toolName;
                   const fact: FactEvent = { channel: "fact", runId, seq: nextSeq, version: snap.version + 1,
-                    type: "permission_revoked", commandId, ...(name ? { toolName: name } : {}) };
+                    type: "permission_revoked", commandId, ...(revokedTool ? { toolName: revokedTool } : {}) };
                   const receipt: CommandReceipt = { runId, commandId, status: "consumed" };
                   const target = ctx && isCurrentWriter(snap, ctx.commitChannel.writerEpoch) ? ctx : parkedWaiter;
                   try {
@@ -1274,8 +1223,7 @@ export class DurableControlPlane {
                   } catch (error) {
                     const known = error instanceof CommandAlreadyAdmittedExternallyError ? error.receipt : await recheckPersistedCommandReceipt();
                     if (!known) throw error;
-                    if (known.status === "consumed" && target) applyCommittedRevocation(target, name);
-                    this.wakeForControl(snap, frozenCommand, known);
+                    if (known.status === "consumed" && target) applyCommittedRevocation(target, revokedTool);
                     receipts.set(runId, commandId, digest, known);
                     if (target) {
                       const latest = await journal.snapshot(runId);
@@ -1284,11 +1232,10 @@ export class DurableControlPlane {
                     return known;
                   }
                   if (target) {
-                    applyCommittedRevocation(target, name);
+                    applyCommittedRevocation(target, revokedTool);
                     target.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                     target.eventHub.publishFact(fact);
                   }
-                  this.wakeForControl(snap, frozenCommand, receipt);
                   receipts.set(runId, commandId, digest, receipt);
                   return receipt;
                 }
@@ -1308,7 +1255,6 @@ export class DurableControlPlane {
                   parkedWaiter?.eventHub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                   parkedWaiter?.eventHub.publishFact(inputFact);
                   receipts.set(runId, commandId, digest, receipt);
-                  this.wakeForControl(snap, frozenCommand, receipt);
                   return receipt;
                 }
               } catch (appendErr) {
@@ -1470,7 +1416,13 @@ export class DurableControlPlane {
       const owner = priority ? activeRuns.get(runId) : undefined;
       if (owner) owner.cancelPendingCount++;
       try {
-        return await admit();
+        const receipt = await admit();
+        // A new commit, a duplicate and a recovered acknowledgement prompt the same check.
+        if (priority ? receipt.status === "consumed" : receipt.status === "accepted_in_run") {
+          const waiter = parkedWaiters.get(runId);
+          if (waiter && !activeRuns.has(runId)) this.scheduleParkWake(runId, waiter.writerEpoch);
+        }
+        return receipt;
       } catch (error) {
         if (!(error instanceof StaleWriterEpochError) || !this.deps.externalWritesPossible || attempt >= 5) throw error;
       } finally {

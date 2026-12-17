@@ -1,6 +1,7 @@
 import { ExecutionStartRefusedError, type EngineToolSpec, type ToolCompletedOutcome, type ToolSettlementItem, type WriterIdentity, type WriterStopState } from "./contracts.js";
 import { applyWriterStop, beginWriterRecovery, writersStopped } from "./journal-state-reducer.js";
 import { resourceKeysWithin } from "./resource-lock.js";
+import { NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
 import { type JobInspector, shouldStopJob } from "./job-actions.js";
 import type {
   ExternalJobCancelOutcome,
@@ -8,8 +9,6 @@ import type {
   ToolAcceptedOutcome,
   ToolExecutionOutcome,
 } from "./contracts.js";
-
-export const NON_COOPERATIVE_ABORT_GRACE_MS = 50;
 
 export type LateToolExecutionResult =
   | { readonly kind: "resolved"; readonly outcome: ToolExecutionOutcome | string }

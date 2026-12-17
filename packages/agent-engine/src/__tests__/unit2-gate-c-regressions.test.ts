@@ -27,7 +27,6 @@ import { RunCommitChannel } from "../commit-channel.js";
 import { ExecutionSlotLimiter, ResourceLockCoordinator } from "../resource-lock.js";
 import { childMembership, inspectOutcome, openingInputIndex, readJournalCommandReceipt } from "../journal-state-reducer.js";
 import { countUnconsumedAcceptedInputsInSnapshot } from "../durable-control-plane.js";
-import { nextWithAbort } from "../stream-consumer.js";
 import { computeArgsDigest, runBoundedToolExecution } from "../tool-invocation-pipeline.js";
 import { DurableRecoveryOrchestrator, serializeRunSpecHeader } from "../recovery-orchestrator.js";
 import { WriterLivenessTracker } from "../writer-liveness.js";
@@ -374,11 +373,18 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
   });
 
   it("wakes the first pending model pull even if iterator disposal throws synchronously", async () => {
-    const controller = new AbortController();
+    let pulling!: () => void;
+    const entered = new Promise<void>(resolve => { pulling = resolve; });
     const close = vi.fn(() => { throw new Error("iterator cleanup failed"); });
-    const pending = nextWithAbort({ next: () => new Promise<IteratorResult<never>>(() => {}), return: close }, controller.signal);
-    controller.abort();
-    await expect(pending).resolves.toEqual({aborted: true});
+    const { port, calls } = makeScriptedPort([() => ({ [Symbol.asyncIterator]: () => ({
+      next: () => new Promise<IteratorResult<never>>(() => pulling()), return: close,
+    }) })]);
+    const owner = createAgentEngine({ modelPort: port });
+    const handle = await owner.open("r", { target: TEST_TARGET, input: "start" }, "i");
+    await entered;
+    await owner.submit(handle, "stop", { type: "cancel" });
+    expect((await handle.waitForTerminal()).status).toBe("cancelled");
+    expect(calls.map(c => c.abortSignal.aborted)).toEqual([true]);
     expect(close).toHaveBeenCalledTimes(1);
   });
 

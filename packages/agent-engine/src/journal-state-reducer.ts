@@ -17,6 +17,7 @@ import {
   type CanonicalItem,
   type CommandReceipt,
   type JournalPort,
+  type JournalRecoveryCheckpoint,
   type DurableActiveWriterEntry,
   type DurableInFlightTurnState,
   type DurableParkedRunState,
@@ -166,6 +167,14 @@ function writerProjection(writer: JournalDispatchState): WriterStopState {
     ...(writer.jobId !== undefined ? { jobId: writer.jobId } : {}),
     ...(writer.priorWriter ? { priorWriter: { ...writer.priorWriter } } : {}),
   };
+}
+
+function recoveredWriterIndex(doc: Pick<JournalRecoveryCheckpoint, "intentStates">) {
+  const writers = dictionary<WriterStopState>();
+  for (const st of Object.values(doc.intentStates)) {
+    if (st.recoveryAttemptCount || st.acceptedJob) writers[st.callKey] = writerProjection(st);
+  }
+  return writers;
 }
 
 /** The declared subtree effect orders sibling calls. Only the actual executor can own a writer. */
@@ -521,7 +530,6 @@ export function appendCommandBatch(journal: JournalPort, runId: string, version:
   catch (error) { return readback(error); }
 }
 
-/** The original run header retains the parent when an adapter omits the optional snapshot projection. */
 /** Version belongs to the run that owns the attempt. Descendants can inherit IDs, not an ancestor's version. */
 export function attemptsBeforeLocalPromotion(
   version: number | undefined, recorded: Iterable<string> | undefined,
@@ -540,9 +548,38 @@ export function recordedParent(state: Pick<JournalRunSnapshot, "parentRunId" | "
   return state?.parentRunId ?? state?.persistedSpec?.parentRunId;
 }
 
-export function withRecordedParent(snap: JournalRunSnapshot): JournalRunSnapshot {
+/** The command receipt may already be consumed. Its restriction remains in force. */
+export function applyRevocation(state: { revokedTools: string[] | Set<string>; allToolsRevoked: boolean }, name?: string): boolean {
+  if (name === undefined) {
+    if (state.allToolsRevoked) return false;
+    state.allToolsRevoked = true;
+  } else if (Array.isArray(state.revokedTools)) {
+    if (state.revokedTools.includes(name)) return false;
+    state.revokedTools.push(name);
+  } else {
+    if (state.revokedTools.has(name)) return false;
+    state.revokedTools.add(name);
+  }
+  return true;
+}
+
+export type RunControlSnapshot = JournalRunSnapshot & Required<Pick<JournalRunSnapshot, "revokedTools" | "allToolsRevoked">>;
+
+/** A forwarding journal may omit either projection independently of notifications
+ * and checkpoints. Built-in snapshots always supply both, including the empty case. */
+export function projectRunControls(snap: JournalRunSnapshot): RunControlSnapshot {
   const parentRunId = recordedParent(snap);
-  return snap.parentRunId === undefined && parentRunId !== undefined ? Object.freeze({ ...snap, parentRunId }) : snap;
+  const { revokedTools, allToolsRevoked } = snap;
+  if (revokedTools !== undefined && allToolsRevoked !== undefined) {
+    return snap.parentRunId === parentRunId ? snap as RunControlSnapshot
+      : Object.freeze({ ...snap, parentRunId, revokedTools, allToolsRevoked });
+  }
+  const scope = { revokedTools: new Set(revokedTools), allToolsRevoked: allToolsRevoked ?? false };
+  for (const fact of snap.facts) {
+    if (fact.type === "permission_revoked") applyRevocation(scope, fact.toolName);
+  }
+  return Object.freeze({ ...snap, ...(parentRunId !== undefined && { parentRunId }),
+    revokedTools: Object.freeze([...scope.revokedTools]), allToolsRevoked: scope.allToolsRevoked });
 }
 
 export function isCurrentWriter(snap: JournalRunSnapshot | undefined, epoch: number): boolean {
@@ -550,7 +587,7 @@ export function isCurrentWriter(snap: JournalRunSnapshot | undefined, epoch: num
 }
 
 /** Snapshot-only buffers must be restored before replaying the retained records. */
-export function* snapshotOnlyNotifications(snap: JournalRunSnapshot, records: readonly JournalRecord[]) {
+function* snapshotOnlyNotifications(snap: JournalRunSnapshot, records: readonly JournalRecord[]) {
   if (!snap.bufferedNotifications) return;
   const pending = Object.entries(snap.bufferedNotifications);
   if (!pending.length) return;
@@ -571,57 +608,16 @@ export function* snapshotOnlyNotifications(snap: JournalRunSnapshot, records: re
   }
 }
 
-/** The caller consumes one recovery projection. A journal implementing only the
- * base snapshot contract is reduced here, never by the execution driver. */
-export async function readRecoveryView(journal: JournalPort, runId: string) {
-  const first = await journal.snapshot(runId, { checkpoint: true });
-  if (!first) return;
-  if (first.checkpoint) {
-    return {
-      snapshot: withRecordedParent(first),
-      openingIndex: openingInputIndex(first),
-      reduced: {
-        ...first.checkpoint,
-        inFlightTurn: first.inFlightTurn, pendingTerminalAfterTurn: first.pendingTerminalAfterTurn,
-        revokedTools: first.revokedTools ?? [], allToolsRevoked: first.allToolsRevoked === true,
-        forbiddenEffectKeys: first.forbiddenEffectKeys ?? [], bufferedNotifications: first.bufferedNotifications ?? {},
-        runDeadlineAtMs: first.runDeadlineAtMs, budgetIntents: first.budgetIntents ?? {},
-      },
-    };
-  }
-  const view = await readRunJournalView(journal, runId, undefined, first);
-  if (!view) return;
-  const { snapshot: snap, records } = view;
-  const { index: openingIndex, normalizedFacts } = projectOpening(snap, records);
-  const { items } = snap;
-  const facts = normalizedFacts ?? snap.facts;
+function replayBase(snap: JournalRunSnapshot, records: readonly JournalRecord[]) {
   const reduced = createInitialReducedRunState({
-    runId,
-    inputId: snap.openInputId ?? runId,
+    runId: snap.runId,
+    inputId: snap.openInputId ?? snap.runId,
     payloadDigest: "",
     writerEpoch: snap.writerEpoch,
     ...(snap.persistedSpec ? { persistedSpec: snap.persistedSpec } : {}),
     freezeSpec: false,
   });
-  reduced.inFlightTurn = snap.inFlightTurn ?? null;
-  reduced.pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn ?? null;
-  reduced.revokedTools = [...(snap.revokedTools ?? [])];
-  reduced.allToolsRevoked = snap.allToolsRevoked === true;
-  reduced.forbiddenEffectKeys = [...(snap.forbiddenEffectKeys ?? [])];
-  reduced.notificationSlotByCommandId = { ...(snap.notificationSlotByCommandId ?? {}) };
-
-  for (const fact of facts) {
-    if (fact.type === "permission_revoked") {
-      if (fact.toolName !== undefined) {
-        if (!reduced.revokedTools.includes(fact.toolName)) {
-          reduced.revokedTools.push(fact.toolName);
-        }
-      } else {
-        reduced.allToolsRevoked = true;
-      }
-    }
-  }
-
+  Object.assign(reduced.notificationSlotByCommandId, snap.notificationSlotByCommandId);
   for (const { key, slotKey, entry } of snapshotOnlyNotifications(snap, records)) {
     reduced.bufferedNotifications[slotKey] = {
       requestId: key,
@@ -634,6 +630,51 @@ export async function readRecoveryView(journal: JournalPort, runId: string) {
     }
   }
 
+  return reduced;
+}
+
+/** A partial live delta and a checkpoint without a buffer use the same slot owners. */
+export function reduceNotifications(snap: JournalRunSnapshot, records: readonly JournalRecord[]) {
+  const reduced = replayBase(snap, records);
+  for (const { entry, version, writerEpoch } of records) {
+    if (entry.kind !== "buffered_notification" && entry.kind !== "notification_consumed") continue;
+    reduced.version = version - 1;
+    applyJournalEntriesToState(reduced, writerEpoch, [entry], { storeRecords: false, cloneAndFreezeEntries: false });
+  }
+  return reduced;
+}
+
+/** The caller consumes one recovery projection. A journal implementing only the
+ * base snapshot contract is reduced here, never by the execution driver. */
+export async function readRecoveryView(journal: JournalPort, runId: string, initial?: JournalRunSnapshot) {
+  const first = initial ?? await journal.snapshot(runId, { checkpoint: true });
+  if (!first) return;
+  const view = first.checkpoint && first.bufferedNotifications
+    ? { snapshot: projectRunControls(first), records: [] }
+    : await readRunJournalView(journal, runId, undefined, first);
+  if (!view) return;
+  const { snapshot: snap, records } = view;
+  if (snap.checkpoint) {
+    const bufferedNotifications = snap.bufferedNotifications ?? reduceNotifications(snap, records).bufferedNotifications;
+    return {
+      snapshot: snap, openingIndex: openingInputIndex(snap, records),
+      reduced: {
+        ...snap.checkpoint,
+        inFlightTurn: snap.inFlightTurn, pendingTerminalAfterTurn: snap.pendingTerminalAfterTurn,
+        revokedTools: snap.revokedTools, allToolsRevoked: snap.allToolsRevoked,
+        forbiddenEffectKeys: snap.forbiddenEffectKeys ?? [], bufferedNotifications,
+        runDeadlineAtMs: snap.runDeadlineAtMs, budgetIntents: snap.budgetIntents ?? {},
+      },
+    };
+  }
+  const { index: openingIndex, normalizedFacts } = projectOpening(snap, records);
+  const facts = normalizedFacts ?? snap.facts;
+  const reduced = replayBase(snap, records);
+  reduced.inFlightTurn = snap.inFlightTurn ?? null;
+  reduced.pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn ?? null;
+  reduced.revokedTools = [...snap.revokedTools];
+  reduced.allToolsRevoked = snap.allToolsRevoked;
+  reduced.forbiddenEffectKeys = [...(snap.forbiddenEffectKeys ?? [])];
   for (const rec of records) {
     reduced.version = rec.version - 1;
     applyJournalEntriesToState(reduced, rec.writerEpoch, [rec.entry], {
@@ -641,7 +682,7 @@ export async function readRecoveryView(journal: JournalPort, runId: string) {
       cloneAndFreezeEntries: false,
       storeRecords: false,
       skipItemsAndFactsPush: true,
-      openingInputSeq: openingIndex !== undefined ? items[openingIndex]!.seq : undefined,
+      openingInputSeq: openingIndex !== undefined ? snap.items[openingIndex]!.seq : undefined,
     });
   }
 
@@ -656,20 +697,21 @@ export async function readRecoveryView(journal: JournalPort, runId: string) {
 }
 
 /** Read retained records and projections at one committed version, including compacted tails. */
-export async function readRunJournalView(journal: JournalPort, runId: string, initialRecords?: readonly JournalRecord[], initial?: JournalRunSnapshot) {
+export async function readRunJournalView(journal: JournalPort, runId: string, initialRecords?: readonly JournalRecord[],
+  initial?: JournalRunSnapshot, fromVersion = 0) {
   let anchor = initial ?? await journal.snapshot(runId);
   if (!anchor) return undefined;
   if (initialRecords && initialRecords.at(-1)?.version === anchor.version) {
-    return { snapshot: withRecordedParent(anchor), records: initialRecords };
+    return { snapshot: projectRunControls(anchor), records: initialRecords };
   }
   for (let attempt = 0; ; attempt++) {
-    const records = await journal.read(runId, 0);
-    const snapshot = await journal.snapshot(runId);
+    const records = await journal.read(runId, fromVersion);
+    const snapshot = await journal.snapshot(runId, initial ? { checkpoint: true } : undefined);
     if (!snapshot) return undefined;
     const tail = records.at(-1)?.version ?? 0;
     if (tail === snapshot.version ||
         (tail < snapshot.version && snapshot.version === anchor.version && snapshot.writerEpoch === anchor.writerEpoch)) {
-      return { snapshot: withRecordedParent(snapshot), records };
+      return { snapshot: projectRunControls(snapshot), records };
     }
     if (attempt >= 7) throw new VersionConflictError(runId, anchor.version, snapshot.version);
     anchor = snapshot;
@@ -1321,13 +1363,7 @@ export function applyJournalEntriesToState(
       if (entry.event.type === "cancel_accepted") {
         doc.cancelAccepted = true;
       } else if (entry.event.type === "permission_revoked") {
-        if (entry.event.toolName !== undefined) {
-          if (!doc.revokedTools.includes(entry.event.toolName)) {
-            doc.revokedTools.push(entry.event.toolName);
-          }
-        } else {
-          doc.allToolsRevoked = true;
-        }
+        applyRevocation(doc, entry.event.toolName);
       } else if (
         entry.event.type === "subrun_detached_from_parent" ||
         entry.event.type === "subrun_promoted_to_background"
@@ -1556,7 +1592,8 @@ export function applyRunOpening(doc: ReducedRunJournalState, entries: readonly i
 }
 
 export function hasOpeningData(doc: Pick<JournalRunSnapshot,
-  "closed" | "version" | "items" | "facts" | "openInputId" | "openPayloadDigest" | "parked" | "inFlightTurn" | "pendingTerminalAfterTurn" | "budgetIntents">): boolean {
+  "closed" | "version" | "items" | "facts" | "openInputId" | "openPayloadDigest" | "inFlightTurn" | "pendingTerminalAfterTurn" | "budgetIntents">,
+  parkedState?: DurableParkedRunState | null): boolean {
   if (doc.closed) return true;
   if (doc.version === 0) return false;
   const opened = doc.facts.find(f => f.type === "run_opened");
@@ -1565,15 +1602,16 @@ export function hasOpeningData(doc: Pick<JournalRunSnapshot,
     const initial = doc.items[opened.initialHistoryLength];
     return initial?.kind === "user_input" && initial.commandId === doc.openInputId;
   }
-  return doc.items.length > 0 || !!doc.parked || !!doc.inFlightTurn || !!doc.pendingTerminalAfterTurn ||
+  return doc.items.length > 0 || !!parkedState || !!doc.inFlightTurn || !!doc.pendingTerminalAfterTurn ||
     Object.keys(doc.budgetIntents ?? {}).length > 0;
 }
 
 export function isRunReady(doc: ReducedRunJournalState): boolean {
-  return hasOpeningData(doc) || (doc.version > 0 && Object.keys(doc.intentStates).length > 0);
+  return hasOpeningData(doc, doc.parkedState) || (doc.version > 0 && Object.keys(doc.intentStates).length > 0);
 }
 
-function historicalJobOwners(doc: ReducedRunJournalState) {
+export function historicalJobOwners(doc: Pick<JournalRecoveryCheckpoint, "intentStates" | "parkedState">,
+  recorded?: JournalRunSnapshot["historicalJobCallKeys"]) {
   const jobOwners = new Map<string, Set<string>>();
   const addOwner = (jobId: string, callKey: string): void => {
     let set = jobOwners.get(jobId);
@@ -1583,6 +1621,9 @@ function historicalJobOwners(doc: ReducedRunJournalState) {
     }
     set.add(callKey);
   };
+  if (recorded) for (const [jobId, keys] of Object.entries(recorded)) {
+    for (const key of keys) addOwner(jobId, key);
+  }
   for (const st of Object.values(doc.intentStates)) {
     if (st.priorWriter?.jobId !== undefined) addOwner(st.priorWriter.jobId, st.callKey);
     if (st.jobId !== undefined) addOwner(st.jobId, st.callKey);
@@ -1591,6 +1632,61 @@ function historicalJobOwners(doc: ReducedRunJournalState) {
     if (j.foregroundChildId === undefined) addOwner(j.jobId, j.callKey);
   }
   return jobOwners;
+}
+
+function jobOwnerIndex(doc: Pick<JournalRecoveryCheckpoint, "intentStates" | "parkedState">,
+  recorded?: JournalRunSnapshot["historicalJobCallKeys"]) {
+  const owners: Record<string, readonly string[]> = dictionary();
+  for (const [jobId, keys] of historicalJobOwners(doc, recorded)) owners[jobId] = [...keys];
+  return owners;
+}
+
+function hasNotificationIndex(head: JournalRunSnapshot): boolean {
+  const buffers = head.bufferedNotifications;
+  return !!buffers &&
+    (!!head.historicalJobCallKeys || !Object.keys(buffers).some(k => parseNotificationSlotKey(k)?.kind === "extjob_bare"));
+}
+
+/** A stop needs the current controller and any prior completion at one cut. */
+export async function readDecisionSnapshot(journal: JournalPort, runId: string, initial?: JournalRunSnapshot) {
+  const head = initial ?? await journal.snapshot(runId);
+  if (!head) return;
+  if (head.recoveredWriters && hasNotificationIndex(head)) return projectRunControls(head);
+  const view = await readRecoveryView(journal, runId, head);
+  if (!view) return;
+  const { snapshot, reduced } = view;
+  const { intentStates, parkedState, consumedNotifications, approvalDecisions } = reduced;
+  const bufferedNotifications = dictionary(reduced.bufferedNotifications);
+  for (const key of Object.keys(bufferedNotifications)) if (consumedNotifications[key]) delete bufferedNotifications[key];
+  return { ...snapshot, bufferedNotifications, checkpoint: { intentStates, parkedState, consumedNotifications, approvalDecisions },
+    recoveredWriters: snapshot.recoveredWriters ?? recoveredWriterIndex(reduced),
+    historicalJobCallKeys: jobOwnerIndex(reduced, snapshot.historicalJobCallKeys) };
+}
+
+/** A waiter supplies the committed input boundary, never proof that it is still parked.
+ * Read only its tail when the port forwards the decision indexes but omits the checkpoint. */
+export async function readParkedWake(journal: JournalPort,
+  waiter: { readonly runId: string; readonly writerEpoch: number; readonly parkedStateVersion: number },
+  initial?: JournalRunSnapshot) {
+  const { runId, writerEpoch, parkedStateVersion } = waiter;
+  let head = initial ?? await journal.snapshot(runId, { checkpoint: true });
+  if (!head || !isCurrentWriter(head, writerEpoch)) return;
+  let transition: JournalRecord | undefined;
+  if (!head.checkpoint && hasNotificationIndex(head)) {
+    const cut = await readRunJournalView(journal, runId, undefined, head, parkedStateVersion - 1);
+    if (!cut) return;
+    head = cut.snapshot;
+    transition = cut.records.findLast(row => row.entry.kind === "parked_state");
+  }
+  const view = hasNotificationIndex(head) ? projectRunControls(head) : await readDecisionSnapshot(journal, runId, head);
+  if (!view || !isCurrentWriter(view, writerEpoch) || view.version < parkedStateVersion || view.parked === false) return;
+  // A null checkpoint clears a previous wait. An old run_parked event cannot restore it.
+  const state = view.checkpoint ? view.checkpoint.parkedState :
+    transition?.entry.kind === "parked_state" ? transition.entry.state : undefined;
+  if (!state) return;
+  const at = checkpointWakeAt(state, transition?.version ?? parkedStateVersion, view,
+    key => view.bufferedNotifications?.[key], id => view.historicalJobCallKeys?.[id]?.length ?? 0);
+  return { at, version: view.version, children: waitingChildren(state) };
 }
 
 /** A child reference is meaningful only under its original joint creation fact. */
@@ -1603,8 +1699,8 @@ export function waitingChildren(state?: DurableParkedRunState | null): string[] 
 export function checkpointWakeAt(
   state: DurableParkedRunState,
   boundary: number,
-  run: Pick<JournalRunSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs" | "allToolsRevoked"> &
-    { readonly revokedTools?: Iterable<string> },
+  run: Pick<RunControlSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs" | "allToolsRevoked"> &
+    { readonly revokedTools: Iterable<string> },
   lookup: DecisionLookup,
   ownerCount: (jobId: string) => number,
 ): number | null {
@@ -1683,15 +1779,7 @@ export function buildSnapshotFromReducedState(
   doc: ReducedRunJournalState,
   options?: { readonly cloneAndFreeze?: boolean; readonly authorityId?: string; readonly checkpoint?: boolean },
 ): JournalRunSnapshot {
-  const jobOwners = historicalJobOwners(doc);
-  let recoveredWriters: Record<string, WriterStopState> | undefined;
-  for (const st of Object.values(doc.intentStates)) {
-    if (st.recoveryAttemptCount || st.acceptedJob) (recoveredWriters ??= dictionary())[st.callKey] = writerProjection(st);
-  }
-  const historicalJobCallKeys: Record<string, readonly string[]> = dictionary();
-  for (const [jobId, set] of jobOwners.entries()) {
-    if (set.size > 0) historicalJobCallKeys[jobId] = [...set];
-  }
+  const historicalJobCallKeys = jobOwnerIndex(doc);
   const bufferedNotifications: Record<
     string,
     {
@@ -1711,7 +1799,6 @@ export function buildSnapshotFromReducedState(
   }
   const hasBudgetIntents = Object.keys(doc.budgetIntents).length > 0;
   const hasHistoricalJobs = Object.keys(historicalJobCallKeys).length > 0;
-  const hasBufferedNotifications = Object.keys(bufferedNotifications).length > 0;
   const hasNotificationSlotByCommandId =
     Object.keys(doc.notificationSlotByCommandId ?? {}).length > 0;
 
@@ -1725,7 +1812,7 @@ export function buildSnapshotFromReducedState(
     }),
     ...(options?.authorityId !== undefined ? { authorityId: options.authorityId } : {}),
     ...(!isRunReady(doc) && !doc.coordination ? { openingPending: true } : {}),
-    ...(recoveredWriters ? { recoveredWriters } : {}),
+    recoveredWriters: recoveredWriterIndex(doc),
     runId: doc.runId,
     openInputId: doc.openInputId,
     openPayloadDigest: doc.openPayloadDigest,
@@ -1742,15 +1829,14 @@ export function buildSnapshotFromReducedState(
     ...(doc.parentRunId !== undefined ? { parentRunId: doc.parentRunId } : {}),
     ...(doc.detachedTransferIds.length > 0 ? { detachedTransferIds: doc.detachedTransferIds } : {}),
     ...(doc.runDeadlineAtMs !== undefined ? { runDeadlineAtMs: doc.runDeadlineAtMs } : {}),
-    ...(doc.revokedTools.length > 0 ? { revokedTools: doc.revokedTools } : {}),
-    ...(doc.allToolsRevoked ? { allToolsRevoked: true } : {}),
+    revokedTools: doc.revokedTools, allToolsRevoked: doc.allToolsRevoked,
     ...(doc.forbiddenEffectKeys.length > 0
       ? { forbiddenEffectKeys: doc.forbiddenEffectKeys }
       : {}),
     ...(doc.modelAdmission && { modelAdmission: doc.modelAdmission }),
     ...(hasBudgetIntents ? { budgetIntents: chargesAt(doc.budgetIntents, Date.now()) } : {}),
     ...(hasHistoricalJobs ? { historicalJobCallKeys } : {}),
-    ...(hasBufferedNotifications || doc.parked ? { bufferedNotifications } : {}),
+    bufferedNotifications,
     ...(hasNotificationSlotByCommandId
       ? { notificationSlotByCommandId: doc.notificationSlotByCommandId }
       : {}),
@@ -1761,7 +1847,7 @@ export function buildSnapshotFromReducedState(
     ...(doc.coordinationState ? { coordinationState: projectedBalance(doc.coordinationState, Date.now()) } : {}),
   };
 
-  const projected = withRecordedParent(snap);
+  const projected = projectRunControls(snap);
   return options?.cloneAndFreeze !== false ? deepCloneAndFreeze(projected) : projected;
 }
 

@@ -17,10 +17,22 @@ it.each(["id only", "real transfer", "already settled", "wrong target", "wrong e
     const stopNew = vi.fn(async () => ({ writerStopped: true }));
     const journal = new FileTransactionalJournal({ rootDir });
     const readState = () => journal.snapshot("r");
+    // A claim after tool_settled can finish the run without ever acquiring a job handle.
+    // Exercise recovery of the outstanding dispatch before the original driver can settle it.
+    const displace = ["id only", "real transfer", "already settled", "wrong target", "wrong epoch"].includes(mode);
+    const claimed = gate();
+    const append = journal.append.bind(journal);
+    if (displace) vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      if (args[2] === 1 && args[3].some(e => e.kind === "fact" && e.event.type === "tool_settled")) await claimed.wait;
+      return append(...args);
+    });
+    let dispatched: string | undefined;
+    const queries: string[] = [];
     const tools: EngineToolSpec[] = [{
       name: "job", version: "1", schema: { type: "object" }, effectClass: "external",
       conflictDomain: "data", executionMode: "background_job", resolveResources: () => ["data:one"],
       async execute(_, ctx) {
+        dispatched = ctx.callKey;
         entered.release();
         if (mode !== "parked prior" && mode !== "retained local") await returnHandle.wait;
         return {
@@ -29,7 +41,8 @@ it.each(["id only", "real transfer", "already settled", "wrong target", "wrong e
           deadlineMs: Date.now() + 30000, controlHandle: { cancel: stopOld },
         };
       },
-      async reconcile() {
+      async reconcile(key) {
+        queries.push(key);
         if (mode === "already settled") return { state: "committed", writerStopped: true, outcome: { kind: "completed", content: "ok" } };
         if (mode.startsWith("wrong")) return { state: "unknown" };
         return {
@@ -63,6 +76,7 @@ it.each(["id only", "real transfer", "already settled", "wrong target", "wrong e
       const peer = mode === "retained local" ? owner :
         createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false });
       const resumed = await peer.resume("r", { tools });
+      claimed.release();
       if (mode === "retained local") {
         // Already-authorized local control must not wait out the three-second
         // takeover window that protects a genuinely displaced observer.
@@ -76,6 +90,8 @@ it.each(["id only", "real transfer", "already settled", "wrong target", "wrong e
       await new Promise(resolve => setTimeout(resolve, 100));
       expect(stopOld).toHaveBeenCalledTimes(retained ? 1 : 0);
       expect(stopNew).toHaveBeenCalledTimes(mode === "real transfer" ? 1 : 0);
+      if (displace) expect(queries).toEqual([dispatched]);
+      if (mode === "real transfer") expect((await readState())?.recoveredWriters?.[dispatched!]?.controllerEpoch).toBe(2);
       expect(stream).toHaveBeenCalledOnce();
       expect(terminal.settlements).toHaveLength(1);
       expect(terminal.status).toBe(mode === "already settled" ? "cancelled" : "uncertain");
@@ -83,6 +99,6 @@ it.each(["id only", "real transfer", "already settled", "wrong target", "wrong e
       if (retained || mode === "real transfer") {
         await vi.waitFor(async () => expect(await journal.listUnverifiedWritersInDomain("data")).toHaveLength(0));
       }
-    } finally { returnHandle.release(); }
+    } finally { claimed.release(); returnHandle.release(); }
   }, 20000,
 );

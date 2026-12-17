@@ -59,6 +59,7 @@ import {
   approvalOutcome,
   matchingParkedDecision,
   createInitialReducedRunState,
+  historicalJobOwners,
   hasVerifiedWriterStop,
   inspectOutcome,
   isEffectWriter,
@@ -871,25 +872,7 @@ export class DurableRecoveryOrchestrator {
       unsettledIntents.push(intent);
     }
 
-    const historicalJobCallKeys = new Map<string, Set<string>>();
-    const noteHistoricalJob = (jobId: string, callKey: string): void => {
-      let set = historicalJobCallKeys.get(jobId);
-      if (!set) {
-        set = new Set();
-        historicalJobCallKeys.set(jobId, set);
-      }
-      set.add(callKey);
-    };
-    for (const [jobId, callKeys] of Object.entries(snap.historicalJobCallKeys ?? {})) {
-      for (const ck of callKeys) noteHistoricalJob(jobId, ck);
-    }
-    for (const intent of intentsByCallKey.values()) {
-      if (intent.jobId !== undefined) noteHistoricalJob(intent.jobId, intent.callKey);
-    }
-    for (const j of parkedState?.pendingExternalJobs ?? []) {
-      if (j.foregroundChildId === undefined) noteHistoricalJob(j.jobId, j.callKey);
-    }
-
+    const historicalJobCallKeys = historicalJobOwners(reduced, snap.historicalJobCallKeys);
 
     if (!snap.closed && !parkedState && !inFlightTurn && !pendingTerminalAfterTurn) {
       for (let i = items.length - 1; i > (openingIndex ?? -1); i--) {

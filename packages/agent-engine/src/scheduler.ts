@@ -572,12 +572,7 @@ export class CausalToolScheduler {
       conflictDomain: slot.conflictDomain,
       targetResources: [],
     };
-    if (slot.repairedFromText || this.ctx.isDispatchFenced?.()) {
-      // Wait for repair acceptance or in-flight steer proof before resolving targets.
-      slot.status = "ready";
-      return;
-    }
-    this.resolveSlotResources(slot, false);
+    slot.status = "ready";
     await this.evaluateDispatchableSlots();
   }
 
@@ -775,8 +770,6 @@ export class CausalToolScheduler {
       for (const slot of this.orderedSlots()) {
         if (slot.status === "placeholder" && !slot.identity) {
           slot.status = "skipped";
-        } else if (slot.status === "ready" && slot.readyInvocation && !slot.resourcesResolved && !slot.slotAbort) {
-          this.resolveSlotResources(slot, false);
         }
       }
       await this.evaluateDispatchableSlots();
@@ -1319,6 +1312,10 @@ export class CausalToolScheduler {
         launched++;
         continue;
       }
+      // The same ready slot can become eligible on closure, a control
+      // rejection or native confirmation. Keep its source barrier until then.
+      if (!slot.resourcesResolved && slot.readyInvocation && !slot.slotAbort &&
+          (!slot.repairedFromText || this.streamFinishedCleanly)) this.resolveSlotResources(slot, false);
       const editing = slot.resume?.editing || !!slot.readyInvocation?.approval?.decision?.editedArgs;
       if (!slot.resourcesResolved && !editing) continue;
 

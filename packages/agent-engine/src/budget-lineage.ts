@@ -17,7 +17,7 @@ import {
 } from "./contracts.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import { applyJournalEntriesToState, attemptsBeforeLocalPromotion, chargesAt, childMembership, createInitialReducedRunState, deepCloneAndFreeze,
-  dictionary, withRecordedParent, type ReducedRunJournalState } from "./journal-state-reducer.js";
+  dictionary, projectRunControls, type RunControlSnapshot, type ReducedRunJournalState } from "./journal-state-reducer.js";
 import { rootBudgetCoordStreamId, type EphemeralRun, type MemoryJournal } from "./memory-journal.js";
 import { journalResources } from "./resource-lock.js";
 import {
@@ -698,11 +698,11 @@ export class SharedBudgetLineageCoordinator {
   async readLineageSnapshot(
     targetRunId: JournalAddress,
     mustExist = false,
-  ): Promise<JournalRunSnapshot | undefined> {
+  ): Promise<RunControlSnapshot | undefined> {
     if (!this.journal.isDurable) {
       const snap = await this.journal.snapshot(targetRunId);
       if (snap) this.bindAuthority(snap.authorityId);
-      return snap && withRecordedParent(snap);
+      return snap && projectRunControls(snap);
     }
     const retryDelaysMs = [5, 10] as const;
     let lastErr: unknown;
@@ -711,7 +711,7 @@ export class SharedBudgetLineageCoordinator {
         const snap = await this.journal.snapshot(targetRunId);
         if (snap !== undefined) {
           this.bindAuthority(snap.authorityId);
-          return withRecordedParent(snap);
+          return projectRunControls(snap);
         }
         if (!mustExist) {
           return undefined;
@@ -1820,11 +1820,11 @@ export class SharedBudgetLineageCoordinator {
    * missing `detachedOutByScopeId` on cold ancestor resume!).
    */
   /** Validate the attachment and its foreground ancestors at one cut before using another run's controls or budget. */
-  async readCommittedLineage(initial: JournalRunSnapshot): Promise<{ snap: JournalRunSnapshot; ancestors: JournalRunSnapshot[] }> {
+  async readCommittedLineage(initial: JournalRunSnapshot): Promise<{ snap: RunControlSnapshot; ancestors: RunControlSnapshot[] }> {
     this.bindAuthority(initial.authorityId);
-    let snap = withRecordedParent(initial);
+    let snap = projectRunControls(initial);
     for (let attempt = 0; ; attempt++) {
-      const ancestors: JournalRunSnapshot[] = [];
+      const ancestors: RunControlSnapshot[] = [];
       if (snap.closed || snap.parentRunId === undefined) return { snap, ancestors };
       const seen = new Set([snap.runId]);
       let next = snap;

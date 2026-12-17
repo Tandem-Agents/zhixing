@@ -6,7 +6,8 @@ import {
   acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeToolSpecData,
   ForegroundPolicy, claimPolicy, idleWarningRatio, enforceRecordedRules, matchBudgetAuthority, requireRunHeader, runSpecSettings, serializeRunSpecHeader, verifiedPricing,
 } from "./run-spec.js";
-import { recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure } from "./journal-state-reducer.js";
+import { recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure,
+  readParkedWake, readRecoveryView, type RunControlSnapshot } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import { setTimeout as waitMs } from "node:timers/promises";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
@@ -204,7 +205,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   };
   // Without a live parent, accept only its own verified binding or a
   // recorded static ceiling. Never borrow the child's authorization.
-  const inheritPolicy = (gate: PolicyGate, parentId?: string, ancestors: readonly JournalRunSnapshot[] = []): PolicyGate => {
+  const inheritPolicy = (gate: PolicyGate, parentId?: string, ancestors: readonly RunControlSnapshot[] = []): PolicyGate => {
     if (parentId === undefined) return gate;
     const parents = ancestors.map(s => ({
       id: s.runId, epoch: s.writerEpoch, header: s.persistedSpec,
@@ -223,7 +224,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       if (local && source) known = {
         runId: id, writerEpoch: source.epoch,
         gate: new ForegroundPolicy(enforceRecordedRules(local, header), next ? lookup(next.id, index + 1) : undefined),
-        revoked: tool => !!source.all || !!source.revoked?.includes(tool),
+        revoked: tool => source.all || source.revoked.includes(tool),
       };
       const refresh = () => {
         const live = currentPolicy(id);
@@ -548,7 +549,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
     for (let resealAttempt = 0; resealAttempt <= maxExternalResealRetries; resealAttempt++) {
       await ctx.commitChannel.flushPendingOutcomes();
-      unconsumedInputs = isIrrevocable ? ctx.inbox.closeWindowsAndPeekUnconsumedLocked() : [];
+      unconsumedInputs = isIrrevocable ? ctx.inbox.peekUnconsumedLocked() : [];
 
       const status = resolveTerminalStatus({
         unconfirmedEffects: ctx.unconfirmedEffects,
@@ -660,13 +661,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     });
   };
 
-  const wakeLocalPark = async (runId: string, parkedEpoch: number): Promise<void> => {
-    if (parkedWaiters.get(runId)?.writerEpoch !== parkedEpoch) return;
-    const snap = await journal.snapshot(runId);
-    if (snap?.parked && isCurrentWriter(snap, parkedEpoch)) {
-      await surface.resume(runId, { writerEpoch: parkedEpoch + 1 });
-    }
-  };
   // While the driver is draining its children, only it can account for
   // their effects. A later caller may finish a seal abandoned on exit.
   async function retryExitedSealLocked(ctx: ActiveRunContext): Promise<void> {
@@ -693,7 +687,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     retryExitedSealLocked,
     notifyCancelPendingWaiters,
     rehomeForegroundDescendants,
-    resumeRun: wakeLocalPark,
+    resumeRun: (id, epoch, version) => resumeRun(id, { writerEpoch: epoch + 1 }, undefined, version),
   });
 
   const teardownForegroundChildren = (ctx: ActiveRunContext, reason: string): Promise<void> =>
@@ -957,9 +951,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
   async function isRecoverable(snapshot: JournalRunSnapshot): Promise<boolean> {
     if (snapshot.openingPending || snapshot.version === 0) return false;
-    if (hasOpeningData(snapshot)) return true;
-    // An older port may expose an imported dispatch checkpoint only through read().
-    return (await journal.read(snapshot.runId, 0)).some(record => record.entry.kind === "dispatch_intent");
+    if (hasOpeningData(snapshot, snapshot.checkpoint?.parkedState)) return true;
+    // An imported opening can have only a retained checkpoint or dispatch.
+    const view = await readRecoveryView(journal, snapshot.runId);
+    return !!view && (hasOpeningData(view.snapshot, view.reduced.parkedState) ||
+      Object.keys(view.reduced.intentStates).length > 0);
   }
 
   async function attachSealed(snap: JournalRunSnapshot, claimOpts?: ResumeRunOptions): Promise<RunHandle> {
@@ -1028,15 +1024,15 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
   async function acquireWriter(
     runId: string, previousEpoch: number, version: number, requestedEpoch?: number,
-    claimId = crypto.randomUUID(), maxInputQueueSize?: number, live = false,
+    claimId = crypto.randomUUID(), maxInputQueueSize?: number, source?: "active" | "wake",
     constraints?: Pick<Extract<JournalRecord["entry"], { kind: "writer_claim" }>, "runDeadlineAtMs" | "limits" | "policy">,
     owner?: ActiveRunContext,
   ): Promise<WriterClaim> {
     const nextEpoch = requestedEpoch ?? previousEpoch + 1;
     for (let retry = 0; ; retry++) {
       try {
-        // The narrow claimRun shortcut cannot carry an absolute cutoff.
-        if (!owner && !live && !constraints && maxInputQueueSize === undefined && journal.claimRun)
+        // The narrow claimRun shortcut cannot bind a decision to its version or carry limits.
+        if (!owner && !source && !constraints && maxInputQueueSize === undefined && journal.claimRun)
           return await journal.claimRun(runId, nextEpoch, claimId);
         const entries = [{ kind: "writer_claim" as const, previousWriterEpoch: previousEpoch, claimId, maxInputQueueSize, ...constraints }];
         if (owner) {
@@ -1064,7 +1060,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           if (error instanceof StaleWriterEpochError) throw error;
           throw new Error(`Cannot establish ownership of writer epoch ${nextEpoch} for "${runId}" after an unconfirmed claim.`, { cause: error });
         }
-        if (!(error instanceof VersionConflictError) || snapshot.writerEpoch !== previousEpoch || retry >= 7) throw error;
+        // Only a fresh wake decision can authorize a different version.
+        if (source === "wake" || !(error instanceof VersionConflictError) || snapshot.writerEpoch !== previousEpoch || retry >= 7) throw error;
         version = snapshot.version;
       }
     }
@@ -1436,7 +1433,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     }
   };
 
-  async function resumeRun(runId: string, claimOpts?: ResumeRunOptions, owner?: ActiveRunContext): Promise<RunHandle> {
+  async function resumeRun(runId: string, claimOpts?: ResumeRunOptions, owner?: ActiveRunContext,
+    wakeVersion?: number): Promise<RunHandle> {
       const reconnect = claimOpts?.reconnect;
       const warnRatio = idleWarningRatio(claimOpts?.modelIdleWarnThresholdRatio);
       let handoff: RecoveryHandoff | undefined;
@@ -1451,6 +1449,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         if (!reconnect && existing && attachOnly && ownedMemoryJournal) return activeHandle(existing);
         const snap = await journal.snapshot(runId);
         if (!snap) throw new Error(`Run "${runId}" not found.`);
+        // A queued wake cannot claim a later checkpoint. The observer will check the new cut.
+        if (wakeVersion !== undefined && wakeVersion !== snap.version)
+          throw new VersionConflictError(runId, wakeVersion, snap.version);
         if (reconnect) {
           if (!reconnect.inputId || snap.openInputId !== reconnect.inputId || snap.openingPending ||
               recordedParent(snap) !== owner?.runId)
@@ -1513,7 +1514,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           // Serialize with intent and settlement writes. Reusing the live stack
           // is legal only if no other writer took ownership in between.
           await current.commitChannel.runSerialized(async () => {
-            const claim = await acquireWriter(runId, snap.writerEpoch, current.commitChannel.version, requested, claimId, capacity, true);
+            const claim = await acquireWriter(runId, snap.writerEpoch, current.commitChannel.version, requested, claimId, capacity, "active");
             current.commitChannel.advanceWriterEpoch(claim.writerEpoch);
             if (capacity !== undefined) {
               current.inbox.narrowCapacity(capacity);
@@ -1523,7 +1524,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           });
           return activeHandle(current);
         }
-        const claim = await acquireWriter(runId, snap.writerEpoch, snap.version, requested, claimId, capacity, false, constraints, owner).catch(async error => {
+        const claim = await acquireWriter(runId, snap.writerEpoch, snap.version, requested, claimId, capacity,
+          wakeVersion === undefined ? undefined : "wake", constraints, owner).catch(async error => {
           if (!waiter || error instanceof StaleWriterEpochError) throw error;
           // Keep the original request identity when the claim reply and its first observations were unavailable.
           const observed = await confirmWriterClaim(runId, snap.version, wanted, claimId, error).catch(() => undefined);
@@ -1604,7 +1606,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         const restoredCancelAccepted = reconstructed.cancelAccepted;
 
         for (const parent of lineage.ancestors) {
-          for (const name of parent.revokedTools ?? []) restoredRevokedTools.add(name);
+          for (const name of parent.revokedTools) restoredRevokedTools.add(name);
           if (parent.allToolsRevoked) restoredAllToolsRevoked = true;
         }
 
@@ -1844,11 +1846,10 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         }
         for (const waiter of parkedWaiters.values()) {
           if (activeRuns.has(waiter.runId)) continue;
-          const snap = await journal.snapshot(waiter.runId);
-          if (!snap?.parked || !isCurrentWriter(snap, waiter.writerEpoch)) continue;
-          const at = await durableControlPlane.parkedWakeAt(snap, waiter);
-          if (at !== null && at <= nowMs) merged.add(waiter.runId);
-          else for (const id of waiter.waitingFor ?? []) {
+          const current = await readParkedWake(journal, waiter);
+          if (!current) continue;
+          if (current.at !== null && current.at <= nowMs) merged.add(waiter.runId);
+          else for (const id of current.children) {
             if ((await journal.snapshot(id))?.terminal) { merged.add(waiter.runId); break; }
           }
         }

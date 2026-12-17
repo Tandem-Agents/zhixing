@@ -41,18 +41,17 @@ export function decideAttempt(input: {
   readonly repaired: boolean;
   readonly hasCalls: boolean;
   readonly preemptedBy?: string;
-  readonly pendingSteer: boolean;
   readonly fullReplay: boolean;
   readonly usedContinuationToken: boolean;
 }) {
   const { stream, startRefusal, retryIndex, step, nowMs, preemptedBy, repaired } = input;
   const frame = stream.streamErrorFrame;
   const ended = stream.receivedTurnEnd && !frame;
-  const disposition = !stream.streamStarted || (stream.provenUndelivered && !stream.remoteDelivered)
+  const disposition = stream.contact === "unstarted" || stream.contact === "undelivered"
     ? "withdraw" as const : "pay" as const;
-  const requiresFullReplay = input.pendingSteer ||
+  const requiresFullReplay = preemptedBy !== undefined ||
     (input.usedContinuationToken && disposition === "withdraw" && !!frame?.retryable) ||
-    (input.fullReplay && (!ended || !stream.remoteDelivered || input.usedContinuationToken));
+    (input.fullReplay && (!ended || stream.contact !== "received" || input.usedContinuationToken));
   let retry: RetryCheckpoint | undefined;
   if (!ended && preemptedBy !== undefined) {
     retry = { step, used: retryIndex + 1, preemptedBy };

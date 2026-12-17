@@ -637,12 +637,6 @@ export async function prepareAndReserveAttemptBudget(input: {
     };
   }
 
-  // Re-verify dispatch eligibility immediately before entering ModelPort.stream (proven undelivered if aborted!).
-  if (isRunAborted()) {
-    await finalizeRevokedBeforeStream(reservation);
-    return { kind: "aborted" };
-  }
-
   // Persist possible contact before dispatch. A refused start proves the hold
   // undelivered even if the payer cannot acknowledge its release immediately.
   const hold = {
@@ -651,11 +645,17 @@ export async function prepareAndReserveAttemptBudget(input: {
     reservedTokens: reservation.reservedTokens,
     ...(reservation.reservedCostMicros !== undefined && { reservedCostMicros: reservation.reservedCostMicros }),
   };
+  const revokeBeforeStream = async () => {
+    // A superseded writer cannot retire a reservation now owned by a
+    // recovery driver. Commit the non-entry proof before releasing funds.
+    if (persistBudgetIntents) await commitChannel.commitKnownOutcome([{ ...hold, undelivered: true }]);
+    await finalizeRevokedBeforeStream(reservation);
+  };
   if (persistBudgetIntents) {
     try {
-      await commitChannel.commitEntries([{ ...hold, undelivered: false, contact: input.contact }]);
+      await commitChannel.commitEntries([{ ...hold, undelivered: false, contact: input.contact, confirmOutcome: true }]);
     } catch (commitErr) {
-      await finalizeRevokedBeforeStream(reservation).catch(() => undefined);
+      await revokeBeforeStream().catch(() => undefined);
       throw commitErr;
     }
   }
@@ -668,14 +668,14 @@ export async function prepareAndReserveAttemptBudget(input: {
     reservationEpoch,
     reconciler,
     boundBudgetLease: budgetLease,
-    revokeBeforeStream: async () => {
-      try {
-        if (persistBudgetIntents) await commitChannel.commitKnownOutcome([{ ...hold, undelivered: true }]);
-      } finally {
-        await finalizeRevokedBeforeStream(reservation);
-      }
-    },
+    revokeBeforeStream,
   };
+}
+
+// Only a verified turn_end produces authoritative usage. A failed tail,
+// a retry decision or a change of driver cannot revoke a known bill.
+function paymentBasis(usage?: NormalizedTokenUsage) {
+  return { usage, terminalUsageMissing: !usage?.authoritative };
 }
 
 /** Both a completed stream and its replacement driver settle the original hold. */
@@ -864,7 +864,7 @@ export async function settleRecordedAttempt(input: {
       if (posted && "usage" in posted) usage = posted.usage;
       if (!usage && hold.actualTokens !== undefined) throw new Error("Cannot reconstruct the original usage for a pending payment.");
     }
-    basis = { usage, terminalUsageMissing: !usage?.authoritative };
+    basis = paymentBasis(usage);
   }
   const prepared = preparePayment(lease, {
     runId: channel.runId, attemptId, pricing, ...basis, reconcileDeadlineMs: hold.reconcileDeadlineMs ?? turn?.reconcileDeadlineMs,
@@ -954,7 +954,7 @@ export async function settleAttemptBudgetAfterStream(input: {
     if (reconciler.isReleaseVerified()) intent = { ...intent, status: "released", reservedTokens: 0, reservedCostMicros: 0 };
   } else {
     const prepared = preparePayment(budgetLease, {
-      runId, attemptId, pricing, usage: turn.usage, terminalUsageMissing: !!retry,
+      runId, attemptId, pricing, ...paymentBasis(turn.usage),
     }, reservation, input.reservationEpoch);
     intent = prepared.intent;
     turn = { ...turn, usage: prepared.usageDelta };

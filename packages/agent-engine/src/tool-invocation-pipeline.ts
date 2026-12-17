@@ -3,7 +3,7 @@ import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
 import { readWhileActive } from "./stream-consumer.js";
 import { boundedSpillPort } from "./tool-output.js";
 import { deepCloneAndFreeze, isEffectWriter, JournalOperationFailure } from "./journal-state-reducer.js";
-import { assertToolCapacity, isRunLimit, scheduleDeadline } from "./run-limits.js";
+import { assertToolCapacity, isRunLimit, scheduleDeadline, NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
 import crypto from "node:crypto";
 import {
   type AdmitStart,
@@ -39,7 +39,6 @@ import {
 import {
   BoundedToolAbortError,
   completedFields,
-  NON_COOPERATIVE_ABORT_GRACE_MS,
   type LateToolExecutionResult,
 } from "./writer-liveness.js";
 

@@ -10,14 +10,14 @@ const hold: PersistedBudgetIntentRecord = {
   status: "reserved", undelivered: false, contact: { step: 1, used: 1 },
 };
 const stream = {
-  remoteDelivered: true, receivedTurnEnd: false, streamStarted: true, provenUndelivered: false,
+  contact: "received" as const, receivedTurnEnd: false,
   turnText: "", assistantBlocks: [], stopReason: "incomplete" as const,
   streamErrorFrame: { type: "stream_error" as const, error: Error("capacity"), retryable: true, retryAfterMs: 200 },
 };
 const request = {
   step: 1, retryIndex: 0, nowMs: 100, retryBaseDelayMs: 1, retryMaxDelayMs: 2000, maxModelRetriesPerStep: 2, cancelled: false,
   canRepairOverflow: false, repaired: false, hasCalls: false,
-  pendingSteer: false, fullReplay: false, usedContinuationToken: false, stream,
+  fullReplay: false, usedContinuationToken: false, stream,
 };
 
 it("separates attempt outcome, held amount and payer acknowledgement", () => {
@@ -50,8 +50,10 @@ it("records one retry decision, respecting intervening tools, steering and the o
   expect(repair?.backoff).toBeUndefined();
   expect(decideAttempt({ ...request, hasCalls: true }).retry?.earliestMs).toBeUndefined();
   expect(decideAttempt({ ...request, preemptedBy: "change" }).retry).toEqual({ step: 1, used: 1, preemptedBy: "change" });
-  expect(decideAttempt({ ...request, stream: { ...stream, remoteDelivered: false, provenUndelivered: true } }).disposition).toBe("withdraw");
-  expect(decideAttempt({ ...request, stream: { ...stream, provenUndelivered: true } }).disposition).toBe("pay");
+  for (const contact of ["unstarted", "undelivered", "started", "received"] as const) {
+    expect(decideAttempt({ ...request, stream: { ...stream, contact } }).disposition)
+      .toBe(contact === "started" || contact === "received" ? "pay" : "withdraw");
+  }
 });
 
 it.each(["direct", "hot", "compact", "cancel", "refused"] as const)(

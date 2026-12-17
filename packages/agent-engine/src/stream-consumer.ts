@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { NON_COOPERATIVE_ABORT_GRACE_MS } from "./writer-liveness.js";
-import { ModelStreamLimitError } from "./run-limits.js";
+import { ModelStreamLimitError, scheduleDeadline, waitForPort } from "./run-limits.js";
 import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
 import {
   assistantTurnText,
@@ -10,7 +9,6 @@ import {
   pickModelOrigin,
   type AdmitStart,
   ExecutionStartRefusedError,
-  StaleWriterEpochError,
   type AssistantBlock,
   type AssistantTurnItem,
   type ContinuationHandle,
@@ -27,6 +25,7 @@ import {
   type ToolCallItem,
 } from "./contracts.js";
 import type { DualSpeedEventHub } from "./memory-journal.js";
+import type { QueuedInput, RunInboxCoordinator } from "./run-inbox.js";
 
 type AssistantSegment = { readonly outputIndex?: number } & (
   | { readonly kind: "reasoning"; block?: ReasoningBlock }
@@ -35,6 +34,7 @@ type AssistantSegment = { readonly outputIndex?: number } & (
 );
 
 export interface ToolCallStreamSink {
+  notifyPendingGateCleared(): void;
   readonly priorToolActivity?: import("./contracts.js").ToolActivity;
   onToolCallStart(sourceIndex: number, providerCallId: string, name: string): void;
   onToolCallDelta(sourceIndex: number, providerCallId: string, argsFragment: string): void;
@@ -46,51 +46,21 @@ export interface ToolCallStreamSink {
   };
 }
 
-export async function nextWithAbort<T>(
-  iterator: AsyncIterator<T>,
-  signal: AbortSignal,
-  close = () => { try { void iterator.return?.().catch(() => undefined); } catch { /* already closed */ } },
-): Promise<IteratorResult<T> | { readonly aborted: true }> {
-  if (signal.aborted) {
-    close();
-    return { aborted: true };
-  }
+/** Frame pulls and steering confirmations are evidence only if the original reply wins.
+ * Close the window before disposing the transport, which may itself settle the reply. */
+async function readModelReply<T>(
+  signal: AbortSignal, read: () => Promise<T>,
+): Promise<T | { readonly aborted: true }> {
+  if (signal.aborted) return { aborted: true };
   let onAbort!: () => void;
   const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
-    onAbort = () => {
-      try { close(); } finally { resolve({ aborted: true }); }
-    };
+    onAbort = () => resolve({ aborted: true });
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    const nextPromise = iterator.next();
-    return await Promise.race([nextPromise, abortPromise]);
+    return await Promise.race([abortPromise, read()]);
   } finally {
     signal.removeEventListener("abort", onAbort);
-  }
-}
-
-export async function raceBoolWithAbort(
-  promise: Promise<boolean>,
-  signals: readonly (AbortSignal | undefined)[],
-): Promise<boolean> {
-  const activeSignals = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (activeSignals.some((s) => s.aborted)) {
-    return false;
-  }
-  const cleanups: (() => void)[] = [];
-  const abortPromise = new Promise<boolean>((resolve) => {
-    const onAbort = (): void => resolve(false);
-    for (const sig of activeSignals) {
-      sig.addEventListener("abort", onAbort, { once: true });
-      cleanups.push(() => sig.removeEventListener("abort", onAbort));
-    }
-  });
-  const safePromise = promise.catch(() => false);
-  try {
-    return await Promise.race([safePromise, abortPromise]);
-  } finally {
-    for (const fn of cleanups) fn();
   }
 }
 
@@ -130,30 +100,7 @@ export async function readWhileActive<T>(
   if (!signal.aborted) return pending;
 }
 
-export async function waitBoundedHandoffs(
-  handoffs: readonly Promise<void>[],
-  graceMs: number,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (handoffs.length === 0 || graceMs <= 0 || signal?.aborted) {
-    return;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort!: () => void;
-  const boundPromise = new Promise<void>((resolve) => {
-    onAbort = () => resolve();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => resolve(), graceMs);
-  });
-  try {
-    await Promise.race([Promise.allSettled(handoffs), boundPromise]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
-}
-
-export function isPositiveRemoteDeliveryFrame(frame: ModelStreamFrame): boolean {
+function isPositiveRemoteDeliveryFrame(frame: ModelStreamFrame): boolean {
   switch (frame.type) {
     case "turn_start":
       return typeof frame.responseId === "string" && frame.responseId.length > 0;
@@ -228,11 +175,13 @@ function assembleAssistantBlocks(
 
 export interface ConsumeModelAttemptStreamInput {
   readonly admitStart?: AdmitStart;
-  readonly deadlineAtMs?: number;
-  readonly writerEpoch: number;
+  readonly deadlineAtMs: () => number | undefined;
+  readonly writerEpoch: () => number;
   readonly inputVersion: number;
-  readonly appendCommandId?: string;
-  readonly onStart: () => () => void;
+  readonly step: number;
+  readonly staged: readonly QueuedInput[];
+  readonly inbox: RunInboxCoordinator;
+  readonly canStart: () => boolean | Promise<void>;
   readonly runId: string;
   readonly attemptId: string;
   readonly target: ModelTargetDescriptor;
@@ -247,17 +196,15 @@ export interface ConsumeModelAttemptStreamInput {
   readonly preparedInput?: ModelStreamRequest["preparedInput"];
   readonly inlineToolDeltas?: readonly InlineToolDelta[];
   readonly modelPort: ModelPort;
-  readonly attemptAbort: AbortController;
-  readonly limits: { modelIdleTimeoutMs: number; maxModelStreamBytes: number; maxModelStreamFrames: number };
+  readonly runSignal: AbortSignal;
+  readonly limits: { modelIdleTimeoutMs: number; maxModelStreamBytes: number; maxModelStreamFrames: number; steerHandoffGraceMs: number };
   readonly onIdleTimer: (timer?: ReturnType<typeof setTimeout>) => void;
   readonly modelIdleWarnThresholdRatio?: number;
-  readonly isRunAborted: () => boolean;
   readonly isConvergenceStep: boolean;
   readonly exposeRawReasoningProgress: boolean;
   readonly scheduler: ToolCallStreamSink;
   readonly eventHub: DualSpeedEventHub;
-  readonly onPositiveRemoteDelivery: () => Promise<void>;
-  readonly checkControl?: () => Promise<void>;
+  readonly checkControl?: (signal: AbortSignal) => Promise<void>;
 }
 
 export interface ModelAttemptStreamResult {
@@ -266,23 +213,187 @@ export interface ModelAttemptStreamResult {
   readonly responseId?: string;
   readonly streamErrorFrame?: Extract<ModelStreamFrame, { type: "stream_error" }>;
   readonly receivedTurnEnd: boolean;
-  readonly streamStarted: boolean;
-  readonly remoteDelivered: boolean;
-  readonly provenUndelivered: boolean;
+  readonly contact: "unstarted" | "started" | "received" | "undelivered";
   readonly turnText: string;
   readonly assistantBlocks: readonly AssistantBlock[];
   readonly invalidCallErrors?: Readonly<Record<string, string>>;
 }
 
-/**
- * Consumes a single model attempt stream with monotonic `frameSeq` deduplication,
- * Positive-remote-delivery reconciliation before abort checks, pure 5-field
- * `ModelOrigin` enforcement on both `TextPart` and `ReasoningBlock`,
- * and exact chronological block interleaving.
- */
-export async function consumeModelAttemptStream(
-  input: ConsumeModelAttemptStreamInput,
-): Promise<ModelAttemptStreamResult> {
+/** One physical model request and its ordered native directions. The end
+ * frame retires unsent work. Only an offer already at the port gets grace.
+ * Abnormal closure cuts off replies before either transport cleanup hook. */
+function modelExchange(input: ConsumeModelAttemptStreamInput) {
+  const { attemptId, step, inbox, staged, runSignal, scheduler, modelPort } = input;
+  const reading = new AbortController(), sending = new AbortController(), transport = new AbortController();
+  const steer = modelPort.steerInFlight?.bind(modelPort);
+  let detach: (() => void) | undefined;
+  let contact: ModelAttemptStreamResult["contact"] = "unstarted";
+  let delivery: Promise<void> | undefined;
+  let sent: AbortController | undefined;
+  let grace: ReturnType<typeof scheduleDeadline> | undefined;
+  let iterator: AsyncIterator<ModelStreamFrame> | undefined;
+  let lastPull: Promise<IteratorResult<ModelStreamFrame>> | undefined;
+  let disposal: Promise<boolean> | undefined;
+
+  const awaitingReply = () => !!sent && !sent.signal.aborted;
+  // A generator queues return() behind a pending next(). Interrupt the
+  // request first, after cutting off both sources of late acknowledgements.
+  function dispose() {
+    if (!reading.signal.aborted || awaitingReply()) return;
+    const active = iterator;
+    iterator = undefined;
+    transport.abort(reading.signal.reason);
+    if (!active) return;
+    let closing: Promise<IteratorResult<ModelStreamFrame>> | undefined;
+    try { closing = active.return?.(); }
+    catch { /* Cleanup cannot replace an already observed outcome. */ }
+    disposal = waitForPort(Promise.allSettled([lastPull, closing]));
+  }
+  const stop = (reason: unknown, keepOffer = false) => {
+    closeOffers(keepOffer);
+    reading.abort(reason);
+    dispose();
+  };
+  const cancel = () => stop(runSignal.reason);
+  if (runSignal.aborted) cancel();
+  else runSignal.addEventListener("abort", cancel, { once: true });
+  const finishProgress = input.checkControl || steer
+    ? input.eventHub.beginModelProgress(!!input.checkControl, () =>
+        !reading.signal.aborted && !inbox.pendingSteer(attemptId)) : undefined;
+
+  // Re-enter the authority only after a pending local control has resolved.
+  // Waiting inside it would block the very control we need to observe.
+  async function start<T>(
+    signal: AbortSignal, begin: (deadline?: number) => Promise<T>, initial = false,
+  ): Promise<T> {
+    for (;;) {
+      let pending: Promise<void> | undefined;
+      try {
+        return await beginAtAuthority(input.admitStart, {
+          kind: "model", runId: input.runId, writerEpoch: input.writerEpoch(), deadlineAtMs: input.deadlineAtMs(),
+          ...(initial && { attemptId, inputVersion: input.inputVersion,
+            appendCommandId: staged.find(entry => entry.kind === "append_input")?.commandId }),
+        }, signal, deadline => {
+          const permit = input.canStart();
+          if (permit !== true) {
+            if (permit) pending = permit;
+            throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Model dispatch is fenced.");
+          }
+          if (initial) {
+            contact = "started";
+            detach = inbox.attach(attemptId, onSteer);
+          }
+          return begin(deadline);
+        });
+      } catch (error) {
+        if (!pending) throw error;
+        await readWhileActive(signal, () => pending);
+      }
+    }
+  }
+
+  async function deliver(offer: NonNullable<ModelPort["steerInFlight"]>) {
+    const { signal } = sending;
+    let confirmed: QueuedInput | undefined;
+    try {
+      if (input.checkControl) await input.checkControl(signal);
+      confirmed = await start(signal, async () => {
+        // Synchronization may have discovered an earlier command. Choose
+        // the head only at the physical send, inside the start authority.
+        const next = inbox.nextSteer(attemptId, staged);
+        if (!next) return;
+        sent = new AbortController();
+        const reply = await readModelReply(sent.signal, () => offer(attemptId, next.parts));
+        return reply === true ? next : undefined;
+      });
+    } catch { /* A failed check or an unverified offer requires replay. */ }
+    finally {
+      grace?.();
+      sent = undefined;
+      dispose();
+    }
+    if (!confirmed) {
+      if (!signal.aborted) stop(new DOMException("Unverified steer", "AbortError"));
+      return;
+    }
+    // The port won. Do not re-admit this evidence under the dispatch gate.
+    contact = "received";
+    await inbox.commitDelivered([confirmed], step, attemptId);
+    if (!signal.aborted && !inbox.pendingSteer(attemptId)) scheduler.notifyPendingGateCleared();
+  }
+
+  function offerNext() {
+    if (delivery || !steer || sending.signal.aborted || !inbox.nextSteer(attemptId, staged)) return;
+    delivery = Promise.resolve().then(() => deliver(steer));
+    void delivery.then(() => { delivery = undefined; offerNext(); }, stop);
+  }
+
+  function onSteer() {
+    // A later direction supersedes even a pending trailer. Do not dispose
+    // the transport while an earlier offer can still be acknowledged.
+    if (steer && !sending.signal.aborted) offerNext();
+    else stop(new DOMException("Preempted by steer command", "AbortError"), true);
+  }
+
+  function closeOffers(clean: boolean) {
+    if (!clean) sent?.abort();
+    if (sending.signal.aborted) return;
+    sending.abort();
+    if (!sent || !clean) return;
+    // An expired offer does not truncate a live trailer carrying usage.
+    const expire = () => sent?.abort();
+    if (input.limits.steerHandoffGraceMs > 0) grace = scheduleDeadline(Date.now() + input.limits.steerHandoffGraceMs, expire);
+    else expire();
+  }
+
+  return {
+    get contact() { return contact; },
+    get awaitingReply() { return awaitingReply(); },
+    signal: reading.signal,
+    stop, closeOffers,
+    first: <T>(request: Omit<ModelStreamRequest, "abortSignal">, begin: (deadline?: number) => Promise<T>) =>
+      start(reading.signal, deadline => {
+        iterator = modelPort.stream({ ...request, abortSignal: transport.signal })[Symbol.asyncIterator]();
+        return begin(deadline);
+      }, true),
+    async next() {
+      const reply = await readModelReply(reading.signal, () => {
+        lastPull = iterator!.next();
+        return lastPull;
+      });
+      if ("done" in reply && reply.done) iterator = undefined;
+      return reply;
+    },
+    undelivered() { if (contact === "started") contact = "undelivered"; },
+    async received(frame: ModelStreamFrame) {
+      contact = "received";
+      if (!staged.length) return;
+      const interrupted = await inbox.commitDelivered(staged, step);
+      // The original end frame already contains the complete result.
+      if (interrupted && frame.type !== "turn_end") throw interrupted;
+      offerNext();
+    },
+    async drain() {
+      detach?.();
+      if (iterator) stop(reading.signal.reason, true);
+      try {
+        if (delivery) await delivery;
+      } finally {
+        runSignal.removeEventListener("abort", cancel);
+        finishProgress?.();
+        if (disposal) await disposal;
+      }
+    },
+  };
+}
+
+export async function consumeModelAttemptStream(input: ConsumeModelAttemptStreamInput): Promise<{
+  stream: ModelAttemptStreamResult;
+  steer?: QueuedInput;
+  drained: Promise<void>;
+}> {
+  const exchange = modelExchange(input);
+  const { signal, closeOffers } = exchange;
   const segments: AssistantSegment[] = [];
   const textSegmentsByKey = new Map<string, Extract<AssistantSegment, { kind: "text" }>>();
   const openReasoning = new Map<number | undefined, Extract<AssistantSegment, { kind: "reasoning" }>>();
@@ -298,10 +409,7 @@ export async function consumeModelAttemptStream(
   let lastFrameSeq = -1;
   const bySequence = new Map<number, ModelStreamFrame>();
   let conflicting = false;
-  let streamStarted = false;
-  let closeOffers: (() => void) | undefined;
-  let remoteDelivered = false;
-  let provenUndelivered = false;
+  let drained: Promise<void>;
 
   const recordTool = (sourceIndex: number, outputIndex?: number): void => {
     if (!toolPositions.has(sourceIndex)) {
@@ -310,8 +418,6 @@ export async function consumeModelAttemptStream(
     } else if (outputIndex !== undefined && toolPositions.get(sourceIndex) !== outputIndex) conflicting = true;
   };
 
-  let iterator: AsyncIterator<ModelStreamFrame> | undefined;
-  let iteratorDone = false;
   let bytes = 0, frames = 0;
   const { modelIdleTimeoutMs, maxModelStreamBytes, maxModelStreamFrames } = input.limits;
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -337,9 +443,9 @@ export async function consumeModelAttemptStream(
   const armIdle = () => {
     const next = idleMs < warnAt ? warnAt : modelIdleTimeoutMs;
     idle = setTimeout(() => {
-      if (input.attemptAbort.signal.aborted) return;
+      if (signal.aborted) return;
       idleError = sampleIdle();
-      if (idleError) input.attemptAbort.abort(idleError);
+      if (idleError) exchange.stop(idleError);
       else armIdle();
     }, Math.ceil(since + next - performance.now()));
     input.onIdleTimer(idle);
@@ -348,24 +454,34 @@ export async function consumeModelAttemptStream(
     if (idle) { clearTimeout(idle); idle = undefined; input.onIdleTimer(); }
   };
   const pull = (deadlineAtMs?: number) => {
+    if (frames === 0) assertStartDeadline(deadlineAtMs);
     if (modelIdleTimeoutMs) {
       since = performance.now() - idleMs;
       armIdle();
     }
-    if (frames === 0) assertStartDeadline(deadlineAtMs);
-    return nextWithAbort(iterator!, input.attemptAbort.signal, closeIterator);
-  };
-  let closing: Promise<void> | undefined;
-  const closeIterator = () => {
-    if (!iterator || iteratorDone) return;
-    iteratorDone = true;
-    try { closing = iterator.return?.().then(() => undefined, () => undefined); }
-    catch { /* A cleanup failure does not replace the recorded stream outcome. */ }
+    // Observe the actual pull, including the first one inside admitStart.
+    // Neither journal readback nor evidence commits are model silence.
+    return exchange.next().then(reply => {
+      resetIdle();
+      if ("aborted" in reply) return reply;
+      if (!reply.done) frames++;
+      if (modelIdleTimeoutMs && !signal.aborted) idleError = sampleIdle();
+      if (idleError) exchange.stop(idleError);
+      if (reply.done) {
+        closeOffers(receivedTurnEnd);
+      } else if (reply.value.type === "turn_end" || reply.value.type === "stream_error") {
+        closeOffers(reply.value.type === "turn_end");
+      }
+      return reply;
+    }, error => {
+      resetIdle();
+      closeOffers(false);
+      throw error;
+    });
   };
   try {
-    if (!input.isRunAborted()) {
-      const stream = input.modelPort.stream.bind(input.modelPort);
-      const request: ModelStreamRequest = {
+    if (!signal.aborted) {
+      const request: Omit<ModelStreamRequest, "abortSignal"> = {
         runId: input.runId,
         attemptId: input.attemptId,
         priorToolActivity: input.scheduler.priorToolActivity,
@@ -380,32 +496,13 @@ export async function consumeModelAttemptStream(
         ...(input.continuationToken ? { continuationToken: input.continuationToken } : {}),
         ...(input.preparedInput && { preparedInput: input.preparedInput }),
         ...(input.inlineToolDeltas ? { inlineToolDeltas: input.inlineToolDeltas } : {}),
-        abortSignal: input.attemptAbort.signal,
       };
-      let first: ReturnType<typeof nextWithAbort<ModelStreamFrame>> | undefined = beginAtAuthority(
-        input.admitStart, { kind: "model", runId: input.runId, writerEpoch: input.writerEpoch,
-          attemptId: input.attemptId, inputVersion: input.inputVersion, appendCommandId: input.appendCommandId,
-          deadlineAtMs: input.deadlineAtMs },
-        input.attemptAbort.signal, deadlineAtMs => {
-          if (input.isRunAborted()) throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before model startup.");
-          assertStartDeadline(deadlineAtMs);
-          closeOffers = input.onStart();
-          streamStarted = true;
-          iterator = stream(request)[Symbol.asyncIterator]();
-          return pull(deadlineAtMs);
-        },
-      );
+      let first: ReturnType<typeof pull> | undefined = exchange.first(request, pull);
       while (true) {
         const stepRes = await (first ?? pull());
-        resetIdle();
-        if (idleError) throw idleError;
         first = undefined;
-        if ("aborted" in stepRes) break;
-        if (!stepRes.done) frames++;
-        const expired = modelIdleTimeoutMs && !input.attemptAbort.signal.aborted ? sampleIdle() : undefined;
-        if (stepRes.done) {
-          iteratorDone = true;
-          if (expired) throw expired;
+        if ("aborted" in stepRes || stepRes.done) {
+          if (idleError) throw idleError;
           break;
         }
         const frame = stepRes.value;
@@ -416,9 +513,18 @@ export async function consumeModelAttemptStream(
             ? { ...frame.usage, authoritative: false } : frame.usage);
         }
         const duplicate = frame.frameSeq !== undefined && frame.frameSeq <= lastFrameSeq;
+        // A reply that won the read owns its delivery and billing evidence.
+        // Closing dispatch cannot revoke it or admit another proposal.
+        if (!duplicate && frame.type === "stream_error") {
+          streamErrorFrame = frame;
+          if (frame.undelivered === true && !frame.usage) exchange.undelivered();
+        } else if (!duplicate && exchange.contact !== "received" && isPositiveRemoteDeliveryFrame(frame)) {
+          await exchange.received(frame);
+        }
+        if (idleError) throw idleError;
+        if (streamErrorFrame) break;
         const empty = frame.type === "text_delta" || frame.type === "reasoning_delta"
           ? !frame.text : frame.type === "tool_call_delta" && !frame.argsFragment;
-        if (expired) throw expired;
         if (!empty && !duplicate && frame.type !== "turn_start" && frame.type !== "reasoning_start") idleMs = 0;
 
         // Count even repeated and empty frames before they can consume slots.
@@ -438,26 +544,6 @@ export async function consumeModelAttemptStream(
           if (!overflow) bySequence.set(frame.frameSeq, frame);
         }
 
-        if (frame.type === "turn_end" || frame.type === "stream_error") closeOffers?.();
-
-        // Positive-remote-delivery reconciliation:
-        //   1. Preserve explicit `stream_error(undelivered: true)` even if racing with abort;
-        //   2. Reconcile positive remote delivery evidence BEFORE checking cancel/deadline;
-        //   3. Cancel/deadline still stops any subsequent frame processing or tool dispatch immediately.
-        if (frame.type === "stream_error") {
-          streamErrorFrame = frame;
-          if (frame.undelivered === true && !frame.usage) {
-            provenUndelivered = true;
-          }
-          break;
-        }
-
-        if (isPositiveRemoteDeliveryFrame(frame) && !remoteDelivered) {
-          remoteDelivered = true;
-          await input.onPositiveRemoteDelivery();
-        }
-
-        if (frame.type === "tool_call_end" && input.checkControl) await input.checkControl();
         if (receivedTurnEnd) {
           // Wire adapters have already consumed terminal usage trailers.
           conflicting = true;
@@ -471,9 +557,8 @@ export async function consumeModelAttemptStream(
           if (frame.responseId) responseId = frame.responseId;
         }
 
-        if (input.isRunAborted()) {
-          break;
-        }
+        if (frame.type === "tool_call_end" && input.checkControl) await input.checkControl(signal);
+        if (signal.aborted) break;
 
         if (overflow) throw new ModelStreamLimitError("Model stream exceeds its byte or frame limit.");
 
@@ -593,15 +678,14 @@ export async function consumeModelAttemptStream(
             break;
         }
       }
+      if (input.checkControl) await input.checkControl(signal);
     }
   } catch (err) {
     const errorObj = idleError ?? (err instanceof Error ? err : new Error(String(err)));
-    if (errorObj instanceof ModelStreamLimitError || errorObj instanceof RangeError) input.attemptAbort.abort(errorObj);
-    const zeroConsumption = !streamStarted ||
+    exchange.stop(errorObj);
+    const zeroConsumption = exchange.contact === "unstarted" ||
       (err as { readonly zeroConsumption?: unknown } | null | undefined)?.zeroConsumption === true;
-    if (zeroConsumption) {
-      provenUndelivered = true;
-    }
+    if (zeroConsumption) exchange.undelivered();
     streamErrorFrame = {
       type: "stream_error",
       error: errorObj,
@@ -609,14 +693,13 @@ export async function consumeModelAttemptStream(
       ...(zeroConsumption ? { undelivered: true } : {}),
     };
   } finally {
-    closeOffers?.();
+    closeOffers(receivedTurnEnd && !streamErrorFrame);
     resetIdle();
-    closeIterator();
-    // A replacement driver may proceed immediately. Account for the old
-    // transport until its pending iterator acknowledges disposal or times out.
-    if (closing && input.attemptAbort.signal.reason instanceof StaleWriterEpochError) {
-      await waitBoundedHandoffs([closing], NON_COOPERATIVE_ABORT_GRACE_MS);
-    }
+    // A genuinely pending native reply can overlap payment. A result
+    // already received must be committed before deciding retry or withdrawal.
+    const pending = exchange.awaitingReply;
+    drained = exchange.drain();
+    if (!pending) await drained;
   }
 
   const { toolCalls, invalidCallErrors, complete } = input.scheduler.closeCalls();
@@ -624,17 +707,15 @@ export async function consumeModelAttemptStream(
   if ((conflicting || !complete || !blocksComplete) && isCompleteTurn(stopReason)) stopReason = "incomplete";
   if (conflicting && attemptUsage) attemptUsage = { ...attemptUsage, authoritative: false };
 
-  return {
-    stopReason,
+  const stream = {
+    stopReason, contact: exchange.contact,
     ...(attemptUsage ? { attemptUsage } : {}),
     ...(responseId && isCompleteTurn(stopReason) ? { responseId } : {}),
     ...(streamErrorFrame ? { streamErrorFrame } : {}),
     receivedTurnEnd,
-    streamStarted,
-    remoteDelivered,
-    provenUndelivered,
     assistantBlocks,
     turnText: assistantTurnText(assistantBlocks),
     ...(Object.keys(invalidCallErrors).length ? { invalidCallErrors } : {}),
   };
+  return { stream, steer: input.inbox.pendingSteer(input.attemptId), drained };
 }

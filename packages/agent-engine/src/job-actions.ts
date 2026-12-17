@@ -4,7 +4,7 @@ import {
   type ToolAcceptedOutcome, type ToolSettlementItem, type DurableParkedExternalJobRecord,
 } from "./contracts.js";
 import type { RunCommitChannel } from "./commit-channel.js";
-import { matchingParkedDecision } from "./journal-state-reducer.js";
+import { matchingParkedDecision, projectRunControls } from "./journal-state-reducer.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { scheduleDeadline } from "./run-limits.js";
 
@@ -74,8 +74,8 @@ interface LocalControl extends JobAddress {
 export function decideJob(
   head: JournalRunSnapshot | undefined, callKey: string, jobId: string, readerEpoch: number, local?: LocalControl,
 ) {
+  const sent = local && head?.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
   if (local) {
-    const sent = head?.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
     const current = head?.recoveredWriters?.[callKey];
     if (!head || sent?.type !== "tool_dispatched" ||
         (current?.dispatchPermit ?? sent.dispatchPermit) !== local.dispatchPermit ||
@@ -93,8 +93,10 @@ export function decideJob(
   if (match) return { kind: "receipt" as const, ...match };
   // Only a displaced reader waits for a possible takeover. The current
   // reader, still holding the verified original handle, can stop it now.
-  if (head && local && !head.closed && (local.attached || head.writerEpoch > readerEpoch)) {
-    return { kind: "follow" } as const;
+  if (head && sent?.type === "tool_dispatched" && !head.closed && (local?.attached || head.writerEpoch > readerEpoch)) {
+    const controls = projectRunControls(head);
+    const interrupted = head.cancelAccepted || controls.allToolsRevoked || controls.revokedTools.includes(sent.toolName);
+    return { kind: "follow", interrupted, runDeadline: head.runDeadlineAtMs } as const;
   }
   return { kind: "stop" } as const;
 }
@@ -103,7 +105,7 @@ export function decideJob(
 async function observeJob(
   channel: RunCommitChannel, callKey: string, jobId: string, local?: LocalControl,
 ) {
-  const read = () => channel.snapshot();
+  const read = () => channel.jobSnapshot();
   const head = await read();
   if (!local && head && head.writerEpoch > channel.writerEpoch) {
     throw new StaleWriterEpochError(channel.runId, channel.writerEpoch, head.writerEpoch);
@@ -115,11 +117,8 @@ async function observeJob(
   return new Promise<ReturnType<typeof decideJob>>((resolve, reject) => {
     let due = Infinity;
     let cancel: (() => void) | undefined;
-    const schedule = (state?: JournalRunSnapshot) => {
-      const dispatch = state?.revokedTools?.length && state.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
-      const name = dispatch && dispatch.type === "tool_dispatched" && dispatch.toolName;
-      const interrupted = state?.cancelAccepted || state?.allToolsRevoked || (name && state?.revokedTools?.includes(name));
-      const deadline = Math.min(local.deadlineMs, state?.runDeadlineAtMs ?? Infinity,
+    const schedule = ({ interrupted, runDeadline }: typeof initial) => {
+      const deadline = Math.min(local.deadlineMs, runDeadline ?? Infinity,
         interrupted ? Date.now() + JOB_QUERY_LIMIT_MS : Infinity);
       if (deadline >= due) return;
       cancel?.();
@@ -134,12 +133,12 @@ async function observeJob(
     };
     const unsubscribe = observe(state => {
       const next = decide(state);
-      if (next.kind === "follow") return schedule(state);
+      if (next.kind === "follow") return schedule(next);
       unsubscribe();
       cancel?.();
       resolve(next);
     });
-    schedule(head);
+    schedule(initial);
   });
 }
 

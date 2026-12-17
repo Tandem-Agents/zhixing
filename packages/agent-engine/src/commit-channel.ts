@@ -1,4 +1,4 @@
-import { UnconfirmedJournalAppend, appendCommandBatch, definitiveAppendError, inspectOutcome, JournalOperationFailure, readJournalCommandReceipt, type JournalAppendAttempt } from "./journal-state-reducer.js";
+import { UnconfirmedJournalAppend, appendCommandBatch, definitiveAppendError, inspectOutcome, JournalOperationFailure, readJournalCommandReceipt, readDecisionSnapshot, type JournalAppendAttempt } from "./journal-state-reducer.js";
 import {
   CommandAlreadyAdmittedExternallyError,
   IdempotencyConflictError,
@@ -136,6 +136,10 @@ export class RunCommitChannel {
 
   snapshot() {
     return this.journal.snapshot(this.runId);
+  }
+
+  jobSnapshot() {
+    return readDecisionSnapshot(this.journal, this.runId);
   }
 
   /** The outcome stays queued on failure. A newer owner may already hold the

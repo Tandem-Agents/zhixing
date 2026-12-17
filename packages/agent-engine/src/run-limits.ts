@@ -1,5 +1,7 @@
 import type { EngineLimits, NormalizedTokenUsage, StructuredEngineError, UsageLimitCode } from "./contracts.js";
 
+export const NON_COOPERATIVE_ABORT_GRACE_MS = 50;
+
 /** Node truncates delays above INT32_MAX to 1 ms. Keep the original absolute
  * deadline across timer segments and changes to the wall clock. */
 export function scheduleDeadline(deadlineAtMs: number, fire: () => void, unref = false) {
@@ -17,6 +19,25 @@ export function scheduleDeadline(deadlineAtMs: number, fire: () => void, unref =
     ref() { unref = false; timer.ref?.(); },
     unref() { unref = true; timer.unref?.(); },
   });
+}
+
+/** Bound a pending port response, including its final chance to settle when
+ * the caller stops. Without an active caller only the cleanup grace remains. */
+export async function waitForPort(work: Promise<unknown>, active?: { signal: AbortSignal; timeoutMs: number }) {
+  let clear: (() => void) | undefined, stop!: () => void;
+  const timeout = new Promise<false>(resolve => {
+    const until = (ms: number) => scheduleDeadline(Date.now() + ms, () => resolve(false));
+    stop = () => { clear?.(); clear = until(NON_COOPERATIVE_ABORT_GRACE_MS); };
+    if (active && !active.signal.aborted) {
+      clear = until(active.timeoutMs);
+      active.signal.addEventListener("abort", stop, { once: true });
+    } else stop();
+  });
+  try { return await Promise.race([work.then(() => true), timeout]); }
+  finally {
+    clear?.();
+    active?.signal.removeEventListener("abort", stop);
+  }
 }
 
 export class ModelStreamLimitError extends Error {

@@ -10,12 +10,11 @@ import {
   IdempotencyConflictError,
   type JournalRecord,
   type JournalRunSnapshot,
-  type ModelPort,
   type UnconsumedInputRecord,
   type EngineCommand,
 } from "./contracts.js";
 import { pendingSteer, resolveTurnControl } from "./attempt-state.js";
-import { raceBoolWithAbort, waitBoundedHandoffs } from "./stream-consumer.js";
+import { JournalOperationFailure } from "./journal-state-reducer.js";
 
 export interface QueuedInput {
   readonly commandId: string;
@@ -30,18 +29,6 @@ export interface QueuedInput {
 
 function deliveryMode(input: QueuedInput, nativeAttempt?: string) {
   return input.kind === "append_input" ? "append" : nativeAttempt === undefined ? "step_replay" : "native_in_flight";
-}
-
-interface AttemptHandoffTracker {
-  readonly attemptId: string;
-  readonly step: number;
-  readonly staged: readonly QueuedInput[];
-  readonly windowAbort: AbortController;
-  readonly abort: AbortController;
-  readonly runAbortSignal: AbortSignal;
-  readonly isRunStopping: () => boolean;
-  steer?: ModelPort["steerInFlight"];
-  handoff?: Promise<void>;
 }
 
 /**
@@ -166,7 +153,7 @@ export function inputAdmission(
 export class RunInboxCoordinator {
   private readonly inbox: QueuedInput[] = [];
   private readonly knownCommandIds = new Set<string>();
-  private active?: AttemptHandoffTracker;
+  private active?: { readonly attemptId: string; readonly onSteer: () => void };
   private forceFullReplayUntilDispatched = false;
   private allowAppendDrainOnNextStep = false;
   private stepAllowsTurnBoundaryAppend = false;
@@ -234,14 +221,27 @@ export class RunInboxCoordinator {
       this.receipts.set(this.runId, input.commandId, input.digest, initialReceipt);
     }
 
-    const activeTracker = input.kind === "steer" ? this.active : undefined;
-    const queuedEntry: QueuedInput = activeTracker ? { ...input, activeAttemptId: activeTracker.attemptId } : input;
+    const active = input.kind === "steer" ? this.active : undefined;
+    const queuedEntry: QueuedInput = active ? { ...input, activeAttemptId: active.attemptId } : input;
     const later = this.inbox.findIndex(queued => queued.seq > input.seq);
     if (later < 0) this.inbox.push(queuedEntry);
     else this.inbox.splice(later, 0, queuedEntry);
+    active?.onSteer();
+  }
 
-    if (activeTracker?.steer) this.offerSteers(activeTracker);
-    else activeTracker?.abort.abort(new DOMException("Preempted by steer command", "AbortError"));
+  /** Only a physically entered request can receive new directions. */
+  attach(attemptId: string, onSteer: () => void) {
+    const active = { attemptId, onSteer };
+    this.active = active;
+    return () => {
+      if (this.active === active) this.active = undefined;
+    };
+  }
+
+  nextSteer(attemptId: string, staged: readonly QueuedInput[]) {
+    // A native confirmation cannot acknowledge a staged prefix.
+    if (staged.length && this.inbox.includes(staged[0]!)) return;
+    return this.inbox.find(q => q.kind === "steer" && q.activeAttemptId === attemptId);
   }
 
   resolveControl(turn: import("./contracts.js").DurableInFlightTurnState) {
@@ -309,7 +309,7 @@ export class RunInboxCoordinator {
   }
 
   /** A positive delivery has one durable representation, regardless of transport. */
-  private async commitDeliveredLocked(inputs: readonly QueuedInput[], step: number, nativeAttempt?: string) {
+  async commitDelivered(inputs: readonly QueuedInput[], step: number, nativeAttempt?: string) {
     const entries: JournalRecord["entry"][] = [];
     for (const input of inputs) {
       const { commandId, digest, seq: acceptedSeq } = input;
@@ -328,7 +328,7 @@ export class RunInboxCoordinator {
         type: "steer_absorbed", commandId, seenAtStep: step, deliveryMode,
       } });
     }
-    await this.commitChannel.commitKnownOutcome(entries, {
+    const recorded = this.commitChannel.commitKnownOutcome(entries, {
       onCanonical: this.onCanonicalItem,
       onCommitted: () => {
         for (const input of inputs) {
@@ -342,96 +342,14 @@ export class RunInboxCoordinator {
         }
       },
     });
-  }
-
-  async commitStagedInputsOnDelivery(tracker: AttemptHandoffTracker, afterCommit: () => void): Promise<void> {
-    if (!tracker.staged.length) return;
-    await this.withControlLock(async () => {
-      if (this.commitChannel.closed) return;
-      await this.commitDeliveredLocked(tracker.staged, tracker.step);
-      afterCommit();
-      this.offerSteers(tracker);
-    });
-  }
-
-  beginAttempt(
-    attemptId: string, step: number, staged: readonly QueuedInput[], modelPort: ModelPort,
-    runAbortSignal: AbortSignal, isRunStopping: () => boolean,
-  ) {
-    const attemptAbort = new AbortController();
-    const tracker: AttemptHandoffTracker = {
-      attemptId, step, staged, abort: attemptAbort, windowAbort: new AbortController(),
-      steer: modelPort.steerInFlight?.bind(modelPort), runAbortSignal, isRunStopping,
-    };
-    const onStart = () => {
-      this.active = tracker;
-      // Closing the stream stops new offers. A dispatched offer can still prove delivery.
-      return () => { tracker.steer = undefined; };
-    };
-    const forwardRunAbort = () => attemptAbort.abort(runAbortSignal.reason);
-    runAbortSignal.addEventListener("abort", forwardRunAbort, { once: true });
-    if (runAbortSignal.aborted) forwardRunAbort();
-    const finish = (failed: boolean) => {
-      runAbortSignal.removeEventListener("abort", forwardRunAbort);
-      if (this.active === tracker) this.active = undefined;
-      // A steer after turn_end may stop the final pull. A closed response
-      // still owns its outstanding confirmation through the normal grace.
-      if (failed) tracker.windowAbort.abort();
-      return this.pendingSteer(attemptId);
-    };
-    return { tracker, attemptAbort, onStart, finish };
-  }
-
-  /** Only the head of this attempt can be offered. Never hold the control lock across the port. */
-  private offerSteers(tracker: AttemptHandoffTracker): void {
-    if (tracker.handoff || !tracker.steer || !this.pendingSteer(tracker.attemptId)) return;
-    // The original request is an atomic prefix. A native acknowledgement cannot prove its delivery.
-    if (tracker.staged.length && this.inbox.includes(tracker.staged[0]!)) return;
-    const { attemptId, step, runAbortSignal, abort, windowAbort } = tracker;
-    const closed = () => windowAbort.signal.aborted || this.commitChannel.closed || tracker.isRunStopping();
-    tracker.handoff = Promise.resolve().then(async () => {
-      try {
-        while (this.active === tracker && tracker.steer && !abort.signal.aborted && !closed()) {
-          const next = this.inbox.find(q => q.kind === "steer" && q.activeAttemptId === attemptId);
-          if (!next) return;
-          let confirmed = false;
-          try {
-            confirmed = await raceBoolWithAbort(tracker.steer(attemptId, next.parts),
-              [runAbortSignal, windowAbort.signal]);
-          } catch { /* A synchronous refusal also falls back to the next step. */ }
-          if (closed()) return;
-          if (!confirmed) {
-            if (this.active === tracker) abort.abort(new DOMException("Unverified steer", "AbortError"));
-            return;
-          }
-          await this.withControlLock(async () => {
-            if (!closed()) await this.commitDeliveredLocked([next], step, attemptId);
-          });
-        }
-      } catch {
-        // The commit channel owns backfill of a confirmed delivery. Do not offer it twice.
-        tracker.steer = undefined;
-      } finally {
-        tracker.handoff = undefined;
-      }
-    });
-  }
-
-  /** Settle usage first, then allow the outstanding offer one bounded acknowledgement window. */
-  async convergeAttemptHandoffs(input: {
-    readonly tracker: AttemptHandoffTracker;
-    readonly canWait: boolean;
-    readonly deadlineAtMs?: number;
-    readonly steerHandoffGraceMs: number;
-  }): Promise<void> {
-    const { tracker, canWait, deadlineAtMs, steerHandoffGraceMs } = input;
-    if (!tracker.handoff) return;
-    if (canWait && !tracker.windowAbort.signal.aborted) {
-      const remaining = deadlineAtMs === undefined ? Infinity : Math.max(0, deadlineAtMs - Date.now());
-      await waitBoundedHandoffs([tracker.handoff], Math.min(steerHandoffGraceMs, remaining), tracker.runAbortSignal);
+    try { await recorded; }
+    catch (error) {
+      // Backfill preserves delivery. Return the interruption separately so
+      // the stream cannot mistake it for permission to continue reading.
+      if (!(error instanceof JournalOperationFailure)) throw error;
+      await this.commitChannel.flushPendingOutcomes();
+      return error;
     }
-    tracker.windowAbort.abort();
-    await tracker.handoff;
   }
 
   finishReplay(required: boolean): void {
@@ -467,12 +385,8 @@ export class RunInboxCoordinator {
     return { ...receipt, acceptedSeq };
   }
 
-  /**
-   * Phase 1 of terminal sealing under per-run control lock: closes active attempt handoff windows
-   * and returns a snapshot of unconsumed inputs WITHOUT splicing `inbox` until `run_terminal` commits.
-   */
-  closeWindowsAndPeekUnconsumedLocked(): UnconsumedInputRecord[] {
-    this.active?.windowAbort.abort();
+  /** Input disposition is fixed only by the successful terminal commit. */
+  peekUnconsumedLocked(): UnconsumedInputRecord[] {
     return this.inbox.map((item) => ({
       commandId: item.commandId,
       seq: item.seq,

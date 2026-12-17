@@ -1,4 +1,4 @@
-import { UnconfirmedJournalAppend, JournalOperationFailure, openingInputIndex } from "./journal-state-reducer.js";
+import { UnconfirmedJournalAppend, JournalOperationFailure, isCurrentWriter, openingInputIndex } from "./journal-state-reducer.js";
 import { computeFrozenToolSnapshot, dispatchEntries } from "./tool-invocation-pipeline.js";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -762,12 +762,20 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     }
 
     const stopExternalControlPoller = durableControlPlane.startExternalControlPoller(ctx);
-    // A different process cannot signal this JS isolate. Check each complete
-    // proposal and the stream cut, never each text or argument fragment.
-    const checkControl = sharedJournal && !isDirectMemoryJournal(journal) ? async () => {
-      const hint = await journal.peekRunVersionHint?.(ctx.runId);
-      if (hint === undefined || hint > ctx.commitChannel.version)
-        await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
+    // Only the read is speculative. A closed candidate never queues a late
+    // sync; once an authoritative change is applied it belongs to the run.
+    const checkControl = sharedJournal && !isDirectMemoryJournal(journal) ? async (signal: AbortSignal) => {
+      const head = await readWhileActive(signal, async () => {
+        let hint: number | undefined;
+        try { hint = await journal.peekRunVersionHint?.(ctx.runId); }
+        catch { /* An optional hint cannot replace the original ledger. */ }
+        if (signal.aborted || hint === ctx.commitChannel.version) return;
+        const snapshot = await deps.budgetCoordinator.readLineageSnapshot(ctx.runId);
+        if (snapshot?.runId !== ctx.runId) throw new JournalOperationFailure(new Error("Missing run control."));
+        return snapshot;
+      });
+      if (head && !signal.aborted && (head.version > ctx.commitChannel.version || !isCurrentWriter(head, ctx.commitChannel.writerEpoch)))
+        await durableControlPlane.syncActiveRunWithExternalJournal(ctx, head);
     } : undefined;
 
     let lastAssistantText = resumedFrom?.lastAssistantText ?? "";
@@ -1297,12 +1305,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             return;
           }
 
-          if (isRunAborted(ctx)) {
-            await budgetRes.revokeBeforeStream();
-            await sealForAbortOrDeadline();
-            return;
-          }
-
           const scheduler = createAttemptScheduler(
             ctx,
             attemptId,
@@ -1311,11 +1313,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             metaBatchWrapperNames,
           );
           ctx.activeScheduler = scheduler;
-          const { tracker: attemptTracker, attemptAbort, onStart, finish } =
-            ctx.inbox.beginAttempt(attemptId, step, attemptStagedInputs, modelPort, ctx.abortController.signal,
-              () => isRunAborted(ctx) || !!ctx.closingTerminalParams);
-          let itemsLenBeforeAttempt = ctx.items.length;
-
+          const itemsLenBeforeAttempt = ctx.items.length;
           const { preparedInput } = budgetRes;
           const candidate = projected.continuationToken;
           // A host projection cannot inherit an unverified prefix or an ID remap:
@@ -1323,16 +1321,17 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           const continuationToken = candidate && (preparedInput
             ? preparedInput.canContinue && isDeepStrictEqual(projected.messages, projected.fullProjectedMessages.slice(candidate.projectedItemCount))
             : !candidate.inputDigest) ? candidate : undefined;
-          const finishProgress = checkControl || modelPort.steerInFlight
-            ? ctx.eventHub.beginModelProgress(!!checkControl, () =>
-              !attemptAbort.signal.aborted && !ctx.abortController.signal.aborted && !ctx.inbox.pendingSteer(attemptId))
-            : undefined;
-          const streamResult = await consumeModelAttemptStream({
-            checkControl,
-            admitStart: ctx.admitStart, inputVersion, onStart,
-            appendCommandId: attemptStagedInputs.find(entry => entry.kind === "append_input")?.commandId,
-            deadlineAtMs: getEffectiveDeadlineAtMs(),
-            writerEpoch: ctx.commitChannel.writerEpoch,
+          const { stream: streamResult, steer, drained } = await consumeModelAttemptStream({
+            checkControl, step, inputVersion, staged: attemptStagedInputs, inbox: ctx.inbox,
+            admitStart: ctx.admitStart, runSignal: ctx.abortController.signal,
+            deadlineAtMs: getEffectiveDeadlineAtMs,
+            writerEpoch: () => ctx.commitChannel.writerEpoch,
+            canStart: () => {
+              const deadline = getEffectiveDeadlineAtMs();
+              if (deadline !== undefined && Date.now() >= deadline) expire();
+              return isRunAborted(ctx) || ctx.closingTerminalParams ? false :
+                ctx.cancelPendingCount ? waitWhileCancelPending(ctx) : true;
+            },
             runId: ctx.runId,
             attemptId,
             target: ctx.spec.target,
@@ -1346,50 +1345,28 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             continuationToken, preparedInput,
             inlineToolDeltas: visibilityPlan.inlineToolDeltas,
             modelPort,
-            attemptAbort,
             limits,
             onIdleTimer: trackWait,
             modelIdleWarnThresholdRatio: ctx.spec.modelIdleWarnThresholdRatio,
-            isRunAborted: () => isRunAborted(ctx) || attemptAbort.signal.aborted,
             isConvergenceStep,
             exposeRawReasoningProgress: ctx.spec.exposeRawReasoningProgress === true,
             scheduler,
             eventHub: ctx.eventHub,
-            onPositiveRemoteDelivery: () =>
-              ctx.inbox.commitStagedInputsOnDelivery(attemptTracker, () => {
-                itemsLenBeforeAttempt = ctx.items.length;
-                if (!isRunAborted(ctx) && !attemptAbort.signal.aborted) {
-                  ctx.projector.project({
-                    branchId: ctx.branchId,
-                    items: ctx.items,
-                    target: ctx.spec.target,
-                    catalogRev: visibilityPlan.catalogRev,
-                    policyRev,
-                    modelPort,
-                    lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-                    systemPrompt: ctx.spec.systemPrompt,
-                    disableContinuation: ctx.inbox.forceFullReplay,
-                  });
-                }
-              }),
           });
 
-          if (streamResult.streamStarted && checkControl) await checkControl();
-          const steer = finish(!!streamResult.streamErrorFrame || !streamResult.receivedTurnEnd);
-          if (!steer) finishProgress?.();
-
-          const startRefusal = !streamResult.streamStarted && streamResult.streamErrorFrame?.error instanceof ExecutionStartRefusedError
+          const startRefusal = streamResult.contact === "unstarted" && streamResult.streamErrorFrame?.error instanceof ExecutionStartRefusedError
             ? streamResult.streamErrorFrame.error : undefined;
-          if (startRefusal?.reason === "steer_pending" || startRefusal?.reason === "writer_replaced_before_dispatch") {
-            // No contact: retire only this projection's reservation, keeping
-            // the same step, retry allowance and one execution of host hooks.
-            ctx.activeScheduler = undefined;
-            await budgetRes.revokeBeforeStream();
-            if (sharedJournal) await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
-            continue;
-          }
           if (startRefusal?.reason === "cancelled_before_dispatch" && !isRunAborted(ctx)) {
             await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
+          }
+          if (streamResult.contact === "unstarted" && (isRunAborted(ctx) ||
+              startRefusal?.reason === "steer_pending" || startRefusal?.reason === "writer_replaced_before_dispatch")) {
+            // Only a real start can spend a retry or create a model response.
+            ctx.activeScheduler = undefined;
+            await budgetRes.revokeBeforeStream();
+            if (isRunAborted(ctx)) return sealForAbortOrDeadline();
+            if (sharedJournal) await durableControlPlane.syncActiveRunWithExternalJournal(ctx);
+            continue;
           }
           const { ended, disposition, retry, requiresFullReplay } = decideAttempt({
             stream: streamResult, startRefusal, step, retryIndex, nowMs: Date.now(), deadlineAtMs: getEffectiveDeadlineAtMs(),
@@ -1397,7 +1374,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             maxModelRetriesPerStep: limits.maxModelRetriesPerStep, cancelled: isRunAborted(ctx),
             canRepairOverflow: !!ctx.spec.contextTransform?.onContextOverflow, repaired: stepOverflowRetried,
             hasCalls: scheduler.hasActiveSlots, preemptedBy: steer?.commandId,
-            pendingSteer: !!steer, fullReplay: ctx.inbox.forceFullReplay,
+            fullReplay: ctx.inbox.forceFullReplay,
             usedContinuationToken: !!continuationToken,
           });
           const mayRepair = !scheduler.hasActiveSlots && streamResult.turnText.length > 0 &&
@@ -1422,20 +1399,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             // Only the continuation hint is speculative. A projection failure
             // cannot invalidate a closed turn or suppress its payment.
             try {
-              const preTurnFullMessages =
-                ctx.items.length !== itemsLenBeforeAttempt
-                  ? ctx.projector.project({
-                      branchId: ctx.branchId,
-                      items: ctx.items,
-                      target: ctx.spec.target,
-                      catalogRev: visibilityPlan.catalogRev,
-                      policyRev,
-                      modelPort,
-                      lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-                      systemPrompt: ctx.spec.systemPrompt,
-                      disableContinuation: ctx.inbox.forceFullReplay,
-                    }).fullProjectedMessages
-                  : projected.fullProjectedMessages;
+              const preTurnFullMessages = ctx.items.length !== itemsLenBeforeAttempt
+                ? projectCurrentStepView([]).fullProjectedMessages : projected.fullProjectedMessages;
               const previewMsg = ctx.projector.previewAssistantTurnMessage(
                 assistantItem(turn, 0),
                 ctx.spec.target,
@@ -1469,9 +1434,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           // early reader can postpone either the receipt or the final pairs.
           let interrupted: Awaited<ReturnType<typeof scheduler.finalizeStep>> | undefined;
           const calls = !ended && turn.assistantBlocks.some(b => b.type === "tool_call");
-          let settlementRes: Awaited<ReturnType<typeof settleAttemptBudgetAfterStream>>;
-          try {
-            settlementRes = await settleAttemptBudgetAfterStream({
+          const [payment, delivery] = await Promise.allSettled([
+            settleAttemptBudgetAfterStream({
               onTimer: trackWait, turn, retry, disposition,
               afterEvidence: async () => {
                 if (!ended) {
@@ -1496,10 +1460,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               reservationEpoch: budgetRes.reservationEpoch,
               commitChannel: ctx.commitChannel,
               persistBudgetIntents: sharedJournal,
-            });
-          } catch (settleErr) {
-            attemptTracker.windowAbort.abort();
-            if (steer) finishProgress?.();
+            }),
+            drained,
+          ]);
+          if (delivery.status === "rejected") throw delivery.reason;
+          if (payment.status === "rejected") {
+            const settleErr = payment.reason;
             if (settleErr instanceof StaleWriterEpochError) throw settleErr;
             if (!ended) {
               if (!interrupted) throw settleErr;
@@ -1519,20 +1485,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             await finishTurn(failed);
             return;
           }
+          const settlementRes = payment.value;
           // Unsent reservations have been settled. Keep storage and stale-writer failures on the run-level path.
-          if (streamResult.streamErrorFrame && (streamResult.streamErrorFrame.error instanceof JournalOperationFailure || (!streamResult.streamStarted && !startRefusal))) {
+          if (streamResult.streamErrorFrame && (streamResult.streamErrorFrame.error instanceof JournalOperationFailure || (streamResult.contact === "unstarted" && !startRefusal))) {
             throw streamResult.streamErrorFrame.error;
           }
           const { exceeded: hardBudgetExceededAfterSettle, limit } = settlementRes;
 
-          await ctx.inbox.convergeAttemptHandoffs({
-            tracker: attemptTracker,
-            canWait: !isRunAborted(ctx),
-            deadlineAtMs: getEffectiveDeadlineAtMs(),
-            steerHandoffGraceMs: limits.steerHandoffGraceMs,
-          });
-
-          if (steer) finishProgress?.();
           ctx.inbox.finishReplay(requiresFullReplay);
 
           if (interrupted && retry) {
