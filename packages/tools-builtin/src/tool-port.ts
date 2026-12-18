@@ -18,7 +18,7 @@ import {
 } from "@zhixing-ai/agent-engine/contracts";
 import type { ToolDefinition, ToolExecutionContext } from "@zhixing-ai/core";
 import {
-  canGuaranteeFileCasForTarget,
+  ABSENT_FILE_VERSION, canGuaranteeFileCasForTarget,
   claimLocalPermitFile,
   computeFileResourceVersion,
   reconcileDurableWriteReceipt,
@@ -26,6 +26,7 @@ import {
 } from "./file-cas.js";
 import { resolveCanonicalFileResourceKeys } from "./file-identity.js";
 import { BoundedStreamCollector, DEFAULT_MAX_SPILL_CAPTURE_BYTES, finalizeToolOutputWithReceipt } from "./streaming-output.js";
+import { materializationTarget } from "./skill-materialize-fs.js";
 import { resolveToolPath } from "./utils.js";
 
 export interface CreateBuiltinToolPortOptions {
@@ -53,7 +54,6 @@ const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
 // oldest key would silently turn an old dispatch into a new permission.
 const MAX_LOCAL_PERMITS = 65_536;
 const FILE_MUTATION_TOOL_NAMES = new Set(["write", "edit", "skill_materialize"]);
-const CAS_CAPABLE_FILE_TOOLS = new Set(["write", "edit"]);
 
 class ToolPortEvidenceError extends Error implements ThrownToolExecutionEvidence {
   readonly effectNotStarted?: boolean;
@@ -94,11 +94,11 @@ export function adaptToolDefinitionToEngineSpec(
   const unmanagedProtection: UnmanagedWriterProtectionMode =
     options.unmanagedWriterProtection ?? "os_mandatory_or_absent";
   const effectivePlatform = options.platformOverrideForTest ?? process.platform;
-  const isFileCasTool = CAS_CAPABLE_FILE_TOOLS.has(tool.name);
+  const isFileCasTool = FILE_MUTATION_TOOL_NAMES.has(tool.name);
   const supportsCasPrecondition = isFileCasTool && unmanagedProtection !== "none";
-  // Local filesystem writes persist receipts outside the target inode, so a missing receipt
-  // key NEVER authorizes blind replay (use read-only `reconcile` or settle honest `uncertain`).
-  const supportsIdempotentReplay = false;
+  const fileTarget = async (rawPath: string) => tool.name === "skill_materialize"
+    ? (await materializationTarget(options.workingDirectory, rawPath.trim())).candidateTarget
+    : resolveToolPath(rawPath, options.workingDirectory);
 
   const formatDomainWildcard = (domain: string): string =>
     domain === "*" ? "domain:*:*" : `domain:${domain}:*`;
@@ -160,7 +160,7 @@ export function adaptToolDefinitionToEngineSpec(
         reason: `Tool "${tool.name}" requires a valid "path" argument to enforce CAS precondition.`,
       };
     }
-    const resolved = resolveToolPath(rawPath, options.workingDirectory);
+    const resolved = await fileTarget(rawPath);
     return canGuaranteeFileCasForTarget({
       targetPath: resolved,
       expectedResourceVersion,
@@ -170,12 +170,16 @@ export function adaptToolDefinitionToEngineSpec(
     });
   };
 
-  const inspectResourceVersion = supportsCasPrecondition
-    ? async (args: Readonly<Record<string, unknown>>): Promise<string | undefined> => {
+  const inspectResourceVersion = isFileCasTool
+    ? async (args: Readonly<Record<string, unknown>>): Promise<string | null | undefined> => {
         const rawPath = typeof args["path"] === "string" ? args["path"] : undefined;
         if (!rawPath) return undefined;
-        const resolved = resolveToolPath(rawPath, options.workingDirectory);
-        return await computeFileResourceVersion(resolved);
+        const version = await computeFileResourceVersion(await fileTarget(rawPath));
+        // A normal edit on POSIX checks its own read snapshot. A ticket or
+        // argument that requires strong exclusion is still enforced separately.
+        if (tool.name === "edit" && version !== ABSENT_FILE_VERSION && effectivePlatform !== "win32" &&
+            unmanagedProtection === "os_mandatory_or_absent") return null;
+        return version;
       }
     : undefined;
 
@@ -193,7 +197,6 @@ export function adaptToolDefinitionToEngineSpec(
     conflictDomain,
     maxOutputBytes,
     ...(supportsCasPrecondition ? { supportsCasPrecondition: true } : {}),
-    ...(supportsIdempotentReplay ? { supportsIdempotentReplay: true } : {}),
     ...(resolveResources ? { resolveResources } : {}),
     ...(inspectResourceVersion ? { inspectResourceVersion } : {}),
     canEnforceCasPrecondition,
@@ -237,29 +240,11 @@ export function adaptToolDefinitionToEngineSpec(
               },
             };
           }
-          const rawPathForCas = typeof args["path"] === "string" ? args["path"] : undefined;
-          if (rawPathForCas) {
-            const resolvedTarget = resolveToolPath(rawPathForCas, options.workingDirectory);
-            const cap = canGuaranteeFileCasForTarget({
-              targetPath: resolvedTarget,
-              expectedResourceVersion: ctx.expectedResourceVersion,
-              unmanagedWriterProtection: unmanagedProtection,
-              supportsCasForTarget: options.supportsCasForTarget,
-              platform: effectivePlatform,
-            });
-            if (!cap.supported) {
-              return {
-                kind: "completed",
-                content: `Refused strong-precondition write on "${resolvedTarget}": ${cap.reason}`,
-                isError: true,
-                writeReceipt: {
-                  committed: false,
-                  target: resolvedTarget,
-                  effectIdempotencyKey: ctx.effectIdempotencyKey,
-                },
-              };
-            }
-          }
+          const cap = await canEnforceCasPrecondition(args, ctx.expectedResourceVersion);
+          if (!cap.supported) return {
+            kind: "completed", isError: true, content: cap.reason ?? "Strong file precondition unavailable.",
+            writeReceipt: { committed: false, target: tool.name, effectIdempotencyKey: ctx.effectIdempotencyKey },
+          };
         }
 
         // Local admission is synchronous and shared across this port's tools.
@@ -267,7 +252,7 @@ export function adaptToolDefinitionToEngineSpec(
         try {
           if (!ctx.dispatchPermit?.trim()) throw new Error("Missing dispatchPermit for this invocation.");
           if (options.fenceVerifier) {
-            await verifyDispatchFence({ consumePermit: !isFileCasTool && tool.name !== "skill_materialize" });
+            await verifyDispatchFence({ consumePermit: !isFileCasTool });
           } else if (options.durableReceiptDir) {
             // File CAS checks an existing receipt first and claims here only
             // at commitment. Every other mutation must use that same directory.
@@ -310,6 +295,7 @@ export function adaptToolDefinitionToEngineSpec(
         effectIdempotencyKey: ctx.effectIdempotencyKey,
         writerEpoch: ctx.writerEpoch,
         dispatchPermit: ctx.dispatchPermit,
+        assertCanStart: ctx.assertCanStart,
         ...(options.fenceVerifier ? { verifyDispatchFence } : {}),
         ...(options.durableReceiptDir ? { durableReceiptDir: options.durableReceiptDir } : {}),
         unmanagedWriterProtection: unmanagedProtection,
@@ -325,6 +311,7 @@ export function adaptToolDefinitionToEngineSpec(
       try {
         if (ctx.abortSignal.aborted) throw new ExecutionStartRefusedError(
           "cancelled_before_dispatch", "cancelled", "Tool cancelled before entry.");
+        ctx.assertCanStart?.();
         result = await tool.call({ ...args }, execContext);
       } catch (err) {
         if ((err as { code?: unknown })?.code === "stale_writer_epoch") {

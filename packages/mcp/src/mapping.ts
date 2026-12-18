@@ -100,7 +100,8 @@ function mapOne(
         if (context.abortSignal?.aborted) throw err;
         // 其余意外异常作防御性兜底（hub 约定不抛），转 isError 不污染主 loop。
         const reason = err instanceof Error ? err.message : String(err);
-        return { content: `${toolName} failed: ${reason}`, isError: true };
+        return { content: `${toolName} failed: ${reason}`, isError: true,
+          executionEvidence: { writerStopped: false, effectFailedCleanly: false } };
       }
     },
   };

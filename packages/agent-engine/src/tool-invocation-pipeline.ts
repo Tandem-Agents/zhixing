@@ -3,7 +3,7 @@ import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
 import { readWhileActive } from "./stream-consumer.js";
 import { boundedSpillPort } from "./tool-output.js";
 import { deepCloneAndFreeze, isEffectWriter, JournalOperationFailure } from "./journal-state-reducer.js";
-import { assertToolCapacity, isRunLimit, scheduleDeadline, NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
+import { activeToolTimeout, assertToolCapacity, isRunLimit, scheduleDeadline, NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
 import crypto from "node:crypto";
 import {
   type AdmitStart,
@@ -54,22 +54,46 @@ export function isNotStartedErrorFlag(notStartedReason?: string): boolean {
   return notStartedReason !== "terminated_by_peer_call";
 }
 
+export function toolDeclaration(t: EngineToolSpec) {
+  return {
+    name: t.name,
+    description: t.description ?? "",
+    version: t.version ?? "",
+    effectClass: t.effectClass ?? "external",
+    conflictDomain: t.conflictDomain ?? "*",
+    durabilityRequirement: t.durabilityRequirement ?? "memory_ok",
+    executionMode: t.executionMode ?? "inline",
+    ...(t.projectForegroundResult ? { projectsForegroundResult: true } : {}),
+    ...(t.foregroundSystemPrompt !== undefined && { foregroundPromptDigest: sha256Hex(t.foregroundSystemPrompt) }),
+    deferLoading: t.deferLoading === true,
+    maxOutputBytes: t.maxOutputBytes ?? null,
+    timeoutMs: t.timeoutMs ?? null,
+    schema: normalizeJsonSchemaDeterministically(t.schema),
+    supportsIdempotentReplay: t.supportsIdempotentReplay === true,
+    supportsCasPrecondition: t.supportsCasPrecondition === true,
+    isBatchWrapper: t.isBatchWrapper === true,
+  };
+}
+
 export function computeFrozenToolSnapshot(
   spec: EngineToolSpec,
   opts?: { readonly isMetaTool?: boolean; readonly isMetaWrapper?: boolean },
 ): FrozenStepToolSnapshot {
-  const schemaDigest = sha256Hex(
-    canonicalJsonStringify(normalizeJsonSchemaDeterministically(spec.schema)),
-  );
+  const binding = toolDeclaration(spec);
   return {
-    ...(spec.version !== undefined ? { version: spec.version } : {}),
-    effectClass: spec.effectClass ?? "external",
-    conflictDomain: spec.conflictDomain ?? "*",
-    ...(spec.executionMode === "foreground" ? { foreground: true } : {}),
-    ...(spec.projectForegroundResult ? { projectsForegroundResult: true } : {}),
-    ...(spec.foregroundSystemPrompt !== undefined && { foregroundPromptDigest: sha256Hex(spec.foregroundSystemPrompt) }),
-    schemaDigest,
-    ...(spec.maxOutputBytes !== undefined ? {maxOutputBytes: spec.maxOutputBytes} : {}),
+    ...(spec.version !== undefined && { version: spec.version }),
+    effectClass: binding.effectClass,
+    conflictDomain: binding.conflictDomain,
+    ...(binding.executionMode === "foreground" && { foreground: true }),
+    ...(binding.executionMode === "background_job" && { backgroundJob: true }),
+    ...(binding.durabilityRequirement === "durable_journal_required" && { requiresDurability: true }),
+    ...(binding.supportsIdempotentReplay && { supportsIdempotentReplay: true }),
+    ...(binding.supportsCasPrecondition && { supportsCasPrecondition: true }),
+    ...(binding.projectsForegroundResult && { projectsForegroundResult: true }),
+    ...(binding.foregroundPromptDigest && { foregroundPromptDigest: binding.foregroundPromptDigest }),
+    schemaDigest: sha256Hex(canonicalJsonStringify(binding.schema)),
+    ...(binding.maxOutputBytes !== null && { maxOutputBytes: binding.maxOutputBytes }),
+    ...(binding.timeoutMs !== null && { timeoutMs: binding.timeoutMs }),
     ...(opts?.isMetaTool ? { isMetaTool: true } : {}),
     ...(opts?.isMetaWrapper ? { isMetaWrapper: true } : {}),
   };
@@ -156,22 +180,10 @@ export function verifyLiveToolIntegrity(input: {
 
   if (frozenSnap) {
     const liveFrozen = computeFrozenToolSnapshot(spec, {
-      ...(liveIsMetaTool ? { isMetaTool: true } : {}),
+      ...(liveIsMetaTool && (!expectMetaWrapper || frozenSnap.isMetaTool) ? { isMetaTool: true } : {}),
       ...(liveIsMetaWrapper ? { isMetaWrapper: true } : {}),
     });
-    const definitionMismatch =
-      (expectMetaWrapper && frozenSnap.isMetaWrapper !== true) ||
-      liveFrozen.version !== frozenSnap.version ||
-      liveFrozen.maxOutputBytes !== frozenSnap.maxOutputBytes ||
-      liveFrozen.effectClass !== frozenSnap.effectClass ||
-      liveFrozen.foreground !== frozenSnap.foreground ||
-      liveFrozen.projectsForegroundResult !== frozenSnap.projectsForegroundResult ||
-      liveFrozen.foregroundPromptDigest !== frozenSnap.foregroundPromptDigest ||
-      liveFrozen.conflictDomain !== frozenSnap.conflictDomain ||
-      liveFrozen.schemaDigest !== frozenSnap.schemaDigest ||
-      (!expectMetaWrapper &&
-        (Boolean(frozenSnap.isMetaTool) !== (metaToolNames?.has(toolName) === true) ||
-          Boolean(frozenSnap.isMetaWrapper) !== liveIsMetaWrapper));
+    const definitionMismatch = canonicalJsonStringify(liveFrozen) !== canonicalJsonStringify(frozenSnap);
     if (definitionMismatch) {
       return {
         ok: false,
@@ -277,47 +289,27 @@ export function isApprovalTicketExpired(
   );
 }
 
-async function canAutoBindInspectedVersion(
-  spec: EngineToolSpec,
-  args: Readonly<Record<string, unknown>>,
-  inspectedVersion: string,
-): Promise<boolean> {
-  if (!spec.canEnforceCasPrecondition || (spec.effectClass ?? "external") === "pure_read") {
-    return true;
-  }
+/** An inspector promises to identify the version, including a missing file.
+ * An unavailable version is not an unconditional approval. */
+async function inspectedVersion(spec: EngineToolSpec, args: Readonly<Record<string, unknown>>) {
   try {
-    const cap = await spec.canEnforceCasPrecondition(args, inspectedVersion);
-    return typeof cap === "boolean" ? cap : cap.supported;
-  } catch {
-    return false;
-  }
+    const value = await spec.inspectResourceVersion?.(args);
+    if (value === null || (typeof value === "string" && value.length)) return value;
+  } catch { /* An unreadable target cannot be approved. */ }
 }
 
+const unreadableVersion = {
+  ok: false, status: "denied", notStartedReason: "resource_version_changed",
+  text: "Could not verify the target version required for this approval.",
+} as const;
+
 export async function bindInspectedResourceVersionToTicket(
-  spec: EngineToolSpec,
-  args: Readonly<Record<string, unknown>>,
-  ticket: ApprovalTicketSpec,
-  signal: AbortSignal,
-): Promise<ApprovalTicketSpec> {
-  if (ticket.expectedResourceVersion !== undefined || !spec.inspectResourceVersion) {
-    return ticket;
-  }
-  try {
-    const inspectedVersion = await spec.inspectResourceVersion(args);
-    if (
-      inspectedVersion !== undefined &&
-      !signal.aborted &&
-      (await canAutoBindInspectedVersion(spec, args, inspectedVersion))
-    ) {
-      return {
-        ...ticket,
-        expectedResourceVersion: inspectedVersion,
-      };
-    }
-  } catch {
-    // Leave undefined on inspection failure; post-acquire re-check fails closed where required.
-  }
-  return ticket;
+  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, ticket: ApprovalTicketSpec,
+): Promise<ApprovalTicketSpec | typeof unreadableVersion> {
+  if (ticket.expectedResourceVersion !== undefined || !spec.inspectResourceVersion) return ticket;
+  const version = await inspectedVersion(spec, args);
+  if (version === null) return ticket;
+  return version ? { ...ticket, expectedResourceVersion: version } : unreadableVersion;
 }
 
 function tightenEffectiveApprovalTicket(
@@ -461,6 +453,7 @@ export async function revalidateEditedApprovalArgs(input: {
       readonly ok: false;
       readonly status: "error" | "denied";
       readonly notStartedReason:
+        | "resource_version_changed"
         | "edited_args_schema_invalid"
         | "policy_gate_error"
         | "edited_args_policy_denied";
@@ -493,19 +486,11 @@ export async function revalidateEditedApprovalArgs(input: {
     sameNormalizedResourceKeySet(input.previousTargetResources, newTargetResources)
   ) {
     nextExpectedVersion = input.previousExpectedResourceVersion;
-  } else if (input.spec.inspectResourceVersion) {
-    try {
-      const candidate = await input.spec.inspectResourceVersion(newArgs);
-      if (
-        candidate !== undefined &&
-        !input.signal.aborted &&
-        (await canAutoBindInspectedVersion(input.spec, newArgs, candidate))
-      ) {
-        nextExpectedVersion = candidate;
-      }
-    } catch {
-      nextExpectedVersion = undefined;
-    }
+  } else if (input.spec.inspectResourceVersion || input.previousExpectedResourceVersion !== undefined) {
+    const version = await inspectedVersion(input.spec, newArgs);
+    if (version === undefined || (version === null && input.previousExpectedResourceVersion !== undefined))
+      return unreadableVersion;
+    nextExpectedVersion = version ?? undefined;
   }
 
   let decision: PolicyDecision;
@@ -699,11 +684,12 @@ export async function verifyExpectedResourceVersionPrecondition(
     }
 > {
   const explicitArgExpectedVersion =
-    (spec.supportsCasPrecondition === true || spec.canEnforceCasPrecondition !== undefined) &&
     typeof args["expectedResourceVersion"] === "string" &&
     args["expectedResourceVersion"].length > 0
       ? args["expectedResourceVersion"]
       : undefined;
+  if (explicitArgExpectedVersion && expectedResourceVersion && explicitArgExpectedVersion !== expectedResourceVersion)
+    return { ...unreadableVersion, text: "The requested target version differs from the approved version." };
   const effectiveCasPrecondition = expectedResourceVersion ?? explicitArgExpectedVersion;
   if (effectiveCasPrecondition === undefined) {
     return { ok: true };
@@ -742,20 +728,12 @@ export async function verifyExpectedResourceVersionPrecondition(
       }
     }
   }
-  if (expectedResourceVersion !== undefined && spec.inspectResourceVersion && !signal.aborted) {
-    try {
-      const liveVersion = await spec.inspectResourceVersion(args);
-      if (liveVersion !== undefined && liveVersion !== expectedResourceVersion) {
-        return {
-          ok: false,
-          status: "denied",
-          notStartedReason: "resource_version_changed",
-          text: `Target resource version changed while awaiting approval (expected "${expectedResourceVersion}", actual "${liveVersion}"); refused before dispatch without overwriting external edits.`,
-        };
-      }
-    } catch {
-      // Tool execution will perform its own atomic CAS verification under lock.
-    }
+  if (spec.inspectResourceVersion && !signal.aborted) {
+    const liveVersion = await inspectedVersion(spec, args);
+    if (!liveVersion) return unreadableVersion;
+    if (liveVersion !== effectiveCasPrecondition) return {
+      ...unreadableVersion, text: "Target resource version changed while awaiting approval.",
+    };
   }
   return { ok: true };
 }
@@ -1425,19 +1403,16 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
     onParentAbort();
   }
 
-  const deadline = input.spec.timeoutMs && input.spec.timeoutMs > 0 ? Date.now() + input.spec.timeoutMs : Infinity;
-  if (input.spec.timeoutMs !== undefined && input.spec.timeoutMs > 0) {
-    cancelTimeout = scheduleDeadline(deadline, () => {
-      abortKind = "timeout";
-      const err = new BoundedToolAbortError(
-        `Tool "${input.spec.name}" timed out after ${input.spec.timeoutMs}ms.`,
-        "timeout",
-        onExecOutcome,
-      );
-      toolAbort.abort(err);
-      triggerGrace(err);
-    });
-  }
+  const timeoutMs = activeToolTimeout(input.spec.timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  cancelTimeout = scheduleDeadline(deadline, () => {
+    abortKind = "timeout";
+    const err = new BoundedToolAbortError(
+      `Tool "${input.spec.name}" timed out after ${timeoutMs}ms.`, "timeout", onExecOutcome,
+    );
+    toolAbort.abort(err);
+    triggerGrace(err);
+  });
 
   let parentReturned = false;
   let childAbort: AbortController | undefined;
@@ -1462,7 +1437,13 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
   };
   try {
     const execute = input.spec.execute;
+    const assertCanStart = () => {
+      toolAbort.signal.throwIfAborted();
+      input.checkLocalStart?.();
+      assertStartDeadline(deadlineAtMs, input.approvalDeadlineMs);
+    };
     const runtime: ToolExecutionRuntimeContext = {
+      assertCanStart,
       runId: input.runId,
       callKey: input.callKey,
       writerEpoch: input.writerEpoch,
@@ -1487,8 +1468,7 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
         } : {}),
       }),
     };
-    input.checkLocalStart?.();
-    assertStartDeadline(deadlineAtMs, input.approvalDeadlineMs);
+    assertCanStart();
     input.onAboutToInvoke?.(deadline);
     const invoked = execute.call(input.spec, input.args, runtime);
     if (
@@ -1522,7 +1502,7 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
     if (waiting) return waiting;
     if (abortKind === "timeout" && !(err instanceof BoundedToolAbortError) && !batch?.canSettleFailure(err)) {
       throw new BoundedToolAbortError(
-        `Tool "${input.spec.name}" timed out after ${input.spec.timeoutMs}ms.`,
+        `Tool "${input.spec.name}" timed out after ${timeoutMs}ms.`,
         "timeout",
         undefined,
         err,

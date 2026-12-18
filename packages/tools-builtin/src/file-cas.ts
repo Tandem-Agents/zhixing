@@ -156,6 +156,8 @@ export interface WriteFileWithCasInput {
   readonly supportsCasForTarget?: (resolvedPath: string) => boolean;
   readonly platformOverrideForTest?: NodeJS.Platform;
   readonly contentSummary?: string;
+  /** Replace the checked directory entry atomically instead of modifying its inode. */
+  readonly checkReplacement?: (realWriteTarget: string) => Promise<void>;
   readonly onBeforeFinalCommitForTest?: () => Promise<void> | void;
   readonly onAfterTargetMutationBeforeReceiptForTest?: () => Promise<void> | void;
   readonly readWin32CasResultForTest?: (resultPath: string) => Promise<string>;
@@ -325,6 +327,7 @@ export async function writeFileWithCas(
   signal?.throwIfAborted();
   if (input.targetResources) verifyTarget(target, input.targetResources, initial.keys);
   const { realWriteTarget } = initial;
+  await input.checkReplacement?.(realWriteTarget);
   const lockPaths = casLockPaths(initial.keys);
   const effectKey = input.effectIdempotencyKey ?? input.callKey;
   if (input.durableReceiptDir && effectKey) {
@@ -358,7 +361,8 @@ export async function writeFileWithCas(
   let lockedKeys = initial.keys;
   const beforeCommit = async () => {
     signal?.throwIfAborted();
-    const current = await resolveFileIdentity(target);
+    const current = await resolveFileIdentity(target, input.checkReplacement ? "entry" : "target");
+    await input.checkReplacement?.(current.realWriteTarget);
     // wx owns the authoritative absent -> existing race and returns a CAS mismatch.
     const keys = input.expectedResourceVersion === ABSENT_FILE_VERSION
       ? current.keys.filter(key => !key.startsWith("fs:id:"))
@@ -571,6 +575,7 @@ export async function writeFileWithCas(
             beforeCommit,
             expectedSha256Hex: expectedHex,
             stagedContentPath: tmpPath!,
+            replaceEntry: !!input.checkReplacement,
             onHelperReadyBeforeOpen: async (helperPid) => {
               await setCasLockAuxPid(helperPid);
               await fenceCtx?.setLockAuxPid?.(helperPid);

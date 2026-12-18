@@ -161,7 +161,7 @@ function writerProjection(writer: JournalDispatchState): WriterStopState {
     recoveryAttemptCount: writer.recoveryAttemptCount,
     dispatchEpoch: writer.writerEpoch,
     ...(writer.acceptedJob?.controllerEpoch !== undefined && { controllerEpoch: writer.acceptedJob.controllerEpoch }),
-    writerLiveness: writer.finalCommitEpochFenced ? "terminated_verified" : writer.writerLiveness,
+    writerLiveness: writer.writerLiveness,
     ...(writer.dispatchPermit !== undefined ? { dispatchPermit: writer.dispatchPermit } : {}),
     ...(writer.dispatchVersion !== undefined ? { dispatchVersion: writer.dispatchVersion } : {}),
     ...(writer.jobId !== undefined ? { jobId: writer.jobId } : {}),
@@ -182,9 +182,20 @@ export function isEffectWriter(call: {effectClass: ToolEffectClass; isMetaWrappe
   return call.effectClass !== "pure_read" && !call.isMetaWrapper && !call.foreground;
 }
 
+/** A promise to check the epoch protects the target only after the old epoch has expired.
+ * A predecessor is a separate dispatch and still needs its own evidence. */
+export function commitExcluded(
+  writer: Pick<JournalDispatchState, "writerEpoch" | "writerLiveness" | "finalCommitEpochFenced">,
+  currentEpoch: number,
+): boolean {
+  return writer.writerLiveness === "terminated_verified" ||
+    (writer.finalCommitEpochFenced === true && writer.writerEpoch < currentEpoch);
+}
+
 function updateWriterIndex(doc: ReducedRunJournalState, writer: JournalDispatchState): void {
   if (!isEffectWriter(writer)) return;
-  if (!writer.priorWriter && (writersStopped(writer) || writer.finalCommitEpochFenced)) {
+  if (commitExcluded(writer, doc.writerEpoch)) writer.writerLiveness = "terminated_verified";
+  if (writersStopped(writer)) {
     delete doc.activeWriters[writer.callKey];
     return;
   }
@@ -243,7 +254,7 @@ export function hasVerifiedWriterStop(
       return false;
     }
     if (st.priorWriter || (jobId !== undefined && st.recoveryAttemptCount > 0 && st.jobId !== jobId)) return false;
-    return st.writerLiveness === "terminated_verified" || st.finalCommitEpochFenced === true;
+    return st.writerLiveness === "terminated_verified";
   }
   // A direct memory run retains the actual dispatch fact. Its holder supplies the job binding when known.
   const issued = doc.facts.findLast(e => e.type === "tool_dispatched" && e.callKey === callKey);
@@ -270,7 +281,7 @@ export function hasVerifiedWriterStop(
     const entry = r.entry;
     if ((entry.kind !== "writer_state_update" && entry.kind !== "dispatch_intent") || entry.callKey !== callKey) continue;
     if (!identifiesWriter(writer, entry, switched)) continue;
-    if (entry.writerLiveness === "terminated_verified" || entry.finalCommitEpochFenced === true) return true;
+    if (entry.writerLiveness === "terminated_verified") return true;
     if (entry.writerLiveness === "alive") return false;
   }
   return confirmed;
@@ -429,7 +440,7 @@ function contentOf(entry: JournalRecord["entry"]): JournalRecord["entry"] {
   const { confirmOutcome: _request, ...content } = entry;
   return content;
 }
-const outcomeDigest = (entries: readonly JournalRecord["entry"][]) =>
+export const outcomeDigest = (entries: readonly JournalRecord["entry"][]) =>
   createHash("sha256").update(canonicalJsonStringify(entries.map(contentOf))).digest("hex");
 
 const sameEntry = (a: unknown, b: unknown) => canonicalJsonStringify(a) === canonicalJsonStringify(b);
@@ -649,29 +660,25 @@ export function reduceNotifications(snap: JournalRunSnapshot, records: readonly 
 export async function readRecoveryView(journal: JournalPort, runId: string, initial?: JournalRunSnapshot) {
   const first = initial ?? await journal.snapshot(runId, { checkpoint: true });
   if (!first) return;
-  const view = first.checkpoint && first.bufferedNotifications
-    ? { snapshot: projectRunControls(first), records: [] }
-    : await readRunJournalView(journal, runId, undefined, first);
-  if (!view) return;
-  const { snapshot: snap, records } = view;
-  if (snap.checkpoint) {
-    const bufferedNotifications = snap.bufferedNotifications ?? reduceNotifications(snap, records).bufferedNotifications;
+  if (first.checkpoint?.approvalDecisions && first.bufferedNotifications && first.inFlightTurn !== undefined &&
+      first.pendingTerminalAfterTurn !== undefined && first.budgetIntents && first.forbiddenEffectKeys) {
+    const snapshot = projectRunControls(first);
     return {
-      snapshot: snap, openingIndex: openingInputIndex(snap, records),
+      snapshot, openingIndex: openingInputIndex(snapshot, []),
       reduced: {
-        ...snap.checkpoint,
-        inFlightTurn: snap.inFlightTurn, pendingTerminalAfterTurn: snap.pendingTerminalAfterTurn,
-        revokedTools: snap.revokedTools, allToolsRevoked: snap.allToolsRevoked,
-        forbiddenEffectKeys: snap.forbiddenEffectKeys ?? [], bufferedNotifications,
-        runDeadlineAtMs: snap.runDeadlineAtMs, budgetIntents: snap.budgetIntents ?? {},
+        ...first.checkpoint, bufferedNotifications: first.bufferedNotifications,
+        revokedTools: snapshot.revokedTools, allToolsRevoked: snapshot.allToolsRevoked,
+        inFlightTurn: first.inFlightTurn, pendingTerminalAfterTurn: first.pendingTerminalAfterTurn,
+        runDeadlineAtMs: first.runDeadlineAtMs, forbiddenEffectKeys: first.forbiddenEffectKeys, budgetIntents: first.budgetIntents,
       },
     };
   }
+  const view = await readRunJournalView(journal, runId, undefined, first);
+  if (!view) return;
+  const { snapshot: snap, records } = view;
   const { index: openingIndex, normalizedFacts } = projectOpening(snap, records);
   const facts = normalizedFacts ?? snap.facts;
   const reduced = replayBase(snap, records);
-  reduced.inFlightTurn = snap.inFlightTurn ?? null;
-  reduced.pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn ?? null;
   reduced.revokedTools = [...snap.revokedTools];
   reduced.allToolsRevoked = snap.allToolsRevoked;
   reduced.forbiddenEffectKeys = [...(snap.forbiddenEffectKeys ?? [])];
@@ -693,7 +700,17 @@ export async function readRecoveryView(journal: JournalPort, runId: string, init
       current.priorWriter = writer.priorWriter;
     }
   }
-  return { snapshot: { ...snap, facts }, openingIndex, reduced };
+  const budgetIntents = snap.budgetIntents ?? chargesAt(reduced.budgetIntents, Date.now());
+  const inFlightTurn = snap.inFlightTurn === undefined ? reduced.inFlightTurn : snap.inFlightTurn;
+  const pendingTerminalAfterTurn = snap.pendingTerminalAfterTurn === undefined
+    ? reduced.pendingTerminalAfterTurn : snap.pendingTerminalAfterTurn;
+  return {
+    snapshot: { ...snap, facts, budgetIntents, inFlightTurn, pendingTerminalAfterTurn }, openingIndex,
+    reduced: { ...reduced, ...snap.checkpoint, inFlightTurn, pendingTerminalAfterTurn, budgetIntents,
+      approvalDecisions: snap.checkpoint?.approvalDecisions ?? reduced.approvalDecisions,
+      bufferedNotifications: snap.bufferedNotifications ?? reduced.bufferedNotifications,
+      forbiddenEffectKeys: snap.forbiddenEffectKeys ?? reduced.forbiddenEffectKeys },
+  };
 }
 
 /** Read retained records and projections at one committed version, including compacted tails. */
@@ -759,13 +776,28 @@ export async function readJournalCommandReceipt(
  * converge cleanly without duplicating admission facts or downgrading a consumed receipt.
  */
 export function assertJournalPreconditions(
-  state: Pick<ReducedRunJournalState, "runId" | "writerEpoch" | "commandReceipts" | "intentStates">,
+  state: Pick<ReducedRunJournalState, "runId" | "writerEpoch" | "commandReceipts" | "intentStates" | "persistedSpec">,
   entries: readonly JournalRecord["entry"][],
   writerEpoch: number,
 ): void {
+  let dispatches: Map<string, Pick<JournalDispatchState, "sourceIndex" | "argsDigest" | "toolName" | "effectIdempotencyKey">> | undefined;
+  let receipts: Map<string, string> | undefined;
   for (const entry of entries) {
+    if (entry.kind === "dispatch_intent") {
+      const prior = dispatches?.get(entry.callKey) ?? state.intentStates[entry.callKey];
+      if (prior && (prior.toolName !== entry.toolName || prior.argsDigest !== entry.argsDigest ||
+          prior.effectIdempotencyKey !== entry.effectIdempotencyKey ||
+          (prior.sourceIndex !== undefined && entry.sourceIndex !== undefined && prior.sourceIndex !== entry.sourceIndex)))
+        throw new Error("Conflicting dispatch identities for " + entry.callKey);
+      (dispatches ??= new Map()).set(entry.callKey, prior?.sourceIndex !== undefined ? prior : entry);
+    }
+    if (entry.kind === "writer_claim" && entry.limits && state.persistedSpec)
+      narrowLimits(state.persistedSpec.limits, entry.limits);
     if (entry.kind === "compacted_outcome") throw new Error("Compacted outcomes are read-only journal records.");
     if (entry.kind === "command_receipt") {
+      const previous = receipts?.get(entry.commandId);
+      if (previous !== undefined && previous !== entry.digest) throw new IdempotencyConflictError(entry.commandId);
+      (receipts ??= new Map()).set(entry.commandId, entry.digest);
       const existingRec = Object.hasOwn(state.commandReceipts, entry.commandId) ? state.commandReceipts[entry.commandId] : undefined;
       if (existingRec) {
         if (existingRec.digest !== entry.digest) {
@@ -918,6 +950,7 @@ export function applyJournalEntriesToState(
   options?: {
     readonly nowMs?: number;
     readonly cloneAndFreezeEntries?: boolean;
+    readonly confirmationDigest?: string;
     readonly storeRecords?: boolean;
     readonly skipItemsAndFactsPush?: boolean;
     readonly openingInputSeq?: number;
@@ -930,10 +963,19 @@ export function applyJournalEntriesToState(
   const shouldStoreRecords = options?.storeRecords !== false;
   const skipItemsAndFactsPush = options?.skipItemsAndFactsPush === true;
   const isCoordStream = doc.coordination === true;
+  const digest = options?.confirmationDigest ??
+    (shouldStoreRecords && entries.some(entry => entry.confirmOutcome) ? outcomeDigest(entries) : undefined);
+  if (writerEpoch > doc.writerEpoch) {
+    doc.writerEpoch = writerEpoch;
+    for (const key of Object.keys(doc.activeWriters)) {
+      const writer = doc.intentStates[key];
+      if (writer?.finalCommitEpochFenced) updateWriterIndex(doc, writer);
+    }
+  }
 
   // One writer serializes result batches. Control submissions do not replace its outstanding receipt.
-  if (shouldStoreRecords && entries.some(entry => entry.confirmOutcome)) {
-    doc.lastOutcomeCommit = { version: doc.version, epoch: writerEpoch, digest: outcomeDigest(entries), timestampMs: now, endVersion: doc.version + entries.length };
+  if (digest) {
+    doc.lastOutcomeCommit = { version: doc.version, epoch: writerEpoch, digest, timestampMs: now, endVersion: doc.version + entries.length };
   }
 
   let openingEnd = -1;
@@ -1086,9 +1128,6 @@ export function applyJournalEntriesToState(
       }
     } else if (entry.kind === "dispatch_intent") {
       const prevIntent = doc.intentStates[entry.callKey];
-      if (prevIntent?.sourceIndex !== undefined && entry.sourceIndex !== undefined && prevIntent.sourceIndex !== entry.sourceIndex) {
-        throw new Error("Conflicting dispatch identities for " + entry.callKey);
-      }
       const nextAttempt = entry.recoveryAttemptCount ?? 0;
       const switched = prevIntent && nextAttempt > prevIntent.recoveryAttemptCount;
       // Old materialized states may predate dispatchVersion; unsettled intents retain their original journal record.
@@ -1098,7 +1137,7 @@ export function applyJournalEntriesToState(
         : prevIntent;
       const priorWriter = switched
         ? beginWriterRecovery(entry.dispatchPermit, nextAttempt, previous,
-            entry.previousWriterStopped === true || prevIntent.writerLiveness === "terminated_verified" || prevIntent.finalCommitEpochFenced === true).priorWriter
+            entry.previousWriterStopped === true || prevIntent.writerLiveness === "terminated_verified").priorWriter
         : prevIntent?.priorWriter;
       doc.intentStates[entry.callKey] = {
         ...(priorWriter ? { priorWriter } : {}),
@@ -1106,7 +1145,7 @@ export function applyJournalEntriesToState(
         callKey: entry.callKey,
         ...(entry.providerCallId !== undefined ? { providerCallId: entry.providerCallId } : {}),
         ...(entry.nested ? { nested: entry.nested } : {}),
-        ...(entry.sourceIndex !== undefined ? { sourceIndex: entry.sourceIndex } : {}),
+        ...((entry.sourceIndex ?? prevIntent?.sourceIndex) !== undefined && { sourceIndex: entry.sourceIndex ?? prevIntent?.sourceIndex }),
         toolName: entry.toolName,
         ...(entry.toolVersion !== undefined ? { toolVersion: entry.toolVersion } : {}),
         effectClass: entry.effectClass ?? "external",
@@ -1123,6 +1162,7 @@ export function applyJournalEntriesToState(
         writerEpoch,
         ...(entry.isMetaWrapper || prevIntent?.isMetaWrapper ? { isMetaWrapper: true } : {}),
         ...(entry.executionMode && { executionMode: entry.executionMode }),
+        ...(entry.supportsIdempotentReplay && { supportsIdempotentReplay: true }),
         ...(entry.foreground || prevIntent?.foreground ? { foreground: true } : {}),
         ...(entry.terminateAfterCall || prevIntent?.terminateAfterCall
           ? { terminateAfterCall: true }
@@ -1165,7 +1205,7 @@ export function applyJournalEntriesToState(
         if (entry.jobId !== undefined) st.jobId = entry.jobId;
         if (entry.acceptedJob) st.acceptedJob = entry.acceptedJob;
         if (entry.effectOutcome !== undefined) st.effectOutcome = entry.effectOutcome;
-        if (entry.writerLiveness === "terminated_verified" || entry.finalCommitEpochFenced) st.writerLiveness = "terminated_verified";
+        if (entry.writerLiveness === "terminated_verified") st.writerLiveness = "terminated_verified";
         else if (entry.writerLiveness === "alive" && st.writerLiveness !== "terminated_verified") st.writerLiveness = "alive";
         if (entry.finalCommitEpochFenced !== undefined) {
           st.finalCommitEpochFenced = entry.finalCommitEpochFenced;
@@ -1185,7 +1225,7 @@ export function applyJournalEntriesToState(
       }
       if (st && entry.jobId !== undefined) applyEarlyJobStop(doc, st, entry.jobId);
       if (st) updateWriterIndex(doc, st);
-      else if (entry.writerLiveness === "terminated_verified" || entry.finalCommitEpochFenced) delete doc.activeWriters[entry.callKey];
+      else if (entry.writerLiveness === "terminated_verified") delete doc.activeWriters[entry.callKey];
     } else if (entry.kind === "in_flight_turn") {
       doc.inFlightTurn = entry.state;
       if (entry.state !== null && doc.pendingTerminalAfterTurn?.reason === "natural_end_turn") {
@@ -1203,11 +1243,10 @@ export function applyJournalEntriesToState(
           const writer = doc.intentStates[job.callKey];
           if (writer) {
             writer.jobId = job.jobId;
+            if (job.finalCommitEpochFenced) writer.finalCommitEpochFenced = true;
             applyEarlyJobStop(doc, writer, job.jobId);
             updateWriterIndex(doc, writer);
-            if (writer.priorWriter || writersStopped(writer)) continue;
-          }
-          if (job.finalCommitEpochFenced !== true && !(writer && writersStopped(writer))) {
+          } else if (!job.finalCommitEpochFenced || job.ownerEpoch >= doc.writerEpoch) {
             doc.activeWriters[job.callKey] = {
               runId: doc.runId,
               callKey: job.callKey,
@@ -1797,7 +1836,6 @@ export function buildSnapshotFromReducedState(
       };
     }
   }
-  const hasBudgetIntents = Object.keys(doc.budgetIntents).length > 0;
   const hasHistoricalJobs = Object.keys(historicalJobCallKeys).length > 0;
   const hasNotificationSlotByCommandId =
     Object.keys(doc.notificationSlotByCommandId ?? {}).length > 0;
@@ -1807,7 +1845,7 @@ export function buildSnapshotFromReducedState(
     ...(options?.checkpoint && {
       checkpoint: {
         intentStates: doc.intentStates, parkedState: doc.parkedState,
-        consumedNotifications: doc.consumedNotifications, approvalDecisions: doc.approvalDecisions,
+        consumedNotifications: doc.consumedNotifications, approvalDecisions: doc.approvalDecisions ?? {},
       },
     }),
     ...(options?.authorityId !== undefined ? { authorityId: options.authorityId } : {}),
@@ -1830,20 +1868,16 @@ export function buildSnapshotFromReducedState(
     ...(doc.detachedTransferIds.length > 0 ? { detachedTransferIds: doc.detachedTransferIds } : {}),
     ...(doc.runDeadlineAtMs !== undefined ? { runDeadlineAtMs: doc.runDeadlineAtMs } : {}),
     revokedTools: doc.revokedTools, allToolsRevoked: doc.allToolsRevoked,
-    ...(doc.forbiddenEffectKeys.length > 0
-      ? { forbiddenEffectKeys: doc.forbiddenEffectKeys }
-      : {}),
+    ...(options?.checkpoint || doc.forbiddenEffectKeys.length ? { forbiddenEffectKeys: doc.forbiddenEffectKeys } : {}),
     ...(doc.modelAdmission && { modelAdmission: doc.modelAdmission }),
-    ...(hasBudgetIntents ? { budgetIntents: chargesAt(doc.budgetIntents, Date.now()) } : {}),
+    budgetIntents: chargesAt(doc.budgetIntents, Date.now()),
     ...(hasHistoricalJobs ? { historicalJobCallKeys } : {}),
     bufferedNotifications,
     ...(hasNotificationSlotByCommandId
       ? { notificationSlotByCommandId: doc.notificationSlotByCommandId }
       : {}),
-    ...(doc.inFlightTurn ? { inFlightTurn: doc.inFlightTurn } : {}),
-    ...(doc.pendingTerminalAfterTurn
-      ? { pendingTerminalAfterTurn: doc.pendingTerminalAfterTurn }
-      : {}),
+    ...(options?.checkpoint || doc.inFlightTurn ? { inFlightTurn: doc.inFlightTurn ?? null } : {}),
+    ...(options?.checkpoint || doc.pendingTerminalAfterTurn ? { pendingTerminalAfterTurn: doc.pendingTerminalAfterTurn ?? null } : {}),
     ...(doc.coordinationState ? { coordinationState: projectedBalance(doc.coordinationState, Date.now()) } : {}),
   };
 

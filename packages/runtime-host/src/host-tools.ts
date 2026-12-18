@@ -56,8 +56,8 @@ export function bindTools(
       ? assessment
       : {
           ...assessment,
-          execute: (ctx: Parameters<ToolInspection["execute"]>[0]) =>
-            runContextStorage.run(child, () => assessment.execute(ctx)),
+          execute: (...args: Parameters<ToolInspection["execute"]>) =>
+            runContextStorage.run(child, () => assessment.execute(...args)),
         };
     prepared.set(key, entry);
     return entry;
@@ -161,7 +161,7 @@ export function bindTools(
       const id = ctx.toolCallId!;
       const entry = prepared.get(id);
       prepared.delete(id);
-      if (security && !entry) throw new Error("缺少本次工具调用的运行上下文");
+      if (security && !entry) throw new ExecutionStartRefusedError("permission_denied", "denied", "缺少本次工具调用的运行上下文");
       const monitor = tool.effectClass !== "pure_read" && !tool.isReadOnly ? observer : undefined;
       if (engineRun?.authorize && tool.effectClass !== "pure_read") {
         try {
@@ -174,7 +174,18 @@ export function bindTools(
       let result: ToolResult | undefined;
       try {
         const scope = runContextStorage.getStore();
-        const invoke = () => entry ? entry.execute(ctx) : tool.call(args, { ...toolContext, ...ctx });
+        const refuse = (error: unknown): never => {
+          if (error instanceof ExecutionStartRefusedError) throw error;
+          if (ctx.abortSignal?.aborted)
+            throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "执行前已取消");
+          throw new ExecutionStartRefusedError("admission_refused", "denied",
+            error instanceof Error ? error.message : "未获得本次工具调用所需的资源或权限");
+        };
+        const invoke = () => {
+          if (entry) return entry.execute(ctx, refuse);
+          ctx.assertCanStart?.();
+          return tool.call(args, { ...toolContext, ...ctx });
+        };
         result = await (scope && request.takeControl
           ? runContextStorage.run({ ...scope, toolCallKey: id }, invoke)
           : invoke());

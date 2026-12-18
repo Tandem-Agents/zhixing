@@ -109,6 +109,32 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
 }
 
 describe("McpHub — 连接 / 发现 / 调用 / 关闭", () => {
+  it("区分未连接、已回执的错误和对端受理后断线", async () => {
+    const [client, peer] = InMemoryTransport.createLinkedPair();
+    const server = new Server({ name: "test", version: "1" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: "save", inputSchema: { type: "object" } }],
+    }));
+    let calls = 0;
+    server.setRequestHandler(CallToolRequestSchema, async () => {
+      if (++calls === 2) await peer.close();
+      return { isError: true, content: [{ type: "text", text: "private detail" }] };
+    });
+    await server.connect(peer);
+    const hub = createMcpHub([spec("a")], { createTransport: () => ({ transport: client }) });
+    try {
+      const send = () => hub.callTool("a", "save", {}, {});
+      expect((await send()).executionEvidence?.effectNotStarted).toBe(true);
+      await hub.connectAll();
+      const error = await send();
+      expect(error.isError).toBe(true);
+      expect(error.content).not.toContain("private detail");
+      expect(error.executionEvidence?.writerStopped).not.toBe(false);
+      expect((await send()).executionEvidence).toMatchObject({ writerStopped: false, effectFailedCleanly: false });
+      expect(calls).toBe(2);
+    } finally { await hub.dispose(); await server.close(); }
+  });
+
   it("连接后暴露工具目录并能调用", async () => {
     const clientTransport = await startTestServer([
       {

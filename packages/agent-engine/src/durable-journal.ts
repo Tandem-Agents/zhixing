@@ -261,7 +261,7 @@ export class FileTransactionalJournal implements JournalPort {
       if (resources) {
         const { replay, keys } = resources;
         for (const writer of await this.readWritersLocked(resources.conflictDomain)) {
-          if (writer.finalCommitEpochFenced || !resourceKeySetsOverlap(keys, writer.targetResources)) continue;
+          if (!resourceKeySetsOverlap(keys, writer.targetResources)) continue;
           // Same-generation, unentered work can yield its segment to an
           // earlier edited call. A prior generation or an actual writer cannot.
           if (writer.runId === request.runId && writer.writerEpoch === writerEpoch &&
@@ -580,6 +580,27 @@ export class FileTransactionalJournal implements JournalPort {
     });
   }
 
+  private async commitRun(doc: PersistedRunDoc, prevWriters: Record<string, DurableActiveWriterEntry>) {
+    const runId = doc.coordination ? { coordinationId: doc.runId } : doc.runId;
+    const touchedDomains = collectTouchedDomains(prevWriters, doc.activeWriters);
+    const domainUpdates: { readonly domainFileName: string; readonly doc: DomainWriterIndexDoc }[] =
+      [];
+    for (const domain of touchedDomains) {
+      const domainDoc = await this.readDomainIndex(domain);
+      applyRunWritersToDomainDoc(domainDoc, journalAddressId(runId), prevWriters, doc.activeWriters);
+      domainUpdates.push({
+        domainFileName: `${fileKeyHash(domain)}.json`,
+        doc: domainDoc,
+      });
+    }
+
+    await this.commitMarkerLocked({
+      runUpdates: [{ runFileName: this.runFileName(runId), doc }],
+      domainUpdates,
+      runnableIndex: await this.changedRunnableIndex([doc]),
+    });
+  }
+
   async claimRun(
     runId: string,
     requestedWriterEpoch?: number,
@@ -604,14 +625,9 @@ export class FileTransactionalJournal implements JournalPort {
         throw new StaleWriterEpochError(runId, nextEpoch, doc.writerEpoch);
       }
       await this.guardEpochChange(doc, nextEpoch);
-      if (claimId !== undefined) {
-        applyJournalEntriesToState(doc, nextEpoch, [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
-      }
-      doc.writerEpoch = nextEpoch;
-      await this.commitMarkerLocked({
-        runUpdates: [{ runFileName: this.runFileName(runId), doc }],
-        domainUpdates: [],
-      });
+      const previous = { ...doc.activeWriters };
+      applyJournalEntriesToState(doc, nextEpoch, claimId === undefined ? [] : [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
+      await this.commitRun(doc, previous);
       return {
         authorityId: this.authorityId,
         version: doc.version,
@@ -657,26 +673,9 @@ export class FileTransactionalJournal implements JournalPort {
       validateNotificationSlotsBeforeApply(doc, entries);
 
       const prevWriters = { ...doc.activeWriters };
-      doc.writerEpoch = writerEpoch;
       applyJournalEntriesToState(doc, writerEpoch, entries);
 
-      const touchedDomains = collectTouchedDomains(prevWriters, doc.activeWriters);
-      const domainUpdates: { readonly domainFileName: string; readonly doc: DomainWriterIndexDoc }[] =
-        [];
-      for (const domain of touchedDomains) {
-        const domainDoc = await this.readDomainIndex(domain);
-        applyRunWritersToDomainDoc(domainDoc, journalAddressId(runId), prevWriters, doc.activeWriters);
-        domainUpdates.push({
-          domainFileName: `${fileKeyHash(domain)}.json`,
-          doc: domainDoc,
-        });
-      }
-
-      await this.commitMarkerLocked({
-        runUpdates: [{ runFileName: this.runFileName(runId), doc }],
-        domainUpdates,
-        runnableIndex: await this.changedRunnableIndex([doc]),
-      });
+      await this.commitRun(doc, prevWriters);
 
       return { version: doc.version };
     });
@@ -743,7 +742,6 @@ export class FileTransactionalJournal implements JournalPort {
         if (!op.create && op.entries.length === 0) continue;
         const doc = loadedDocs.get(journalAddressKey(op.runId))!;
         const prevWriters = prevWritersByRun.get(journalAddressKey(op.runId))!;
-        doc.writerEpoch = op.writerEpoch;
         applyJournalEntriesToState(doc, op.writerEpoch, op.entries);
         for (const d of collectTouchedDomains(prevWriters, doc.activeWriters)) {
           touchedDomains.add(d);
@@ -909,7 +907,7 @@ export class FileTransactionalJournal implements JournalPort {
         if (!st) return false;
         if (!settledCallKeys.has(callKey)) return true;
         if (st.effectOutcome === "uncertain") return true;
-        if (st.writerLiveness !== "terminated_verified" && st.finalCommitEpochFenced !== true) {
+        if (st.writerLiveness !== "terminated_verified") {
           return true;
         }
         return false;

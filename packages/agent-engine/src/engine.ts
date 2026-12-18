@@ -58,7 +58,7 @@ import {
 import { DualSpeedEventHub, serializeObservation, MemoryJournal, deepCloneAndFreeze, isDirectMemoryJournal } from "./memory-journal.js";
 import { openingItems, SendViewProjector } from "./projector.js";
 import type { DurableRecoveryOrchestrator } from "./recovery-orchestrator.js";
-import { journalAuthority, journalResources, lockCoordinatorId, RunExecutionSlots, ResourceLockCoordinator } from "./resource-lock.js";
+import { journalAuthority, journalResources, registerPolicyReader, lockCoordinatorId, RunExecutionSlots, ResourceLockCoordinator } from "./resource-lock.js";
 import {
   bindOpeningBudget,
   DefaultPolicyGate,
@@ -73,8 +73,8 @@ import type { ApprovalWaitOutcome } from "./contracts.js";
 import {
   assertSupportedToolSchema,
   canonicalJsonStringify,
-  normalizeJsonSchemaDeterministically,
 } from "./schema-validator.js";
+import { sha256Hex, toolDeclaration } from "./tool-invocation-pipeline.js";
 import { createRunStepDriver, ingestDiscoveredToolsFromSettlement } from "./step-driver.js";
 import { WriterLivenessTracker } from "./writer-liveness.js";
 
@@ -115,31 +115,8 @@ export interface CreateAgentEngineOptions {
   readonly maxRetainedClosedRuns?: number;
 }
 
-function toolDeclaration(t: EngineToolSpec) {
-  return {
-    name: t.name,
-    description: t.description ?? "",
-    version: t.version ?? "",
-    effectClass: t.effectClass ?? "external",
-    conflictDomain: t.conflictDomain ?? "*",
-    durabilityRequirement: t.durabilityRequirement ?? "memory_ok",
-    executionMode: t.executionMode ?? "inline",
-    ...(t.projectForegroundResult ? { projectsForegroundResult: true } : {}),
-    ...(t.foregroundSystemPrompt !== undefined && { foregroundPromptDigest: sha256Hex(t.foregroundSystemPrompt) }),
-    deferLoading: t.deferLoading === true,
-    maxOutputBytes: t.maxOutputBytes ?? null,
-    timeoutMs: t.timeoutMs ?? null,
-    schema: normalizeJsonSchemaDeterministically(t.schema),
-  };
-}
-
 function toolIdentity(tool: EngineToolSpec, declaration = toolDeclaration(tool)): string {
-  return sha256Hex(canonicalJsonStringify({
-    ...declaration,
-    supportsIdempotentReplay: tool.supportsIdempotentReplay === true,
-    supportsCasPrecondition: tool.supportsCasPrecondition === true,
-    isBatchWrapper: tool.isBatchWrapper === true,
-  }));
+  return sha256Hex(canonicalJsonStringify(declaration));
 }
 
 function freezeCatalog(tools: readonly EngineToolSpec[]): readonly EngineToolSpec[] {
@@ -176,7 +153,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   function bindAuthority(authorityId?: string) {
     if (!sharedJournal) return;
     const resources = journalResources(journal, authorityId);
-    (resources.policies ??= new Set()).add(policyReader);
+    registerPolicyReader(resources, policyReader);
     resources.locks ??= locks ?? new ResourceLockCoordinator();
     if (locks && !journal.tryAcquireExecutionSlot && resources.locks !== locks)
       throw new TypeError("This journal authority is already bound to another resource lock coordinator.");
@@ -963,6 +940,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     if (!terminal) throw new Error("Closed run is missing its terminal.");
     // Reattaching the original payer may acknowledge a failed or lost
     // payment. No driver, new claim or replacement terminal is needed.
+    if (!snap.budgetIntents) snap = (await readRecoveryView(journal, runId, snap))?.snapshot ?? snap;
     const header = snap.persistedSpec;
     const payer = claimOpts?.governance?.budgetLease ?? options.defaultGovernance?.budgetLease;
     if (!claimOpts?.reconnect?.cancelOnly && header?.budgetSpec?.externalAuthorityRequired && payer) {
@@ -1173,11 +1151,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         // The parent's prefix is fixed by the first committed fork.
         input: frozenParts, ...(!childRequest ? { history } : {}), toolVisibilityStrategyId: toolVisibility?.id ?? null,
         contextTransformId: frozenSpec.contextTransform?.id ?? null,
-        tools: descriptors.map((d, index) => ({ ...d,
-          supportsIdempotentReplay: frozenTools[index]!.supportsIdempotentReplay === true,
-          supportsCasPrecondition: frozenTools[index]!.supportsCasPrecondition === true,
-          isBatchWrapper: frozenTools[index]!.isBatchWrapper === true,
-        })),
+        tools: descriptors,
       };
     };
     const payloadDigest = privateCall ? inputId : "engine-open-v2:" + sha256Hex(canonicalJsonStringify(openingPayload()));
@@ -1576,7 +1550,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           const known = Object.hasOwn(identities, tool.name);
           if (!known && header?.catalogRev === undefined &&
               (header?.allowedTools?.includes(tool.name) ?? header?.policyAuthorityRequired)) return true;
-          if (known || tool.reconcile) checkpointBindings.set(tool.name, tool);
+          if ((known || tool.reconcile) && !checkpointBindings.has(tool.name)) checkpointBindings.set(tool.name, tool);
           return false;
         }));
         const inputIndex = openingInputIndex(reconstructed, undefined, false);
@@ -2269,6 +2243,3 @@ export async function runAgent(
   return engine.run(spec);
 }
 
-function sha256Hex(text: string): string {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
-}

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   acquireCrossProcessFileLock,
   createAgentEngine,
+  RunTreeCoordinator,
   type CreateAgentEngineOptions,
   type EngineControlSurface,
   type FactEvent,
@@ -158,22 +159,15 @@ export function executionAuthority(journal: FileTransactionalJournal, spill?: Bo
       const terminal = snapshot?.terminal;
       if (terminal?.status !== "uncertain" || !terminal.unconfirmedEffects.length || !snapshot?.checkpoint)
         throw Error("此指派没有可核实的已封存写入");
-      const proofs = terminal.unconfirmedEffects.flatMap((effect) => {
-        const { callKey } = effect;
-        const intent = snapshot.checkpoint!.intentStates[callKey];
-        if (
-          !intent ||
-          intent.effectIdempotencyKey !== effect.effectIdempotencyKey ||
-          intent.toolName !== effect.toolName
-        )
-          throw Error("无法将未决效果关联到原派发");
+      const writers = await RunTreeCoordinator.locateUnconfirmedWriters(journal, snapshot);
+      const proofs = [...writers].flatMap(([callKey, { runId, intent }]) => {
         return [intent.priorWriter, intent].flatMap((writer) => {
           if (!writer) return [];
           if (!writer.dispatchPermit && writer.dispatchVersion === undefined)
             throw Error("缺少写者派发凭据");
           return [
             {
-              callKey,
+              runId, callKey,
               ...(writer.jobId && { jobId: writer.jobId }),
               ...(writer.dispatchPermit
                 ? { dispatchPermit: writer.dispatchPermit }
@@ -182,18 +176,18 @@ export function executionAuthority(journal: FileTransactionalJournal, spill?: Bo
           ];
         });
       });
-      for (const proof of proofs) {
-        if (await journal.isWriterVerifiedTerminated(binding.runId, proof.callKey)) continue;
+      for (const { runId, ...proof } of proofs) {
+        if (await journal.isWriterVerifiedTerminated(runId, proof.callKey)) continue;
         const key = digest(JSON.stringify([openFactDigest, proof]));
-        const receipt = await controls().submit(binding.runId, "confirmed-stop:" + key, {
+        const receipt = await controls().submit(runId, "confirmed-stop:" + key, {
           type: "writer_termination_proof",
           ...proof,
           evidence: "Owner verified final write exclusion: " + openFactDigest,
         });
         if (receipt.status !== "consumed") throw Error("写者终止凭据未被采纳");
       }
-      for (const effect of terminal.unconfirmedEffects)
-        if (!(await journal.isWriterVerifiedTerminated(binding.runId, effect.callKey)))
+      for (const [key, { runId }] of writers)
+        if (!(await journal.isWriterVerifiedTerminated(runId, key)))
           throw Error("尚未证实全部旧写入已停止");
     },
     async inspect(binding) {

@@ -87,7 +87,7 @@ export interface ToolInspection {
   /** The authority of an approval covers this policy and these arguments only. */
   readonly scope: string;
   confirm(ticket: PromptIdentity): Promise<ConfirmationDecision | "steward">;
-  execute(context: ToolExecutionContext): Promise<ToolResult>;
+  execute(context: ToolExecutionContext, onRefusal?: (cause: unknown) => never): Promise<ToolResult>;
 }
 
 export type ToolSecurity = ReturnType<typeof createToolSecurity>;
@@ -287,12 +287,27 @@ export function createToolSecurity(opts: ToolSecurityOptions) {
         });
         return "steward";
       },
-      async execute(live) {
-        live.abortSignal?.throwIfAborted();
-        assertCapability();
-        guard.consume(tool.name);
-        records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted" } }));
-        return originalExecute(tool, input, { ...augmentedContext, ...live, authorizeFileAccess: augmentedContext.authorizeFileAccess });
+      async execute(live, onRefusal) {
+        let entered = false;
+        try {
+          live.abortSignal?.throwIfAborted();
+          return await originalExecute({
+            ...tool,
+            call(args, ctx) {
+              // Device admission may wait or refuse. Charge at actual entry.
+              ctx.abortSignal?.throwIfAborted();
+              assertCapability();
+              ctx.assertCanStart?.();
+              guard.consume(tool.name);
+              entered = true;
+              records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted" } }));
+              return tool.call(args, ctx);
+            },
+          }, input, { ...augmentedContext, ...live, authorizeFileAccess: augmentedContext.authorizeFileAccess });
+        } catch (error) {
+          if (!entered) onRefusal?.(error);
+          throw error;
+        }
       },
     };
   };

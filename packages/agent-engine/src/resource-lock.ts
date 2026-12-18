@@ -20,6 +20,8 @@ export interface ResourceLockLease {
 
 // A live journal keeps its local queue (including late writers) reachable. An authority
 // name alone must not keep old journals, engines or their recovery state alive.
+type PolicyReader = WeakRef<(id: string) => import("./run-spec.js").ParentAuthority | undefined>;
+
 interface JournalResources {
   authorityId?: string;
   /** Route a committed control to its in-process driver even while an acknowledgement is pending. */
@@ -29,7 +31,7 @@ interface JournalResources {
   }>;
   locks?: ResourceLockCoordinator;
   /** Readers of live policy bindings; the ledger remains the epoch authority. */
-  policies?: Set<WeakRef<(id: string) => import("./run-spec.js").ParentAuthority | undefined>>;
+  policies?: Set<PolicyReader>;
   /** The last local terminal consumer can request retirement at the current ledger cut. */
   retainEphemeral?: (runId: string) => (() => boolean) | undefined;
   confirmLateJob?: (runId: string, key: string, permit: string, job: string) => boolean;
@@ -37,6 +39,18 @@ interface JournalResources {
     track: import("./memory-journal.js").MemoryJournal["trackLocalAttempt"]) =>
       import("./budget-lineage.js").MemoryBudgetOwners) => import("./budget-lineage.js").MemoryBudgetOwners;
 }
+const retiredReaders = new FinalizationRegistry<{ readers: WeakRef<Set<PolicyReader>>; reader: PolicyReader }>(
+  ({ readers, reader }) => readers.deref()?.delete(reader),
+);
+
+export function registerPolicyReader(resources: JournalResources, reader: PolicyReader) {
+  const readers = resources.policies ??= new Set();
+  const live = reader.deref();
+  if (!live || readers.has(reader)) return;
+  readers.add(reader);
+  retiredReaders.register(live, { readers: new WeakRef(readers), reader });
+}
+
 const ports = new WeakMap<JournalPort, JournalResources>();
 const named = new Map<string, WeakRef<JournalResources>>();
 const retired = new FinalizationRegistry<string>(id => {

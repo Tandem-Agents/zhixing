@@ -185,6 +185,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       effectClass: "external",
       effectIdempotencyKey: "r:p",
       dispatchPermit: mode === "legacy-no-permit" ? undefined : "original",
+      supportsIdempotentReplay: idempotent || mode === "legacy-no-permit",
       argsDigest: computeArgsDigest({}),
       args: {},
       targetResources: ["workspace:p"],
@@ -213,6 +214,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
           effectClass: "external",
           schema: { type: "object", properties: {} },
           supportsIdempotentReplay: idempotent || mode === "legacy-no-permit",
+          conflictDomain: "workspace",
           reconcile: async () =>
             mode === "unknown" || mode === "legacy-no-permit" || idempotent
               ? { state: "unknown", writerStopped: false }

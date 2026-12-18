@@ -11,6 +11,12 @@ import { bindInput } from "./engine-input.js";
 import { digest, settlementBlock } from "./engine-transcript.js";
 import { executionAuthority } from "./engine-driver.js";
 import { bindTools } from "./host-tools.js";
+import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
+import { BoundaryRegistry, SecurityPipeline } from "@zhixing-ai/core/security";
+import { emptyDeviceCapacityBudget } from "@zhixing-ai/core/resources";
+import { createToolSecurity } from "@zhixing-ai/orchestrator/security";
+import { governToolExecution } from "@zhixing-ai/orchestrator/runtime";
+import type { ToolDefinition } from "@zhixing-ai/core/types";
 
 const target = { provider: "test", endpoint:"local", model:"m", authDomain:"t", protocol:"openai-responses" } as const;
 const usage = { ...emptyNormalizedUsage(), totalInputTokens: 3, uncachedInputTokens: 3, outputTokens: 2 };
@@ -41,6 +47,155 @@ async function fixture() {
   };
   return { home, fresh, journal, binding, requests, modelPort };
 }
+
+it.each([false, true])("rechecks a queued tool after a previous effect becomes uncertain, already active=%s", async active => {
+  let open!: () => void, second!: () => void;
+  const admitted = new Promise<void>(resolve => { open = resolve; });
+  const ready = new Promise<void>(resolve => { second = resolve; });
+  const starts: string[] = [];
+  const catalog = ["first", "later"].map(name => ({
+    name, description: name, inputSchema: base.schema, effectClass: "stateful_local",
+    boundaries: [{ boundaryType: "app-state", access: "write", dynamic: false }],
+    async call() {
+      starts.push(name);
+      if (name === "first") { await ready; throw Error("unknown"); }
+      second();
+      return { content: "ok" };
+    },
+  } as ToolDefinition));
+  const pipeline = new SecurityPipeline({ toolBoundaryRegistry: BoundaryRegistry.fromTools(catalog) });
+  const charged = vi.spyOn(pipeline.getExecutionGuard(), "consume");
+  const atomic = emptyDeviceCapacityBudget();
+  atomic.occupancy.slots = 1;
+  let acquired = 0;
+  const security = createToolSecurity({ pipeline,
+    securityApproval: { contextId: { kind: "main" } } as never, sessionType: "ci", broker: new ConfirmationBroker(),
+    originalExecute: governToolExecution((tool, args, ctx) => tool.call(args, ctx), {
+      serviceClass: "workload-interactive", atomic, preferred: atomic, maxWaitMs: 2000,
+      arbiter: { async acquire() {
+        if (++acquired === 2 && !active) { second(); await admitted; }
+        return { kind: "granted", permit: { tryBegin: () => ({ complete() {}, claim() {} }), release() {} } };
+      } } as never,
+    }),
+  });
+  const { tools, policy } = bindTools({ security, tools: catalog, toolContext: { workingDirectory: "." },
+    envelope: { control: {}, correctness: {} } } as never, list => list.map(t => ({
+      ...base, name: t.name, resolveResources: () => ["docs:" + t.name],
+      async execute(args, ctx) {
+        return (await t.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey,
+          abortSignal: ctx.abortSignal, assertCanStart: ctx.assertCanStart })).content;
+      },
+    })), "r", { control: async () => {} } as never);
+  let calls = 0;
+  const engine = createAgentEngine({ modelPort: { canContinue: () => false, async *stream() {
+    if (calls++) return yield { type: "turn_end", stopReason: "end_turn" };
+    for (const [sourceIndex, tool] of tools.entries()) {
+      const ref = { sourceIndex, providerCallId: tool.name };
+      yield { type: "tool_call_start", ...ref, name: tool.name };
+      yield { type: "tool_call_delta", ...ref, argsFragment: "{}" };
+      yield { type: "tool_call_end", ...ref };
+    }
+    yield { type: "turn_end", stopReason: "tool_use" };
+  } } });
+  const run = await engine.open("r", { target, tools, input: "write", governance: { policyGate: policy },
+    limits: { deadlineMs: 5000 } }, "i");
+  try {
+    for await (const { event } of engine.observe(run)) {
+      if (event.type === "tool_settled" && event.settlement.toolName === "first") open();
+      if (event.type === "run_terminal") break;
+    }
+    const end = await run.waitForTerminal();
+    expect(end.status).toBe("uncertain");
+    expect(acquired).toBe(2);
+    expect(starts).toEqual(active ? ["first", "later"] : ["first"]);
+    expect(charged).toHaveBeenCalledTimes(starts.length);
+    expect(end.settlements[1]?.executionStarted).toBe(active ? true : undefined);
+  } finally { open(); second(); }
+});
+
+it.each(["ok", "lost", "capacity", "permission"])("spends one rate allowance only on actual business entry: %s", async mode => {
+  const action = vi.fn(async () => {
+    if (mode === "lost") throw Error("failed after entry");
+    return { content: "done" };
+  });
+  const tool = { name: base.name, description: "record", inputSchema: base.schema, effectClass: "stateful_local",
+    boundaries: [{ boundaryType: "app-state", access: "write", dynamic: false }], call: action } as ToolDefinition;
+  const pipeline = new SecurityPipeline({ toolBoundaryRegistry: BoundaryRegistry.fromTools([tool]) });
+  const charged = vi.spyOn(pipeline.getExecutionGuard(), "consume");
+  const atomic = emptyDeviceCapacityBudget();
+  atomic.occupancy.slots = 1;
+  const security = createToolSecurity({
+    pipeline, securityApproval: { contextId: { kind: "main" } } as never,
+    sessionType: "ci", broker: new ConfirmationBroker(),
+    originalExecute: governToolExecution((t, args, ctx) => t.call(args, ctx), {
+      serviceClass: "workload-interactive", atomic, preferred: atomic, maxWaitMs: 5,
+      arbiter: { acquire: async () => mode === "capacity" ? { kind: "backpressured", blockedBy: "slots", retryAfterMs: 1 }
+        : { kind: "granted", permit: { tryBegin: () => ({ complete() {}, claim() {} }), release() {} } } } as never,
+    }),
+  });
+  const engineRun = { authorize: async () => { if (mode === "permission") throw Error("revoked"); } };
+  const { tools, policy } = bindTools({ security, tools: [tool], toolContext: { workingDirectory: "." },
+    envelope: { control: { engineRun }, correctness: {} } } as never, list => list.map(t => ({
+      ...base, async execute(args, ctx) {
+        return (await t.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey, abortSignal: ctx.abortSignal })).content;
+      },
+    })), "r", { control: async () => {} } as never);
+  const { modelPort } = await fixture();
+  const seen: unknown[] = [];
+  const engine = createAgentEngine({ modelPort: {
+    ...modelPort, stream(req) { seen.push(req.priorToolActivity); return modelPort.stream(req); },
+  } });
+  const run = await engine.open("r", { target, tools, input: "record", governance: { policyGate: policy } }, "i");
+  const end = await run.waitForTerminal();
+  const started = mode === "ok" || mode === "lost";
+  expect(action).toHaveBeenCalledTimes(started ? 1 : 0);
+  expect(charged).toHaveBeenCalledTimes(started ? 1 : 0);
+  expect(end.settlements[0]?.executionStarted).toBe(started ? true : undefined);
+  expect(end.unconfirmedEffects).toHaveLength(mode === "lost" ? 1 : 0);
+  expect(seen).toEqual(["none", started ? "started" : "none"]);
+});
+
+it.each([false, true])("routes verified stop evidence to the actual foreground dispatch, child=%s", async child => {
+  const { fresh, journal, binding } = await fixture();
+  const starts: { id: string; key: string }[] = [];
+  const seen = new Set<string>();
+  const modelPort: ModelPort = {
+    canContinue: () => false,
+    async *stream({ runId }) {
+      if (seen.has(runId)) return yield { type: "turn_end", stopReason: "end_turn", usage };
+      seen.add(runId);
+      yield { type: "tool_call_start", ...id, name: child && runId === binding.runId ? "delegate" : "save" };
+      yield { type: "tool_call_delta", ...id, argsFragment: "{}" };
+      yield { type: "tool_call_end", ...id };
+      yield { type: "turn_end", stopReason: "tool_use", usage };
+    },
+  };
+  const tools: EngineToolSpec[] = [
+    { ...base, name: "delegate", executionMode: "foreground",
+      async execute() { return { kind: "delegate", input: "child", allowedTools: ["save"] }; } },
+    { ...base, name: "save", async execute(_, ctx) {
+      starts.push({ id: ctx.runId, key: ctx.callKey });
+      throw new Error("lost response");
+    } },
+  ];
+  const engine = createAgentEngine({ journal, modelPort });
+  const h = await engine.open(binding.runId, { target, input: "save", tools, limits: { deadlineMs: 8000 } }, binding.inputDigest);
+  const end = await h.waitForTerminal();
+  expect(end.status).toBe("uncertain");
+  expect(starts).toHaveLength(1);
+  const owner = starts[0]!;
+  expect(owner.id !== binding.runId).toBe(child);
+  expect(end.unconfirmedEffects[0]?.callKey).toBe(owner.key);
+  const authority = executionAuthority(fresh());
+  const proof = "sha256:" + "0".repeat(64);
+  await expect(authority.verifyWriterStop!({ ...binding, inputDigest: "other" }, proof)).rejects.toThrow();
+  expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(false);
+  await authority.verifyWriterStop!(binding, proof);
+  await authority.verifyWriterStop!(binding, proof);
+  expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(true);
+  expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(0);
+  expect((await journal.snapshot(binding.runId))?.terminal).toEqual(end);
+}, 15000);
 
 it.each(["cancel", "denied-in-executor", "denied-in-engine", "late-denial", "late-approval"] as const)(
   "reclaims a parked approval through its owner once: %s", async mode => {

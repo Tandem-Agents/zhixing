@@ -2,6 +2,11 @@ import type { EngineLimits, NormalizedTokenUsage, StructuredEngineError, UsageLi
 
 export const NON_COOPERATIVE_ABORT_GRACE_MS = 50;
 
+/** Applies only while an invocation is active. A parked job or approval has its own due time. */
+export function activeToolTimeout(timeoutMs?: number) {
+  return timeoutMs && timeoutMs > 0 && Number.isSafeInteger(timeoutMs) ? timeoutMs : 60_000;
+}
+
 /** Node truncates delays above INT32_MAX to 1 ms. Keep the original absolute
  * deadline across timer segments and changes to the wall clock. */
 export function scheduleDeadline(deadlineAtMs: number, fire: () => void, unref = false) {

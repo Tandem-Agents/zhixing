@@ -429,6 +429,7 @@ export function createMcpHub(
         }));
         return {
           content: formatMcpPublicFailure(serverId, toolName, unavailableFailure),
+          executionEvidence: { effectNotStarted: true, writerStopped: true, noExternalJob: true },
           isError: true,
         };
       }
@@ -466,12 +467,14 @@ export function createMcpHub(
         // abort 让异常冒泡，交 tool-executor 统一中断；其余协议 / 连接错误转无秘密 McpPublicFailure。
         if (callOptions.signal?.aborted) throw err;
         failure = classifyMcpPublicFailure("call-tool", err);
-        result = "failure";
+        // After handoff the transport cannot rule out delivery. An explicit
+        // error result above is a receipt, a lost reply is not.
         const formatted = formatMcpPublicFailure(serverId, toolName, failure);
         outputChars = formatted.length;
         return {
           content: formatted,
           isError: true,
+          executionEvidence: { writerStopped: false, effectFailedCleanly: false },
         };
       } finally {
         records?.record(() => ({

@@ -1,4 +1,4 @@
-import { recordedParent, isCurrentWriter, childMembership, JournalOperationFailure } from "./journal-state-reducer.js";
+import { isEffectWriter, recordedParent, isCurrentWriter, childMembership, JournalOperationFailure } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import { effectKey, subrunCallKey } from "./call-identity.js";
 import { releaseForeground, type ForegroundOwner } from "./foreground.js";
@@ -114,6 +114,53 @@ interface PendingSpawnEntry {
 type CancelChild = (childRunId: string) => Promise<RunTerminal | "detached" | "cancelled">;
 
 export class RunTreeCoordinator {
+  /** A parent terminal includes effects of its still-bound foreground subtree.
+   * Only committed child openings and the actual dispatch can name a writer. */
+  static async locateUnconfirmedWriters(journal: JournalPort, root: JournalRunSnapshot) {
+    const writers = new Map<string, { runId: string; intent: Readonly<import("./contracts.js").JournalDispatchState> }>();
+    const seen = new Set<string>();
+    const unresolved = root.terminal?.unconfirmedEffects ?? [];
+    const visit = async (run: JournalRunSnapshot, effects: typeof unresolved) => {
+      if (!run.closed || run.terminal?.runId !== run.runId || run.terminal.status !== "uncertain" ||
+          !run.checkpoint || seen.has(run.runId)) throw Error("Cannot establish the original writer.");
+      seen.add(run.runId);
+      const pending = new Map(effects.map(effect => [effect.callKey, effect]));
+      for (const effect of effects) {
+        const intent = run.checkpoint.intentStates[effect.callKey];
+        if (!intent) continue;
+        if (writers.has(effect.callKey) || !isEffectWriter(intent) || intent.callKey !== effect.callKey ||
+            intent.effectIdempotencyKey !== effect.effectIdempotencyKey || intent.toolName !== effect.toolName ||
+            !resourceKeysWithin(intent.targetResources, effect.targetResources))
+          throw Error("Unconfirmed effect does not match its dispatch.");
+        writers.set(effect.callKey, { runId: run.runId, intent });
+        pending.delete(effect.callKey);
+      }
+      if (!pending.size) return;
+      for (const [id, membership] of childMembership(run.facts)) {
+        if (membership !== "foreground") continue;
+        const origin = run.facts.findLast(f => f.type === "subrun_spawned" && f.childRunId === id);
+        const child = await journal.snapshot(id, { checkpoint: true });
+        if (origin?.type !== "subrun_spawned" || !origin.childInputId || origin.runId !== run.runId ||
+            child?.runId !== id || child.openInputId !== origin.childInputId || child.openingPending ||
+            !child.facts.some(f => f.type === "run_opened" && f.runId === id && f.inputId === origin.childInputId) ||
+            recordedParent(child) !== run.runId || child.facts.some(f => f.type === "subrun_promoted_to_background")) continue;
+        if (origin.parentCallKey && !run.checkpoint.intentStates[origin.parentCallKey]?.foreground) continue;
+        const owned = child.terminal?.unconfirmedEffects.filter(effect => {
+          const parent = pending.get(effect.callKey);
+          return parent && parent.effectIdempotencyKey === effect.effectIdempotencyKey && parent.toolName === effect.toolName &&
+            resourceKeysWithin(parent.targetResources, effect.targetResources) && resourceKeysWithin(effect.targetResources, parent.targetResources);
+        });
+        if (!owned?.length) continue;
+        await visit(child, owned);
+        for (const effect of owned) pending.delete(effect.callKey);
+        if (!pending.size) return;
+      }
+      throw Error("No committed foreground dispatch owns this effect.");
+    };
+    await visit(root, unresolved);
+    return writers;
+  }
+
   private readonly foregroundChildrenByParent = new Map<string, Map<string, ManagedSubRunLink>>();
   private readonly pendingSpawnsByParent = new Map<string, Map<string, PendingSpawnEntry>>();
   private readonly linksByChildId = new Map<string, ManagedSubRunLink>();

@@ -30,6 +30,7 @@ import {
   writeFileWithCas,
 } from "../file-cas.js";
 import { adaptToolDefinitionToEngineSpec, createBuiltinToolPort } from "../tool-port.js";
+import { createSkillMaterializeTool } from "../skill-v2.js";
 import { createWriteTool } from "../write.js";
 
 const TEST_TARGET: ModelTargetDescriptor = {
@@ -72,6 +73,47 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
   afterEach(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   });
+
+  it.each([false, true])("binds the exported file independently of its package, changed=%s", async changed => {
+    if (process.platform !== "win32") return;
+    const file = path.join(tmpDir, "document.txt");
+    const alias = path.join(tmpDir, "original.txt");
+    await fs.writeFile(file, "original");
+    await fs.link(file, alias);
+    const original = await computeFileResourceVersion(file);
+    const journal = new FileTransactionalJournal({ rootDir: path.join(tmpDir, "journal") });
+    const load = vi.fn(async () => ({ resource: "text", packageVersion: "package-v1", content: "export" }));
+    const tool = createSkillMaterializeTool({ readMaterializeResource: load } as never);
+    const tools = createBuiltinToolPort([tool], {
+      workingDirectory: tmpDir, durableReceiptDir: receiptDir, fenceVerifier: journal.createFenceVerifier(),
+    });
+    const modelPort = makeScriptedPort([async function* () {
+      const id = { sourceIndex: 0, providerCallId: "export" };
+      yield { type: "tool_call_start", ...id, name: tool.name };
+      yield { type: "tool_call_delta", ...id, argsFragment: JSON.stringify({
+        id: "user:sample", resource: "text", expectedVersion: "package-v1", path: " document.txt ", overwrite: true,
+      }) };
+      yield { type: "tool_call_end", ...id };
+      yield { type: "turn_end", stopReason: "tool_use" };
+    }]);
+    const policyGate: PolicyGate = { authorize: c => ({ decision: "require_approval", policyRev: "1",
+      ticket: { ...c, requestId: "export", deadlineMs: Date.now() + 30000 } }) };
+    const engine = createAgentEngine({ journal, modelPort });
+    const handle = await engine.open("r", { target: TEST_TARGET, input: "export", tools, governance: { policyGate } }, "i");
+    await vi.waitFor(async () => expect((await journal.getParkedState("r"))?.pendingApprovals[0]?.ticket.expectedResourceVersion)
+      .toBe(original), { timeout: 5000 });
+    if (changed) await fs.writeFile(file, "external");
+    await engine.submit("r", "reply", { type: "approval_decision", requestId: "export", approved: true });
+    const end = await handle.waitForTerminal();
+    expect(await fs.readFile(file, "utf8")).toBe(changed ? "external" : "export");
+    expect(await fs.readFile(alias, "utf8")).toBe(changed ? "external" : "original");
+    expect(load).toHaveBeenCalledTimes(changed ? 0 : 1);
+    expect((await journal.read("r")).filter(row => row.entry.kind === "dispatch_intent")).toHaveLength(changed ? 0 : 1);
+    if (!changed) {
+      expect(end.settlements[0]!.writeReceipt?.resourceVersionAfter).toBe(await computeFileResourceVersion(file));
+      expect((await tools[0]!.reconcile!(end.settlements[0]!.callKey)).state).toBe("committed");
+    }
+  }, 20000);
 
   it("refuses write & edit with 0 overwrite when external writer changes file version before CAS commit", async () => {
     const targetFile = path.join(tmpDir, "memo.txt");
@@ -1182,7 +1224,6 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
       };
 
     const waitRunParked = async (
-      eng: ReturnType<typeof createAgentEngine>,
       h: Awaited<ReturnType<ReturnType<typeof createAgentEngine>["open"]>>,
     ): Promise<void> => {
       for (let i = 0; i < 200; i++) {
@@ -1243,7 +1284,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
         "in-posix-ok",
       );
-      await waitRunParked(eng, h);
+      await waitRunParked(h);
       await eng.submit("r-bug4-posix-ok", "cmd-posix-ok", {
         type: "approval_decision",
         requestId: "req-posix-ok",
@@ -1284,7 +1325,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
         "in-posix-abs",
       );
-      await waitRunParked(eng, h);
+      await waitRunParked(h);
       // External writer creates the file during approval wait!
       await fs.writeFile(posixAbsent, "external-created-during-approval", "utf8");
       await eng.submit("r-bug4-posix-abs", "cmd-posix-abs", {
@@ -1341,7 +1382,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
         "in-posix-managed-drift",
       );
-      await waitRunParked(eng, h);
+      await waitRunParked(h);
       await fs.writeFile(posixManagedDrift, "v1b-external-edit", "utf8");
       await eng.submit("r-bug4-posix-managed-drift", "cmd-posix-managed-drift", {
         type: "approval_decision",
@@ -1401,7 +1442,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
           `in-${mode}`,
         );
         if (mode === "via_ticket") {
-          await waitRunParked(eng, h);
+          await waitRunParked(h);
           await eng.submit(runId, `cmd-${mode}`, {
             type: "approval_decision",
             requestId: `req-${mode}`,
@@ -1454,7 +1495,7 @@ describe("Unit 2 Local Effect Leaves: File CAS, Durable Receipts, Fence Verifica
         },
         "in-strong-ok",
       );
-      await waitRunParked(eng, h);
+      await waitRunParked(h);
       await eng.submit("r-bug4-strong", "cmd-strong-ok", {
         type: "approval_decision",
         requestId: "req-strong-ok",

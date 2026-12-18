@@ -16,7 +16,7 @@ import {
   type PersistedBudgetSpec,
 } from "./contracts.js";
 import type { RunCommitChannel } from "./commit-channel.js";
-import { applyJournalEntriesToState, attemptsBeforeLocalPromotion, chargesAt, childMembership, createInitialReducedRunState, deepCloneAndFreeze,
+import { readRecoveryView, applyJournalEntriesToState, attemptsBeforeLocalPromotion, chargesAt, childMembership, createInitialReducedRunState, deepCloneAndFreeze,
   dictionary, projectRunControls, type RunControlSnapshot, type ReducedRunJournalState } from "./journal-state-reducer.js";
 import { rootBudgetCoordStreamId, type EphemeralRun, type MemoryJournal } from "./memory-journal.js";
 import { journalResources } from "./resource-lock.js";
@@ -699,20 +699,21 @@ export class SharedBudgetLineageCoordinator {
     targetRunId: JournalAddress,
     mustExist = false,
   ): Promise<RunControlSnapshot | undefined> {
-    if (!this.journal.isDurable) {
+    const read = async () => {
       const snap = await this.journal.snapshot(targetRunId);
-      if (snap) this.bindAuthority(snap.authorityId);
-      return snap && projectRunControls(snap);
-    }
+      if (!snap) return;
+      this.bindAuthority(snap.authorityId);
+      return typeof targetRunId === "string" && !snap.budgetIntents
+        ? (await readRecoveryView(this.journal, targetRunId, snap))?.snapshot
+        : projectRunControls(snap);
+    };
+    if (!this.journal.isDurable) return read();
     const retryDelaysMs = [5, 10] as const;
     let lastErr: unknown;
     for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
       try {
-        const snap = await this.journal.snapshot(targetRunId);
-        if (snap !== undefined) {
-          this.bindAuthority(snap.authorityId);
-          return projectRunControls(snap);
-        }
+        const snap = await read();
+        if (snap) return snap;
         if (!mustExist) {
           return undefined;
         }

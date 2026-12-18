@@ -782,15 +782,15 @@ export interface ExternalJobCancelOutcome {
 /**
  * Optional structured execution evidence attached to an Error thrown by `ToolPort.execute()`.
  * The three axes are strictly orthogonal — NO field ever infers another axis once `execute()` has been invoked:
- *   1. Effect outcome (`effectFailedCleanly` / `effectNotStarted` — honored ONLY when `writerStopped` or `finalCommitEpochFenced` is also true, preventing an unstopped queued edit from clearing `uncertain`);
+ *   1. Effect outcome (`effectFailedCleanly` / `effectNotStarted` — honored ONLY when the writer can no longer commit, preventing an unstopped queued edit from clearing `uncertain`);
  *   2. Writer liveness (`writerStopped` / `finalCommitEpochFenced`) — sole condition for releasing the call's target resource lock;
  *   3. External job creation (`noExternalJob`) — sole condition for excluding a post-dispatch call from bare `jobId` ownership candidates.
  * Absent verified evidence on a given axis, that axis fails closed (`uncertain` effect, target resource lock retained, external `jobId` ambiguity preserved).
  */
 export interface ThrownToolExecutionEvidence {
-  /** True ONLY when the tool adapter verified zero external/local mutation had started at error time (requires `writerStopped`/`finalCommitEpochFenced` to clear `uncertain` or release target lock; NEVER implies `writerStopped` or `noExternalJob`). */
+  /** True ONLY when the tool adapter verified zero external/local mutation had started at error time (requires verified stop to clear `uncertain` or release target lock; NEVER implies `writerStopped` or `noExternalJob`). */
   readonly effectNotStarted?: boolean;
-  /** True ONLY when the tool adapter verified the failure left zero unconfirmed effect (requires `writerStopped` or `finalCommitEpochFenced`; NEVER implies `noExternalJob`). */
+  /** True ONLY when the tool adapter verified the failure left zero unconfirmed effect (requires `writerStopped` in the current epoch; NEVER implies `noExternalJob`). */
   readonly effectFailedCleanly?: boolean;
   /** True ONLY when the tool adapter verified the writer and all in-flight writes have fully stopped (NEVER implies `effectFailedCleanly` or `noExternalJob`). */
   readonly writerStopped?: boolean;
@@ -803,8 +803,8 @@ export interface ThrownToolExecutionEvidence {
 export interface ExternalJobControlHandle {
   /**
    * Request cancellation of an external job. A bare `void` resolution acknowledges receipt of the stop request
-   * only and does NOT release target resource lock protection until `writerStopped: true`,
-   * `finalCommitEpochFenced: true`, `onSettled` resolution, or verified `writer_termination_proof`.
+   * only and does NOT release target resource lock protection until verified termination,
+   * expiry of a final-commit-fenced epoch, or `onSettled` resolution.
    */
   readonly cancel?: () => Promise<void | ExternalJobCancelOutcome>;
   /** Optional promise that resolves ONLY once the background job and all in-flight writes have truly terminated. */
@@ -925,6 +925,9 @@ export interface ReconcileResult {
 }
 
 export interface ToolExecutionRuntimeContext {
+  /** A trusted adapter that waits for another admission must recheck this
+   * invocation synchronously before entering its business operation. */
+  readonly assertCanStart?: () => void;
   /** Resources authorized at admission, for verification at the effect boundary. */
   readonly targetResources?: readonly NormalizedResourceKey[];
   /** Return completed output immediately. The engine owns clipping and deferred storage. */
@@ -984,10 +987,11 @@ export interface EngineToolSpec {
   readonly resolveResources?: (
     args: Readonly<Record<string, unknown>>,
   ) => Promise<readonly NormalizedResourceKey[]> | readonly NormalizedResourceKey[];
-  /** Optional read-only target version inspector used to bind `expectedResourceVersion` on approval tickets & acquire re-checks. */
+  /** A version binds the target. Undefined means inspection failed. Null explicitly
+   * declines automatic binding for an ordinary operation, never a strong precondition. */
   readonly inspectResourceVersion?: (
     args: Readonly<Record<string, unknown>>,
-  ) => Promise<string | undefined> | string | undefined;
+  ) => Promise<string | null | undefined> | string | null | undefined;
   /**
    * Optional pre-dispatch capability check for `(args, expectedResourceVersion)` so targets/platforms
    * unable to guarantee strong CAS preconditions fail closed BEFORE writing `dispatch_intent`.
@@ -1730,6 +1734,11 @@ export interface DurableParkedDependentCallRecord {
 }
 
 export interface FrozenStepToolSnapshot {
+  readonly backgroundJob?: true;
+  readonly requiresDurability?: true;
+  readonly supportsIdempotentReplay?: true;
+  readonly supportsCasPrecondition?: true;
+  readonly timeoutMs?: number;
   readonly foreground?: true;
   readonly projectsForegroundResult?: true;
   readonly foregroundPromptDigest?: string;
@@ -1965,6 +1974,7 @@ export interface JournalRecord {
     | { readonly kind: "fact"; readonly event: FactEvent }
     | {
         readonly kind: "dispatch_intent";
+        readonly supportsIdempotentReplay?: boolean;
         readonly executionMode?: EngineToolSpec["executionMode"];
         readonly foreground?: true;
         readonly nested?: NestedCallOrigin;
@@ -2064,6 +2074,7 @@ export interface ApprovalWaitOutcome {
 }
 
 export interface JournalDispatchState extends WriterStopState {
+  readonly supportsIdempotentReplay?: boolean;
   readonly nested?: NestedCallOrigin;
   readonly executionMode?: Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>["executionMode"];
   readonly foreground?: true;

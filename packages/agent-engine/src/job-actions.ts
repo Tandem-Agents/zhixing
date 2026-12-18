@@ -14,17 +14,25 @@ export const JOB_QUERY_LIMIT_MS = 3_000;
  * response cannot establish an outcome or transfer a control handle. */
 export async function queryEffect(
   spec: EngineToolSpec | undefined, callKey: string, jobId?: string, until?: number,
+  original?: { args: Readonly<Record<string, unknown>>; targetResources: readonly string[] },
 ): Promise<ReconcileResult> {
   const unknown = { state: "unknown" } as const;
   if (!spec?.reconcile) return unknown;
-  const remaining = until === undefined ? JOB_QUERY_LIMIT_MS : Math.max(0, until - Date.now());
+  const deadline = until ?? Date.now() + JOB_QUERY_LIMIT_MS;
+  const remaining = Math.max(0, deadline - Date.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
-      spec.reconcile(jobId ?? callKey),
+      (async () => {
+        if (jobId !== undefined && original && spec.resolveResources) {
+          const current = await spec.resolveResources(original.args);
+          if (Date.now() >= deadline || !current.length || !resourceKeysWithin(current, original.targetResources)) return unknown;
+        }
+        return spec.reconcile!(jobId ?? callKey);
+      })(),
       new Promise<ReconcileResult>(resolve => { timer = setTimeout(() => resolve(unknown), remaining); }),
     ]);
-    return jobId !== undefined && result.jobId !== undefined && result.jobId !== jobId ? unknown : result;
+    return jobId !== undefined && "jobId" in result && result.jobId !== undefined && result.jobId !== jobId ? unknown : result;
   } catch {
     return unknown;
   } finally {
@@ -153,8 +161,7 @@ export function jobInspector(channel: RunCommitChannel, consumed?: (id: string) 
     }
     if (decision.kind === "leave" || decision.kind === "follow") return decision;
     const match = decision.kind === "receipt" ? decision : undefined;
-    const writerStopped = match?.entry.payload.writerStopped === true || proof?.writerStopped === true ||
-      proof?.finalCommitEpochFenced === true;
+    const writerStopped = match?.entry.payload.writerStopped === true || proof?.writerStopped === true;
     if (!match && proof?.state !== "committed") return { kind: "stop" as const, writerStopped };
     const outcome = match?.entry.payload.outcome as ToolCompletedOutcome | undefined ?? proof?.outcome ??
       { kind: "completed" as const, content: "Confirmed prior effect." };

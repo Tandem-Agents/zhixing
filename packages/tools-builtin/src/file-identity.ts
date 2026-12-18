@@ -53,8 +53,12 @@ async function directoryEntry(file: string): Promise<string> {
 
 /** The same path survives mkdir and replacement. Entries cover directory aliases,
  * and the physical file id covers hard links. Keep all three for dispatch and CAS. */
-export async function resolveFileIdentity(requested: string) {
-  const realWriteTarget = await resolveTarget(requested);
+export async function resolveFileIdentity(requested: string, kind: "target" | "entry" = "target") {
+  // An entry replacement forbids a final symlink. Resolve the parent and
+  // inspect the entry itself, even while NTFS excludes a second target open.
+  const realWriteTarget = kind === "entry"
+    ? path.join(await resolveTarget(path.dirname(requested)), path.basename(requested))
+    : await resolveTarget(requested);
   const [entry, lexical, target] = await Promise.all([
     directoryEntry(realWriteTarget),
     requested === realWriteTarget ? undefined : directoryEntry(requested),

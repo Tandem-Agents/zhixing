@@ -82,7 +82,7 @@ import {
 } from "./schema-validator.js";
 import { consumeModelAttemptStream, racePromiseWithAbortSignal, readWhileActive } from "./stream-consumer.js";
 
-import { RUN_LIMITS, scheduleDeadline, usageLimit } from "./run-limits.js";
+import { RUN_LIMITS, scheduleDeadline, usageLimit, NON_COOPERATIVE_ABORT_GRACE_MS, waitForPort } from "./run-limits.js";
 import { isDirectMemoryJournal } from "./memory-journal.js";
 import { releaseProjection } from "./strategy-binding.js";
 import { stepPolicy, verifiedPricing } from "./run-spec.js";
@@ -767,7 +767,11 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     const checkControl = sharedJournal && !isDirectMemoryJournal(journal) ? async (signal: AbortSignal) => {
       const head = await readWhileActive(signal, async () => {
         let hint: number | undefined;
-        try { hint = await journal.peekRunVersionHint?.(ctx.runId); }
+        try {
+          // Active admission cannot depend on an optional observer hint.
+          const read = journal.peekRunVersionHint?.(ctx.runId);
+          if (read && await waitForPort(read, { signal, timeoutMs: NON_COOPERATIVE_ABORT_GRACE_MS })) hint = await read;
+        }
         catch { /* An optional hint cannot replace the original ledger. */ }
         if (signal.aborted || hint === ctx.commitChannel.version) return;
         const snapshot = await deps.budgetCoordinator.readLineageSnapshot(ctx.runId);

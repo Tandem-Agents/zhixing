@@ -29,7 +29,7 @@ const execFileAsync = promisify(execFile);
  *      - Opens existing target via `CreateFileW(GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING)`
  *        (zero write/delete sharing so unmanaged external writers are kernel-blocked with SHARING_VIOLATION!);
  *      - Computes SHA-256 while holding the kernel lock -> if mismatch closes with 0 bytes written;
- *      - Otherwise rewinds, writes staged bytes, `SetEndOfFile`, `FlushFileBuffers`, closes.
+ *      - Writes the checked inode, or atomically replaces the checked entry within an NTFS transaction.
  */
 const WIN32_JOB_RUNNER_CS = String.raw`
 using System;
@@ -221,6 +221,16 @@ internal static class ZhixingWin32JobRunner {
     IntPtr hTemplateFile
   );
 
+  [DllImport("ktmw32.dll", SetLastError = true)]
+  private static extern IntPtr CreateTransaction(IntPtr security, IntPtr id, uint opts, uint isolation, uint flags, uint timeout, IntPtr description);
+  [DllImport("ktmw32.dll", SetLastError = true)]
+  private static extern bool CommitTransaction(IntPtr transaction);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr CreateFileTransactedW(string name, uint access, uint share, IntPtr security, uint disposition,
+    uint flags, IntPtr template, IntPtr transaction, IntPtr context, IntPtr miniVersion);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool MoveFileTransactedW(string from, string to, IntPtr callback, IntPtr data, uint flags, IntPtr transaction);
+
   [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern IntPtr CreateFileWDirect(
     string lpFileName,
@@ -364,6 +374,22 @@ internal static class ZhixingWin32JobRunner {
       newSha256 = BytesToHex(sha.ComputeHash(newBytes));
     }
 
+    // Directory-entry replacement cannot use the in-place hard-link writer.
+    // NTFS retains write/delete exclusion after CloseHandle up to commit.
+    IntPtr tx = IntPtr.Zero;
+    if (Array.IndexOf(args, "--replace-entry") >= 0) {
+      tx = CreateTransaction(IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 0, IntPtr.Zero);
+      if (tx == IntPtr.Zero || tx == new IntPtr(-1)) {
+        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"open_error\",\"mutated\":false}");
+        return 2;
+      }
+    }
+    try { return CommitFile(targetPath, expectedSha256, stagedPath, resultPath, newBytes, newSha256, tx); }
+    finally { if (tx != IntPtr.Zero) CloseHandle(tx); }
+  }
+
+  private static int CommitFile(string targetPath, string expectedSha256, string stagedPath, string resultPath,
+    byte[] newBytes, string newSha256, IntPtr tx) {
     int[] shareRetryDelaysMs = new int[] { 5, 10, 20, 40, 80 };
     IntPtr hFile = IntPtr.Zero;
     int openErr = 0;
@@ -372,15 +398,11 @@ internal static class ZhixingWin32JobRunner {
         AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"aborted_before_open\",\"mutated\":false}");
         return 2;
       }
-      hFile = CreateFileWDirect(
-        targetPath,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ, // Mandatory NTFS kernel write/delete exclusion against ALL unmanaged processes!
-        IntPtr.Zero,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        IntPtr.Zero
-      );
+      hFile = tx == IntPtr.Zero
+        ? CreateFileWDirect(targetPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero)
+        : CreateFileTransactedW(targetPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero, tx, IntPtr.Zero, IntPtr.Zero);
       if (hFile != IntPtr.Zero && hFile != new IntPtr(-1)) {
         break;
       }
@@ -433,30 +455,39 @@ internal static class ZhixingWin32JobRunner {
         AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"aborted_before_write\",\"mutated\":false}");
         return 2;
       }
-      int offset = 0;
-      while (offset < newBytes.Length) {
-        int chunkLen = Math.Min(65536, newBytes.Length - offset);
-        byte[] slice = new byte[chunkLen];
-        Buffer.BlockCopy(newBytes, offset, slice, 0, chunkLen);
-        uint written;
-        if (!WriteFile(hFile, slice, (uint)chunkLen, out written, IntPtr.Zero) || written != (uint)chunkLen) {
-          int err = Marshal.GetLastWin32Error();
-          AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"write_error\",\"mutated\":true,\"win32Error\":" + err + "}");
+      if (tx != IntPtr.Zero) {
+        CloseHandle(hFile);
+        hFile = IntPtr.Zero;
+        if (!MoveFileTransactedW(stagedPath, targetPath, IntPtr.Zero, IntPtr.Zero, 1, tx) || !CommitTransaction(tx)) {
+          AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"write_error\",\"mutated\":true}");
           return 5;
         }
-        offset += chunkLen;
-      }
+      } else {
+        int offset = 0;
+        while (offset < newBytes.Length) {
+          int chunkLen = Math.Min(65536, newBytes.Length - offset);
+          byte[] slice = new byte[chunkLen];
+          Buffer.BlockCopy(newBytes, offset, slice, 0, chunkLen);
+          uint written;
+          if (!WriteFile(hFile, slice, (uint)chunkLen, out written, IntPtr.Zero) || written != (uint)chunkLen) {
+            int err = Marshal.GetLastWin32Error();
+            AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"write_error\",\"mutated\":true,\"win32Error\":" + err + "}");
+            return 5;
+          }
+          offset += chunkLen;
+        }
 
-      if (!SetEndOfFile(hFile)) {
-        int err = Marshal.GetLastWin32Error();
-        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"truncate_error\",\"mutated\":true,\"win32Error\":" + err + "}");
-        return 6;
-      }
+        if (!SetEndOfFile(hFile)) {
+          int err = Marshal.GetLastWin32Error();
+          AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"truncate_error\",\"mutated\":true,\"win32Error\":" + err + "}");
+          return 6;
+        }
 
-      if (!FlushFileBuffers(hFile)) {
-        int err = Marshal.GetLastWin32Error();
-        AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"flush_error\",\"mutated\":true,\"win32Error\":" + err + "}");
-        return 7;
+        if (!FlushFileBuffers(hFile)) {
+          int err = Marshal.GetLastWin32Error();
+          AtomicWriteText(resultPath, "{\"ok\":false,\"reason\":\"flush_error\",\"mutated\":true,\"win32Error\":" + err + "}");
+          return 7;
+        }
       }
       AtomicWriteText(
         resultPath,
@@ -464,7 +495,7 @@ internal static class ZhixingWin32JobRunner {
       );
       return 0;
     } finally {
-      CloseHandle(hFile);
+      if (hFile != IntPtr.Zero) CloseHandle(hFile);
     }
   }
 
@@ -1032,6 +1063,7 @@ export async function runWin32KernelCasWrite(input: {
   readonly targetPath: string;
   readonly expectedSha256Hex: string;
   readonly stagedContentPath: string;
+  readonly replaceEntry?: boolean;
   readonly signal?: AbortSignal;
   readonly beforeCommit?: () => Promise<void>;
   readonly onHelperReadyBeforeOpen?: (helperPid: number) => Promise<void> | void;
@@ -1051,6 +1083,7 @@ export async function runWin32KernelCasWrite(input: {
       runnerExe,
       [
         "--cas-write",
+        ...(input.replaceEntry ? ["--replace-entry"] : []),
         "--target",
         input.targetPath,
         "--expected-sha256",

@@ -26,7 +26,7 @@ import {
 import {
   applyJournalEntriesToState,
   chargesAt,
-  readRunRecords,
+  outcomeDigest, readRunRecords,
   applyRunOpening,
   dictionary,
   hasVerifiedWriterStop,
@@ -379,10 +379,7 @@ export class MemoryJournal implements JournalPort {
     if (nextEpoch <= state.writerEpoch) {
       throw new StaleWriterEpochError(runId, nextEpoch, state.writerEpoch);
     }
-    if (claimId !== undefined) {
-      applyJournalEntriesToState(state, nextEpoch, [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
-    }
-    state.writerEpoch = nextEpoch;
+    applyJournalEntriesToState(state, nextEpoch, claimId === undefined ? [] : [{ kind: "writer_claim", claimId, maxInputQueueSize }]);
     return {
         authorityId: this.storageId,
       version: state.version,
@@ -438,6 +435,7 @@ export class MemoryJournal implements JournalPort {
     if (writerEpoch < state.writerEpoch) {
       throw new StaleWriterEpochError(runId, writerEpoch, state.writerEpoch);
     }
+    entries = deepCloneAndFreeze(entries);
     if (state.coordination) this.checkReservation(entries);
     assertJournalPreconditions(state, entries, writerEpoch);
     if (state.version !== expectedVersion) {
@@ -445,8 +443,7 @@ export class MemoryJournal implements JournalPort {
     }
     validateNotificationSlotsBeforeApply(state, entries);
     const wasClosed = state.closed;
-    state.writerEpoch = writerEpoch;
-    applyJournalEntriesToState(state, writerEpoch, entries);
+    applyJournalEntriesToState(state, writerEpoch, entries, { cloneAndFreezeEntries: false });
     const released = this.finishAppend(state, wasClosed, entries);
     if (!state.coordination) journalResources(this).controls?.get(runId)?.commit(state);
     return { version: state.version, ...(released !== undefined && { released }) };
@@ -454,10 +451,13 @@ export class MemoryJournal implements JournalPort {
 
   async commitMultiRun(ops: readonly JournalTransactionOperation[]): Promise<void> {
     const seen = new Set<string>();
-    const states = new Map<JournalTransactionOperation, ReducedRunJournalState>();
+    const states = new Map<JournalTransactionOperation & { confirmationDigest?: string }, ReducedRunJournalState>();
     let namedCreations = 0;
     let delegates: string[] | undefined;
-    for (const op of ops) {
+    for (const source of ops) {
+      // Freeze only this transaction. A later uncloneable payload must reject
+      // before a creation, version, or receipt from any earlier op is visible.
+      const op = { ...source, entries: deepCloneAndFreeze(source.entries) };
       const key = journalAddressKey(op.runId);
       const id = journalAddressId(op.runId);
       if (seen.has(key)) throw new Error(`commitMultiRun cannot contain duplicate runId "${id}".`);
@@ -499,7 +499,8 @@ export class MemoryJournal implements JournalPort {
       if (state.coordination) this.checkReservation(op.entries);
       assertJournalPreconditions(state, op.entries, op.writerEpoch);
       validateNotificationSlotsBeforeApply(state, op.entries);
-      states.set(op, state);
+      const confirmationDigest = op.entries.some(entry => entry.confirmOutcome) ? outcomeDigest(op.entries) : undefined;
+      states.set({ ...op, confirmationDigest }, state);
     }
     if (
       namedCreations &&
@@ -517,8 +518,7 @@ export class MemoryJournal implements JournalPort {
       }
       if (!op.entries.length) continue;
       const wasClosed = state.closed;
-      state.writerEpoch = op.writerEpoch;
-      applyJournalEntriesToState(state, op.writerEpoch, op.entries);
+      applyJournalEntriesToState(state, op.writerEpoch, op.entries, { cloneAndFreezeEntries: false, confirmationDigest: op.confirmationDigest });
       this.finishAppend(state, wasClosed, op.entries, releases);
     }
     for (const state of states.values()) if (!state.coordination) journalResources(this).controls?.get(state.runId)?.commit(state);

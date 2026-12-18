@@ -441,23 +441,18 @@ export function createSkillMaterializeTool(
 
       // 2. 授权工作区实路径边界校验 + 重解析点逐级拒绝 + 写入鉴权 + 原子落盘
       try {
-        const targetPath = await writeMaterializedSkillFile({
-          context,
-          rawPath,
-          content: loaded.content,
-          overwrite,
-        });
         const bytes = Buffer.byteLength(loaded.content, "utf8");
-        return {
-          content: `已导出技能资源「${loaded.resource}」(${bytes} B, packageVersion: ${loaded.packageVersion}) 至 ${targetPath}。`,
-          isError: false,
-          writeReceipt: {
-            committed: true,
-            target: targetPath,
-            resourceVersionAfter: loaded.packageVersion,
-            ...((context.effectIdempotencyKey ?? context.toolCallId) ? { effectIdempotencyKey: context.effectIdempotencyKey ?? context.toolCallId } : {}),
-          },
+        const summary = `已导出技能资源「${loaded.resource}」(${bytes} B, packageVersion: ${loaded.packageVersion}) 至 ${requested}。`;
+        const result = await writeMaterializedSkillFile({ context, rawPath, content: loaded.content, overwrite, summary });
+        if (!result.ok) return {
+          content: overwrite ? "导出失败：审批后目标内容已变更。" : "导出失败：目标文件已存在且未设置 overwrite=true。",
+          isError: true,
+          writeReceipt: { committed: false, target: result.target, resourceVersionBefore: result.actualResourceVersion },
+          executionEvidence: { writerStopped: true, effectNotStarted: true, noExternalJob: true, casMismatch: true },
         };
+        const { target, effectIdempotencyKey, resourceVersionBefore, resourceVersionAfter } = result;
+        return { content: summary, isError: false,
+          writeReceipt: { committed: true, target, effectIdempotencyKey, resourceVersionBefore, resourceVersionAfter } };
       } catch (err) {
         if (context.abortSignal?.aborted && err === context.abortSignal.reason) return cancelledFileWrite(requested);
         if (err instanceof SkillMaterializeBoundaryError) {

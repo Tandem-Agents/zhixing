@@ -1,11 +1,9 @@
 import { ExecutionStartRefusedError } from "@zhixing-ai/agent-engine/contracts";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { waitForRead } from "@zhixing-ai/core/interrupt";
 import type { ToolExecutionContext } from "@zhixing-ai/core";
-import { verifyTarget } from "./file-cas.js";
-import { resolveFileIdentity } from "./file-identity.js";
+import { ABSENT_FILE_VERSION, fileWriteOptions, writeFileWithCas } from "./file-cas.js";
 
 export class SkillMaterializeBoundaryError extends Error {
   constructor(
@@ -22,20 +20,9 @@ function escapesRoot(rootDir: string, targetPath: string): boolean {
   return !rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 }
 
-/**
- * 在写入任何目录或字节之前校验 `skill_materialize` 的授权工作区实路径边界、
- * 逐级重解析点/符号链接与 `authorizeFileAccess` 权限，并在落盘后按原子策略写入。
- */
-export async function writeMaterializedSkillFile(input: {
-  readonly context: ToolExecutionContext;
-  readonly rawPath: string;
-  readonly content: string;
-  readonly overwrite: boolean;
-}): Promise<string> {
-  const { context } = input;
-  const { abortSignal, targetResources, verifyDispatchFence } = context;
+export async function materializationTarget(workingDirectory: string, rawPath: string, abortSignal?: AbortSignal) {
   abortSignal?.throwIfAborted();
-  const rawWs = context.workingDirectory.trim();
+  const rawWs = workingDirectory.trim();
   if (!rawWs) {
     throw new SkillMaterializeBoundaryError(
       "workspace-required",
@@ -51,7 +38,7 @@ export async function writeMaterializedSkillFile(input: {
     );
   }
 
-  const candidateTarget = path.resolve(workspaceRoot, input.rawPath);
+  const candidateTarget = path.resolve(workspaceRoot, rawPath);
   if (escapesRoot(workspaceRoot, candidateTarget)) {
     throw new SkillMaterializeBoundaryError(
       "workspace-escape",
@@ -59,7 +46,9 @@ export async function writeMaterializedSkillFile(input: {
     );
   }
 
-  const checkPath = async () => {
+  const checkPath = async (realWriteTarget = candidateTarget) => {
+    if (path.relative(candidateTarget, realWriteTarget) !== "")
+      throw new SkillMaterializeBoundaryError("workspace-escape", "技能导出目标已变更。");
     const relToWs = path.relative(workspaceRoot, candidateTarget);
     const segments = relToWs.split(path.sep);
     let walk = workspaceRoot;
@@ -94,6 +83,19 @@ export async function writeMaterializedSkillFile(input: {
   };
 
   await checkPath();
+  return { candidateTarget, checkPath };
+}
+
+export async function writeMaterializedSkillFile(input: {
+  readonly context: ToolExecutionContext;
+  readonly rawPath: string;
+  readonly content: string;
+  readonly overwrite: boolean;
+  readonly summary: string;
+}) {
+  const { context, rawPath, content } = input;
+  const { abortSignal, targetResources, workingDirectory, expectedResourceVersion } = context;
+  const { candidateTarget, checkPath } = await materializationTarget(workingDirectory, rawPath, abortSignal);
   try {
     await waitForRead(abortSignal, () => context.authorizeFileAccess?.({ path: candidateTarget, access: "write" }));
   } catch (error) {
@@ -101,44 +103,14 @@ export async function writeMaterializedSkillFile(input: {
     throw new ExecutionStartRefusedError("permission_denied", "denied",
       error instanceof Error ? error.message : "File authorization denied.");
   }
-  const commit = async () => {
-    // Recheck after authorization. Creating missing directories changes entry
-    // keys, so bind the resulting parent again before publishing the file.
-    await checkPath();
-    const requested = path.resolve(rawWs, input.rawPath);
-    const current = await resolveFileIdentity(requested);
-    if (targetResources) verifyTarget(requested, targetResources.filter(key => key !== "domain:skill-catalog:*"), current.keys);
-    if (path.relative(candidateTarget, current.realWriteTarget) !== "") {
-      throw new SkillMaterializeBoundaryError("workspace-escape", "技能导出目标已变更。");
-    }
-    const parent = path.dirname(candidateTarget);
-    abortSignal?.throwIfAborted();
-    await fs.mkdir(parent, { recursive: true });
-    await checkPath();
-    const bound = await resolveFileIdentity(requested);
-    if (path.relative(candidateTarget, bound.realWriteTarget) !== "" ||
-        bound.keys.find(k => k.startsWith("fs:id:")) !== current.keys.find(k => k.startsWith("fs:id:"))) {
-      throw new SkillMaterializeBoundaryError("workspace-escape", "技能导出目标已变更。");
-    }
-    abortSignal?.throwIfAborted();
-    if (!input.overwrite) {
-      await fs.writeFile(candidateTarget, input.content, { encoding: "utf8", flag: "wx" });
-    } else {
-      const tmp = path.join(parent, `.skill-materialize-${process.pid}-${randomUUID()}.tmp`);
-      try {
-        await fs.writeFile(tmp, input.content, { encoding: "utf8", flag: "wx" });
-        await checkPath();
-        verifyTarget(requested, bound.keys, (await resolveFileIdentity(requested)).keys);
-        abortSignal?.throwIfAborted();
-        await fs.rename(tmp, candidateTarget);
-      } catch (err) {
-        await fs.unlink(tmp).catch(() => {});
-        throw err;
-      }
-    }
-    return candidateTarget;
-  };
-  return verifyDispatchFence
-    ? verifyDispatchFence({ consumePermit: true, executeUnderFence: commit })
-    : commit();
+  // A non-overwrite request can only commit through an exclusive creation.
+  if (!input.overwrite && expectedResourceVersion !== undefined && expectedResourceVersion !== ABSENT_FILE_VERSION)
+    throw Object.assign(new Error("Target exists."), { code: "EEXIST" });
+  return writeFileWithCas({
+    ...fileWriteOptions(context),
+    filePath: path.resolve(workingDirectory.trim(), rawPath), content, contentSummary: input.summary,
+    targetResources: targetResources?.filter(key => key !== "domain:skill-catalog:*"),
+    expectedResourceVersion: input.overwrite ? expectedResourceVersion : ABSENT_FILE_VERSION,
+    checkReplacement: checkPath,
+  });
 }

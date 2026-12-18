@@ -128,7 +128,7 @@ it.each(["timeout", "direct", "stopped", "no-proof", "prior-live", "late", "fore
         callKey: "k", providerCallId: "p", sourceIndex: 0, toolName: "save", toolVersion: "1",
         args: {}, argsDigest: computeArgsDigest({}), effectClass: "external", conflictDomain: "report",
         targetResources: ["report:A"], effectIdempotencyKey: "r:k", dispatchPermit: "old", writerEpoch: 1,
-        effectOutcome: "pending", writerLiveness: "alive", recoveryAttemptCount: 0,
+        effectOutcome: "pending", writerLiveness: "alive", recoveryAttemptCount: 0, supportsIdempotentReplay: true,
       },
       policyGate: { authorize: () => allow, reauthorizeOnAcquire: () => allow },
       toolSpec: {

@@ -49,7 +49,7 @@ it.each([
   expect(result.finalOutputText).toBe("answer");
 });
 
-it.each(["paid", "refused"])("keeps the received usage, earlier read and exact pairs when payment is %s", async mode => {
+it.each(["paid", "refused", "missing projection"])("keeps the received usage, earlier read and exact pairs when payment is %s", async mode => {
   const journal = new MemoryJournal(), started = gate(), finish = gate();
   const write = vi.fn(async () => "written"), charges: string[] = [];
   const budgetLease: BudgetLease = {
@@ -57,7 +57,7 @@ it.each(["paid", "refused"])("keeps the received usage, earlier read and exact p
     async settle({ attemptId }) {
       charges.push(attemptId);
       finish.release();
-      if (mode === "refused" && charges.length === 1) throw Error("not paid");
+      if (mode !== "paid" && charges.length === 1) throw Error("not paid");
     },
     releaseUndelivered() {},
     snapshot: () => ({ hardBudget: false, consumedTokens: 0, consumedCostMicros: 0,
@@ -88,7 +88,16 @@ it.each(["paid", "refused"])("keeps the received usage, earlier read and exact p
   expect(head?.items.filter(i => i.kind === "assistant_turn")).toHaveLength(1);
   expect(head?.items.filter(i => i.kind === "tool_settlement")).toHaveLength(2);
   expect(charges).toHaveLength(1);
-  if (mode === "refused") {
+  if (mode !== "paid") {
+    if (mode === "missing projection") {
+      const read = journal.snapshot.bind(journal);
+      journal.snapshot = async (...args) => {
+        const view = await read(...args);
+        if (!view) return;
+        const { budgetIntents: _omitted, ...partial } = view;
+        return partial;
+      };
+    }
     expect(head?.budgetIntents?.[charges[0]!]).toMatchObject({ paymentPending: true, actualTokens: 8003 });
     const fresh = createAgentEngine({ journal, modelPort });
     expect(await (await fresh.resume("r", { governance })).waitForTerminal()).toEqual(result);

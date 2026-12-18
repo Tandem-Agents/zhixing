@@ -79,8 +79,7 @@ export function decodeRun(raw: string, retainOffset = true): PersistedRunDoc {
     if (batch.txSeq <= (doc.lastAppliedTxSeq ?? 0) || batch.writerEpoch < doc.writerEpoch) {
       throw new Error("Invalid run transaction order.");
     }
-    doc.writerEpoch = batch.writerEpoch;
-    applyJournalEntriesToState(doc, doc.writerEpoch, batch.entries, {
+    applyJournalEntriesToState(doc, batch.writerEpoch, batch.entries, {
       nowMs: batch.timestampMs, cloneAndFreezeEntries: false,
     });
     if (batch.permit !== undefined) doc.consumedPermits[batch.permit] = true;

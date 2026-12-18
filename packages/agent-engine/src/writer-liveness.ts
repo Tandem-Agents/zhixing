@@ -138,10 +138,10 @@ function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEviden
       ? (candidate as ThrownToolExecutionEvidence)
       : undefined;
   // Strictly zero cross-axis inference once `spec.execute()` has been invoked:
-  //   - Axis 2 (writerStopped): ONLY explicit `writerStopped: true` or `finalCommitEpochFenced: true`.
+  //   - Axis 2: same-epoch admission remains live until the writer has drained.
   //   - Axis 1 (effectFailedCleanly / effectNotStarted): honored ONLY when writer is also stopped/fenced.
   //   - Axis 3 (noExternalJob): ONLY explicit `noExternalJob: true`.
-  const writerStopped = raw?.writerStopped === true || raw?.finalCommitEpochFenced === true;
+  const writerStopped = raw?.writerStopped === true;
   const effectNotStarted = writerStopped && raw?.effectNotStarted === true;
   const effectFailedCleanly =
     writerStopped && (raw?.effectFailedCleanly === true || raw?.effectNotStarted === true);
@@ -154,22 +154,7 @@ function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEviden
   };
 }
 
-function isVerifiedExternalJobSafe(
-  outcome: ToolAcceptedOutcome,
-  cancelRes: void | ExternalJobCancelOutcome | undefined,
-): boolean {
-  if (outcome.finalCommitEpochFenced === true) return true;
-  if (cancelRes && typeof cancelRes === "object") {
-    return cancelRes.writerStopped === true || cancelRes.finalCommitEpochFenced === true;
-  }
-  return false;
-}
 
-/**
- * Per-run scoped facade over `WriterLivenessTracker` passed into `CausalToolScheduler`.
- * Encapsulates all 3-axis writer liveness / lock retention / late-settlement / Accepted(jobId) logic
- * in ONE cohesive module so lock release invariants are locally verifiable without cross-file callbacks.
- */
 export class RunWriterLivenessGuard {
   constructor(
     private readonly tracker: WriterLivenessTracker,
@@ -237,7 +222,8 @@ export class RunWriterLivenessGuard {
       if (!writerStopped && releaseLockOnce) this.tracker.registerLiveWriterLock(this.runId, callKey, releaseLockOnce);
     }
     if (pending && invoked) this.observeLate(pending, ctx);
-    const refused = (!invoked || evidence.effectNotStarted) && error instanceof ExecutionStartRefusedError ? error : undefined;
+    const refusal = bounded?.cause ?? error;
+    const refused = (!invoked || evidence.effectNotStarted) && refusal instanceof ExecutionStartRefusedError ? refusal : undefined;
     const peer = bounded?.kind === "peer_terminated" || ctx.peerTerminated;
     const aborted = bounded || ctx.aborted || (error instanceof Error && error.name === "AbortError");
     const status = uncertain ? "uncertain" : refused?.status ??
@@ -250,7 +236,7 @@ export class RunWriterLivenessGuard {
         status, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
         isError: reason !== "terminated_by_peer_call",
         ...(reason ? { notStartedReason: reason } : {}),
-        ...(invoked ? { executionStarted: true } : {}),
+        ...(invoked && !refused ? { executionStarted: true } : {}),
       },
     };
   }
@@ -338,10 +324,7 @@ export class RunWriterLivenessGuard {
         });
       }).catch(() => undefined);
     }
-    if (outcome.finalCommitEpochFenced === true) {
-      if (input.late) releaseUnified();
-      verified = true;
-    } else if (releaseLockOnce) {
+    if (releaseLockOnce) {
       verified = this.tracker.registerLiveWriterLock(this.runId, callKey, releaseLockOnce, outcome.jobId);
     }
     if (outcome.controlHandle?.onSettled) {
@@ -358,30 +341,14 @@ export class RunWriterLivenessGuard {
       if (action.kind === "receipt" && action.writerStopped) releaseUnified();
       if (action.kind !== "stop") return verified;
     }
-    const cancelPromise = Promise.resolve().then(() => handle.cancel!());
-    void cancelPromise.then(
-      (res) => {
-        if (isVerifiedExternalJobSafe(outcome, res)) {
-          releaseUnified();
-        }
-      },
-      () => undefined,
+    const cancelled = Promise.resolve().then(() => handle.cancel!()).then(
+      res => { if (res?.writerStopped) releaseUnified(); }, () => undefined,
     );
-
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const verifiedWithinGrace = await Promise.race([
-        cancelPromise.then(
-          (res) => isVerifiedExternalJobSafe(outcome, res),
-          () => false,
-        ),
-        new Promise<boolean>((resolve) => {
-          graceTimer = setTimeout(() => resolve(false), NON_COOPERATIVE_ABORT_GRACE_MS);
-        }),
-      ]);
-      if (verifiedWithinGrace) {
-        releaseUnified();
-      }
+      await Promise.race([cancelled, new Promise<void>(resolve => {
+        graceTimer = setTimeout(resolve, NON_COOPERATIVE_ABORT_GRACE_MS);
+      })]);
       return verified;
     } finally {
       if (graceTimer !== undefined) clearTimeout(graceTimer);

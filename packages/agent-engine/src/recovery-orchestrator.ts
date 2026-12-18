@@ -63,7 +63,7 @@ import {
   hasVerifiedWriterStop,
   inspectOutcome,
   isEffectWriter,
-  readRecoveryView,
+  readRecoveryView, commitExcluded,
   itemsAfterOpening,
   writersStopped,
 } from "./journal-state-reducer.js";
@@ -186,6 +186,18 @@ interface ReplayAttempt {
   readonly intent: ReconstructedDispatchIntent;
 }
 
+/** A job number belongs to its original implementation. Rebinding a catalog
+ * can remove this lookup, but cannot redirect it or grant replay authority. */
+function originalTool(
+  spec: EngineToolSpec | undefined, intent: ReconstructedDispatchIntent, frozen?: FrozenStepToolSnapshot,
+) {
+  if (!spec || spec.name !== intent.toolName || (spec.effectClass ?? "external") !== intent.effectClass ||
+      spec.version !== (intent.toolVersion ?? frozen?.version) ||
+      (spec.conflictDomain ?? "*") !== intent.conflictDomain) return;
+  if (frozen && computeFrozenToolSnapshot(spec).schemaDigest !== frozen.schemaDigest) return;
+  return spec;
+}
+
 function requiresJobProbe(intent: ReconstructedDispatchIntent) {
   return intent.jobId !== undefined || intent.executionMode === "background_job";
 }
@@ -197,6 +209,7 @@ function replayEntry(intent: ReconstructedDispatchIntent): Extract<JournalRecord
   return {
     kind: "dispatch_intent", callKey, nested, providerCallId, sourceIndex, toolName, toolVersion, effectClass,
     ...(intent.executionMode && { executionMode: intent.executionMode }),
+    ...(intent.supportsIdempotentReplay && { supportsIdempotentReplay: true }),
     effectIdempotencyKey, argsDigest, args, approval, expectedResourceVersion, dispatchPermit, terminateAfterCall,
     targetResources, conflictDomain, recoveryAttemptCount, effectOutcome, writerLiveness, finalCommitEpochFenced, isMetaWrapper,
   };
@@ -458,7 +471,7 @@ export class DurableRecoveryOrchestrator {
         acquired &&
         !readOnly &&
         (this.writerLiveness.hasOutstandingPredecessor(runId, intent.callKey) ||
-          (!resolution.writerVerifiedStopped && !resolution.finalCommitEpochFenced && (resolution.parkedJob || resolution.unconfirmed)))
+          (!resolution.writerVerifiedStopped && (resolution.parkedJob || resolution.unconfirmed)))
       ) {
         const owner = this.registry.heldLocksByWriterKey.get(key);
         if (owner && owner === held) {
@@ -576,7 +589,6 @@ export class DurableRecoveryOrchestrator {
     const entries = await this.journal.listUnverifiedWritersInDomain!(conflictDomain);
     const activeWriterKeys = new Set<string>();
     for (const entry of entries) {
-      if (entry.finalCommitEpochFenced === true) continue;
       if (
         conflictDomain !== "*" &&
         entry.conflictDomain !== conflictDomain &&
@@ -954,18 +966,18 @@ export class DurableRecoveryOrchestrator {
     return state.allIntentsByCallKey.size === 1 && state.unsettledIntents.length === 1;
   }
 
-  private sameReplaySource(prior: ReconstructedDispatchIntent, intent: ReconstructedDispatchIntent, attempt: ReplayAttempt) {
+  private sameReplaySource(prior: ReconstructedDispatchIntent, intent: ReconstructedDispatchIntent) {
     // A former holder can publish its final stop between reconciliation and
     // claim. The same permit may gain proof, never lose or change identity.
     const sameWriter = prior.writerLiveness === intent.writerLiveness &&
       !!prior.finalCommitEpochFenced === !!intent.finalCommitEpochFenced;
-    const confirmedStop = attempt.previousWriterStopped === true &&
-      (prior.writerLiveness === "terminated_verified" || prior.finalCommitEpochFenced === true);
+    const confirmedStop = prior.writerLiveness === "terminated_verified";
     return prior.writerEpoch === intent.writerEpoch && prior.dispatchPermit === intent.dispatchPermit &&
       (intent.dispatchVersion === undefined || prior.dispatchVersion === intent.dispatchVersion) &&
       prior.providerCallId === intent.providerCallId && prior.sourceIndex === intent.sourceIndex &&
       prior.nested?.parentCallKey === intent.nested?.parentCallKey && prior.nested?.index === intent.nested?.index &&
       !!prior.isMetaWrapper === !!intent.isMetaWrapper && !prior.foreground && (!prior.terminateAfterCall || intent.terminateAfterCall === true) &&
+      !!prior.supportsIdempotentReplay === !!intent.supportsIdempotentReplay &&
       prior.executionMode === intent.executionMode && prior.toolVersion === intent.toolVersion && prior.conflictDomain === intent.conflictDomain &&
       prior.expectedResourceVersion === intent.expectedResourceVersion &&
       prior.approval?.requestId === intent.approval?.requestId && prior.approval?.deadlineMs === intent.approval?.deadlineMs &&
@@ -993,10 +1005,12 @@ export class DurableRecoveryOrchestrator {
       if (!state || state.closed || state.writerEpoch !== epoch) throw new StaleWriterEpochError(runId, epoch, state?.writerEpoch ?? -1);
       const prior = state.allIntentsByCallKey.get(source.callKey);
       if ((!scheduled && !this.standalone(state, source)) || (prior
-        ? !this.sameReplaySource(prior, source, attempt) || state.settledFactsByCallKey.has(source.callKey)
+        ? !this.sameReplaySource(prior, source) || state.settledFactsByCallKey.has(source.callKey)
         : scheduled)) return false;
       // The low-level single-call API accepts an empty journal. Keep the original
       // writer as well as the new attempt, so a later proof can still distinguish them.
+      const claimed = { previousWriterStopped: !!attempt.previousWriterStopped ||
+        (prior ?? source).writerLiveness === "terminated_verified" };
       const entries = prior ? [entry] : [replayEntry(source), entry];
       const version = state.version;
       try {
@@ -1009,14 +1023,14 @@ export class DurableRecoveryOrchestrator {
               if (channel.version > version) throw new VersionConflictError(runId, version, channel.version);
             },
           });
-          return result.committed;
+          return result.committed && claimed;
         }
         await this.journal.append(runId, version, epoch, entries);
-        return true;
+        return claimed;
       } catch (err) {
         if (err instanceof VersionConflictError && retry < 8) continue;
         if (!channel && !(err instanceof StaleWriterEpochError) &&
-          await inspectOutcome(this.journal, runId, { version, epoch, entries }) === "committed") return true;
+          await inspectOutcome(this.journal, runId, { version, epoch, entries }) === "committed") return claimed;
         throw err;
       }
     }
@@ -1172,14 +1186,15 @@ export class DurableRecoveryOrchestrator {
     const prior = intent.settledSnapshot;
     const knownOutcome = prior && prior.status !== "uncertain" &&
       (intent.effectOutcome === "committed" || intent.effectOutcome === "failed");
-    const writerStopped = intent.writerLiveness === "terminated_verified" || intent.finalCommitEpochFenced === true;
+    const writerStopped = commitExcluded(intent, input.writerEpoch);
     let rec: ReconcileResult = { state: "unknown", writerStopped: false };
-    const lookup = input.reconciliationTool ?? toolSpec;
+    const candidate = input.reconciliationTool ?? toolSpec;
+    const lookup = originalTool(candidate, intent, frozenToolSnapshot);
     if (input.jobReceipt) rec = input.jobReceipt;
-    else if (intent.acceptedJob && intent.jobId !== undefined && !lookup?.reconcile) {
+    else if (intent.acceptedJob && intent.jobId !== undefined && !candidate?.reconcile) {
       rec = { state: "running", jobId: intent.jobId };
     } else if (!knownOutcome || !writerStopped) {
-      rec = await queryEffect(lookup, intent.callKey, intent.jobId, abortSignal.aborted ? input.reconcileUntil : undefined);
+      rec = await queryEffect(lookup, intent.callKey, intent.jobId, abortSignal.aborted ? input.reconcileUntil : undefined, intent);
     }
     // A result can arrive while the endpoint is answering, including when
     // only the original call key was known at the start of reconciliation.
@@ -1197,7 +1212,8 @@ export class DurableRecoveryOrchestrator {
         shouldStopJob(intent.acceptedJob, getNowMs(), interruptJob()) &&
         this.writerLiveness.acceptedJobForPermit(runId, intent.callKey, intent.dispatchPermit) === intent.jobId)
       rec = { ...rec, state: "running", jobId: intent.jobId };
-    const isFencedOrStopped = writerStopped || rec.writerStopped === true || rec.finalCommitEpochFenced === true;
+    const isFencedOrStopped = writerStopped || rec.writerStopped === true ||
+      (rec.finalCommitEpochFenced === true && commitExcluded({ ...intent, finalCommitEpochFenced: true }, input.writerEpoch));
     // A proof about the writer can release the lease. It cannot replace a recorded tool result.
     if (knownOutcome && prior) {
       return {
@@ -1399,7 +1415,7 @@ export class DurableRecoveryOrchestrator {
     if (this.isEffectKeyForbidden(runId, intent.effectIdempotencyKey)) return blocked({
       status: "denied", notStartedReason: "effect_key_forbidden", text: "The prior effect key cannot be replayed.",
     });
-    const toolVersionMatches = verifyLiveToolIntegrity({
+    const toolVersionMatches = originalTool(toolSpec, intent, frozenToolSnapshot) && verifyLiveToolIntegrity({
       toolName: intent.toolName, spec: toolSpec, frozenSnapshot: frozenToolSnapshot,
       expectedVersion: expectedToolVersion ?? intent.toolVersion, expectedEffectClass: intent.effectClass,
       metaToolNames: input.metaToolNames, metaBatchWrapperNames: input.metaBatchWrapperNames,
@@ -1415,7 +1431,7 @@ export class DurableRecoveryOrchestrator {
       toolVersionMatches &&
       argsValidation.ok &&
       (verifiedAbsentEffect ||
-        toolSpec.supportsIdempotentReplay === true ||
+        (intent.supportsIdempotentReplay === true && toolSpec.supportsIdempotentReplay === true) ||
         (repeatableRead && currentSpecPureRead));
 
     const writerEpoch = input.writerEpoch;
@@ -1431,7 +1447,7 @@ export class DurableRecoveryOrchestrator {
       });
       const blockedByPredecessor = () => effects.blocks(intent, intent.effectClass, intent.targetResources);
       const wait = effects.watch(control, signal ? AbortSignal.any([input.abortSignal, signal]) : input.abortSignal,
-        intent.toolName, blockedByPredecessor);
+        intent.toolName, blockedByPredecessor, toolSpec.timeoutMs);
       const abortSignal = wait.signal;
       wait.limitApproval(approvedTicket);
       const admission = toolAdmission(control, toolSpec, abortSignal, {
@@ -1488,12 +1504,13 @@ export class DurableRecoveryOrchestrator {
               };
               const attempt: ReplayAttempt = {
                 dispatchPermit, nextRecoveryAttemptCount: intent.recoveryAttemptCount + 1,
-                ...(isFencedOrStopped && intent.writerLiveness !== "terminated_verified" && !intent.finalCommitEpochFenced
+                ...(isFencedOrStopped && intent.writerLiveness !== "terminated_verified"
                   ? { previousWriterStopped: true } : {}),
                 intent: effectiveIntent,
               };
-              if (!await this[scheduledProbe](runId, writerEpoch, intent, attempt, scheduled,
-                scheduled ? executionScope?.replayChannel : undefined, abortSignal, shouldAbort, initial)) {
+              const claimed = await this[scheduledProbe](runId, writerEpoch, intent, attempt, scheduled,
+                scheduled ? executionScope?.replayChannel : undefined, abortSignal, shouldAbort, initial);
+              if (!claimed) {
                 if (shouldAbort()) return false;
                 replay.superseded = true;
                 throw new ExecutionStartRefusedError("checkpoint_required", "denied", "The recorded call is no longer eligible for this replay.");
@@ -1507,7 +1524,7 @@ export class DurableRecoveryOrchestrator {
                 replay.marked = true;
               }
               const dispatch = { dispatchPermit, previousPermit: intent.dispatchPermit, previousVersion,
-                previousWriterStopped: isFencedOrStopped || historicalPureRead };
+                previousWriterStopped: claimed.previousWriterStopped || historicalPureRead };
               const owner = this.registry.heldLocksByWriterKey.get(writerKey(runId, intent.callKey));
               owner?.tracker.beginRecoveryExecution(runId, intent.callKey, confirmedUnstarted, dispatch);
               if (owner?.tracker !== this.writerLiveness)
@@ -1574,7 +1591,7 @@ export class DurableRecoveryOrchestrator {
             writerVerifiedStopped: decision.writerStopped, finalCommitEpochFenced: false,
             newEffectOutcome: effectOutcomeOf(settlement),
           };
-          return invoked || uncertain ? withTerminateStamp(res) : res;
+          return settlement.executionStarted || uncertain ? withTerminateStamp(res) : res;
         });
       } finally {
         wait.release();
@@ -1841,7 +1858,7 @@ export async function resumeDurableCheckpoint(input: {
     const prior = knownLeafSettlements.get(job.callKey) ?? original?.settledSnapshot;
     unreconciledIntentMap.set(job.callKey, {
       effectClass: "external", argsDigest: "", args: {}, recoveryAttemptCount: 0,
-      writerLiveness: job.finalCommitEpochFenced ? "terminated_verified" : "alive", effectOutcome: "pending",
+      writerLiveness: "alive", effectOutcome: "pending",
       ...original, callKey: job.callKey, providerCallId: job.providerCallId, sourceIndex: job.sourceIndex,
       toolName: job.toolName, effectIdempotencyKey: job.effectIdempotencyKey, conflictDomain: job.conflictDomain,
       targetResources: acceptedJob.targetResources, jobId: job.jobId, writerEpoch: acceptedJob.ownerEpoch, acceptedJob,
@@ -2079,7 +2096,7 @@ export async function resumeDurableCheckpoint(input: {
       unknown.set(callKey, { callKey, toolName, effectIdempotencyKey, targetResources, reason });
       updates.push({
         kind: "writer_state_update", callKey, jobId, effectOutcome: "uncertain", finalCommitEpochFenced,
-        writerLiveness: finalCommitEpochFenced || intent.writerLiveness === "terminated_verified" ? "terminated_verified" : "alive",
+        writerLiveness: intent.writerLiveness,
       });
       const cont = parkedApprovalByCallKey.get(callKey)?.nestedBatchContinuation ??
         (intent.nested && nestedContinuationByBatchCallKey.get(intent.nested.parentCallKey));
@@ -2181,6 +2198,10 @@ export async function resumeDurableCheckpoint(input: {
     nextSeq, abortSignal, onToolProgress, spillPort, writerLiveness: writerLivenessGuard,
     ensureDomainLocksReconstructed: domain => orchestrator.ensureDomainLocksReconstructed(domain),
     inspectJob: input.replayChannel && jobInspector(input.replayChannel),
+    reconcileTool(name, key) {
+      const intent = reconstructed.allIntentsByCallKey.get(key);
+      return intent ? originalTool(reconciliationTool(name), intent, activeStepToolSnapshots?.[name]) : catalogByName.get(name);
+    },
     onLocalWriterActive: key => orchestrator.markLocalWriterActive(runId, key),
     onLocalWriterExited: (key, permit) => orchestrator.unmarkLocalWriterActive(runId, key, permit),
     onDispatchFailed: key => { failingCallKey ??= key; },
@@ -2648,7 +2669,7 @@ export async function resumeDurableCheckpoint(input: {
     const driver = recoveredBatchDriver(w, false, index => recordedPlan?.[index]);
     let wrapperDeadline: number | undefined;
     const blockedByPredecessor = () => effects.blocks(w, w.effectClass, w.targetResources);
-    const wait = effects.watch(startControl, signal, w.toolName, blockedByPredecessor);
+    const wait = effects.watch(startControl, signal, w.toolName, blockedByPredecessor, spec?.timeoutMs);
     wait.limitApproval(w.approvedTicket);
     try {
       const integrity = verifyLiveToolIntegrity({
