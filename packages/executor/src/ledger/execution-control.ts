@@ -1041,8 +1041,10 @@ export class LedgerExecutionControl {
     lease:
       | PermissionSnapshotLease<"conversation">
       | PermissionSnapshotLease<"job">,
+    retain?: (check: () => void) => void,
   ): Promise<readonly PermissionRule[]> {
     const current = await this.prepareExecutionAuthority(assignmentId);
+    let check: (() => void) | undefined;
     const prefetchedDigest =
       typeof lease?.snapshotDigest === "string"
         ? lease.snapshotDigest
@@ -1116,23 +1118,24 @@ export class LedgerExecutionControl {
           );
         }
         const resourceLease = facts.received?.resourceLease;
-        if (
-          this.#resources?.lostExecutionRetirement &&
-          resourceLease &&
-          requiresExecutorResourceReceipt(resourceLease) &&
-          this.#resources.assignmentRootState(resourceLease) !== "active"
-        ) {
-          throw new TypeError(
-            "Permission snapshot lease is inactive because its execution resource is no longer active",
-          );
-        }
+        const checkResource = () => {
+          if (this.#resources?.lostExecutionRetirement && resourceLease &&
+            requiresExecutorResourceReceipt(resourceLease) && this.#resources.assignmentRootState(resourceLease) !== "active")
+            throw new TypeError("Permission snapshot lease is inactive because its execution resource is no longer active");
+        };
+        checkResource();
         const expiry = Math.min(
           leaseTime(control.acceptedAt) + control.validForMs,
           leaseTime(permission.acceptedAt) + permission.validForMs,
         );
-        if (this.#effectiveLeaseNow(facts) >= expiry) {
-          return this.#expiredLeaseDecision(facts, expiry, undefined);
-        }
+        const expired = () => this.#effectiveLeaseNow(facts) >= expiry;
+        if (expired()) return this.#expiredLeaseDecision(facts, expiry, undefined);
+        // The engine may still have to enter its journal transaction. Use
+        // this authority's monotonic clock, never the wire expiry or host clock.
+        if (retain) check = () => {
+          checkResource();
+          if (expired()) throw new TypeError("Permission snapshot lease expired before execution");
+        };
         return {
           kind: "return",
           value: validatedSnapshot.rules.map(
@@ -1158,6 +1161,7 @@ export class LedgerExecutionControl {
         "Permission snapshot lease is inactive, expired, or misbound",
       );
     }
+    if (check) retain?.(check);
     return transaction.value;
   }
 

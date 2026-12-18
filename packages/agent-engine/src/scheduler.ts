@@ -1,9 +1,9 @@
 import { decideCall } from "./attempt-actions.js";
-import { acceptedJobBinding, JOB_QUERY_LIMIT_MS, parkJob, shouldStopJob, type JobInspector } from "./job-actions.js";
+import { acceptedJobBinding, JOB_QUERY_LIMIT_MS, parkJob, shouldStopJob, unconfirmedJob, type JobInspector } from "./job-actions.js";
 import { activeToolTimeout, ModelStreamLimitError, scheduleDeadline } from "./run-limits.js";
 import {
   DurabilityRequiredError,
-  type JournalPort,
+  type JournalPort, type ReconcileResult,
   ExecutionStartRefusedError,
   type ApprovalTicketSpec,
   type ApprovalWaitOutcome,
@@ -56,7 +56,7 @@ import {
   withdrawnStart,
   refusedFields,
   verifyLiveToolIntegrity,
-  computeArgsDigest,
+  computeArgsDigest, queryEffect,
   isNotStartedErrorFlag,
   resolveToolTargetResources,
   revalidateEditedApprovalArgs,
@@ -70,7 +70,7 @@ import {
   effectOutcomeOf,
   WriterLivenessTracker,
   type RunWriterLivenessGuard,
-  type WriterLocalOutcomeFacts,
+  type WriterLocalOutcomeFacts, type WriterUpdate,
 } from "./writer-liveness.js";
 import { finishToolOutput } from "./tool-output.js";
 
@@ -130,10 +130,11 @@ export class StepEffects {
     for (const check of this.waiting) check();
   }
 
-  /** At entry, drop the pending-start conditions but retain live permission cancellation. */
-  watch(control: ToolStartControl, parent: AbortSignal, name: string, blockedByPredecessor: () => boolean, timeoutMs?: number) {
+  /** Resource lookup can use the tool limit. Queueing, authorization and journal I/O
+   * have their own bounded wait and must not spend the execution allowance. */
+  watch(control: ToolStartControl, parent: AbortSignal, name: string, blockedByPredecessor: () => boolean, locationTimeoutMs?: number) {
     const controller = new AbortController();
-    const start = () => scheduleDeadline(Date.now() + activeToolTimeout(timeoutMs), () =>
+    const start = () => scheduleDeadline(Date.now() + activeToolTimeout(locationTimeoutMs), () =>
       controller.abort(new ExecutionStartRefusedError("tool_timeout", "cancelled", "Tool preparation timed out.")));
     let preparation = start();
     let expire: (() => void) | undefined;
@@ -315,16 +316,8 @@ export interface CausalSchedulerContext extends ToolStartControl {
   readonly inspectJob?: JobInspector;
   readonly reconcileTool?: (name: string, callKey: string) => EngineToolSpec | undefined;
   readonly onLocalWriterActive?: (callKey: string) => void;
-  readonly onLocalWriterExited?: (callKey: string, latePermit?: string) => void;
-  readonly onWriterStateUpdated?: (update: {
-    readonly callKey: string;
-    readonly jobId?: string;
-    readonly acceptedJob?: Pick<DurableParkedExternalJobRecord, "ownerEpoch" | "deadlineMs" | "targetResources">;
-    readonly effectOutcome?: "pending" | "committed" | "failed" | "uncertain";
-    readonly writerLiveness?: "alive" | "terminated_verified";
-    readonly finalCommitEpochFenced?: boolean;
-    readonly settledSnapshot?: ToolSettlementItem;
-  }) => Promise<void | false> | void;
+  readonly onLocalWriterExited?: (callKey: string) => void;
+  readonly onWriterStateUpdated?: (update: WriterUpdate) => Promise<void | false> | void;
   readonly onToolSettled?: (settlement: ToolSettlementItem) => Promise<void> | void;
   readonly onNestedToolSettled?: (settlement: ToolSettlementItem) => Promise<void> | void;
   readonly onToolProgress?: (callKey: string, delta: string) => void;
@@ -1067,37 +1060,47 @@ export class CausalToolScheduler {
     const tool = this.ctx.reconcileTool ? this.ctx.reconcileTool(toolName, callKey) : this.ctx.catalogByName.get(toolName);
     // A live job may only consume an already delivered receipt. Never turn
     // lack of a notification into an early stop or an extra external query.
-    const decision = await this.ctx.inspectJob?.(callKey, jobId, undefined, until === undefined ? undefined : tool, until);
+    const decision = await this.ctx.inspectJob?.(callKey, jobId, undefined, until !== undefined && !!tool?.reconcile);
     const active = this.writerLiveness.controlFor(callKey, jobId);
-    const receipt = decision?.kind === "receipt" ? decision : undefined;
+    const issued = decision?.kind === "stop" ? decision.dispatch : undefined;
+    let receipt = decision?.kind === "receipt" ? decision : undefined;
     if (!receipt && until === undefined) return;
-    const verified = decision && "writerStopped" in decision && decision.writerStopped;
-    if (verified) this.writerLiveness.confirmJobStopped(callKey, jobId, active?.dispatchPermit, active?.dispatchVersion);
-    let result: ToolSettlementItem;
-    if (receipt) {
-      result = this.buildSettlement(identity, toolName, completedFields(receipt.outcome));
-    } else {
-      const safe = verified || stopped || active &&
-        await this.writerLiveness.retainOrReleaseAcceptedJobLock({ callKey, ...active, tryCancel: true });
-      const reason = `Job "${jobId}" ended without a confirmed result.`;
-      unconfirmed({ callKey, toolName, effectIdempotencyKey: job.effectIdempotencyKey,
-        targetResources: job.targetResources, reason });
-      result = this.buildSettlement(identity, toolName, {
-        status: "uncertain", executionStarted: true, content: [{ type: "text", text: reason }], isError: true,
+    let proof: ReconcileResult | undefined;
+    if (issued) {
+      const read = await queryEffect(tool, issued, this.writerLiveness, {
+        frozen: this.ctx.stepToolSnapshots?.[toolName], until, inspect: this.ctx.inspectJob,
       });
+      proof = read.result;
+      receipt = read.receipt;
+    }
+    const verified = proof?.writerStopped === true || receipt?.writerStopped === true;
+    const dispatch = issued ?? (active && { ...active, writerEpoch: job.ownerEpoch });
+    if (verified) this.writerLiveness.confirmJobStopped(callKey, jobId, dispatch?.dispatchPermit, dispatch?.dispatchVersion);
+    let result: ToolSettlementItem;
+    if (receipt || proof?.state === "committed") {
+      result = this.buildSettlement(identity, toolName, completedFields(receipt?.outcome ?? proof?.outcome ??
+        { kind: "completed", content: `Reconciled committed effect for "${toolName}".` }));
+    } else {
+      const reattached = proof?.state === "running" && proof.controlHandle && issued
+        ? { dispatchPermit: issued.dispatchPermit, dispatchVersion: issued.dispatchVersion,
+            outcome: { ...job, kind: "accepted" as const, controlHandle: proof.controlHandle } } : undefined;
+      const control = active ?? reattached;
+      const safe = verified || stopped || control &&
+        await this.writerLiveness.retainOrReleaseAcceptedJobLock({ callKey, ...control, tryCancel: true });
+      const missing = unconfirmedJob(job, jobId);
+      unconfirmed(missing.effect);
+      result = this.buildSettlement(identity, toolName, missing.fields);
       stopped = !!safe;
     }
     result = applyCallTerminateBinding(result, !!job.terminateAfterCall);
     this.observeOutcome(result, job.sourceIndex);
     return this.finishOutput(result, this.ctx.abortSignal, {
       deadline: job.deadlineMs,
-      persist: async settledSnapshot => {
-        if (receipt) await receipt.commit(settledSnapshot);
-        else await this.ctx.onWriterStateUpdated?.({
-          callKey, jobId, settledSnapshot, effectOutcome: "uncertain", writerLiveness: stopped ? "terminated_verified" : "alive",
-          finalCommitEpochFenced: job.finalCommitEpochFenced,
-        });
-      },
+      persist: settledSnapshot => this.writerLiveness.publish(dispatch, {
+        callKey, jobId, settledSnapshot, effectOutcome: effectOutcomeOf(settledSnapshot),
+        writerLiveness: verified || stopped ? "terminated_verified" : "alive",
+        finalCommitEpochFenced: job.finalCommitEpochFenced || proof?.finalCommitEpochFenced,
+      }, receipt?.commit ?? this.ctx.onWriterStateUpdated),
       attach: settledSnapshot => this.ctx.onWriterStateUpdated?.({ callKey, settledSnapshot }),
     });
   }
@@ -1701,7 +1704,7 @@ export class CausalToolScheduler {
     const position = { sourceIndex: mode.sourceIndex, nested: invocation.nested };
     let targets = invocation.approval?.decision?.editedArgs ? [] : invocation.targetResources;
     const blocked = () => this.effects.blocks(position, invocation.effectClass, targets);
-    const wait = this.effects.watch(this.startControl, mode.abortSignal, invocation.toolName, blocked, invocation.toolSpec.timeoutMs);
+    const wait = this.effects.watch(this.startControl, mode.abortSignal, invocation.toolName, blocked);
     const sibling = mode.isNested ? new AbortController() : undefined;
     const unfollow = sibling && this.effects.follow(invocation.callKey, sibling);
     try {
@@ -1978,13 +1981,13 @@ export class CausalToolScheduler {
     let lockLease: ResourceLockLease | undefined;
     let lockReleased = false;
     let localWriterMarked = false;
-    let stopNeedsRelay = false;
     const writerEpoch = this.ctx.writerEpoch;
     const dispatchPermit = `permit-${writerEpoch}-${callKey}`;
+    const issued = { writerEpoch, dispatchPermit };
     const unmarkLocalWriterOnce = (): void => {
       if (!localWriterMarked) return;
       localWriterMarked = false;
-      this.ctx.onLocalWriterExited?.(callKey, retainLockUntilWriterStops || stopNeedsRelay ? dispatchPermit : undefined);
+      this.ctx.onLocalWriterExited?.(callKey);
     };
     const releaseLockOnce = (): void => {
       if (lockReleased) return;
@@ -2017,6 +2020,7 @@ export class CausalToolScheduler {
           }
         | undefined;
       let acceptedJobVerifiedSafe = false;
+      let finalCommitEpochFenced: boolean | undefined;
       let dispatched = false;
       let committingIntent = false;
       let executionResult: Parameters<RunWriterLivenessGuard["finishExecution"]>[0] | undefined;
@@ -2251,34 +2255,39 @@ export class CausalToolScheduler {
           callKey, dispatchPermit, writer: ownsWriter, invoked: toolExecuteInvoked,
           executionMode: spec.executionMode, inspectJob: this.ctx.inspectJob, writerEpoch, targetResources,
           aborted: mode.abortSignal.aborted, peerTerminated: this.terminatingAfterCall && !terminateAfterCall,
-          durabilityBlocked: !!this.durabilityBlock, releaseLockOnce: lockLease ? releaseLockOnce : undefined,
-          tryCancel,
+          durabilityBlocked: !!this.durabilityBlock, tryCancel,
+          // Only a verified holder can release a retained lease. Its evidence
+          // belongs to the original permit, even if acceptance is still in flight.
+          releaseLockOnce: lockLease ? jobId => {
+            if (retainLockUntilWriterStops)
+              void this.writerLiveness.relayProof({ ...issued, callKey, jobId }, { writerStopped: true });
+            releaseLockOnce();
+          } : undefined,
         });
         if (decision.kind === "accepted") {
           const { outcome } = decision;
           if (!this.ctx.isDurableJournal) this.triggerDurabilityBlock(mode.sourceIndex, "background_handoff", callKey);
           acceptedJobVerifiedSafe = await decision.stopped || lockReleased;
           retainLockUntilWriterStops = !!lockLease && !acceptedJobVerifiedSafe;
-          if (!this.ctx.isDurableJournal || ordinaryChild) {
-            const reason = ordinaryChild ? `Nested tool "${spec.name}" accepted job "${outcome.jobId}" without a resumable batch. Its effect is unconfirmed.`
+          const pending = this.ctx.isDurableJournal && !ordinaryChild;
+          const job = parkJob({
+            sourceIndex: mode.sourceIndex, callKey, providerCallId, toolName: spec.name,
+            effectIdempotencyKey, conflictDomain, targetResources, terminateAfterCall,
+          }, outcome, outcome.controlHandle?.cancel ? writerEpoch : undefined);
+          await this.writerLiveness.publish(issued, {
+            callKey, jobId: job.jobId, acceptedJob: acceptedJobBinding(job), effectOutcome: pending ? "pending" : "uncertain",
+            writerLiveness: acceptedJobVerifiedSafe ? "terminated_verified" : "alive",
+            finalCommitEpochFenced: job.finalCommitEpochFenced,
+          }, this.ctx.onWriterStateUpdated);
+          if (pending) parkedExternalJobRecord = job;
+          else {
+            const reason = ordinaryChild ? `Nested tool "${spec.name}" accepted job "${job.jobId}" without a resumable batch. Its effect is unconfirmed.`
               : new DurabilityRequiredError("background_handoff", callKey).message;
-            await this.ctx.onWriterStateUpdated?.({
-              callKey, jobId: outcome.jobId, acceptedJob: acceptedJobBinding(outcome, targetResources),
-              writerLiveness: acceptedJobVerifiedSafe ? "terminated_verified" : "alive", effectOutcome: "uncertain",
-              finalCommitEpochFenced: outcome.finalCommitEpochFenced,
-            });
-            unconfirmed({
-              callKey, toolName: spec.name, effectIdempotencyKey, targetResources,
-              reason,
-            });
+            unconfirmed({ callKey, toolName: spec.name, effectIdempotencyKey, targetResources: job.targetResources, reason });
             pendingSettlementFields = { status: "uncertain", executionStarted: true, isError: true, content: [{ type: "text", text: reason }] };
-          } else {
-            parkedExternalJobRecord = parkJob({
-              sourceIndex: mode.sourceIndex, callKey, providerCallId, toolName: spec.name,
-              effectIdempotencyKey, conflictDomain, targetResources, terminateAfterCall,
-            }, outcome, outcome.controlHandle?.cancel ? writerEpoch : undefined);
           }
         } else {
+          finalCommitEpochFenced = decision.finalCommitEpochFenced;
           retainLockUntilWriterStops = !decision.writerStopped && !lockReleased;
           pendingSettlementFields = decision.fields;
           if (decision.fields.status === "uncertain") {
@@ -2319,11 +2328,6 @@ export class CausalToolScheduler {
       }
 
       if (parkedExternalJobRecord) {
-        if (parkedExternalJobRecord.foregroundChildId === undefined) await this.ctx.onWriterStateUpdated?.({
-          callKey, jobId: parkedExternalJobRecord.jobId, acceptedJob: acceptedJobBinding(parkedExternalJobRecord), effectOutcome: "pending",
-          writerLiveness: acceptedJobVerifiedSafe ? "terminated_verified" : "alive",
-          finalCommitEpochFenced: parkedExternalJobRecord.finalCommitEpochFenced,
-        });
         if (parkedExternalJobRecord.foregroundChildId === undefined) {
           const due = shouldStopJob(parkedExternalJobRecord, Date.now(), mode.abortSignal.aborted);
           if (due || terminateAfterCall) {
@@ -2360,15 +2364,15 @@ export class CausalToolScheduler {
       const final = await this.finishOutput(result, mode.abortSignal, {
         deadline,
         persist: dispatched ? async settledSnapshot => {
-          const published = Promise.resolve(this.ctx.onWriterStateUpdated?.({
+          const published = this.writerLiveness.publish(issued, {
             callKey, settledSnapshot, effectOutcome: effectOutcomeOf(settledSnapshot),
+            ...(finalCommitEpochFenced && { finalCommitEpochFenced }),
             writerLiveness: retainLockUntilWriterStops && !lockReleased ? "alive" : "terminated_verified",
-          }));
+          }, this.ctx.onWriterStateUpdated);
           this.knownResults.add(published);
           try { return await published; } finally { this.knownResults.delete(published); }
         } : undefined,
-        release: async (snapshot, acknowledged) => {
-          stopNeedsRelay = !acknowledged && ownsWriter && !retainLockUntilWriterStops;
+        release: async snapshot => {
           mode.onInlineSettlement?.(snapshot);
           await releaseExecution();
         },

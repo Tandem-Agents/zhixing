@@ -87,7 +87,8 @@ export interface ToolInspection {
   /** The authority of an approval covers this policy and these arguments only. */
   readonly scope: string;
   confirm(ticket: PromptIdentity): Promise<ConfirmationDecision | "steward">;
-  execute(context: ToolExecutionContext, onRefusal?: (cause: unknown) => never): Promise<ToolResult>;
+  execute(context: ToolExecutionContext, onRefusal?: (cause: unknown) => never,
+    authorizeEntry?: () => Promise<void | (() => void)>): Promise<ToolResult>;
 }
 
 export type ToolSecurity = ReturnType<typeof createToolSecurity>;
@@ -287,21 +288,26 @@ export function createToolSecurity(opts: ToolSecurityOptions) {
         });
         return "steward";
       },
-      async execute(live, onRefusal) {
+      async execute(live, onRefusal, authorizeEntry) {
         let entered = false;
         try {
           live.abortSignal?.throwIfAborted();
           return await originalExecute({
             ...tool,
-            call(args, ctx) {
-              // Device admission may wait or refuse. Charge at actual entry.
-              ctx.abortSignal?.throwIfAborted();
-              assertCapability();
-              ctx.assertCanStart?.();
-              guard.consume(tool.name);
-              entered = true;
-              records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted" } }));
-              return tool.call(args, ctx);
+            async call(args, ctx) {
+              // A queued operation still belongs to the original assignment.
+              const check = authorizeEntry && await authorizeEntry();
+              if (!authorizeEntry && authorizeToolExecution) await authorizeToolExecution({ toolName: tool.name, toolInput: input });
+              const invoke = () => {
+                check?.();
+                ctx.abortSignal?.throwIfAborted();
+                assertCapability();
+                guard.consume(tool.name);
+                entered = true;
+                records?.record(() => ({ event: "permission", result: "success", data: { tool: tool.name, phase: "admitted" } }));
+                return tool.call(args, ctx);
+              };
+              return ctx.atStart ? ctx.atStart(invoke) : invoke();
             },
           }, input, { ...augmentedContext, ...live, authorizeFileAccess: augmentedContext.authorizeFileAccess });
         } catch (error) {

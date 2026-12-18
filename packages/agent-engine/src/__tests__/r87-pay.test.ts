@@ -486,27 +486,44 @@ it("stops a background handle returned inside the tool timeout grace period", as
   expect(cancel).toHaveBeenCalledTimes(1);
 }, 7500);
 
-it.each(["unknown", "committed"] as const)("retains the original stop responsibility after a claim reporting %s", async state => {
+it.each(["unknown", "committed", "settled before claim"] as const)("retains the original stop responsibility after a claim reporting %s", async state => {
   const rootDir = await createTempDir("late-control");
   const entered = gate(), release = gate();
+  // The result of the read is relevant only if the claim actually wins
+  // before the old driver has committed an uncertain settlement.
+  const old = new FileTransactionalJournal({ rootDir });
+  const claimed = gate(), recorded = gate();
+  const settled = state === "settled before claim";
+  const append = old.append.bind(old);
+  old.append = async (...args) => {
+    const closing = args[2] === 1 && args[3].some(e => e.kind === "fact" && e.event.type === "tool_settled");
+    if (closing && !settled) await claimed.wait;
+    const result = await append(...args);
+    if (closing) recorded.open();
+    return result;
+  };
+  const queries: string[] = [];
+  let callKey = "";
   const cancel = vi.fn(async () => ({ writerStopped: true }));
   const tools: EngineToolSpec[] = [{
     name: "job", version: "1", schema: { type: "object" }, conflictDomain: "test", effectClass: "external",
     executionMode: "background_job", resolveResources: () => ["test:a"],
-    async reconcile() {
+    async reconcile(key) {
+      queries.push(key);
       release.open();
       await new Promise(resolve => setTimeout(resolve, 100));
-      return state === "committed"
-        ? { state, writerStopped: true, outcome: { kind: "completed", content: "ok" } } : { state };
+      return state !== "unknown"
+        ? { state: "committed", writerStopped: true, outcome: { kind: "completed", content: "ok" } } : { state };
     },
     async execute(_, ctx) {
+      callKey = ctx.callKey;
       entered.open();
       await release.wait;
       return { kind: "accepted", jobId: "job-id", ownerEpoch: ctx.writerEpoch, targetResources: ["test:a"],
         deadlineMs: Date.now() + 30_000, controlHandle: { cancel } };
     },
   }];
-  const open = () => createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false,
+  const open = (journal = new FileTransactionalJournal({ rootDir })) => createAgentEngine({ journal, autoResumeParked: false,
     modelPort: { ...model, async *stream() {
       const id = { sourceIndex: 0, providerCallId: "j" };
       yield { type: "tool_call_start", ...id, name: "job" };
@@ -515,20 +532,24 @@ it.each(["unknown", "committed"] as const)("retains the original stop responsibi
       yield { type: "turn_end", stopReason: "tool_use", usage };
     } },
   });
-  const owner = open();
+  const owner = open(old);
   const h = await owner.open("r", { target, input: "go", tools, limits: { deadlineMs: 9000 } }, "i");
   const original = h.waitForTerminal().catch(() => undefined);
   try {
     await entered.wait;
     await owner.submit("r", "cancel", { type: "cancel" });
-    const terminal = await (await open().resume("r", { tools })).waitForTerminal();
+    if (settled) await recorded.wait;
+    const next = await open().resume("r", { tools });
+    claimed.open();
+    const terminal = await next.waitForTerminal();
+    expect(queries).toEqual(settled ? [] : [callKey]);
     release.open();
-    expect(terminal.settlements.map(x => x.status)).toEqual([state === "unknown" ? "uncertain" : "ok"]);
-    if (state === "unknown") await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(terminal.settlements.map(x => x.status)).toEqual([state === "committed" ? "ok" : "uncertain"]);
+    if (state !== "committed") await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
     const journal = new FileTransactionalJournal({ rootDir });
     await vi.waitFor(async () => expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(0));
     await original;
-    expect(cancel).toHaveBeenCalledTimes(state === "unknown" ? 1 : 0);
-    expect((await journal.snapshot("r"))?.terminal?.unconfirmedEffects).toHaveLength(state === "unknown" ? 1 : 0);
-  } finally { release.open(); }
+    expect(cancel).toHaveBeenCalledTimes(state !== "committed" ? 1 : 0);
+    expect((await journal.snapshot("r"))?.terminal?.unconfirmedEffects).toHaveLength(state !== "committed" ? 1 : 0);
+  } finally { claimed.open(); release.open(); await original; }
 }, 12_000);

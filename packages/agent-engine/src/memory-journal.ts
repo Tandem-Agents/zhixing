@@ -30,7 +30,6 @@ import {
   applyRunOpening,
   dictionary,
   hasVerifiedWriterStop,
-  confirmLateJob,
   assertJournalPreconditions,
   buildSnapshotFromReducedState,
   projectOpening,
@@ -98,7 +97,6 @@ export class MemoryJournal implements JournalPort {
   constructor(options: MemoryJournalOptions = {}) {
     if (new.target === MemoryJournal) directJournals.add(this);
     const resources = journalResources(this);
-    resources.confirmLateJob = (runId, key, permit, job) => confirmLateJob(this.runs.get(runId), key, permit, job);
     resources.retainEphemeral = runId => {
       const run = this.ephemeralIds.get(runId);
       if (!run?.root) return;

@@ -268,13 +268,9 @@ export function adaptToolDefinitionToEngineSpec(
             localClaims.add(key);
           }
         } catch (error) {
-          throw new ToolPortEvidenceError(error instanceof Error ? error.message : String(error), {
-            writerStopped: true,
-            effectNotStarted: true,
-            effectFailedCleanly: true,
-            finalCommitEpochFenced: true,
-            noExternalJob: true,
-          });
+          throw Object.assign(new ExecutionStartRefusedError(
+            "dispatch_failed", "denied", error instanceof Error ? error.message : String(error),
+          ), { effectFailedCleanly: true, finalCommitEpochFenced: true });
         }
       }
 
@@ -295,7 +291,7 @@ export function adaptToolDefinitionToEngineSpec(
         effectIdempotencyKey: ctx.effectIdempotencyKey,
         writerEpoch: ctx.writerEpoch,
         dispatchPermit: ctx.dispatchPermit,
-        assertCanStart: ctx.assertCanStart,
+        atStart: ctx.atStart,
         ...(options.fenceVerifier ? { verifyDispatchFence } : {}),
         ...(options.durableReceiptDir ? { durableReceiptDir: options.durableReceiptDir } : {}),
         unmanagedWriterProtection: unmanagedProtection,
@@ -311,8 +307,10 @@ export function adaptToolDefinitionToEngineSpec(
       try {
         if (ctx.abortSignal.aborted) throw new ExecutionStartRefusedError(
           "cancelled_before_dispatch", "cancelled", "Tool cancelled before entry.");
-        ctx.assertCanStart?.();
-        result = await tool.call({ ...args }, execContext);
+        const invoke = () => tool.call({ ...args }, execContext);
+        // Reads have had no asynchronous preparation here. Mutations may
+        // have waited for a receipt or a permit since the port was entered.
+        result = await (ctx.atStart && effectClass !== "pure_read" ? ctx.atStart(invoke) : invoke());
       } catch (err) {
         if ((err as { code?: unknown })?.code === "stale_writer_epoch") {
           const msg = err instanceof Error ? err.message : String(err);

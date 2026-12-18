@@ -249,17 +249,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       import("./recovery-orchestrator.js"), runTree ? undefined : prepareCoordination(),
     ]);
     if (sharedJournal) budgets().bindAuthority();
-    recoveryOrchestrator ??= new DurableRecoveryOrchestrator(journal, sharedLocks(), writerLiveness, undefined,
-      sharedJournal ? async (runId, callKey, dispatchPermit, dispatchVersion?: number) => {
-        if (dispatchPermit !== undefined && !journal.isDurable) {
-          const job = writerLiveness.acceptedJobForPermit(runId, callKey, dispatchPermit);
-          if (job !== undefined && journalResources(journal).confirmLateJob?.(runId, callKey, dispatchPermit, job)) return;
-        }
-        if (await journal.isWriterVerifiedTerminated?.(runId, callKey)) return;
-        await surface.submit(runId, crypto.randomUUID(), {
-          type: "writer_termination_proof", callKey, dispatchPermit, dispatchVersion, evidence: "Local execution verified writer termination.",
-        });
-      } : undefined);
+    recoveryOrchestrator ??= new DurableRecoveryOrchestrator(journal, sharedLocks(), writerLiveness);
   }
   async function prepareColdControl(snapshot: JournalRunSnapshot) {
     bindAuthority(snapshot.authorityId);

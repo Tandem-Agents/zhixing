@@ -610,12 +610,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       spillPort,
       abortSignal: ctx.abortController.signal,
       nextSeq: () => ctx.commitChannel.nextSeq(),
-      writerLiveness: ctx.writerLiveness,
+      writerLiveness: sharedJournal ? deps.recoveryOrchestrator.writerGuard(ctx.runId, ctx.writerLiveness) : ctx.writerLiveness,
       ...(sharedJournal ? {
         ensureDomainLocksReconstructed: (domain: string) => deps.recoveryOrchestrator.ensureDomainLocksReconstructed(domain),
         inspectJob: jobInspector(ctx.commitChannel, id => receipts.markConsumed(ctx.runId, id)),
         onLocalWriterActive: (key: string) => deps.recoveryOrchestrator.markLocalWriterActive(ctx.runId, key),
-        onLocalWriterExited: (key: string, permit?: string) => deps.recoveryOrchestrator.unmarkLocalWriterActive(ctx.runId, key, permit),
+        onLocalWriterExited: (key: string) => deps.recoveryOrchestrator.unmarkLocalWriterActive(ctx.runId, key),
       } : {}),
       tryConsumeBufferedApproval: (_requestId, ticket, signal) => ticket && signal ? tryBufferedApproval(ctx, ticket, signal) : undefined,
       onToolDispatched: async (info) => {

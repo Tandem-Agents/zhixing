@@ -760,11 +760,17 @@ it.each(["open", "end", "error", "done", "reject"] as const)(
 it.each(["offer", "proposal", "turn", "finish", "deadline"] as const)(
   "detaches an unfinished control read without admitting late work (%s)", async cut => {
     const store = new MemoryJournal(), checking = gate(), release = gate(), ready = gate(), finish = gate();
-    let armed = false;
+    let armed = false, reading = false;
     const journal = new Proxy(store, { get(target, key) {
       if (key === "peekRunVersionHint") return async (id: string) => {
-        if (armed) { armed = false; checking.release(); await release.wait; }
+        if (armed) { armed = false; reading = true; checking.release(); await release.wait; }
         return store.peekRunVersionHint(id);
+      };
+      // An optional version hint may be bypassed. Hold the authoritative
+      // read as well until the deadline has actually closed the attempt.
+      if (cut === "deadline" && key === "snapshot") return async (...args: Parameters<typeof store.snapshot>) => {
+        if (reading) await release.wait;
+        return store.snapshot(...args);
       };
       const value = Reflect.get(target, key);
       return typeof value === "function" ? value.bind(target) : value;

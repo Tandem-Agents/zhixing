@@ -1,44 +1,14 @@
 import {
   getNotificationSlotRawId, StaleWriterEpochError, type JournalRunSnapshot, type ToolCompletedOutcome,
-  type ReconcileResult, type EngineToolSpec,
-  type ToolAcceptedOutcome, type ToolSettlementItem, type DurableParkedExternalJobRecord,
+  type ToolAcceptedOutcome, type DurableParkedExternalJobRecord,
 } from "./contracts.js";
+import type { WriterUpdate } from "./writer-liveness.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import { matchingParkedDecision, projectRunControls } from "./journal-state-reducer.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { scheduleDeadline } from "./run-limits.js";
 
 export const JOB_QUERY_LIMIT_MS = 3_000;
-
-/** The original key is the only allowed query. A late or mismatched
- * response cannot establish an outcome or transfer a control handle. */
-export async function queryEffect(
-  spec: EngineToolSpec | undefined, callKey: string, jobId?: string, until?: number,
-  original?: { args: Readonly<Record<string, unknown>>; targetResources: readonly string[] },
-): Promise<ReconcileResult> {
-  const unknown = { state: "unknown" } as const;
-  if (!spec?.reconcile) return unknown;
-  const deadline = until ?? Date.now() + JOB_QUERY_LIMIT_MS;
-  const remaining = Math.max(0, deadline - Date.now());
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const result = await Promise.race([
-      (async () => {
-        if (jobId !== undefined && original && spec.resolveResources) {
-          const current = await spec.resolveResources(original.args);
-          if (Date.now() >= deadline || !current.length || !resourceKeysWithin(current, original.targetResources)) return unknown;
-        }
-        return spec.reconcile!(jobId ?? callKey);
-      })(),
-      new Promise<ReconcileResult>(resolve => { timer = setTimeout(() => resolve(unknown), remaining); }),
-    ]);
-    return jobId !== undefined && "jobId" in result && result.jobId !== undefined && result.jobId !== jobId ? unknown : result;
-  } catch {
-    return unknown;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 type JobAddress = Pick<DurableParkedExternalJobRecord, "ownerEpoch" | "deadlineMs" | "targetResources" | "controllerEpoch">;
 
@@ -59,8 +29,19 @@ export function parkJob(call: JobCall, job: ToolAcceptedOutcome, controllerEpoch
   return {
     callKey, providerCallId, toolName, effectIdempotencyKey, sourceIndex, conflictDomain,
     jobId: job.jobId, ...acceptedJobBinding({ ...job, controllerEpoch }, call.targetResources),
-    ...((job.finalCommitEpochFenced || call.finalCommitEpochFenced) && { finalCommitEpochFenced: true }),
+    ...((job.finalCommitEpochFenced === true || call.finalCommitEpochFenced === true) && { finalCommitEpochFenced: true }),
     ...(call.terminateAfterCall && { terminateAfterCall: true }),
+  };
+}
+
+/** The loss of a result says nothing about whether the original job has stopped. */
+export function unconfirmedJob(call: Pick<JobCall, "callKey" | "toolName" | "effectIdempotencyKey" | "targetResources">,
+  jobId: string, targetResources = call.targetResources) {
+  const { callKey, toolName, effectIdempotencyKey } = call;
+  const reason = `No confirmed result for job "${jobId}" of "${toolName}".`;
+  return {
+    effect: { callKey, toolName, effectIdempotencyKey, targetResources, reason },
+    fields: { status: "uncertain", executionStarted: true, content: [{ type: "text", text: reason }], isError: true } as const,
   };
 }
 
@@ -111,10 +92,10 @@ export function decideJob(
 
 /** A claim is a reason to wait for durable evidence. It is not evidence of job takeover. */
 async function observeJob(
-  channel: RunCommitChannel, callKey: string, jobId: string, local?: LocalControl,
+  channel: RunCommitChannel, callKey: string, jobId: string, local?: LocalControl, initialHead?: JournalRunSnapshot,
 ) {
   const read = () => channel.jobSnapshot();
-  const head = await read();
+  const head = initialHead ?? await read();
   if (!local && head && head.writerEpoch > channel.writerEpoch) {
     throw new StaleWriterEpochError(channel.runId, channel.writerEpoch, head.writerEpoch);
   }
@@ -151,32 +132,30 @@ async function observeJob(
 }
 
 export function jobInspector(channel: RunCommitChannel, consumed?: (id: string) => void) {
-  return async (callKey: string, jobId: string, control?: LocalControl, spec?: EngineToolSpec, until?: number) => {
-    let decision = await observeJob(channel, callKey, jobId, control);
-    let proof: ReconcileResult | undefined;
-    if (decision.kind === "stop" && spec?.reconcile) {
-      proof = await queryEffect(spec, callKey, jobId, until);
-      // A notification may have won while read-only reconciliation waited.
-      decision = await observeJob(channel, callKey, jobId, control);
-    }
+  return async (callKey: string, jobId: string, control?: LocalControl,
+    withDispatch = false) => {
+    const head = withDispatch ? await channel.jobSnapshot(true) : undefined;
+    const decision = await observeJob(channel, callKey, jobId, control, head);
     if (decision.kind === "leave" || decision.kind === "follow") return decision;
-    const match = decision.kind === "receipt" ? decision : undefined;
-    const writerStopped = match?.entry.payload.writerStopped === true || proof?.writerStopped === true;
-    if (!match && proof?.state !== "committed") return { kind: "stop" as const, writerStopped };
-    const outcome = match?.entry.payload.outcome as ToolCompletedOutcome | undefined ?? proof?.outcome ??
-      { kind: "completed" as const, content: "Confirmed prior effect." };
-    const commandId = match?.entry.commandId;
-    const notification = match && {
+    if (decision.kind === "stop") {
+      const dispatch = head?.checkpoint?.intentStates[callKey];
+      return { kind: "stop" as const, dispatch: dispatch?.jobId === jobId ? dispatch : undefined };
+    }
+    const match = decision;
+    const writerStopped = match.entry.payload.writerStopped === true;
+    const outcome = match.entry.payload.outcome as ToolCompletedOutcome;
+    const commandId = match.entry.commandId;
+    const notification = {
       kind: "notification_consumed" as const, requestId: getNotificationSlotRawId(match.slot), slot: match.slot, commandId,
     };
     return {
       kind: "receipt" as const, outcome, writerStopped, notification,
-      commit: (settledSnapshot: ToolSettlementItem) => channel.commitKnownOutcome([
-        { kind: "writer_state_update", callKey, jobId, settledSnapshot,
-          effectOutcome: settledSnapshot.status === "ok" ? "committed" : "failed",
-          ...(writerStopped && { writerLiveness: "terminated_verified" as const }) },
-        ...(notification ? [notification] : []),
-      ], { onCommitted: () => { if (commandId !== undefined) consumed?.(commandId); } }),
+      commit: async (update: WriterUpdate) => {
+        await channel.commitKnownOutcome([
+          { kind: "writer_state_update", ...update },
+          notification,
+        ], { onCommitted: () => { if (commandId !== undefined) consumed?.(commandId); } });
+      },
     };
   };
 }

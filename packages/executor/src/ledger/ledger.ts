@@ -795,8 +795,9 @@ export class ConversationAssignmentLedger
     lease:
       | PermissionSnapshotLease<"conversation">
       | PermissionSnapshotLease<"job">,
+    retain?: (check: () => void) => void,
   ): Promise<readonly PermissionRule[]> {
-    return this.#executionControl.authorizeToolExecution(assignmentId, lease);
+    return this.#executionControl.authorizeToolExecution(assignmentId, lease, retain);
   }
 
   async flushDecisionStates(): Promise<void> {

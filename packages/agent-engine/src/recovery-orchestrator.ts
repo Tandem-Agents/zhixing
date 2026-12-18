@@ -3,7 +3,7 @@ import { permitsTurnCalls, priorToolActivity } from "./attempt-actions.js";
 import { pendingSteer, projectAttempts, resolveTurnControl } from "./attempt-state.js";
 import { storedCallOrigin } from "./journal-legacy.js";
 import type { RunCommitChannel } from "./commit-channel.js";
-import { acceptedJobBinding, jobInspector, jobReceipt, JOB_QUERY_LIMIT_MS, parkJob, queryEffect, shouldStopJob } from "./job-actions.js";
+import { acceptedJobBinding, jobInspector, jobReceipt, JOB_QUERY_LIMIT_MS, parkJob, shouldStopJob, unconfirmedJob } from "./job-actions.js";
 import { CausalToolScheduler, StepEffects, type RestoredApproval, type RestoredSlot } from "./scheduler.js";
 import { readQueuedInput, type QueuedInput } from "./run-inbox.js";
 import { finishCalls, parkedTurn, turnFailure, type TurnProgress } from "./turn.js";
@@ -63,7 +63,7 @@ import {
   hasVerifiedWriterStop,
   inspectOutcome,
   isEffectWriter,
-  readRecoveryView, commitExcluded,
+  readRecoveryView, commitExcluded, identifiesWriter,
   itemsAfterOpening,
   writersStopped,
 } from "./journal-state-reducer.js";
@@ -86,7 +86,7 @@ import {
 
   isNotStartedErrorFlag,
 
-  sameNormalizedResourceKeySet,
+  sameNormalizedResourceKeySet, originalTool, queryEffect,
   toNestedBatchItemResult,
   verifyLiveToolIntegrity,
 } from "./tool-invocation-pipeline.js";
@@ -186,18 +186,6 @@ interface ReplayAttempt {
   readonly intent: ReconstructedDispatchIntent;
 }
 
-/** A job number belongs to its original implementation. Rebinding a catalog
- * can remove this lookup, but cannot redirect it or grant replay authority. */
-function originalTool(
-  spec: EngineToolSpec | undefined, intent: ReconstructedDispatchIntent, frozen?: FrozenStepToolSnapshot,
-) {
-  if (!spec || spec.name !== intent.toolName || (spec.effectClass ?? "external") !== intent.effectClass ||
-      spec.version !== (intent.toolVersion ?? frozen?.version) ||
-      (spec.conflictDomain ?? "*") !== intent.conflictDomain) return;
-  if (frozen && computeFrozenToolSnapshot(spec).schemaDigest !== frozen.schemaDigest) return;
-  return spec;
-}
-
 function requiresJobProbe(intent: ReconstructedDispatchIntent) {
   return intent.jobId !== undefined || intent.executionMode === "background_job";
 }
@@ -221,7 +209,7 @@ async function settleRecovered(
   options: {
     signal: AbortSignal; port?: ArtifactSpillPort; limit?: number; deadline?: number;
     save?: SaveWriter; notification?: JobConsumption;
-    release?: (snapshot: ToolSettlementItem, acknowledged: boolean) => void | Promise<void>;
+    release?: () => void | Promise<void>;
   },
 ) {
   const { callKey } = settlement;
@@ -322,7 +310,6 @@ export class DurableRecoveryOrchestrator {
     private readonly lockCoordinator: ResourceLockCoordinator,
     private readonly writerLiveness: WriterLivenessTracker,
     private readonly watchWriter?: (runId: string) => void,
-    private readonly publishStop?: (runId: string, callKey: string, dispatchPermit?: string, dispatchVersion?: number) => Promise<void>,
   ) {
     this.admitStart = journal.admitStart?.bind(journal);
     this.tryAcquireExecutionSlot = journal.tryAcquireExecutionSlot?.bind(journal);
@@ -354,32 +341,54 @@ export class DurableRecoveryOrchestrator {
     owners.set(key, (owners.get(key) ?? 0) + 1);
   }
 
-  unmarkLocalWriterActive(runId: string, callKey: string, latePermit?: string): void {
+  unmarkLocalWriterActive(runId: string, callKey: string): void {
     const key = writerKey(runId, callKey);
     const owners = this.registry.liveLocalWriterKeys;
     const count = owners.get(key) ?? 0;
     if (count > 1) owners.set(key, count - 1);
     else owners.delete(key);
-    if (latePermit !== undefined) this.recordLateStop(runId, callKey, latePermit);
   }
 
-  private recordLateStop(runId: string, callKey: string, permit?: string, version?: number): void {
-    // A failed publication leaves the durable writer protected for subsequent reconciliation.
-    if (permit === undefined && version === undefined) return;
-    const publication = this.publishStop
-      ? this.publishStop(runId, callKey, permit, version)
-      : this.appendAtCurrentVersion(runId, state => {
-          if (state.facts.some(fact => fact.type === "writer_termination_verified" &&
-            fact.callKey === callKey && fact.dispatchPermit === permit && fact.dispatchVersion === version &&
-            fact.jobId === undefined)) return;
-          const seq = Math.max(state.facts.reduce((n, f) => Math.max(n, f.seq), 0),
-            state.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
-          return { kind: "fact", event: {
-            type: "writer_termination_verified", runId, channel: "fact", seq, version: state.version + 1,
-            callKey, dispatchPermit: permit, dispatchVersion: version, evidence: "Local execution verified writer termination.",
-          } };
-        });
-    void publication.catch(() => undefined);
+  /** Job identity and final-write evidence can arrive after a handoff.
+   * Only the original permit may gain that evidence. */
+  writerGuard(runId: string, holder = this.writerLiveness.forRun(runId)) {
+    if (holder.runId !== runId) throw new Error("The writer guard belongs to another run.");
+    return holder.withProofPublisher(async (issued, evidence) => {
+      const { callKey, writerEpoch, dispatchPermit, dispatchVersion, jobId } = issued;
+      if (dispatchPermit === undefined && dispatchVersion === undefined) return;
+      const matches = (writer: import("./contracts.js").WriterIdentity) =>
+        identifiesWriter(writer, { dispatchPermit, dispatchVersion }, true) &&
+        (jobId === undefined || writer.jobId === undefined || jobId === writer.jobId);
+      await this.appendAtCurrentVersion(runId, (state, intents) => {
+        const current = intents?.[callKey];
+        if (!current || state.writerEpoch < writerEpoch) return;
+        if (current.writerEpoch === writerEpoch && matches(current)) {
+          const discovered = jobId !== undefined && current.jobId === undefined;
+          const live = current.writerLiveness !== "terminated_verified";
+          const stopped = live && evidence.writerStopped === true;
+          const fenced = live && !stopped && evidence.finalCommitEpochFenced === true && !current.finalCommitEpochFenced;
+          const changes: JournalRecord["entry"][] = [];
+          if (stopped) changes.push(this.stopRecord(state, callKey, dispatchPermit, dispatchVersion));
+          if (discovered || fenced) changes.push({ kind: "writer_state_update", callKey,
+            ...(discovered && { jobId }), ...(fenced && { finalCommitEpochFenced: true }) });
+          return changes;
+        } else if (current.priorWriter && matches(current.priorWriter) &&
+            commitExcluded({ writerEpoch, writerLiveness: evidence.writerStopped ? "terminated_verified" : "alive",
+              finalCommitEpochFenced: evidence.finalCommitEpochFenced }, state.writerEpoch))
+          return this.stopRecord(state, callKey, dispatchPermit, dispatchVersion, "The predecessor can no longer commit.");
+      }, true);
+      await this.refreshWriterProofs(runId);
+    });
+  }
+
+  private stopRecord(state: JournalRunSnapshot, callKey: string, permit?: string, version?: number,
+    evidence = "Local execution verified writer termination."): JournalRecord["entry"] {
+    const seq = Math.max(state.facts.reduce((n, f) => Math.max(n, f.seq), 0),
+      state.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
+    return { kind: "fact", event: {
+      type: "writer_termination_verified", runId: state.runId, channel: "fact", seq, version: state.version + 1,
+      callKey, dispatchPermit: permit, dispatchVersion: version, evidence,
+    } };
   }
 
   releaseVerifiedWriterLock(runId: string, callKey: string, jobId?: string, dispatchPermit?: string, dispatchVersion?: number): void {
@@ -1038,14 +1047,17 @@ export class DurableRecoveryOrchestrator {
 
   /** Standalone hosts have no run commit channel. Recheck ownership on every CAS retry. */
   private async appendAtCurrentVersion(
-    runId: string, prepare: (state: JournalRunSnapshot) => JournalRecord["entry"] | undefined,
+    runId: string, prepare: (state: JournalRunSnapshot, intents?: Readonly<Record<string, Readonly<JournalDispatchState>>>) =>
+      JournalRecord["entry"] | JournalRecord["entry"][] | undefined, withDispatch = false,
   ): Promise<void | false> {
     for (let retry = 0; retry < 8; retry++) {
-      const state = await this.journal.snapshot(runId);
-      const entry = state && prepare(state);
+      const view = withDispatch ? await readRecoveryView(this.journal, runId) : undefined;
+      const state = withDispatch ? view?.snapshot : await this.journal.snapshot(runId);
+      const entry = state && prepare(state, view?.reduced.intentStates);
       if (!state || !entry) return false;
       const epoch = state.writerEpoch;
-      const entries = [entry];
+      const entries = Array.isArray(entry) ? entry : [entry];
+      if (!entries.length) return false;
       try {
         await this.journal.append(runId, state.version, epoch, entries);
         return;
@@ -1093,10 +1105,13 @@ export class DurableRecoveryOrchestrator {
     const finish = async (res: ReconciledIntentResolution) => {
       if (replay.superseded) return res;
       const permit = replay.permit;
-      const save = input.save ?? (permit === undefined ? undefined :
+      const commit = input.save ?? (permit === undefined ? undefined :
         (update: WriterUpdate) => this.appendAtCurrentVersion(runId, state =>
           !state.closed && state.writerEpoch === res.intent.writerEpoch &&
           state.recoveredWriters?.[update.callKey]?.dispatchPermit === permit ? update : undefined));
+      const guard = this.writerGuard(runId);
+      const save: SaveWriter = (update, notification) => guard.publish(res.intent, update,
+        commit && (entry => commit(entry, notification)));
       const jobId = res.parkedJob?.jobId ?? res.intent.jobId;
       const writer = {
         ...(jobId !== undefined ? { jobId } : {}),
@@ -1105,30 +1120,29 @@ export class DurableRecoveryOrchestrator {
         writerLiveness: res.writerVerifiedStopped ? "terminated_verified" as const : "alive" as const,
         ...(res.finalCommitEpochFenced ? { finalCommitEpochFenced: true } : {}),
       };
-      const release = async (acknowledged: boolean) => {
+      const release = async () => {
         if (res.writerVerifiedStopped) {
           const permit = replay.permit ?? intent.dispatchPermit;
           const version = permit === undefined ? intent.dispatchVersion : undefined;
           this.releaseVerifiedWriterLock(runId, intent.callKey, jobId, permit, version);
-          if (!acknowledged || !save) this.recordLateStop(runId, intent.callKey, permit, version);
         }
         await replay.release?.();
       };
       const result = res.settlement;
       if (result) input.observe?.(result);
       if (!result || (intent.settledSnapshot && intent.settledSnapshot.status !== "uncertain")) {
-        const acknowledged = await save?.({
+        await save({
           kind: "writer_state_update", callKey: intent.callKey, ...writer, effectOutcome: res.newEffectOutcome,
           ...(result ? { settledSnapshot: result } : {}),
         });
-        await release(acknowledged !== false);
+        await release();
         return res;
       }
       const spec = input.frozenToolSnapshot ?? input.reconciliationTool ?? input.toolSpec;
       const settlement = await settleRecovered(result, writer, {
         save, signal: input.abortSignal, port: input.spillPort, limit: spec?.maxOutputBytes,
         deadline: replay.deadline ?? intent.acceptedJob?.deadlineMs, notification: replay.notification,
-        release: (_, acknowledged) => release(acknowledged),
+        release,
       });
       return { ...res, settlement };
     };
@@ -1187,26 +1201,19 @@ export class DurableRecoveryOrchestrator {
     const knownOutcome = prior && prior.status !== "uncertain" &&
       (intent.effectOutcome === "committed" || intent.effectOutcome === "failed");
     const writerStopped = commitExcluded(intent, input.writerEpoch);
-    let rec: ReconcileResult = { state: "unknown", writerStopped: false };
-    const candidate = input.reconciliationTool ?? toolSpec;
-    const lookup = originalTool(candidate, intent, frozenToolSnapshot);
-    if (input.jobReceipt) rec = input.jobReceipt;
-    else if (intent.acceptedJob && intent.jobId !== undefined && !candidate?.reconcile) {
-      rec = { state: "running", jobId: intent.jobId };
-    } else if (!knownOutcome || !writerStopped) {
-      rec = await queryEffect(lookup, intent.callKey, intent.jobId, abortSignal.aborted ? input.reconcileUntil : undefined, intent);
+    let rec: ReconcileResult = input.jobReceipt ?? { state: "unknown" };
+    if (!input.jobReceipt && (!knownOutcome || !writerStopped)) {
+      const lookup = await queryEffect(input.reconciliationTool ?? toolSpec, intent, this.writerGuard(runId), {
+        frozen: frozenToolSnapshot, until: abortSignal.aborted ? input.reconcileUntil : undefined,
+        inspect: !knownOutcome && executionScope?.replayChannel ? jobInspector(executionScope.replayChannel) : undefined,
+      });
+      rec = lookup.result;
+      if (lookup.receipt) replay.notification = lookup.receipt.notification;
     }
-    // A result can arrive while the endpoint is answering, including when
-    // only the original call key was known at the start of reconciliation.
-    const discovered = intent.jobId ?? rec.jobId;
-    if (discovered !== undefined && !knownOutcome && !input.jobReceipt && executionScope?.replayChannel) {
-      const latest = await jobInspector(executionScope.replayChannel)(intent.callKey, discovered);
-      if (latest.kind === "receipt") {
-        replay.notification = latest.notification;
-        effectiveIntent = { ...effectiveIntent, jobId: discovered };
-        rec = { state: "committed", jobId: discovered, outcome: latest.outcome, writerStopped: latest.writerStopped };
-      }
-    }
+    // A call-key lookup can identify an external job for the first time,
+    // even when it also supplies the final effect receipt.
+    if (rec.jobId !== undefined && (rec.state === "committed" || rec.state === "running"))
+      effectiveIntent = { ...effectiveIntent, jobId: rec.jobId };
     // A failed reattachment cannot revoke control of the original job.
     if (rec.state === "unknown" && intent.acceptedJob && intent.jobId !== undefined && intent.dispatchPermit &&
         shouldStopJob(intent.acceptedJob, getNowMs(), interruptJob()) &&
@@ -1217,7 +1224,7 @@ export class DurableRecoveryOrchestrator {
     // A proof about the writer can release the lease. It cannot replace a recorded tool result.
     if (knownOutcome && prior) {
       return {
-        intent, action: "settled", settlement: applyCallTerminateBinding(
+        intent: effectiveIntent, action: "settled", settlement: applyCallTerminateBinding(
           { ...prior, seq: nextSeq() }, intent.terminateAfterCall === true && prior.executionStarted === true,
         ),
         writerVerifiedStopped: isFencedOrStopped,
@@ -1277,6 +1284,7 @@ export class DurableRecoveryOrchestrator {
       });
     }
 
+    let stopped = isFencedOrStopped;
     if (rec.state === "running" && (rec.jobId ?? intent.jobId) !== undefined) {
       const jobId = intent.jobId ?? rec.jobId!;
       const currentNowMs = getNowMs();
@@ -1292,21 +1300,21 @@ export class DurableRecoveryOrchestrator {
       const shouldStop = shouldStopJob(job, Math.max(Date.now(), currentNowMs), interruptJob());
       const controllerEpoch = job.controlHandle?.cancel ? input.writerEpoch : original?.controllerEpoch;
       const acceptedJob = acceptedJobBinding({ ...job, controllerEpoch });
+      const guard = this.writerGuard(runId);
       if (controllerEpoch === input.writerEpoch && controllerEpoch !== original?.controllerEpoch && input.save) {
         // Record the verified handoff before the new holder can request a stop.
-        const committed = await input.save({ kind: "writer_state_update", callKey, jobId, acceptedJob, effectOutcome: "pending" });
+        const committed = await guard.publish(intent, {
+          kind: "writer_state_update", callKey, jobId, acceptedJob, effectOutcome: "pending",
+          ...(rec.finalCommitEpochFenced === true && { finalCommitEpochFenced: true }),
+        }, input.save);
         if (committed === false) throw new StaleWriterEpochError(runId, input.writerEpoch,
           await this.journal.getCurrentWriterEpoch?.(runId) ?? input.writerEpoch);
       }
-      const onLateStop = () => {
-        this.releaseVerifiedWriterLock(runId, callKey, jobId, dispatchPermit, dispatchVersion);
-        this.recordLateStop(runId, callKey, dispatchPermit, dispatchVersion);
-      };
-      const jobStopped = await this.writerLiveness.forRun(runId).retainOrReleaseAcceptedJobLock({
-        callKey, outcome: job, dispatchPermit, dispatchVersion, tryCancel: shouldStop, onLateStop, controllerEpoch,
+      const jobStopped = await guard.retainOrReleaseAcceptedJobLock({
+        callKey, outcome: job, dispatchPermit, dispatchVersion, tryCancel: shouldStop, controllerEpoch,
         inspectJob: executionScope?.replayChannel && jobInspector(executionScope.replayChannel),
       });
-      const stopped = isFencedOrStopped || jobStopped;
+      stopped ||= jobStopped;
       if (!shouldStop) {
         return {
           intent: effectiveIntent,
@@ -1319,61 +1327,19 @@ export class DurableRecoveryOrchestrator {
       }
 
       effectiveIntent = { ...effectiveIntent, jobId, acceptedJob };
-      this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-      const reason = interruptJob()
-        ? `External job "${jobId}" stopped/interrupted after cancel; outcome unconfirmed.`
-        : `External job "${jobId}" reached deadline (${jobDeadline}); outcome unconfirmed.`;
-      return withTerminateStamp({
-        intent,
-        action: "settled",
-        settlement: {
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: intent.callKey,
-          providerCallId: intent.providerCallId,
-          toolName: intent.toolName,
-          status: "uncertain",
-          content: [{ type: "text", text: reason }],
-          isError: true,
-        },
-        unconfirmed: {
-          callKey: intent.callKey,
-          toolName: intent.toolName,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-          targetResources: intent.targetResources,
-          reason,
-        },
-        writerVerifiedStopped: stopped,
-        finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-        newEffectOutcome: "uncertain",
-      });
     }
 
-    if (intent.jobId !== undefined) {
+    if (effectiveIntent.jobId !== undefined) {
       this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-      const reason = `External job "${intent.jobId}" for "${intent.toolName}" (${intent.callKey}) could not be reconciled cleanly; zero retries issued.`;
+      const missing = unconfirmedJob(effectiveIntent, effectiveIntent.jobId, effectiveIntent.acceptedJob?.targetResources);
       return withTerminateStamp({
-        intent,
-        action: "settled",
+        intent: effectiveIntent, action: "settled",
         settlement: {
-          kind: "tool_settlement",
-          seq: nextSeq(),
-          callKey: intent.callKey,
-          providerCallId: intent.providerCallId,
-          toolName: intent.toolName,
-          status: "uncertain",
-          content: [{ type: "text", text: reason }],
-          isError: true,
+          kind: "tool_settlement", seq: nextSeq(), callKey: intent.callKey,
+          providerCallId: intent.providerCallId, toolName: intent.toolName, ...missing.fields,
         },
-        unconfirmed: {
-          callKey: intent.callKey,
-          toolName: intent.toolName,
-          effectIdempotencyKey: intent.effectIdempotencyKey,
-          targetResources: intent.targetResources,
-          reason,
-        },
-        writerVerifiedStopped: isFencedOrStopped,
-        finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
+        unconfirmed: missing.effect, writerVerifiedStopped: stopped,
+        finalCommitEpochFenced: intent.finalCommitEpochFenced === true || rec.finalCommitEpochFenced === true,
         newEffectOutcome: "uncertain",
       });
     }
@@ -1447,7 +1413,7 @@ export class DurableRecoveryOrchestrator {
       });
       const blockedByPredecessor = () => effects.blocks(intent, intent.effectClass, intent.targetResources);
       const wait = effects.watch(control, signal ? AbortSignal.any([input.abortSignal, signal]) : input.abortSignal,
-        intent.toolName, blockedByPredecessor, toolSpec.timeoutMs);
+        intent.toolName, blockedByPredecessor);
       const abortSignal = wait.signal;
       wait.limitApproval(approvedTicket);
       const admission = toolAdmission(control, toolSpec, abortSignal, {
@@ -1536,25 +1502,22 @@ export class DurableRecoveryOrchestrator {
           } catch (error) {
             if (!invoked && abortSignal.reason instanceof ExecutionStartRefusedError) error = abortSignal.reason;
             if (!invoked && !(error instanceof ExecutionStartRefusedError)) {
-              if (replay.permit !== undefined) this.recordLateStop(runId, intent.callKey, replay.permit);
+              if (replay.permit !== undefined) void this.writerGuard(runId).relayProof({
+                callKey: intent.callKey, writerEpoch, dispatchPermit: replay.permit,
+              }, { writerStopped: true });
               throw error;
             }
             if (replay.permit === undefined && error instanceof ExecutionStartRefusedError)
               return blocked({ notStartedReason: error.reason, status: error.status, text: error.message });
             result = { kind: "rejected", error };
           }
-          const onLateStop = () => {
-            this.releaseVerifiedWriterLock(runId, intent.callKey, undefined, dispatchPermit);
-            if (!historicalPureRead) this.recordLateStop(runId, intent.callKey, dispatchPermit);
-          };
-          const decision = this.writerLiveness.forRun(runId).finishExecution(result, {
+          const decision = this.writerGuard(runId).finishExecution(result, {
             callKey: intent.callKey, dispatchPermit, invoked, writer: !historicalPureRead, executionMode: intent.executionMode,
             inspectJob: executionScope?.replayChannel && jobInspector(executionScope.replayChannel),
             writerEpoch, targetResources: intent.targetResources,
             priorEffectUnknown: !noPriorMutation,
             aborted: abortSignal.aborted, peerTerminated: input.isTerminating?.() && !effectiveIntent.terminateAfterCall,
             tryCancel: () => abortSignal.aborted || interruptJob(),
-            onLateStop,
           });
           const { callKey, providerCallId, toolName, effectIdempotencyKey, targetResources } = intent;
           if (decision.kind === "accepted") {
@@ -1588,7 +1551,7 @@ export class DurableRecoveryOrchestrator {
             intent: effectiveIntent, action: "settled", settlement,
             ...(uncertain ? { unconfirmed: { callKey, toolName, effectIdempotencyKey, targetResources,
               reason: `Effect unconfirmed after recovery of "${toolName}" (${callKey}).` } } : {}),
-            writerVerifiedStopped: decision.writerStopped, finalCommitEpochFenced: false,
+            writerVerifiedStopped: decision.writerStopped, finalCommitEpochFenced: decision.finalCommitEpochFenced === true,
             newEffectOutcome: effectOutcomeOf(settlement),
           };
           return settlement.executionStarted || uncertain ? withTerminateStamp(res) : res;
@@ -1718,7 +1681,6 @@ export async function resumeDurableCheckpoint(input: {
     metaBatchWrapperNames,
     policyGate,
     lockCoordinator,
-    writerLivenessGuard,
     isCancelAccepted,
     isDeadlineExceeded,
     isGovernanceAuthorityMissing,
@@ -1736,6 +1698,7 @@ export async function resumeDurableCheckpoint(input: {
   const baseNowMs = input.nowMs ?? entryWallMs;
   const getNowMs = (): number => baseNowMs + Math.max(0, Date.now() - entryWallMs);
   const parked = reconstructed.parkedState;
+  const writerLivenessGuard = orchestrator.writerGuard(runId, input.writerLivenessGuard);
   const inFlight = parked ? null : reconstructed.inFlightTurn;
   const pendingTerm = reconstructed.pendingTerminalAfterTurn;
   const unsettled = reconstructed.unsettledIntents;
@@ -1806,11 +1769,11 @@ export async function resumeDurableCheckpoint(input: {
       tryCancel: shouldStopJob(outcome, getNowMs(), isCancelAccepted() || isDeadlineExceeded() || isToolRevoked(base.toolName)),
     });
 
-    await recordWriterUpdate({
+    await writerLivenessGuard.publish({ writerEpoch: outcome.ownerEpoch, dispatchPermit }, {
       kind: "writer_state_update", callKey: base.callKey, jobId: outcome.jobId,
       acceptedJob: acceptedJobBinding(job), effectOutcome: "pending",
       writerLiveness: verified ? "terminated_verified" : "alive", finalCommitEpochFenced: outcome.finalCommitEpochFenced,
-    });
+    }, recordWriterUpdate);
     return job;
   }
 
@@ -1861,7 +1824,8 @@ export async function resumeDurableCheckpoint(input: {
       writerLiveness: "alive", effectOutcome: "pending",
       ...original, callKey: job.callKey, providerCallId: job.providerCallId, sourceIndex: job.sourceIndex,
       toolName: job.toolName, effectIdempotencyKey: job.effectIdempotencyKey, conflictDomain: job.conflictDomain,
-      targetResources: acceptedJob.targetResources, jobId: job.jobId, writerEpoch: acceptedJob.ownerEpoch, acceptedJob,
+      targetResources: original?.targetResources ?? acceptedJob.targetResources, jobId: job.jobId,
+      writerEpoch: original?.writerEpoch ?? acceptedJob.ownerEpoch, acceptedJob,
       finalCommitEpochFenced: job.finalCommitEpochFenced || original?.finalCommitEpochFenced,
       terminateAfterCall: job.terminateAfterCall || original?.terminateAfterCall,
       ...(prior ? { settledSnapshot: prior, effectOutcome: effectOutcomeOf(prior) } : {}),
@@ -2198,12 +2162,9 @@ export async function resumeDurableCheckpoint(input: {
     nextSeq, abortSignal, onToolProgress, spillPort, writerLiveness: writerLivenessGuard,
     ensureDomainLocksReconstructed: domain => orchestrator.ensureDomainLocksReconstructed(domain),
     inspectJob: input.replayChannel && jobInspector(input.replayChannel),
-    reconcileTool(name, key) {
-      const intent = reconstructed.allIntentsByCallKey.get(key);
-      return intent ? originalTool(reconciliationTool(name), intent, activeStepToolSnapshots?.[name]) : catalogByName.get(name);
-    },
+    reconcileTool: reconciliationTool,
     onLocalWriterActive: key => orchestrator.markLocalWriterActive(runId, key),
-    onLocalWriterExited: (key, permit) => orchestrator.unmarkLocalWriterActive(runId, key, permit),
+    onLocalWriterExited: key => orchestrator.unmarkLocalWriterActive(runId, key),
     onDispatchFailed: key => { failingCallKey ??= key; },
     onWriterStateUpdated: update => recordWriterUpdate({ kind: "writer_state_update", ...update }),
     onNestedToolSettled: emitNestedLeafFact,
@@ -2669,7 +2630,7 @@ export async function resumeDurableCheckpoint(input: {
     const driver = recoveredBatchDriver(w, false, index => recordedPlan?.[index]);
     let wrapperDeadline: number | undefined;
     const blockedByPredecessor = () => effects.blocks(w, w.effectClass, w.targetResources);
-    const wait = effects.watch(startControl, signal, w.toolName, blockedByPredecessor, spec?.timeoutMs);
+    const wait = effects.watch(startControl, signal, w.toolName, blockedByPredecessor);
     wait.limitApproval(w.approvedTicket);
     try {
       const integrity = verifyLiveToolIntegrity({

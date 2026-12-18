@@ -76,7 +76,7 @@ export function beginWriterRecovery(
 }
 
 /** Every supplied selector must identify the writer. An unqualified call key covers only its first dispatch. */
-function identifiesWriter(writer: WriterIdentity, proof: WriterIdentity, switched: boolean): boolean {
+export function identifiesWriter(writer: WriterIdentity, proof: WriterIdentity, switched: boolean): boolean {
   if (proof.dispatchPermit !== undefined && writer.dispatchPermit !== proof.dispatchPermit) return false;
   if (proof.dispatchVersion !== undefined && writer.dispatchVersion !== proof.dispatchVersion) return false;
   if (proof.jobId !== undefined && writer.jobId !== proof.jobId) return false;
@@ -220,17 +220,6 @@ function applyEarlyJobStop(doc: ReducedRunJournalState, writer: JournalDispatchS
     if ((fact.type === "writer_termination_verified" || (fact.type === "late_effect_reconciled" && fact.writerStopped))
       && fact.callKey === writer.callKey && fact.jobId === jobId) applyWriterStop(writer, fact);
   }
-}
-
-/** A local holder can learn the job ID after the matching proof committed. */
-export function confirmLateJob(doc: ReducedRunJournalState | undefined, key: string, permit: string, job: string) {
-  const writer = doc?.intentStates[key];
-  if (!doc || !writer || writer.dispatchPermit !== permit || writer.priorWriter ||
-      !hasVerifiedWriterStop(doc, key, job)) return false;
-  writer.jobId = job;
-  applyEarlyJobStop(doc, writer, job);
-  updateWriterIndex(doc, writer);
-  return !doc.activeWriters[key];
 }
 
 /** Only an identified stopped writer or its effect-side fence releases the old write lease. */
@@ -1207,9 +1196,8 @@ export function applyJournalEntriesToState(
         if (entry.effectOutcome !== undefined) st.effectOutcome = entry.effectOutcome;
         if (entry.writerLiveness === "terminated_verified") st.writerLiveness = "terminated_verified";
         else if (entry.writerLiveness === "alive" && st.writerLiveness !== "terminated_verified") st.writerLiveness = "alive";
-        if (entry.finalCommitEpochFenced !== undefined) {
-          st.finalCommitEpochFenced = entry.finalCommitEpochFenced;
-        }
+        // Absence of a second attestation cannot withdraw proof for this dispatch.
+        if (entry.finalCommitEpochFenced === true) st.finalCommitEpochFenced = true;
         if (entry.settledSnapshot !== undefined) {
           st.settledSnapshot = entry.settledSnapshot;
         }
@@ -1687,10 +1675,10 @@ function hasNotificationIndex(head: JournalRunSnapshot): boolean {
 }
 
 /** A stop needs the current controller and any prior completion at one cut. */
-export async function readDecisionSnapshot(journal: JournalPort, runId: string, initial?: JournalRunSnapshot) {
-  const head = initial ?? await journal.snapshot(runId);
+export async function readDecisionSnapshot(journal: JournalPort, runId: string, initial?: JournalRunSnapshot, withDispatch = false) {
+  const head = initial ?? await journal.snapshot(runId, withDispatch ? { checkpoint: true } : undefined);
   if (!head) return;
-  if (head.recoveredWriters && hasNotificationIndex(head)) return projectRunControls(head);
+  if ((!withDispatch || head.checkpoint) && head.recoveredWriters && hasNotificationIndex(head)) return projectRunControls(head);
   const view = await readRecoveryView(journal, runId, head);
   if (!view) return;
   const { snapshot, reduced } = view;

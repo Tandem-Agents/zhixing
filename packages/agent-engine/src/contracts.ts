@@ -925,9 +925,9 @@ export interface ReconcileResult {
 }
 
 export interface ToolExecutionRuntimeContext {
-  /** A trusted adapter that waits for another admission must recheck this
-   * invocation synchronously before entering its business operation. */
-  readonly assertCanStart?: () => void;
+  /** After waiting for capacity or authorization, enter the operation in the
+   * original dispatch's authority. Only the synchronous start runs under it. */
+  readonly atStart?: <T>(enter: () => Promise<T>) => Promise<T>;
   /** Resources authorized at admission, for verification at the effect boundary. */
   readonly targetResources?: readonly NormalizedResourceKey[];
   /** Return completed output immediately. The engine owns clipping and deferred storage. */

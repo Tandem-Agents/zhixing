@@ -1138,16 +1138,18 @@ describe("规则匹配计数的唯一生产入口", () => {
     const hits: { ruleId: string; scope: string }[] = [];
     const allow = PermissionStore.createRule({ pattern: { tool: "bash", argument: "curl *" }, decision: "allow", scope: "global" });
     const exec = mockExecute();
+    const tool = makeTool("bash", { call: (input, ctx) => exec.fn(tool, input, ctx) });
     const wrapped = invokeWithPolicy({
-      pipeline, originalExecute: exec.fn, broker: new ConfirmationBroker(), authorizeToolExecution: () => [allow],
+      pipeline, originalExecute: (t, input, ctx) => t.call(input, ctx),
+      broker: new ConfirmationBroker(), authorizeToolExecution: () => [allow],
       securityApproval: Object.freeze({
         contextId: Object.freeze({ kind: "workspace" as const, hash: "binding-ws", revision: 1 }),
         recordApproval: async () => ({ kind: "recorded" as const }),
         recordRuleHit: async (hit: { ruleId: string; scope: "context" | "global" }) => { hits.push({ ...hit }); },
       }),
     });
-    await wrapped(makeTool("bash"), { command: "curl https://example.com/a" }, makeContext());
-    await expect(wrapped(makeTool("bash"), { command: "curl https://example.com/b" }, makeContext())).rejects.toThrow(/频率限制/);
+    await wrapped(tool, { command: "curl https://example.com/a" }, makeContext());
+    await expect(wrapped(tool, { command: "curl https://example.com/b" }, makeContext())).rejects.toThrow(/频率限制/);
     expect(exec.callCount()).toBe(1);
     expect(hits).toEqual([{ ruleId: allow.id, scope: "global" }, { ruleId: allow.id, scope: "global" }]);
   });

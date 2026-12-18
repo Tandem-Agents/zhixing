@@ -138,8 +138,8 @@ export class RunCommitChannel {
     return this.journal.snapshot(this.runId);
   }
 
-  jobSnapshot() {
-    return readDecisionSnapshot(this.journal, this.runId);
+  jobSnapshot(withDispatch = false) {
+    return readDecisionSnapshot(this.journal, this.runId, undefined, withDispatch);
   }
 
   /** The outcome stays queued on failure. A newer owner may already hold the

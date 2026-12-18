@@ -198,12 +198,12 @@ export async function finishToolOutput(result: ToolSettlementItem, options: {
   readonly signal: AbortSignal;
   readonly deadline?: number;
   readonly persist?: (snapshot: ToolSettlementItem, spilling: boolean) => Promise<void | false> | void;
-  readonly release?: (snapshot: ToolSettlementItem, acknowledged: boolean) => Promise<void> | void;
+  readonly release?: (snapshot: ToolSettlementItem) => Promise<void> | void;
   readonly attach?: (snapshot: ToolSettlementItem) => Promise<void | false> | void;
 }): Promise<ToolSettlementItem> {
   const { snapshot, spill } = prepareToolOutput(result, options.limit, options.port, options.signal, options.deadline);
   const acknowledged = !options.persist || await options.persist(snapshot, !!spill) !== false;
-  await options.release?.(snapshot, acknowledged);
+  await options.release?.(snapshot);
   if (!spill || !acknowledged) return snapshot;
   const delivered = await spill();
   await options.attach?.(delivered);

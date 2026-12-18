@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import {
   createAgentEngine, DefaultPolicyGate, emptyNormalizedUsage, FileArtifactSpillStore,
-  FileTransactionalJournal, type ModelPort, type ModelStreamFrame, type EngineToolSpec,
+  FileTransactionalJournal, MemoryJournal, type JournalPort, type ModelPort, type ModelStreamFrame, type EngineToolSpec,
 } from "@zhixing-ai/agent-engine/durable";
 import type { Message, RunInputPort } from "@zhixing-ai/core/types";
 import { bindInput } from "./engine-input.js";
@@ -83,7 +83,7 @@ it.each([false, true])("rechecks a queued tool after a previous effect becomes u
       ...base, name: t.name, resolveResources: () => ["docs:" + t.name],
       async execute(args, ctx) {
         return (await t.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey,
-          abortSignal: ctx.abortSignal, assertCanStart: ctx.assertCanStart })).content;
+          abortSignal: ctx.abortSignal, atStart: ctx.atStart })).content;
       },
     })), "r", { control: async () => {} } as never);
   let calls = 0;
@@ -113,13 +113,34 @@ it.each([false, true])("rechecks a queued tool after a previous effect becomes u
   } finally { open(); second(); }
 });
 
-it.each(["ok", "lost", "capacity", "permission"])("spends one rate allowance only on actual business entry: %s", async mode => {
+it.each(["ok", "lost", "capacity", "permission", "expired while queued", "read expired while queued",
+  "expired during admission", "cancel", "revoke", "read revoke", "unrelated", "retarget", "read retarget"])("spends one rate allowance only on actual business entry: %s", async mode => {
+  const { modelPort } = await fixture();
+  const store = new MemoryJournal();
+  const peer = createAgentEngine({ journal: store, modelPort });
+  let valid = mode !== "permission", queued = false, inside = false;
+  const cuts: boolean[] = [];
+  // The other authority shares commits but no process-local wakeup channel.
+  const journal: JournalPort = {
+    isDurable: false, openRun: store.openRun.bind(store), append: store.append.bind(store),
+    read: store.read.bind(store), snapshot: store.snapshot.bind(store),
+    admitStart(request, begin) {
+      if (queued && mode === "expired during admission") valid = false;
+      store.admitStart(request, deadline => {
+        inside = request.kind === "tool";
+        try { begin(deadline); } finally { inside = false; }
+      });
+    },
+  };
   const action = vi.fn(async () => {
+    cuts.push(inside);
     if (mode === "lost") throw Error("failed after entry");
     return { content: "done" };
   });
-  const tool = { name: base.name, description: "record", inputSchema: base.schema, effectClass: "stateful_local",
-    boundaries: [{ boundaryType: "app-state", access: "write", dynamic: false }], call: action } as ToolDefinition;
+  const read = mode.startsWith("read");
+  const tool = { name: base.name, description: "record", inputSchema: base.schema,
+    effectClass: read ? "pure_read" : "stateful_local",
+    boundaries: [{ boundaryType: "app-state", access: read ? "read" : "write", dynamic: false }], call: action } as ToolDefinition;
   const pipeline = new SecurityPipeline({ toolBoundaryRegistry: BoundaryRegistry.fromTools([tool]) });
   const charged = vi.spyOn(pipeline.getExecutionGuard(), "consume");
   const atomic = emptyDeviceCapacityBudget();
@@ -129,30 +150,42 @@ it.each(["ok", "lost", "capacity", "permission"])("spends one rate allowance onl
     sessionType: "ci", broker: new ConfirmationBroker(),
     originalExecute: governToolExecution((t, args, ctx) => t.call(args, ctx), {
       serviceClass: "workload-interactive", atomic, preferred: atomic, maxWaitMs: 5,
-      arbiter: { acquire: async () => mode === "capacity" ? { kind: "backpressured", blockedBy: "slots", retryAfterMs: 1 }
-        : { kind: "granted", permit: { tryBegin: () => ({ complete() {}, claim() {} }), release() {} } } } as never,
+      arbiter: { async acquire() {
+        queued = true;
+        if (mode.endsWith("while queued")) valid = false;
+        if (mode === "cancel") await peer.submit("r", "stop", { type: "cancel" });
+        if (mode.endsWith("revoke") || mode === "unrelated") await peer.submit("r", "stop",
+          { type: "revoke_permission", toolName: mode === "unrelated" ? "other" : tool.name });
+        return mode === "capacity" ? { kind: "backpressured", blockedBy: "slots", retryAfterMs: 1 }
+          : { kind: "granted", permit: { tryBegin: () => ({ complete() {}, claim() {} }), release() {} } };
+      } } as never,
     }),
   });
-  const engineRun = { authorize: async () => { if (mode === "permission") throw Error("revoked"); } };
+  const check = () => { if (!valid) throw Error("revoked"); };
+  const engineRun = { authorize: async () => { check(); return check; } };
   const { tools, policy } = bindTools({ security, tools: [tool], toolContext: { workingDirectory: "." },
     envelope: { control: { engineRun }, correctness: {} } } as never, list => list.map(t => ({
-      ...base, async execute(args, ctx) {
-        return (await t.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey, abortSignal: ctx.abortSignal })).content;
+      ...base, effectClass: tool.effectClass,
+      resolveResources: () => [queued && mode.endsWith("retarget") ? "test:B" : "test:A"],
+      async execute(args, ctx) {
+        return (await t.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey, abortSignal: ctx.abortSignal, atStart: ctx.atStart })).content;
       },
     })), "r", { control: async () => {} } as never);
-  const { modelPort } = await fixture();
   const seen: unknown[] = [];
-  const engine = createAgentEngine({ modelPort: {
+  const engine = createAgentEngine({ journal, modelPort: {
     ...modelPort, stream(req) { seen.push(req.priorToolActivity); return modelPort.stream(req); },
   } });
   const run = await engine.open("r", { target, tools, input: "record", governance: { policyGate: policy } }, "i");
   const end = await run.waitForTerminal();
-  const started = mode === "ok" || mode === "lost";
+  const started = mode === "ok" || mode === "lost" || mode === "unrelated";
+  expect(cuts).toEqual(started ? [true] : []);
+  expect(queued).toBe(mode !== "permission");
   expect(action).toHaveBeenCalledTimes(started ? 1 : 0);
   expect(charged).toHaveBeenCalledTimes(started ? 1 : 0);
   expect(end.settlements[0]?.executionStarted).toBe(started ? true : undefined);
   expect(end.unconfirmedEffects).toHaveLength(mode === "lost" ? 1 : 0);
-  expect(seen).toEqual(["none", started ? "started" : "none"]);
+  if (mode === "cancel") expect(end.status).toBe("cancelled");
+  expect(seen).toEqual(mode === "cancel" ? ["none"] : ["none", started ? "started" : "none"]);
 });
 
 it.each([false, true])("routes verified stop evidence to the actual foreground dispatch, child=%s", async child => {

@@ -17,6 +17,21 @@ export interface WorkerExecution {
   readonly engineRun?: AssignmentEngineRun;
 }
 
+/** A device change and expiry remain observable during the engine's last asynchronous admission. */
+export function assignmentAuthorization(
+  authorize: (retain: (check: () => void) => void) => Promise<unknown>,
+  assertCurrent?: () => void,
+): NonNullable<AssignmentEngineRun["authorize"]> {
+  return async () => {
+    assertCurrent?.();
+    let checkLease: (() => void) | undefined;
+    await authorize(check => { checkLease = check; });
+    const check = () => { assertCurrent?.(); checkLease?.(); };
+    check();
+    return check;
+  };
+}
+
 /** A receipt authorizes opening once. Only a matching started address can be reclaimed. */
 export async function claimWorkerExecution(
   envelope: DispatchEnvelope,
@@ -34,10 +49,12 @@ export async function claimWorkerExecution(
   const deviceDigest = generation();
   const readApproval: AssignmentEngineRun["readApproval"] = key =>
     ledger.approvalDecision(id, key);
-  const authorize = async () => {
+  const assertCurrent = () => {
     if (generation() !== deviceDigest) throw Error("执行设备代际已变更");
-    await ledger.authorizeToolExecution(id, envelope.permissionLease);
   };
+  const authorize = assignmentAuthorization(
+    retain => ledger.authorizeToolExecution(id, envelope.permissionLease, retain), assertCurrent,
+  );
   if (prior.kind === "received") {
     const binding = {
       v: 1 as const,

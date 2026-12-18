@@ -70,9 +70,12 @@ describe("conversation assignment protocol", { timeout: DURABLE_IO_TEST_TIMEOUT_
     const h = await createFormalReceiptHarness({ clock: () => wall, monotonicClock: () => mono });
     await h.ledger.dispatch(h.envelope, h.activation, ownerContext(ASSIGNMENT_ID, "executor.dispatch"));
     await h.ledger.start(ASSIGNMENT_ID);
-    await h.ledger.authorizeToolExecution(ASSIGNMENT_ID, h.envelope.permissionLease);
+    let enter!: () => void;
+    await h.ledger.authorizeToolExecution(ASSIGNMENT_ID, h.envelope.permissionLease, check => { enter = check; });
+    enter();
     await h.ledger.queryLedger(ASSIGNMENT_ID, ownerContext(ASSIGNMENT_ID, "executor.queryLedger"));
     mono = 60001; wall = new Date(Date.parse(NOW) + 30000).toISOString();
+    expect(enter).toThrow("expired before execution");
     const checkExpired = async () => {
       await expect(h.ledger.authorizeToolExecution(ASSIGNMENT_ID, h.envelope.permissionLease)).rejects.toThrow("inactive");
       await expect(h.ledger.queryLedger(ASSIGNMENT_ID, ownerContext(ASSIGNMENT_ID, "executor.queryLedger"))).rejects.toThrow("no longer active");

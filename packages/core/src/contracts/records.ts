@@ -324,7 +324,8 @@ export interface AssignmentEngineBinding {
 }
 
 export interface AssignmentEngineRun {
-  readonly authorize?: () => Promise<void>;
+  /** The original authority may retain a synchronous check for the physical start. */
+  readonly authorize?: () => Promise<void | (() => void)>;
   readonly binding: AssignmentEngineBinding;
   readonly mode: "open" | "resume" | "deliver";
   readonly readApproval: (requestId: string) => Promise<{

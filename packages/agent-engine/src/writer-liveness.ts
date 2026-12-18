@@ -71,18 +71,18 @@ interface ExecutionContext {
   readonly peerTerminated?: boolean;
   readonly durabilityBlocked?: boolean;
   readonly priorEffectUnknown?: boolean;
-  readonly releaseLockOnce?: () => void;
+  readonly releaseLockOnce?: (jobId?: string) => void;
   readonly tryCancel: () => boolean;
-  readonly onLateStop?: () => void;
 }
 
 type ExecutionResult = ToolCompletedOutcome | ToolAcceptedOutcome | { kind: "rejected"; error: unknown };
 type ExecutionDecision =
   | { kind: "accepted"; outcome: ToolAcceptedOutcome; stopped: Promise<boolean> }
-  | { kind: "settled"; writerStopped: boolean;
+  | { kind: "settled"; writerStopped: boolean; finalCommitEpochFenced?: boolean;
       fields: Omit<ToolSettlementItem, "kind" | "seq" | "callKey" | "toolName" | "providerCallId"> };
 
 interface NormalizedThrownWriterEvidence {
+  readonly finalCommitEpochFenced: boolean;
   readonly effectNotStarted: boolean;
   readonly writerStopped: boolean;
   readonly effectFailedCleanly: boolean;
@@ -92,42 +92,52 @@ interface NormalizedThrownWriterEvidence {
 interface ActiveWriterHolder {
   readonly callKey: string;
   boundJobId?: string;
-  readonly releaseOnce: () => void;
-  released: boolean;
+  readonly releaseOnce: (jobId?: string) => void;
 }
 
 interface BoundControl {
   readonly dispatchPermit: string;
   readonly dispatchVersion?: number;
   readonly outcome: ToolAcceptedOutcome;
-  readonly onLateStop?: () => void;
 }
 
-interface CallKeyTerminationProof {
+/** One local owner per call. A stopped writer can still have an unknown job
+ * number, and a verified job number alone never proves that writing stopped. */
+interface LocalWriter {
   execution?: WriterStopState;
+  job?: "in_flight" | "no_job" | "unknown_job" | "conflict" | { jobId: string };
   control?: BoundControl;
   pendingQualified?: WriterIdentity[];
-  byCallKeyOnly: boolean;
+  earlyStop?: true;
   readonly attestedJobIds: Set<string>;
 }
 
-type LocalJobOutcome = "unstarted" | "in_flight" | "no_job" | "unknown_job" | "accepted_job";
-
-type DerivedCallKeyJobResolution =
-  | { readonly status: "no_job" }
-  | { readonly status: "ambiguous" }
-  | { readonly status: "known_job"; readonly jobId: string }
-  | { readonly status: "conflict" };
-
 interface RunWriterLivenessState {
-  /** Axis 2 (local liveness): callKeys whose local execution verified writer stopped / never started. */
-  readonly localStoppedCallKeys: Set<string>;
-  /** Axis 3 (local job-ID knowledge): orthogonal to `localStoppedCallKeys`. */
-  readonly localJobOutcomeByCallKey: Map<string, LocalJobOutcome>;
-  readonly acceptedJobIdsByCallKey: Map<string, Set<string>>;
-  readonly proofsByCallKey: Map<string, CallKeyTerminationProof>;
+  readonly calls: Map<string, LocalWriter>;
   readonly pendingBareJobProofs: Set<string>;
-  readonly activeHoldersByCallKey: Map<string, ActiveWriterHolder>;
+  readonly holders: Map<string, ActiveWriterHolder>;
+}
+
+function jobOwnership(call: LocalWriter, holder?: ActiveWriterHolder) {
+  const { job, attestedJobIds: ids } = call;
+  if (typeof job === "object")
+    return holder?.boundJobId !== undefined && holder.boundJobId !== job.jobId ? "conflict" : job;
+  if (job === "in_flight") return "ambiguous";
+  if (job === "conflict" || ids.size > 1 || (job === "no_job" && ids.size)) return "conflict";
+  if (ids.size === 1) return { jobId: ids.values().next().value! };
+  return job === "unknown_job" ? "ambiguous" : "no_job";
+}
+
+function attestJob(call: LocalWriter, jobId: string) {
+  call.attestedJobIds.add(jobId);
+  if (call.execution) applyWriterStop(call.execution, { jobId });
+}
+
+function applyEarlyProofs(call: LocalWriter) {
+  if (!call.execution) return;
+  if (call.earlyStop) applyWriterStop(call.execution, {});
+  for (const jobId of call.attestedJobIds) applyWriterStop(call.execution, { jobId });
+  for (const proof of call.pendingQualified ?? []) applyWriterStop(call.execution, proof);
 }
 
 function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEvidence {
@@ -148,6 +158,7 @@ function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEviden
   const noExternalJob = raw?.noExternalJob === true;
   return {
     effectNotStarted,
+    finalCommitEpochFenced: raw?.finalCommitEpochFenced === true,
     writerStopped,
     effectFailedCleanly,
     noExternalJob,
@@ -155,11 +166,52 @@ function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEviden
 }
 
 
+type SaveProof = (writer: IssuedWriter & { readonly callKey: string }, proof: ExternalJobCancelOutcome) => Promise<void>;
+type IssuedWriter = WriterIdentity & { readonly writerEpoch: number };
+export type WriterUpdate = Omit<Extract<import("./contracts.js").JournalRecord["entry"], { kind: "writer_state_update" }>, "kind">;
+
+function matchesAcceptance(job: ToolAcceptedOutcome, ctx: ExecutionContext) {
+  return job.ownerEpoch === ctx.writerEpoch &&
+    (!job.targetResources.length || resourceKeysWithin(ctx.targetResources, job.targetResources));
+}
+
 export class RunWriterLivenessGuard {
   constructor(
     private readonly tracker: WriterLivenessTracker,
     readonly runId: string,
+    private readonly saveProof?: SaveProof,
   ) {}
+
+  withProofPublisher(saveProof: SaveProof) {
+    return new RunWriterLivenessGuard(this.tracker, this.runId, saveProof);
+  }
+
+  /** Publish evidence with the outcome. After displacement relay only the
+   * proof for the original permit, never a stale settlement or a new grant. */
+  async publish<T extends WriterUpdate>(owner: IssuedWriter | undefined, update: T,
+    save?: (entry: T) => Promise<void | false> | void) {
+    let received = false;
+    try {
+      const answer = await save?.(update);
+      received = !!save && answer !== false;
+      return answer;
+    } finally {
+      if (!received && owner) void this.relayProof({
+        ...owner, callKey: update.callKey, jobId: update.jobId ?? owner.jobId,
+      }, {
+        writerStopped: update.writerLiveness === "terminated_verified",
+        finalCommitEpochFenced: update.finalCommitEpochFenced,
+      });
+    }
+  }
+
+  relayProof(writer: IssuedWriter & { readonly callKey: string }, evidence: ExternalJobCancelOutcome) {
+    // Failure to publish is not proof of a stop.
+    const writerStopped = evidence.writerStopped === true;
+    const finalCommitEpochFenced = evidence.finalCommitEpochFenced === true;
+    if (writerStopped || finalCommitEpochFenced || writer.jobId !== undefined)
+      return this.saveProof?.(writer, { writerStopped, finalCommitEpochFenced }).catch(() => undefined);
+  }
 
   confirmJobStopped(callKey: string, jobId: string, dispatchPermit?: string, dispatchVersion?: number): void {
     this.tracker.markWriterTerminated(this.runId, { callKey, jobId, dispatchPermit, dispatchVersion });
@@ -169,15 +221,12 @@ export class RunWriterLivenessGuard {
     this.tracker.markWriterDispatchedUnbound(this.runId, callKey, dispatchPermit);
   }
 
-  recordLocalStoppedNoJob(callKey: string): void {
-    this.tracker.recordWriterLocalOutcome(this.runId, callKey, {
-      writerStopped: true,
-      jobOutcome: "no_job",
-    });
+  recordLocalStoppedNoJob(callKey: string, dispatchPermit?: string): void {
+    this.recordLocalOutcome(callKey, { writerStopped: true, jobOutcome: "no_job" }, dispatchPermit);
   }
 
-  recordLocalOutcome(callKey: string, facts: WriterLocalOutcomeFacts): void {
-    this.tracker.recordWriterLocalOutcome(this.runId, callKey, facts);
+  recordLocalOutcome(callKey: string, facts: WriterLocalOutcomeFacts, dispatchPermit?: string): void {
+    this.tracker.recordWriterLocalOutcome(this.runId, callKey, facts, dispatchPermit);
   }
 
   controlFor(callKey: string, jobId: string) {
@@ -188,19 +237,18 @@ export class RunWriterLivenessGuard {
   finishExecution(result: ExecutionResult, ctx: ExecutionContext): ExecutionDecision {
     const { callKey, dispatchPermit, invoked, writer, releaseLockOnce } = ctx;
     if (result.kind === "accepted") {
-      if (result.ownerEpoch !== ctx.writerEpoch ||
-          (result.targetResources.length && !resourceKeysWithin(ctx.targetResources, result.targetResources))) {
+      if (!matchesAcceptance(result, ctx)) {
         result = { kind: "rejected", error: new Error("Job acceptance does not match the authorized dispatch.") };
       } else {
         const stop = shouldStopJob(result, Date.now(), ctx.tryCancel());
         return { kind: "accepted", outcome: result, stopped: this.retainOrReleaseAcceptedJobLock({
-          callKey, dispatchPermit, outcome: result, releaseLockOnce, tryCancel: stop, onLateStop: ctx.onLateStop,
+          callKey, dispatchPermit, outcome: result, releaseLockOnce, tryCancel: stop,
           inspectJob: ctx.inspectJob, controllerEpoch: ctx.writerEpoch,
         }) };
       }
     }
     if (result.kind === "completed") {
-      if (writer) this.recordLocalStoppedNoJob(callKey);
+      if (writer) this.recordLocalStoppedNoJob(callKey, dispatchPermit);
       const fields = completedFields(result);
       return { kind: "settled", writerStopped: true,
         fields: ctx.priorEffectUnknown && fields.isError && !result.writeReceipt?.committed
@@ -218,7 +266,7 @@ export class RunWriterLivenessGuard {
       // A still-running call may yet identify its job. Until then it remains in flight.
       if (!pending) this.recordLocalOutcome(callKey, {
         writerStopped, jobOutcome: !invoked || evidence.noExternalJob ? "no_job" : "unknown_job",
-      });
+      }, dispatchPermit);
       if (!writerStopped && releaseLockOnce) this.tracker.registerLiveWriterLock(this.runId, callKey, releaseLockOnce);
     }
     if (pending && invoked) this.observeLate(pending, ctx);
@@ -232,7 +280,7 @@ export class RunWriterLivenessGuard {
       ? peer ? "terminated_by_peer_call" : !invoked && ctx.durabilityBlocked ? "durability_required"
         : aborted ? "cancelled_before_dispatch" : "dispatch_failed" : undefined);
     return {
-      kind: "settled", writerStopped, fields: {
+      kind: "settled", writerStopped, finalCommitEpochFenced: evidence.finalCommitEpochFenced, fields: {
         status, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
         isError: reason !== "terminated_by_peer_call",
         ...(reason ? { notStartedReason: reason } : {}),
@@ -241,28 +289,31 @@ export class RunWriterLivenessGuard {
     };
   }
 
+  /** A late handle is still a stop obligation until a durable controller
+   * supersedes it. Only the original dispatch may accept its proof. */
+  async finishLateJob(outcome: ToolAcceptedOutcome, ctx: Pick<ExecutionContext, "callKey" | "dispatchPermit" | "inspectJob">) {
+    const { callKey, dispatchPermit } = ctx;
+    const { ownerEpoch, deadlineMs, targetResources, jobId } = outcome;
+    const owner = { callKey, writerEpoch: ownerEpoch, dispatchPermit, jobId };
+    void this.relayProof(owner, outcome);
+    const decision = await ctx.inspectJob?.(callKey, jobId, { dispatchPermit, ownerEpoch, deadlineMs, targetResources });
+    if (decision?.kind === "leave") return;
+    if (decision?.kind === "receipt" && decision.writerStopped) {
+      this.confirmJobStopped(callKey, jobId, dispatchPermit);
+      await this.relayProof(owner, { writerStopped: true });
+      return;
+    }
+    await this.retainOrReleaseAcceptedJobLock({
+      callKey, dispatchPermit, outcome, tryCancel: decision?.kind !== "receipt", late: true,
+    });
+  }
+
   private observeLate(outcome: Promise<LateToolExecutionResult>, ctx: ExecutionContext): void {
     const { callKey, dispatchPermit } = ctx;
     void outcome.then(async result => {
       if (result.kind === "resolved" && typeof result.outcome !== "string") {
         if (result.outcome.kind === "accepted") {
-          // This attempt already lost the bounded wait, even if its parent run is still live.
-          if (result.outcome.ownerEpoch !== ctx.writerEpoch ||
-              (result.outcome.targetResources.length && !resourceKeysWithin(ctx.targetResources, result.outcome.targetResources))) return;
-          const decision = await ctx.inspectJob?.(callKey, result.outcome.jobId, {
-            dispatchPermit, ownerEpoch: result.outcome.ownerEpoch, deadlineMs: result.outcome.deadlineMs,
-            targetResources: result.outcome.targetResources,
-          });
-          if (decision?.kind === "leave") return;
-          if (decision?.kind === "receipt" && decision.writerStopped) {
-            this.confirmJobStopped(callKey, result.outcome.jobId, dispatchPermit);
-            ctx.onLateStop?.();
-            return;
-          }
-          await this.retainOrReleaseAcceptedJobLock({
-            callKey, dispatchPermit, outcome: result.outcome, tryCancel: decision?.kind !== "receipt",
-            onLateStop: ctx.onLateStop, late: true,
-          });
+          if (matchesAcceptance(result.outcome, ctx)) await this.finishLateJob(result.outcome, ctx);
           return;
         }
         if (result.outcome.kind !== "completed") return;
@@ -270,10 +321,11 @@ export class RunWriterLivenessGuard {
       if (!ctx.writer) return;
       const facts = result.kind === "rejected" ? extractThrownWriterEvidence(result.error) : undefined;
       const writerStopped = facts?.writerStopped ?? true;
-      this.tracker.recordWriterLocalOutcome(this.runId, callKey, {
+      this.recordLocalOutcome(callKey, {
         writerStopped, jobOutcome: !facts || facts.noExternalJob ? "no_job" : "unknown_job",
       }, dispatchPermit);
-      if (writerStopped) ctx.onLateStop?.();
+      if (!ctx.releaseLockOnce || !writerStopped)
+        await this.relayProof({ callKey, writerEpoch: ctx.writerEpoch, dispatchPermit }, facts ?? { writerStopped });
     }).catch(() => undefined);
   }
 
@@ -290,8 +342,7 @@ export class RunWriterLivenessGuard {
     readonly outcome: ToolAcceptedOutcome;
     readonly dispatchPermit?: string;
     readonly dispatchVersion?: number;
-    readonly releaseLockOnce?: () => void;
-    readonly onLateStop?: () => void;
+    readonly releaseLockOnce?: (jobId?: string) => void;
     readonly late?: boolean;
     readonly inspectJob?: JobInspector;
     readonly controllerEpoch?: number;
@@ -306,13 +357,14 @@ export class RunWriterLivenessGuard {
       if (verified) return;
       verified = true;
       this.confirmJobStopped(callKey, outcome.jobId, dispatchPermit, input.dispatchVersion);
-      input.onLateStop?.();
+      if (!releaseLockOnce) void this.relayProof({ callKey, writerEpoch: outcome.ownerEpoch, dispatchPermit,
+        dispatchVersion: input.dispatchVersion, jobId: outcome.jobId }, { writerStopped: true });
     };
     const handle = this.tracker.bindControl(this.runId, callKey, input);
     if (!tryCancel && dispatchPermit && outcome.controlHandle?.cancel && input.inspectJob) {
       // The physical controller survives a writer claim. Only a new capable holder,
       // a completion receipt, or the bounded stop obligation retires it.
-      const { inspectJob, controllerEpoch, onLateStop } = input;
+      const { inspectJob, controllerEpoch } = input;
       void inspectJob(callKey, outcome.jobId, {
         dispatchPermit, controllerEpoch, attached: true, ownerEpoch: outcome.ownerEpoch,
         deadlineMs: outcome.deadlineMs, targetResources: outcome.targetResources,
@@ -320,7 +372,7 @@ export class RunWriterLivenessGuard {
         if (action.kind === "receipt" && action.writerStopped) releaseUnified();
         if (action.kind !== "stop") return;
         await this.retainOrReleaseAcceptedJobLock({
-          callKey, dispatchPermit, outcome: { ...outcome, controlHandle: handle }, tryCancel: true, late: true, onLateStop,
+          callKey, dispatchPermit, outcome: { ...outcome, controlHandle: handle }, tryCancel: true, late: true,
         });
       }).catch(() => undefined);
     }
@@ -342,7 +394,12 @@ export class RunWriterLivenessGuard {
       if (action.kind !== "stop") return verified;
     }
     const cancelled = Promise.resolve().then(() => handle.cancel!()).then(
-      res => { if (res?.writerStopped) releaseUnified(); }, () => undefined,
+      res => {
+        if (res?.writerStopped === true) return releaseUnified();
+        if (res?.finalCommitEpochFenced === true)
+          return this.relayProof({ callKey, writerEpoch: outcome.ownerEpoch, dispatchPermit,
+            dispatchVersion: input.dispatchVersion, jobId: outcome.jobId }, res);
+      }, () => undefined,
     );
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -357,11 +414,8 @@ export class RunWriterLivenessGuard {
 
 }
 
-/**
- * Engine-level commutative 3-axis writer liveness & lock-retention tracker.
- * Survives across run open/close boundaries so early AND post-terminal `writer_termination_proof` commands
- * commute cleanly while active resource-lock holders prevent premature closed-run metadata eviction.
- */
+/** Physical holders survive a driver handoff until the matching dispatch
+ * and its predecessor can no longer write. */
 export class WriterLivenessTracker {
   private readonly byRun = new Map<string, RunWriterLivenessState>();
 
@@ -371,34 +425,39 @@ export class WriterLivenessTracker {
     return new RunWriterLivenessGuard(this, runId);
   }
 
+  private state(runId: string) {
+    let state = this.byRun.get(runId);
+    if (!state) {
+      state = { calls: new Map(), holders: new Map(), pendingBareJobProofs: new Set() };
+      this.byRun.set(runId, state);
+    }
+    return state;
+  }
+
+  private call(state: RunWriterLivenessState, key: string): LocalWriter {
+    let call = state.calls.get(key);
+    if (!call) {
+      call = { attestedJobIds: new Set() };
+      state.calls.set(key, call);
+    }
+    return call;
+  }
+
   hasActiveHolders(runId: string): boolean {
-    const state = this.byRun.get(runId);
-    return state !== undefined && state.activeHoldersByCallKey.size > 0;
+    return !!this.byRun.get(runId)?.holders.size;
   }
 
   hasActiveHolder(runId: string, callKey: string): boolean {
-    const holder = this.byRun.get(runId)?.activeHoldersByCallKey.get(callKey);
-    return holder !== undefined && !holder.released;
+    return this.byRun.get(runId)?.holders.has(callKey) === true;
   }
 
-  listActiveHolders(onlyRunId?: string): readonly {
-    readonly runId: string;
-    readonly callKey: string;
-    readonly jobId?: string;
-  }[] {
-    const out: { readonly runId: string; readonly callKey: string; readonly jobId?: string }[] = [];
-    const states = onlyRunId === undefined ? this.byRun : [[onlyRunId,this.byRun.get(onlyRunId)] as const];
-    for (const [runId,state] of states) {
+  listActiveHolders(onlyRunId?: string): readonly { readonly runId: string; readonly callKey: string; readonly jobId?: string }[] {
+    const out: { runId: string; callKey: string; jobId?: string }[] = [];
+    const states = onlyRunId === undefined ? this.byRun : [[onlyRunId, this.byRun.get(onlyRunId)] as const];
+    for (const [runId, state] of states) {
       if (!state) continue;
-      for (const holder of state.activeHoldersByCallKey.values()) {
-        if (!holder.released) {
-          out.push({
-            runId,
-            callKey: holder.callKey,
-            ...(holder.boundJobId !== undefined ? { jobId: holder.boundJobId } : {}),
-          });
-        }
-      }
+      for (const { callKey, boundJobId } of state.holders.values())
+        out.push({ runId, callKey, ...(boundJobId !== undefined && { jobId: boundJobId }) });
     }
     return out;
   }
@@ -408,410 +467,186 @@ export class WriterLivenessTracker {
   }
 
   markWriterDispatchedUnbound(runId: string, callKey: string, dispatchPermit?: string): void {
-    const state = this.getOrCreateState(runId);
-    if (dispatchPermit !== undefined) {
-      const proof = this.getOrCreateCallKeyProof(state, callKey);
-      proof.execution ??= { dispatchPermit, recoveryAttemptCount: 0, writerLiveness: "alive" };
-      for (const early of proof.pendingQualified ?? []) applyWriterStop(proof.execution, early);
+    const call = this.call(this.state(runId), callKey);
+    if (dispatchPermit !== undefined && !call.execution) {
+      call.execution = { dispatchPermit, recoveryAttemptCount: 0, writerLiveness: "alive" };
+      applyEarlyProofs(call);
     }
-    const prev = state.localJobOutcomeByCallKey.get(callKey);
-    if (!prev || prev === "unstarted") {
-      state.localJobOutcomeByCallKey.set(callKey, "in_flight");
-    }
+    call.job ??= "in_flight";
   }
 
   recordWriterLocalOutcome(runId: string, callKey: string, facts: WriterLocalOutcomeFacts, dispatchPermit?: string): void {
-    const state = this.getOrCreateState(runId);
-    const execution = state.proofsByCallKey.get(callKey)?.execution;
-    if (dispatchPermit !== undefined && execution) {
-      if (facts.writerStopped) applyWriterStop(execution, { dispatchPermit });
-      if (execution.dispatchPermit !== dispatchPermit) {
-        this.reconcile(state);
-        return;
-      }
-    }
+    const state = this.state(runId);
+    const call = this.call(state, callKey);
     if (facts.writerStopped) {
-      state.localStoppedCallKeys.add(callKey);
+      if (call.execution) applyWriterStop(call.execution, { dispatchPermit });
+      else call.earlyStop = true;
     }
-    const prev = state.localJobOutcomeByCallKey.get(callKey) ?? "unstarted";
-    if (facts.jobOutcome === "no_job") {
-      state.localJobOutcomeByCallKey.set(callKey, "no_job");
-    } else if (prev === "unstarted" || prev === "in_flight") {
-      state.localJobOutcomeByCallKey.set(callKey, "unknown_job");
+    // A late outcome can drain a predecessor, but never changes its successor's job.
+    if (!call.execution || dispatchPermit === undefined || call.execution.dispatchPermit === dispatchPermit) {
+      if (facts.jobOutcome === "no_job")
+        call.job = typeof call.job === "object" || call.job === "conflict" ? "conflict" : "no_job";
+      else if (!call.job || call.job === "in_flight") call.job = facts.jobOutcome;
     }
     this.reconcile(state);
   }
 
   controlFor(runId: string, callKey: string, jobId: string) {
-    const control = this.byRun.get(runId)?.proofsByCallKey.get(callKey)?.control;
+    const control = this.byRun.get(runId)?.calls.get(callKey)?.control;
     return control?.outcome.jobId === jobId &&
       this.acceptedJobForPermit(runId, callKey, control.dispatchPermit) === jobId ? control : undefined;
   }
 
-  // A live lock and the ability to stop a job are different resources.
+  // Multiple observers of the same physical handle share its single cancellation request.
   bindControl(runId: string, callKey: string, input: Parameters<RunWriterLivenessGuard["retainOrReleaseAcceptedJobLock"]>[0]) {
-    const { dispatchPermit, outcome: job, dispatchVersion, onLateStop } = input;
-    const proof = this.byRun.get(runId)?.proofsByCallKey.get(callKey);
-    if (!proof || !dispatchPermit) return job.controlHandle;
+    const { dispatchPermit, outcome: job, dispatchVersion } = input;
+    const call = this.byRun.get(runId)?.calls.get(callKey);
+    if (!call || !dispatchPermit) return job.controlHandle;
     if (this.acceptedJobForPermit(runId, callKey, dispatchPermit) !== job.jobId) return undefined;
-    const prior = this.controlFor(runId, callKey, job.jobId);
-    if (prior) return prior.outcome.controlHandle;
+    if (call.control) return call.control.outcome.controlHandle;
     const source = job.controlHandle;
     if (!source?.cancel) return undefined;
     let requested: Promise<void | ExternalJobCancelOutcome> | undefined;
     const handle = { cancel: () => requested ??= Promise.resolve().then(() => source.cancel!()) };
-    proof.control = { dispatchPermit, dispatchVersion, outcome: { ...job, controlHandle: handle }, onLateStop };
+    call.control = { dispatchPermit, dispatchVersion, outcome: { ...job, controlHandle: handle } };
     return handle;
   }
 
   bindWriterJobId(runId: string, callKey: string, jobId: string): void {
-    const state = this.getOrCreateState(runId);
-    let accepted = state.acceptedJobIdsByCallKey.get(callKey);
-    if (!accepted) {
-      accepted = new Set();
-      state.acceptedJobIdsByCallKey.set(callKey, accepted);
+    const state = this.state(runId);
+    const call = this.call(state, callKey);
+    if (call.job === "no_job" || call.job === "conflict" || (typeof call.job === "object" && call.job.jobId !== jobId)) {
+      call.job = "conflict";
+    } else {
+      call.job = { jobId };
+      if (call.execution) call.execution.jobId = jobId;
+      applyEarlyProofs(call);
     }
-    accepted.add(jobId);
-    const proof = state.proofsByCallKey.get(callKey);
-    if (proof?.execution) {
-      proof.execution.jobId = jobId;
-      if (proof.attestedJobIds.has(jobId)) applyWriterStop(proof.execution, { jobId });
-      for (const early of proof.pendingQualified ?? []) applyWriterStop(proof.execution, early);
-    }
-
-    if (state.localJobOutcomeByCallKey.get(callKey) !== "no_job") {
-      state.localJobOutcomeByCallKey.set(callKey, "accepted_job");
-    }
-
-    const holder = state.activeHoldersByCallKey.get(callKey);
-    const bindingChanged = holder && !holder.released && holder.boundJobId === undefined;
-    if (bindingChanged) holder.boundJobId = jobId;
-    this.reconcile(state, bindingChanged ? runId : undefined);
+    const holder = state.holders.get(callKey);
+    const changed = holder && holder.boundJobId === undefined;
+    if (changed) holder.boundJobId = jobId;
+    this.reconcile(state, changed ? runId : undefined);
   }
 
-  /**
-   * Single unified commutative external writer-termination path: records monotonic termination/identity facts
-   * and delegates ALL derivation & unlocking to `reconcile` so arrival order NEVER affects the outcome.
-   */
-  markWriterTerminated(
-    runId: string,
-    identity: WriterIdentity & { readonly callKey?: string },
-  ): void {
-    const { callKey, jobId } = identity;
+  markWriterTerminated(runId: string, identity: WriterIdentity & { readonly callKey?: string }): void {
+    const { callKey, jobId, dispatchPermit, dispatchVersion } = identity;
     if (callKey === undefined && jobId === undefined) return;
-
-    const state = this.getOrCreateState(runId);
-    if (callKey !== undefined) {
-      const proof = this.getOrCreateCallKeyProof(state, callKey);
-      if (proof.execution) applyWriterStop(proof.execution, identity);
-      if (identity.dispatchPermit !== undefined || identity.dispatchVersion !== undefined) {
-        if ((!proof.execution || (jobId !== undefined && proof.execution.jobId === undefined)) &&
-          !proof.pendingQualified?.some(p => p.jobId === jobId && p.dispatchPermit === identity.dispatchPermit && p.dispatchVersion === identity.dispatchVersion)) {
-          (proof.pendingQualified ??= []).push({ dispatchPermit: identity.dispatchPermit, dispatchVersion: identity.dispatchVersion, jobId });
-        }
-      } else if (jobId !== undefined) {
-        proof.attestedJobIds.add(jobId);
-      } else if (!proof.execution?.recoveryAttemptCount) {
-        proof.byCallKeyOnly = true;
-      }
-    } else if (jobId !== undefined) {
-      state.pendingBareJobProofs.add(jobId);
+    const state = this.state(runId);
+    if (callKey === undefined) {
+      state.pendingBareJobProofs.add(jobId!);
+    } else {
+      const call = this.call(state, callKey);
+      if (call.execution) applyWriterStop(call.execution, identity);
+      if (dispatchPermit !== undefined || dispatchVersion !== undefined) {
+        if ((!call.execution || (jobId !== undefined && call.execution.jobId === undefined)) &&
+          !call.pendingQualified?.some(p => p.jobId === jobId && p.dispatchPermit === dispatchPermit && p.dispatchVersion === dispatchVersion))
+          (call.pendingQualified ??= []).push({ dispatchPermit, dispatchVersion, jobId });
+      } else if (jobId !== undefined) call.attestedJobIds.add(jobId);
+      else if (!call.execution) call.earlyStop = true;
     }
-
     this.reconcile(state);
   }
 
   hasAcceptedJob(runId: string, callKey: string): boolean {
-    return Boolean(this.byRun.get(runId)?.acceptedJobIdsByCallKey.get(callKey)?.size);
+    const job = this.byRun.get(runId)?.calls.get(callKey)?.job;
+    return typeof job === "object" || job === "conflict";
   }
 
   acceptedJobForPermit(runId: string, callKey: string, permit: string): string | undefined {
-    const state = this.byRun.get(runId);
-    const execution = state?.proofsByCallKey.get(callKey)?.execution;
-    if (execution?.dispatchPermit === permit && state?.acceptedJobIdsByCallKey.get(callKey)?.size === 1)
-      return execution.jobId;
-    return undefined;
+    const call = this.byRun.get(runId)?.calls.get(callKey);
+    return call?.execution?.dispatchPermit === permit && typeof call.job === "object" ? call.job.jobId : undefined;
   }
 
   beginProvenFirstStart(runId: string, callKey: string): void {
     this.beginRecoveryExecution(runId, callKey, true);
   }
 
-  /** Only a job-specific proof can apply when an idempotent endpoint returns the same job. */
   beginRecoveryExecution(
     runId: string, callKey: string, confirmedUnstarted: boolean,
     dispatch?: { dispatchPermit: string; previousPermit?: string; previousVersion?: number; previousWriterStopped: boolean },
   ): void {
-    const state = this.getOrCreateState(runId);
-    const locallyStopped = state.localStoppedCallKeys.delete(callKey);
-    const proof = this.getOrCreateCallKeyProof(state, callKey);
-    if (dispatch) {
-      const previousJobs = state.acceptedJobIdsByCallKey.get(callKey);
-      const previousJob = proof.execution?.jobId ?? (previousJobs?.size === 1 ? [...previousJobs][0] : undefined);
-      proof.control = undefined;
-      proof.execution = beginWriterRecovery(dispatch.dispatchPermit, 1,
-        { dispatchPermit: dispatch.previousPermit, dispatchVersion: dispatch.previousVersion, jobId: previousJob },
-        dispatch.previousWriterStopped || locallyStopped || proof.byCallKeyOnly || proof.execution?.writerLiveness === "terminated_verified");
-      for (const jobId of proof.attestedJobIds) applyWriterStop(proof.execution, { jobId });
-      for (const early of proof.pendingQualified ?? []) applyWriterStop(proof.execution, early);
-    }
-    if (confirmedUnstarted) proof.attestedJobIds.clear();
-    proof.byCallKeyOnly = false;
-    state.localJobOutcomeByCallKey.set(callKey, "in_flight");
+    const call = this.call(this.state(runId), callKey);
+    const previous = call.execution;
+    const jobId = previous?.jobId ?? (typeof call.job === "object" ? call.job.jobId : undefined);
+    call.control = undefined;
+    call.execution = dispatch && beginWriterRecovery(dispatch.dispatchPermit, 1,
+      { dispatchPermit: dispatch.previousPermit, dispatchVersion: dispatch.previousVersion, jobId },
+      dispatch.previousWriterStopped || !!call.earlyStop || previous?.writerLiveness === "terminated_verified");
+    call.earlyStop = undefined;
+    if (confirmedUnstarted) call.attestedJobIds.clear();
+    if (confirmedUnstarted || typeof call.job !== "object") call.job = "in_flight";
+    applyEarlyProofs(call);
   }
 
   hasOutstandingPredecessor(runId: string, callKey: string): boolean {
-    return this.byRun.get(runId)?.proofsByCallKey.get(callKey)?.execution?.priorWriter !== undefined;
+    return !!this.byRun.get(runId)?.calls.get(callKey)?.execution?.priorWriter;
   }
 
   restoreWriter(runId: string, callKey: string, writer: Readonly<WriterStopState>): void {
-    const state = this.getOrCreateState(runId);
-    const proof = this.getOrCreateCallKeyProof(state, callKey);
-    proof.execution = { ...writer, ...(writer.priorWriter ? { priorWriter: { ...writer.priorWriter } } : {}) };
-    proof.byCallKeyOnly = false;
+    const call = this.call(this.state(runId), callKey);
+    call.execution = { ...writer, ...(writer.priorWriter ? { priorWriter: { ...writer.priorWriter } } : {}) };
+    call.earlyStop = undefined;
+    applyEarlyProofs(call);
   }
 
-  /** Consume a committed aggregate stop only for the same registered holder checked by the caller. */
+  /** Never release a replacement while a read of its predecessor is pending. */
   captureHolderStop(runId: string, callKey: string): (() => void) | undefined {
     const state = this.byRun.get(runId);
-    const holder = state?.activeHoldersByCallKey.get(callKey);
-    if (!state || !holder) return undefined;
-    const conflicts = (): boolean => !state.proofsByCallKey.get(callKey)?.execution?.recoveryAttemptCount &&
-      this.deriveCallKeyResolution(state, callKey).status === "conflict";
-    if (conflicts()) return undefined;
-    const permit = state.proofsByCallKey.get(callKey)?.execution?.dispatchPermit;
+    const holder = state?.holders.get(callKey);
+    if (!state || !holder) return;
+    const call = state.calls.get(callKey)!;
+    const conflicts = () => !call.execution?.recoveryAttemptCount && jobOwnership(call, holder) === "conflict";
+    if (conflicts()) return;
+    const permit = call.execution?.dispatchPermit;
     const job = holder.boundJobId;
     return () => {
-      if (conflicts() || state.activeHoldersByCallKey.get(callKey) !== holder || holder.boundJobId !== job ||
-          state.proofsByCallKey.get(callKey)?.execution?.dispatchPermit !== permit) return;
-      state.activeHoldersByCallKey.delete(callKey);
-      holder.released = true;
-      holder.releaseOnce();
+      if (conflicts() || state.holders.get(callKey) !== holder || holder.boundJobId !== job ||
+          call.execution?.dispatchPermit !== permit) return;
+      state.holders.delete(callKey);
+      holder.releaseOnce(holder.boundJobId);
       this.onReconciled?.();
     };
   }
 
-  /**
-   * Atomically registers a live-writer lock holder OR reconciles immediately against an early-arrived
-   * verified termination proof strictly scoped to `(runId, callKey)`.
-   * Returns `true` when the holder was immediately verified and released.
-   */
-  registerLiveWriterLock(
-    runId: string,
-    callKey: string,
-    releaseLock: () => void,
-    jobId?: string,
-  ): boolean {
-    const state = this.getOrCreateState(runId);
-    if (jobId !== undefined) {
-      this.bindWriterJobId(runId, callKey, jobId);
-    } else if (!state.localJobOutcomeByCallKey.has(callKey)) {
-      state.localJobOutcomeByCallKey.set(callKey, "in_flight");
-    }
-
-    const derived = this.deriveCallKeyResolution(state, callKey);
-    const effectiveBoundJobId =
-      jobId ?? (derived.status === "known_job" ? derived.jobId : undefined);
-    const existing = state.activeHoldersByCallKey.get(callKey);
-    const newlyBound = effectiveBoundJobId !== undefined && existing?.boundJobId === undefined;
-    if (!existing || existing.released) {
-      const holder: ActiveWriterHolder = {
-        callKey,
-        ...(effectiveBoundJobId !== undefined ? { boundJobId: effectiveBoundJobId } : {}),
-        releaseOnce: releaseLock,
-        released: false,
-      };
-      state.activeHoldersByCallKey.set(callKey, holder);
-    } else if (effectiveBoundJobId !== undefined && existing.boundJobId === undefined) {
-      existing.boundJobId = effectiveBoundJobId;
-    }
-
-    this.reconcile(state, !existing || existing.released || newlyBound ? runId : undefined);
-    return !state.activeHoldersByCallKey.has(callKey);
+  registerLiveWriterLock(runId: string, callKey: string, releaseOnce: (jobId?: string) => void, jobId?: string): boolean {
+    const state = this.state(runId);
+    const call = this.call(state, callKey);
+    if (jobId !== undefined) this.bindWriterJobId(runId, callKey, jobId);
+    else call.job ??= "in_flight";
+    if (!state.holders.has(callKey)) state.holders.set(callKey, { callKey, releaseOnce, boundJobId: jobId });
+    this.reconcile(state, runId);
+    return !state.holders.has(callKey);
   }
 
-  private getOrCreateState(runId: string): RunWriterLivenessState {
-    let state = this.byRun.get(runId);
-    if (!state) {
-      state = {
-        localStoppedCallKeys: new Set(),
-        localJobOutcomeByCallKey: new Map(),
-        acceptedJobIdsByCallKey: new Map(),
-        proofsByCallKey: new Map(),
-        pendingBareJobProofs: new Set(),
-        activeHoldersByCallKey: new Map(),
-      };
-      this.byRun.set(runId, state);
+  /** Call-less attestations are usable only after every potential owner is
+   * known. Ordinary evidence never has to scan historical calls. */
+  private assignBareProofs(state: RunWriterLivenessState) {
+    const owners = new Map<string, LocalWriter | null>();
+    for (const [key, call] of state.calls) {
+      const job = jobOwnership(call, state.holders.get(key));
+      if (job === "ambiguous" || job === "conflict") return;
+      if (job !== "no_job" && state.pendingBareJobProofs.has(job.jobId))
+        owners.set(job.jobId, owners.has(job.jobId) ? null : call);
     }
-    return state;
-  }
-
-  private getOrCreateCallKeyProof(
-    state: RunWriterLivenessState,
-    callKey: string,
-  ): CallKeyTerminationProof {
-    let proof = state.proofsByCallKey.get(callKey);
-    if (!proof) {
-      proof = { byCallKeyOnly: false, attestedJobIds: new Set() };
-      state.proofsByCallKey.set(callKey, proof);
+    for (const [jobId, call] of owners) if (call) {
+      attestJob(call, jobId);
+      state.pendingBareJobProofs.delete(jobId);
     }
-    return proof;
-  }
-
-  private deriveCallKeyResolution(
-    state: RunWriterLivenessState,
-    callKey: string,
-  ): DerivedCallKeyJobResolution {
-    const jobOutcome = state.localJobOutcomeByCallKey.get(callKey) ?? "unstarted";
-    const accepted = state.acceptedJobIdsByCallKey.get(callKey);
-    const acceptedSize = accepted?.size ?? 0;
-    const proof = state.proofsByCallKey.get(callKey);
-    const attestedSize = proof?.attestedJobIds.size ?? 0;
-    const holder = state.activeHoldersByCallKey.get(callKey);
-
-    if (acceptedSize > 1) {
-      return { status: "conflict" };
-    }
-    if (jobOutcome === "no_job") {
-      return acceptedSize > 0 || attestedSize > 0 ? { status: "conflict" } : { status: "no_job" };
-    }
-    if (acceptedSize === 1) {
-      const acceptedJobId = accepted!.values().next().value as string;
-      if (holder?.boundJobId !== undefined && holder.boundJobId !== acceptedJobId) {
-        return { status: "conflict" };
-      }
-      return { status: "known_job", jobId: acceptedJobId };
-    }
-    if (jobOutcome === "in_flight") {
-      return { status: "ambiguous" };
-    }
-    if (jobOutcome === "unknown_job") {
-      if (!proof || attestedSize === 0) {
-        return { status: "ambiguous" };
-      }
-      if (attestedSize === 1) {
-        return {
-          status: "known_job",
-          jobId: proof.attestedJobIds.values().next().value as string,
-        };
-      }
-      return { status: "conflict" };
-    }
-    // `jobOutcome === "unstarted"` (not dispatched yet, or early proof arrived before dispatch):
-    if (attestedSize > 1) {
-      return { status: "conflict" };
-    }
-    if (attestedSize === 1) {
-      return {
-        status: "known_job",
-        jobId: proof!.attestedJobIds.values().next().value as string,
-      };
-    }
-    return { status: "no_job" };
-  }
-
-  private isCallKeyVerified(
-    state: RunWriterLivenessState,
-    callKey: string,
-    resolution: DerivedCallKeyJobResolution,
-  ): boolean {
-    const proof = state.proofsByCallKey.get(callKey);
-    if (proof?.execution?.recoveryAttemptCount) return writersStopped(proof.execution);
-    if (resolution.status === "conflict") return false;
-    if (proof?.execution && writersStopped(proof.execution)) return true;
-    if (state.localStoppedCallKeys.has(callKey)) return true;
-    if (proof?.byCallKeyOnly === true) return true;
-    if (resolution.status === "known_job") {
-      return proof?.attestedJobIds.has(resolution.jobId) === true;
-    }
-    return false;
   }
 
   private reconcile(state: RunWriterLivenessState, changedHolderRunId?: string): void {
-    const collectAllCallKeys = (): Set<string> =>
-      new Set([
-        ...state.localStoppedCallKeys,
-        ...state.localJobOutcomeByCallKey.keys(),
-        ...state.acceptedJobIdsByCallKey.keys(),
-        ...state.proofsByCallKey.keys(),
-        ...state.activeHoldersByCallKey.keys(),
-      ]);
-
-    const releaseVerifiedHolders = (
-      resolutions: ReadonlyMap<string, DerivedCallKeyJobResolution>,
-    ): void => {
-      for (const [holderCallKey, holder] of [...state.activeHoldersByCallKey.entries()]) {
-        const res =
-          resolutions.get(holderCallKey) ?? this.deriveCallKeyResolution(state, holderCallKey);
-        if (res.status === "known_job" && holder.boundJobId === undefined) {
-          holder.boundJobId = res.jobId;
-        }
-        if (this.isCallKeyVerified(state, holderCallKey, res)) {
-          state.activeHoldersByCallKey.delete(holderCallKey);
-          if (!holder.released) {
-            holder.released = true;
-            holder.releaseOnce();
-          }
-        }
-      }
-    };
-
-    const computeResolutions = (): Map<string, DerivedCallKeyJobResolution> => {
-      const map = new Map<string, DerivedCallKeyJobResolution>();
-      for (const ck of collectAllCallKeys()) {
-        map.set(ck, this.deriveCallKeyResolution(state, ck));
-      }
-      return map;
-    };
-
-    // Phase 1: Derive Axis-3 resolutions & release any holders already satisfied on Axis 2.
-    const resolutionsBeforeBare = computeResolutions();
-    releaseVerifiedHolders(resolutionsBeforeBare);
-
-    // Phase 2: Build Axis-3 jobId ownership table across all known callKeys.
-    const ownersByJobId = new Map<string, Set<string>>();
-    const addOwner = (jobId: string, callKey: string): void => {
-      let owners = ownersByJobId.get(jobId);
-      if (!owners) {
-        owners = new Set();
-        ownersByJobId.set(jobId, owners);
-      }
-      owners.add(callKey);
-    };
-
-    let hasAmbiguousOrConflicted = false;
-    for (const [ck, res] of resolutionsBeforeBare.entries()) {
-      if (res.status === "ambiguous" || res.status === "conflict") {
-        hasAmbiguousOrConflicted = true;
-      } else if (res.status === "known_job") {
-        addOwner(res.jobId, ck);
-      }
+    if (state.pendingBareJobProofs.size) this.assignBareProofs(state);
+    for (const [key, holder] of state.holders) {
+      const call = state.calls.get(key)!;
+      const job = jobOwnership(call, holder);
+      if (typeof job === "object") holder.boundJobId ??= job.jobId;
+      const stopped = call.execution && writersStopped(call.execution);
+      const firstStop = call.earlyStop || (typeof job === "object" && call.attestedJobIds.has(job.jobId));
+      const verified = call.execution?.recoveryAttemptCount ? stopped : job !== "conflict" && (stopped || firstStop);
+      if (!verified) continue;
+      state.holders.delete(key);
+      holder.releaseOnce(holder.boundJobId);
     }
-    for (const [ck, accepted] of state.acceptedJobIdsByCallKey.entries()) {
-      for (const jid of accepted) {
-        addOwner(jid, ck);
-      }
-    }
-
-    // Phase 3: Promote unambiguous bare jobId proofs ONLY when zero ambiguous/conflicted writers exist.
-    if (!hasAmbiguousOrConflicted) {
-      for (const bareJobId of [...state.pendingBareJobProofs]) {
-        const owners = ownersByJobId.get(bareJobId);
-        if (owners && owners.size === 1) {
-          const soleCallKey = owners.values().next().value as string;
-          const soleRes = resolutionsBeforeBare.get(soleCallKey);
-          if (soleRes?.status === "known_job" && soleRes.jobId === bareJobId) {
-            const proof = this.getOrCreateCallKeyProof(state, soleCallKey);
-            proof.attestedJobIds.add(bareJobId);
-            if (proof.execution) applyWriterStop(proof.execution, { jobId: bareJobId });
-          }
-          state.pendingBareJobProofs.delete(bareJobId);
-        }
-      }
-    }
-
-    // Phase 4: Release any holders newly satisfied by promoted bare jobId proofs.
-    releaseVerifiedHolders(computeResolutions());
-    this.onReconciled?.(state.activeHoldersByCallKey.size > 0 ? changedHolderRunId : undefined);
+    this.onReconciled?.(state.holders.size ? changedHolderRunId : undefined);
   }
 }

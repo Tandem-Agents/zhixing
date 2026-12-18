@@ -1,17 +1,19 @@
+import { JOB_QUERY_LIMIT_MS, type JobInspector } from "./job-actions.js";
+import { resourceKeysWithin } from "./resource-lock.js";
 import { requiresClosedTurn } from "./attempt-actions.js";
-import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
+import { beginAtAuthority } from "./start-admission.js";
 import { readWhileActive } from "./stream-consumer.js";
 import { boundedSpillPort } from "./tool-output.js";
 import { deepCloneAndFreeze, isEffectWriter, JournalOperationFailure } from "./journal-state-reducer.js";
 import { activeToolTimeout, assertToolCapacity, isRunLimit, scheduleDeadline, NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
 import crypto from "node:crypto";
 import {
-  type AdmitStart,
+  type AdmitStart, type ExecutionStartRequest,
   ExecutionStartRefusedError,
   StaleWriterEpochError,
   type ApprovalTicketSpec,
   type FactEvent,
-  type JournalRecord,
+  type JournalRecord, type JournalDispatchState, type ReconcileResult,
   type ArtifactSpillPort,
   type EngineToolSpec,
   type DurableParkedExternalJobRecord,
@@ -39,7 +41,7 @@ import {
 import {
   BoundedToolAbortError,
   completedFields,
-  type LateToolExecutionResult,
+  type LateToolExecutionResult, type RunWriterLivenessGuard,
 } from "./writer-liveness.js";
 
 export function sha256Hex(text: string): string {
@@ -264,6 +266,15 @@ export async function resolveToolTargetResources(
   return [`domain:${conflictDomain}:*`];
 }
 
+async function verifyLockedTarget(
+  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, domain: string, authorized: readonly NormalizedResourceKey[],
+) {
+  const current = await resolveToolTargetResources(spec, args, domain, "verify");
+  if (!sameNormalizedResourceKeySet(authorized, current))
+    throw new ExecutionStartRefusedError("resource_identity_changed", "denied", "The locked target no longer matches the authorized invocation.");
+  return current;
+}
+
 export function sameNormalizedResourceKeySet(
   a: readonly NormalizedResourceKey[],
   b: readonly NormalizedResourceKey[],
@@ -275,6 +286,82 @@ export function sameNormalizedResourceKeySet(
     if (!setB.has(key)) return false;
   }
   return true;
+}
+
+/** A job number belongs to its original implementation. Rebinding a catalog
+ * can remove this lookup, but cannot redirect it or grant replay authority. */
+export function originalTool(
+  spec: EngineToolSpec | undefined, intent: Readonly<JournalDispatchState>, frozen?: FrozenStepToolSnapshot,
+) {
+  if (!spec || spec.name !== intent.toolName || (spec.effectClass ?? "external") !== intent.effectClass ||
+      spec.version !== (intent.toolVersion ?? frozen?.version) ||
+      (spec.conflictDomain ?? "*") !== intent.conflictDomain) return;
+  if (frozen && computeFrozenToolSnapshot(spec).schemaDigest !== frozen.schemaDigest) return;
+  return spec;
+}
+
+/** Hot and recovered jobs consult the same issued address. A notification
+ * received while querying has priority. Once displaced or timed out, this
+ * reader can hand on proof, but cannot decide the historical outcome. */
+export async function queryEffect(
+  candidate: EngineToolSpec | undefined, intent: Readonly<JournalDispatchState>, guard: RunWriterLivenessGuard,
+  options: { frozen?: FrozenStepToolSnapshot; until?: number; inspect?: JobInspector },
+) {
+  const { callKey, jobId, acceptedJob, targetResources, args } = intent;
+  const unknown: ReconcileResult = { state: "unknown" };
+  const until = options.until ?? Date.now() + JOB_QUERY_LIMIT_MS;
+  const late = (answer: ReconcileResult) => {
+    const id = jobId ?? answer.jobId;
+    if (id !== undefined && answer.state === "running" && answer.controlHandle &&
+        !answer.writerStopped && intent.dispatchPermit && options.inspect) {
+      void guard.finishLateJob({
+        kind: "accepted", jobId: id, ownerEpoch: intent.writerEpoch, controlHandle: answer.controlHandle,
+        targetResources: acceptedJob?.targetResources ?? targetResources,
+        deadlineMs: acceptedJob?.deadlineMs ?? answer.deadlineMs ?? until,
+        finalCommitEpochFenced: answer.finalCommitEpochFenced,
+      }, { callKey, dispatchPermit: intent.dispatchPermit, inspectJob: options.inspect }).catch(() => undefined);
+    } else void guard.relayProof(answer.state === "committed" || answer.state === "running"
+      ? { ...intent, jobId: id } : intent, answer);
+  };
+  const read = async (): Promise<ReconcileResult> => {
+    if (jobId !== undefined && acceptedJob && !candidate?.reconcile) return { state: "running", jobId };
+    const spec = originalTool(candidate, intent, options.frozen);
+    if (!spec?.reconcile || Date.now() >= until) return unknown;
+    // Call keys survive a change to the target itself. Job numbers do not.
+    if (jobId !== undefined) {
+      if (acceptedJob && (acceptedJob.ownerEpoch !== intent.writerEpoch ||
+          !resourceKeysWithin(targetResources, acceptedJob.targetResources))) return unknown;
+      if (spec.resolveResources && !args) return unknown;
+      const current = await resolveToolTargetResources(spec, args ?? {}, intent.conflictDomain, "verify");
+      if (Date.now() >= until || !sameNormalizedResourceKeySet(current, targetResources)) return unknown;
+    }
+    const answer = await spec.reconcile(jobId ?? callKey);
+    if (jobId !== undefined && answer.jobId !== undefined && answer.jobId !== jobId) return unknown;
+    if (Date.now() < until) return answer;
+    late(answer);
+    return unknown;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = await Promise.race([
+    read().catch(() => unknown),
+    new Promise<ReconcileResult>(resolve => { timer = setTimeout(() => resolve(unknown), Math.max(0, until - Date.now())); }),
+  ]).finally(() => clearTimeout(timer));
+  const discovered = jobId ?? result.jobId;
+  if (discovered !== undefined && options.inspect) {
+    try {
+      const latest = await options.inspect(callKey, discovered);
+      if (latest.kind === "receipt") return {
+        receipt: latest, result: {
+          state: "committed" as const, jobId: discovered, outcome: latest.outcome,
+          writerStopped: latest.writerStopped || result.writerStopped, finalCommitEpochFenced: result.finalCommitEpochFenced,
+        } satisfies ReconcileResult,
+      };
+    } catch (error) {
+      late(result);
+      throw error;
+    }
+  }
+  return { result };
 }
 
 export function isApprovalTicketExpired(
@@ -1084,11 +1171,7 @@ export function toolAdmission(
     for (let pass = 0; pass < 8; pass++) {
       await ready();
       if (spec.resolveResources || ticket) {
-        const current = await read(() => resolveToolTargetResources(spec, args, conflictDomain, "verify"));
-        if (!sameNormalizedResourceKeySet(targetResources, current)) refuse({
-          status: "denied", notStartedReason: "resource_identity_changed",
-          text: "The locked target no longer matches the authorized invocation.",
-        });
+        await read(() => verifyLockedTarget(spec, args, conflictDomain, targetResources));
         await ready();
       }
       const view = control.policyGate[resolveAuthority]?.();
@@ -1163,33 +1246,24 @@ export function runBoundedToolExecution(
 export function runBoundedToolExecution(
   input: BoundedExecutionInput,
 ): Promise<ToolExecutionOutcome> {
-  const started = beginAtAuthority(
-    input.admitStart,
-    {
-      kind: "tool",
-      runId: input.runId,
-      writerEpoch: input.writerEpoch,
-      toolName: input.spec.name,
-      effectClass: input.spec.effectClass,
-      callKey: input.callKey, dispatchPermit: input.dispatchPermit,
-      ...(input.parentEpochs && { parentEpochs: input.parentEpochs }),
-      ...(input.strategyTool && { strategyTool: true }),
-      deadlineAtMs: input.deadlineAtMs, approvalDeadlineMs: input.approvalDeadlineMs,
-    },
-    input.parentAbortSignal,
-    deadline => {
-      const scope = input.parentDelegation;
-      return executeBoundedNow(
-        scope
-          ? {
-              ...input,
-              invokeNestedToolWithPark: (name, args, signal, _index, _remaining, _prior, declared, finalLeaf) =>
-                scope.invoke(name, args, signal, input.dataLease, declared, finalLeaf),
-            }
-          : input, deadline,
-      );
-    },
-  );
+  const request: ExecutionStartRequest = {
+    kind: "tool", runId: input.runId, writerEpoch: input.writerEpoch,
+    toolName: input.spec.name, effectClass: input.spec.effectClass,
+    callKey: input.callKey, dispatchPermit: input.dispatchPermit,
+    ...(input.parentEpochs && { parentEpochs: input.parentEpochs }),
+    ...(input.strategyTool && { strategyTool: true }),
+    deadlineAtMs: input.deadlineAtMs, approvalDeadlineMs: input.approvalDeadlineMs,
+  };
+  const scope = input.parentDelegation;
+  const enter: EnterTool = (signal, begin) => beginAtAuthority(input.admitStart, request, signal, () => {
+    input.checkLocalStart?.();
+    return begin();
+  });
+  const started = enter(input.parentAbortSignal, () => executeBoundedNow(scope ? {
+    ...input,
+    invokeNestedToolWithPark: (name, args, signal, _index, _remaining, _prior, declared, finalLeaf) =>
+      scope.invoke(name, args, signal, input.dataLease, declared, finalLeaf),
+  } : input, enter));
   return input.parentDelegation ? started.finally(() => input.parentDelegation!.drain()) : started;
 }
 
@@ -1208,7 +1282,7 @@ function createBatchScope(
   const priorPlan = input.nestedPlan ?? [];
   const results: NestedBatchItemResult[] = [];
   const requested: Array<Plan[number]> = [];
-  let declared = false;
+  let declared: Promise<import("./contracts.js").ToolNestedBatchOutcome> | undefined;
   let parked: NonNullable<import("./contracts.js").ToolNestedBatchOutcome["parked"]> | undefined;
   let childFailure: unknown;
   let closed = false;
@@ -1269,8 +1343,6 @@ function createBatchScope(
     "runBatch" | "invokeNestedTool" | "invokeNestedToolWithPark"
   > = {
     runBatch: async (calls) => {
-      if (declared || requested.length) throw new Error("A wrapper may declare one ordered batch.");
-      declared = true;
       if (input.incrementalBatchPlan)
         throw new Error("A declared batch cannot replace the recorded leaf sequence.");
       if (
@@ -1290,11 +1362,7 @@ function createBatchScope(
             parked: { outcome, remainingCalls: remaining },
           };
       }
-      return {
-        kind: "nested_batch",
-        results: [...results],
-        ...(signal.aborted ? { wrapperError: "Batch execution stopped." } : {}),
-      };
+      return { kind: "nested_batch", results: [...results] };
     },
     invokeNestedToolWithPark: (name, args) => legacy(name, args, true),
     invokeNestedTool: async (name, args) => nestedSettlement(await legacy(name, args, false)),
@@ -1320,13 +1388,20 @@ function createBatchScope(
   }
   return {
     hooks: {
-      runBatch: (calls: Plan) => track(() => hooks.runBatch!(calls)),
+      runBatch: (calls: Plan) => track(() => {
+        if (declared || requested.length) throw new Error("A wrapper may declare one ordered batch.");
+        declared = hooks.runBatch!(calls);
+        return declared;
+      }),
       invokeNestedTool: (name: string, args: Readonly<Record<string, unknown>>) =>
         track(() => hooks.invokeNestedTool!(name, args)),
       invokeNestedToolWithPark: (name: string, args: Readonly<Record<string, unknown>>) =>
         track(() => hooks.invokeNestedToolWithPark!(name, args)),
     },
     results,
+    // Only the engine's own admitted leaves may finish after wrapper grace.
+    // Never wait for a hung wrapper or an unacknowledged plan publication.
+    get draining() { return pendingHooks && requested.length ? declared : undefined; },
     close() {
       closed = true;
     },
@@ -1342,7 +1417,7 @@ function createBatchScope(
         throw new Error("The wrapper returned before its nested calls settled.");
       if (!parked && !signal.aborted && requested.length < priorPlan.length)
         throw new Error("The wrapper omitted recorded leaf calls.");
-      if (signal.aborted && typeof outcome !== "string" && outcome.kind === "nested_batch")
+      if (!declared && signal.aborted && typeof outcome !== "string" && outcome.kind === "nested_batch")
         throw new Error("Batch execution stopped.");
     },
     canSettleFailure(error: unknown) {
@@ -1357,7 +1432,8 @@ function createBatchScope(
   };
 }
 
-async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: number): Promise<ToolExecutionOutcome> {
+type EnterTool = <T>(signal: AbortSignal, begin: () => Promise<T>) => Promise<T>;
+async function executeBoundedNow(input: BoundedExecutionInput, enter: EnterTool): Promise<ToolExecutionOutcome> {
   if (input.parentAbortSignal.aborted) throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before tool startup.");
   const toolAbort = new AbortController();
   let abortKind: "timeout" | "peer_terminated" | "run_abort" | undefined;
@@ -1436,14 +1512,30 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
     childAbort?.abort(new DOMException("Parent invocation ended.", "AbortError"));
   };
   try {
-    const execute = input.spec.execute;
-    const assertCanStart = () => {
-      toolAbort.signal.throwIfAborted();
-      input.checkLocalStart?.();
-      assertStartDeadline(deadlineAtMs, input.approvalDeadlineMs);
+    // A queue grant never carries a journal lock. A delayed adapter must
+    // enter through the very same dispatch, including its parent bindings.
+    const atStart = async <T>(begin: () => Promise<T>) => {
+      const { spec, args, targetResources } = input;
+      let entered = false;
+      try {
+        if (spec.resolveResources && targetResources)
+          await readWhileActive(toolAbort.signal, () =>
+            verifyLockedTarget(spec, args, spec.conflictDomain ?? "*", targetResources));
+        return await enter(toolAbort.signal, () => {
+          if (parentReturned) throw new ExecutionStartRefusedError("dispatch_superseded", "denied", "The invocation has ended.");
+          if (Date.now() >= deadline) throw new ExecutionStartRefusedError("tool_timeout", "cancelled", "Tool timed out before entry.");
+          entered = true;
+          return begin();
+        });
+      } catch (error) {
+        // A missing lookup or admission is a refusal only before control
+        // passes to the operation. A lost response after entry proves nothing.
+        if (entered || error instanceof ExecutionStartRefusedError) throw error;
+        throw new ExecutionStartRefusedError("dispatch_failed", "denied", "Could not verify the original dispatch before entry.");
+      }
     };
     const runtime: ToolExecutionRuntimeContext = {
-      assertCanStart,
+      atStart,
       runId: input.runId,
       callKey: input.callKey,
       writerEpoch: input.writerEpoch,
@@ -1468,9 +1560,8 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
         } : {}),
       }),
     };
-    assertCanStart();
     input.onAboutToInvoke?.(deadline);
-    const invoked = execute.call(input.spec, input.args, runtime);
+    const invoked = input.spec.execute(input.args, runtime);
     if (
       (batch || input.invokeNestedTool || input.invokeNestedToolWithPark || input.spillPort) &&
       invoked &&
@@ -1500,6 +1591,7 @@ async function executeBoundedNow(input: BoundedExecutionInput, deadlineAtMs?: nu
   } catch (err) {
     const waiting = batch?.waiting();
     if (waiting) return waiting;
+    if (err instanceof BoundedToolAbortError && batch?.draining) return await batch.draining;
     if (abortKind === "timeout" && !(err instanceof BoundedToolAbortError) && !batch?.canSettleFailure(err)) {
       throw new BoundedToolAbortError(
         `Tool "${input.spec.name}" timed out after ${timeoutMs}ms.`,

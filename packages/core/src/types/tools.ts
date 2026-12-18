@@ -255,8 +255,8 @@ export interface ToolExecutionContext {
   readonly writerEpoch?: number;
   /** 可选单次派发凭据。 */
   readonly dispatchPermit?: string;
-  /** Recheck the same invocation after waiting for local execution capacity. */
-  readonly assertCanStart?: () => void;
+  /** 等待设备或指派资格后，在原派发的有效授权内同步进入业务。 */
+  readonly atStart?: <T>(enter: () => Promise<T>) => Promise<T>;
   /** 可选提交前写者栅栏校验回调（过时写者抛出 StaleWriterEpochError 阻断首次写入，并可在同一临界区内执行最终提交）。 */
   readonly verifyDispatchFence?: <T = void>(opts?: {
     readonly consumePermit?: boolean;

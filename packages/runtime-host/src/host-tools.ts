@@ -163,13 +163,16 @@ export function bindTools(
       prepared.delete(id);
       if (security && !entry) throw new ExecutionStartRefusedError("permission_denied", "denied", "缺少本次工具调用的运行上下文");
       const monitor = tool.effectClass !== "pure_read" && !tool.isReadOnly ? observer : undefined;
-      if (engineRun?.authorize && tool.effectClass !== "pure_read") {
+      const authorize = engineRun?.authorize && (async () => {
+        const refused = () => new ExecutionStartRefusedError("permission_denied", "denied", "执行许可已失效");
         try {
-          await engineRun.authorize();
-        } catch {
-          throw new ExecutionStartRefusedError("permission_denied", "denied", "执行许可已失效");
-        }
-      }
+          const check = await engineRun.authorize!();
+          return check && (() => { try { check(); } catch { throw refused(); } });
+        } catch { throw refused(); }
+      });
+      // Reject stale assignments before queuing. The executor checks the
+      // same authority after admission, just before spending the rate limit.
+      const check = authorize && await authorize();
       const token = monitor && (await monitor.start(tool, args));
       let result: ToolResult | undefined;
       try {
@@ -182,9 +185,9 @@ export function bindTools(
             error instanceof Error ? error.message : "未获得本次工具调用所需的资源或权限");
         };
         const invoke = () => {
-          if (entry) return entry.execute(ctx, refuse);
-          ctx.assertCanStart?.();
-          return tool.call(args, { ...toolContext, ...ctx });
+          if (entry) return entry.execute(ctx, refuse, authorize);
+          const call = () => { check?.(); return tool.call(args, { ...toolContext, ...ctx }); };
+          return ctx.atStart ? ctx.atStart(call) : call();
         };
         result = await (scope && request.takeControl
           ? runContextStorage.run({ ...scope, toolCallKey: id }, invoke)

@@ -34,7 +34,6 @@ interface JournalResources {
   policies?: Set<PolicyReader>;
   /** The last local terminal consumer can request retirement at the current ledger cut. */
   retainEphemeral?: (runId: string) => (() => boolean) | undefined;
-  confirmLateJob?: (runId: string, key: string, permit: string, job: string) => boolean;
   memoryBudget?: (create: (rows: Map<string, import("./journal-state-reducer.js").ReducedRunJournalState>,
     track: import("./memory-journal.js").MemoryJournal["trackLocalAttempt"]) =>
       import("./budget-lineage.js").MemoryBudgetOwners) => import("./budget-lineage.js").MemoryBudgetOwners;
