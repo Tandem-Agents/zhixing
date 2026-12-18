@@ -1,4 +1,4 @@
-import { assertProtocolIdentifier } from "./validation.js";
+import { assertProtocolIdentifier, validateTokenUsage } from "./validation.js";
 import type { ConversationCommitSummary } from "../contracts/conversation-recovery.js";
 
 /** 提交读摘要的结构校验：契约文件只承载类型，校验逻辑住在协议层。 */
@@ -9,12 +9,7 @@ export function validateConversationCommitSummary(value: unknown): asserts value
   if (value.controlRecovery !== undefined && typeof value.controlRecovery !== 'boolean') throw new TypeError('Committed recovery summary must be boolean');
   // 推进提议标记只在带提议时出现，取值只能是 true
   if (value.advancementProposal !== undefined && value.advancementProposal !== true) throw new TypeError('Committed advancement proposal mark must be true when present');
-  if (value.usage !== undefined) {
-    assertRecordKeys(value.usage, ['inputTokens', 'outputTokens'], ['totalInputTokens', 'cacheReadTokens', 'cacheWriteTokens'], 'Committed usage');
-    for (const [key, number] of Object.entries(value.usage)) if (number !== undefined) assertNonNegativeSafeInteger(number, `Committed usage ${key}`);
-    if (value.usage.totalInputTokens !== undefined && (Number(value.usage.totalInputTokens) < Number(value.usage.inputTokens) ||
-        Number(value.usage.totalInputTokens) < Number(value.usage.cacheReadTokens ?? 0) + Number(value.usage.cacheWriteTokens ?? 0))) throw new TypeError('Committed total input usage is inconsistent');
-  }
+  if (value.usage !== undefined) validateTokenUsage(value.usage);
   if (value.navigation !== undefined) {
     assertPlainRecord(value.navigation, 'Committed navigation');
     const nav = value.navigation;

@@ -146,6 +146,7 @@ export interface ExecutorCoordinationOptions {
 }
 
 export interface ExecutorAssignmentResourceCoordinator {
+  readonly consume?: ResourceReservationPort["consume"];
   coordinate<T>(operation: () => Promise<T>, options?: ExecutorCoordinationOptions): Promise<T>;
   prepareReceipt(lease: AssignmentResourceLease): readonly LogicalRecord<GovernorRecord>[];
   activeAssignmentReceipts(): Promise<readonly AssignmentResourceLease[]>;
@@ -201,7 +202,7 @@ export interface ExecutorAssignmentResourceCoordinator {
    * deferred 表示此刻仍须暂缓（作用域打开中或租约未明确到期），调用方据此决定下一轮是否必须重新判断。
    */
   prepareLostExecutionRetirement(
-    lease: AssignmentResourceLease,
+    lease: AssignmentResourceLease, unpaid?: readonly string[],
   ): LostExecutionRetirementPreparation;
   /** 在 coordinate 内读取：根的当前状态；lease 与持久激活不全等或根不存在时为 undefined。 */
   assignmentRootState(
@@ -407,12 +408,14 @@ export class ExecutorResourceGovernor
   }
 
   prepareLostExecutionRetirement(
-    lease: AssignmentResourceLease,
+    lease: AssignmentResourceLease, unpaid: readonly string[] = [],
   ): LostExecutionRetirementPreparation {
     const verdict = this.#lostExecutionVerdict(lease);
     if (verdict !== "due") return { records: [], deferred: verdict === "deferred" };
     const state = this.#currentState();
     const rootId = lease.reservationId;
+    if (unpaid.some(id => state.usageReservations.get(id)?.state === "reserved"))
+      return { records: [], deferred: true };
     const subtree = liveGovernorReservations(state)
       .filter((reservation) =>
         reservation.rootReservationId === rootId &&
@@ -898,6 +901,7 @@ export class ExecutorResourceGovernor
     lease: ResourceLease,
     usage: {
       usageId: string;
+      modelUsage?: import("@zhixing-ai/core/types").TokenUsage;
       tokens?: number;
       calls?: number;
       costMinor?: number;
@@ -934,6 +938,8 @@ export class ExecutorResourceGovernor
         kind: "append",
         entries: [this.#record({
           t: "consume",
+          ...(usage.modelUsage && normalized.tokens > (state.usageReservations.get(usage.usageId)?.usage.tokens ?? Infinity)
+            && { modelUsage: usage.modelUsage }),
           usageSeq,
           rootReservationId: reservation.rootReservationId,
           reservationId: validated.reservationId,

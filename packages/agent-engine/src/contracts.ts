@@ -90,20 +90,8 @@ export interface ModelTargetDescriptor extends ModelOrigin {
   readonly toolCallIdPattern?: RegExp;
 }
 
-export interface NormalizedTokenUsage {
-  /** Authoritative total input tokens (uncached + cacheRead + cacheWrite). */
-  readonly totalInputTokens: number;
-  /** Non-cached input tokens (totalInputTokens - cacheReadTokens - cacheWriteTokens). */
-  readonly uncachedInputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly cacheWriteTokens: number;
-  /** Includes reasoning tokens. Missing breakdown is distinct from an explicit zero. */
-  readonly outputTokens: number;
-  readonly reasoningTokens?: number;
-  /** Authoritative micro-dollar cost when pricing is known and verified. */
-  readonly costMicros?: number;
-  readonly authoritative: boolean;
-}
+import type { NormalizedTokenUsage } from "./model-usage.js";
+export * from "./model-usage.js";
 
 export function emptyNormalizedUsage(): NormalizedTokenUsage {
   return {

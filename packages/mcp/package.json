@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
+    "@zhixing-ai/agent-engine": "workspace:*",
     "@zhixing-ai/core": "workspace:*",
     "@zhixing-ai/network": "workspace:*"
   },

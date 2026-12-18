@@ -17,6 +17,7 @@ import type {
   SystemJobReservationOrigin,
 } from "../contracts/ports.js";
 import type { GovernorRecord } from "../contracts/records.js";
+import { getTotalTokens } from "@zhixing-ai/agent-engine/contracts";
 import { canonicalize, protocolDigest } from "./canonical.js";
 import {
   acceptedRemoteIntervalRemainingMs,
@@ -30,7 +31,7 @@ import {
   assertResourceDelegation,
   type ResourceLeaseSignatureVerifier,
 } from "./resource-lease.js";
-import { assertProtocolIdentifier as assertIdentifier } from "./validation.js";
+import { assertProtocolIdentifier as assertIdentifier, isTokenUsageShape } from "./validation.js";
 
 export interface ResourceBudgetUsage {
   readonly tokens: number;
@@ -614,6 +615,13 @@ export function validateGovernorRecord(
       const required = t === "consume"
         ? ["reservationId", "rootReservationId", "t", "usageId", "usageSeq"]
         : ["reservationId", "rootReservationId", "t", "usageId"];
+      if (t === "consume" && Object.hasOwn(input, "modelUsage")) {
+        const bill = input.modelUsage;
+        if (!isTokenUsageShape(bill) || input.calls !== 1 ||
+          getTotalTokens(bill) !== (input.tokens ?? 0))
+          throw new TypeError("Model usage does not match its token charge");
+        required.push("modelUsage");
+      }
       const optional = ["calls", "costMinor", "tokens"].filter((key) =>
         Object.prototype.hasOwnProperty.call(input, key)
       );
@@ -906,7 +914,9 @@ function applyValidatedGovernorRecord(
       ) {
         throw new TypeError("Resource usage has no matching durable reservation");
       }
-      assertUsageWithinReservation(usage, usageReservation.usage);
+      // A verified bill can correct the token estimate, never buy another call
+      // or enlarge the lease. Check the replacement against all commitments first.
+      assertUsageWithinReservation(usage, usageReservation.usage, record.modelUsage !== undefined);
       const reservation = state.reservations.get(record.reservationId);
       const root = requireActiveReservation(state, record.rootReservationId);
       if (root.depth !== 0) {
@@ -936,17 +946,12 @@ function applyValidatedGovernorRecord(
         assertReservationCommitmentsWithinBudget(root);
         assertDelegatedCommitmentsWithinBudget(root);
       } else {
-        reservation.reservedUsage = subtractResourceUsage(
-          reservation.reservedUsage,
-          usageReservation.usage,
-          "Resource usage reservation",
-        );
-        const updated = addResourceUsage(reservation.used, usage);
-        assertUsageWithinBudget(updated, reservation.lease.budget);
-        reservation.used = updated;
-        if (reservation.depth === 0) {
-          assertReservationCommitmentsWithinBudget(reservation);
-        } else {
+        const reservedUsage = subtractResourceUsage(reservation.reservedUsage, usageReservation.usage, "Resource usage reservation");
+        const used = addResourceUsage(reservation.used, usage);
+        assertReservationCommitmentsWithinBudget({ ...reservation, used, reservedUsage });
+        reservation.reservedUsage = reservedUsage;
+        reservation.used = used;
+        if (reservation.depth > 0) {
           let ancestorId = reservation.lease.parentId;
           while (ancestorId !== undefined) {
             const ancestor = requireActiveReservation(state, ancestorId);
@@ -1497,9 +1502,10 @@ function assertDelegatedCommitmentsWithinBudget(
 function assertUsageWithinReservation(
   actual: ResourceBudgetUsage,
   reserved: ResourceBudgetUsage,
+  metered: boolean,
 ): void {
   if (
-    actual.tokens > reserved.tokens ||
+    (!metered && actual.tokens > reserved.tokens) ||
     actual.calls > reserved.calls ||
     actual.costMinor > reserved.costMinor
   ) {

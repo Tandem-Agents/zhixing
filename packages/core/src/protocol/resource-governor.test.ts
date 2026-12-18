@@ -1,11 +1,13 @@
 import type {
   GovernorRecord,
+  ImmediateRootResourceLease,
   ReservableResourceLease,
   ResourceLease,
   Signature,
 } from "../contracts/index.js";
 import { describe, expect, it } from "vitest";
-import { canonicalize, protocolDigest } from "./canonical.js";
+import { bindLeaseMeter } from "../contracts/ports.js";
+import { protocolDigest } from "./canonical.js";
 import {
   ADMISSION_CLASSES,
   applyGovernorRecord,
@@ -461,6 +463,106 @@ describe("resource governor protocol", () => {
     expect(selectFairReservation(state, new Set(), new Set())).toBeUndefined();
   });
 
+  it("settles a model bill against its real lease without rewriting the reservation or its hard cap", () => {
+    const state = activeRoot("model", { maxCalls: 2, maxTokens: 10 });
+    const request = { rootReservationId: "model", reservationId: "model", usageId: "attempt", calls: 1 };
+    applyGovernorRecord(state, { t: "usage-reserved", ...request, tokens: 5 }, verifier);
+    const bill = { t: "consume", ...request, tokens: 8, usageSeq: 1, modelUsage: { inputTokens: 4, outputTokens: 4, reasoningTokens: 2 } };
+    for (const invalid of [
+      { ...bill, tokens: 7 }, { ...bill, tokens: 11, modelUsage: { inputTokens: 10, outputTokens: 1 } },
+      { ...bill, modelUsage: { ...bill.modelUsage, reasoningTokens: 5 } },
+    ]) expect(() => applyGovernorRecord(state, invalid, verifier)).toThrow();
+    applyGovernorRecord(state, bill, verifier);
+    applyGovernorRecord(state, bill, verifier);
+    expect(state.reservations.get("model")?.used).toMatchObject({ tokens: 8, calls: 1 });
+    expect(state.usageReservations.get("attempt")?.usage.tokens).toBe(5);
+    expect(() => applyGovernorRecord(state, { ...bill, tokens: 6, modelUsage: { inputTokens: 4, outputTokens: 2 } }, verifier)).toThrow();
+    expect(conservativeUsageConsumptionRecords(state, { rootReservationIds: new Set(["model"]) })).toEqual([]);
+  });
+
+  it("accepts an unattributed model balance only with an exact matching correction", () => {
+    const state = activeRoot("model", { maxCalls: 2, maxTokens: 10 });
+    const request = { rootReservationId: "model", reservationId: "model", usageId: "attempt", calls: 1 };
+    applyGovernorRecord(state, { t: "usage-reserved", ...request, tokens: 5 }, verifier);
+    const bill = { t: "consume", ...request, tokens: 8, usageSeq: 1, modelUsage: { inputTokens: 0, outputTokens: 2, unattributedTokens: 6 } };
+    expect(() => applyGovernorRecord(state, { ...bill, tokens: 7 }, verifier)).toThrow();
+    applyGovernorRecord(state, bill, verifier);
+    applyGovernorRecord(state, bill, verifier);
+    expect(state.reservations.get("model")?.used).toMatchObject({ tokens: 8, calls: 1 });
+    expect(() => applyGovernorRecord(state, { t: "usage-reserved", ...request, usageId: "more", tokens: 3 }, verifier)).toThrow();
+  });
+
+  it.each([5, 8])("refuses queued and new calls against the live bill of %i without paying early", async tokens => {
+    const id = "queued-" + tokens, budget = { maxCalls: 3, maxTokens: 10 };
+    const state = activeRoot(id, budget);
+    const { meter } = bindLeaseMeter(rootLease(id, "interactive", { budget }), "scope", async (method, bill) => {
+      applyGovernorRecord(state, { t: method === "reserveUsage" ? "usage-reserved" : "consume",
+        rootReservationId: id, reservationId: id, ...bill, ...(method === "consume" && { usageSeq: 1 }) }, verifier);
+    });
+    const first = await meter.reserve({ attemptId: "first", tokenUpperBound: 5 });
+    const next = await meter.reserve({ attemptId: "next", tokenUpperBound: 5 });
+    for (const n of [5, tokens, tokens]) await first.observer!.observe({
+      totalInputTokens: n, uncachedInputTokens: 3, cacheReadTokens: n - 3, cacheWriteTokens: 0,
+      outputTokens: 0, authoritative: true,
+    });
+    expect(state.usages.size).toBe(0);
+    expect(meter.budgetSnapshot!().committedTokens).toBe(tokens + 5);
+    const start = Promise.resolve().then(() => next.enter!(async () => "started"));
+    if (tokens === 5) await expect(start).resolves.toBe("started");
+    else {
+      await expect(start).rejects.toThrow(/tokens exceeds budget/u);
+      await meter.consume({ usageId: next.usageId, tokens: 0 });
+      await expect(meter.reserve({ attemptId: "peer", tokenUpperBound: 3 })).rejects.toThrow(/tokens exceeds budget/u);
+      expect(state.usageReservations.size).toBe(2);
+    }
+  });
+
+  it.each([5, 8])("shares the outstanding %i tokens across independent clients of one lease", async tokens => {
+    const id = "shared-" + tokens, budget = { maxCalls: 3, maxTokens: 10 };
+    const state = activeRoot(id, budget), lease = rootLease(id, "interactive", { budget });
+    const bind = () => bindLeaseMeter(structuredClone(lease), id, async (method, bill) => {
+      applyGovernorRecord(state, { t: method === "reserveUsage" ? "usage-reserved" : "consume",
+        rootReservationId: id, reservationId: id, ...bill,
+        ...(method === "consume" && { usageSeq: state.nextUsageSeqByRoot.get(id) ?? 1 }) }, verifier);
+    }).meter;
+    const left = bind(), right = bind();
+    const first = await left.reserve({ attemptId: "first", tokenUpperBound: 5 });
+    const pending = await right.reserve({ attemptId: "next", tokenUpperBound: 5 });
+    await first.observer!.observe({
+      totalInputTokens: tokens, uncachedInputTokens: 3, cacheReadTokens: tokens - 3, cacheWriteTokens: 0,
+      outputTokens: 0, authoritative: true,
+    });
+    const start = Promise.resolve().then(() => pending.enter!(async () => "started"));
+    if (tokens === 5) await expect(start).resolves.toBe("started");
+    else await expect(start).rejects.toThrow(/tokens exceeds budget/u);
+    await right.consume({ usageId: pending.usageId, tokens: 0 });
+    const peer = bind().reserve({ attemptId: "peer", tokenUpperBound: 5 });
+    if (tokens === 5) await expect(peer).resolves.toMatchObject({ usageId: expect.any(String) });
+    else await expect(peer).rejects.toThrow(/tokens exceeds budget/u);
+    await left.consume({ usageId: first.usageId, tokens, ...(tokens > 5 && { modelUsage: { inputTokens: tokens, outputTokens: 0 } }) });
+    expect(state.reservations.get(id)?.used.tokens).toBe(tokens);
+  });
+
+  it("holds back new contacts while a correction exceeds the active grant", async () => {
+    const budget = { maxCalls: 3, maxTokens: 10 };
+    const state = activeRoot("model", budget);
+    const { meter } = bindLeaseMeter(rootLease("model", "interactive", { budget }), "scope", async (method, bill) => {
+      applyGovernorRecord(state, { t: method === "reserveUsage" ? "usage-reserved" : "consume",
+        rootReservationId: "model", reservationId: "model", ...bill, ...(method === "consume" && { usageSeq: 1 }) }, verifier);
+    });
+    const first = await meter.reserve({ attemptId: "first", tokenUpperBound: 3 });
+    const queued = await meter.reserve({ attemptId: "queued", tokenUpperBound: 2 });
+    const starts: string[] = [];
+    await expect(meter.consume({ usageId: first.usageId, tokens: 11,
+      modelUsage: { inputTokens: 0, outputTokens: 0, unattributedTokens: 11 } })).rejects.toThrow();
+    await expect(meter.reserve({ attemptId: "later", tokenUpperBound: 2 })).rejects.toThrow(/tokens exceeds budget/u);
+    const launch = async () => { starts.push("queued"); };
+    await expect(Promise.resolve().then(() => queued.enter ? queued.enter(launch) : launch())).rejects.toThrow(/tokens exceeds budget/u);
+    expect(starts).toEqual([]);
+    expect(state.usageReservations.size).toBe(2);
+    expect(meter.budgetSnapshot!().committedTokens).toBe(13);
+  });
+
   it("requires a bounded durable usage reservation before every consume", () => {
     const state = activeRoot("root-prehold", { maxCalls: 2, maxTokens: 20 });
     expect(() => applyGovernorRecord(state, {
@@ -669,8 +771,8 @@ function activeRoot(
 function rootLease(
   reservationId: string,
   admissionClass: ResourceLease["admissionClass"],
-  overrides: Partial<ResourceLease> = {},
-): ReservableResourceLease {
+  overrides: Partial<ImmediateRootResourceLease> = {},
+): ImmediateRootResourceLease {
   return signLease({
     v: 1,
     reservationId,
@@ -683,7 +785,7 @@ function rootLease(
     issuedAt: NOW,
     expiry: EXPIRY,
     ...overrides,
-  });
+  }) as ImmediateRootResourceLease;
 }
 
 function childLease(

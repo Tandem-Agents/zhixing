@@ -608,7 +608,8 @@ describe("ExecutorResourceGovernor", {
     scope.close();
     expect(await fixture.governor.lostExecutionRetirementDue([root])).toEqual({ due: [root], deferred: false });
     await fixture.governor.coordinate(async () => {
-      const { records, deferred } = fixture.governor.prepareLostExecutionRetirement(root);
+      expect(fixture.governor.prepareLostExecutionRetirement(root, ["usage-lost"])).toEqual({ records: [], deferred: true });
+      const { records, deferred } = fixture.governor.prepareLostExecutionRetirement(root, ["unrelated"]);
       expect(deferred).toBe(false);
       expect(records.map((record) => record.body)).toEqual([
         expect.objectContaining({ t: "consume", usageId: "usage-lost", calls: 1 }),

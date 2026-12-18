@@ -12,7 +12,7 @@ import type {
 import { byteDigest, canonicalize, protocolDigest } from "./canonical.js";
 import { validateJobCommitFence } from "./job.js";
 import { validateCrossDeviceModelSelection } from "./manifest.js";
-import { assertProtocolIdentifier as assertIdentifier } from "./validation.js";
+import { assertProtocolIdentifier as assertIdentifier, validateTokenUsage } from "./validation.js";
 import { validateMessages } from "./values.js";
 import { isToolOutputRef } from "../types/messages.js";
 
@@ -392,7 +392,7 @@ export function validateTranscriptRunRecord(
   if (value.messages[0]?.role !== "user") {
     throw new TypeError("Transcript run must begin with the originating user message");
   }
-  if (value.usage !== undefined) validateTranscriptUsage(value.usage);
+  if (value.usage !== undefined) validateTokenUsage(value.usage);
   if (value.postTurnControl !== undefined) validateWorksceneControl(value.postTurnControl);
   if (value.worksceneContinuation !== undefined) {
     const continuation = value.worksceneContinuation;
@@ -433,36 +433,6 @@ export function validateTranscriptRunRecord(
     assertPositiveInteger(value.perspectives.perspectiveCount, "Perspective count");
   }
   return snapshot(value, "Transcript run record");
-}
-
-function validateTranscriptUsage(value: unknown): void {
-  assertPlainObject(value, "Transcript usage");
-  assertExactKeys(
-    value,
-    [
-      "cacheReadTokens",
-      "cacheWriteTokens",
-      "inputTokens",
-      "outputTokens",
-      "totalInputTokens",
-    ],
-    "Transcript usage",
-    true,
-  );
-  if (!("inputTokens" in value) || !("outputTokens" in value)) {
-    throw new TypeError("Transcript usage is incomplete");
-  }
-  for (const [key, item] of Object.entries(value)) {
-    assertNonNegativeInteger(item, `Transcript usage ${key}`);
-  }
-  if (
-    value.totalInputTokens !== undefined &&
-    ((value.totalInputTokens as number) < (value.inputTokens as number) ||
-      (value.totalInputTokens as number) <
-        Number(value.cacheReadTokens ?? 0) + Number(value.cacheWriteTokens ?? 0))
-  ) {
-    throw new TypeError("Transcript total input tokens violate the canonical usage bounds");
-  }
 }
 
 function validateStagedMutations(

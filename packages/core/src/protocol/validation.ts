@@ -52,3 +52,22 @@ export function assertPrefixedUlid(
     throw new TypeError(`${label} must be ${prefix}<Ulid>`);
   }
 }
+
+const usageKeys = new Set(["inputTokens", "outputTokens", "totalInputTokens", "unattributedTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"]);
+
+/** Reasoning is a subset of output. Unreported counters must remain absent. */
+export function isTokenUsageShape(value: unknown): value is import("../types/llm.js").TokenUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      ![null, Object.prototype].includes(Object.getPrototypeOf(value))) return false;
+  if (!Object.hasOwn(value, "inputTokens") || !Object.hasOwn(value, "outputTokens") ||
+      Object.entries(value).some(([key, n]) => !usageKeys.has(key) || !Number.isSafeInteger(n) || n < 0)) return false;
+  const { totalInputTokens, inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens } =
+    value as import("../types/llm.js").TokenUsage;
+  const total = totalInputTokens ?? inputTokens;
+  return total >= inputTokens && total >= (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) &&
+    (reasoningTokens ?? 0) <= outputTokens;
+}
+
+export function validateTokenUsage(value: unknown): void {
+  if (!isTokenUsageShape(value)) throw new TypeError("Invalid token usage fields or totals");
+}

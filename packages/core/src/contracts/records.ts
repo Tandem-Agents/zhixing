@@ -331,6 +331,7 @@ export interface AssignmentEngineRun {
   readonly readApproval: (requestId: string) => Promise<{
     readonly approved: boolean;
     readonly reason?: string;
+    /** Snapshot of the original approved edit. Schema and permissions still require revalidation. */
     readonly editedArgs?: Record<string, unknown>;
   } | undefined>;
 }
@@ -356,7 +357,12 @@ export interface ToolOutputPage {
 export interface AssignmentEngineAuthority {
   readToolOutput?(binding: AssignmentEngineBinding, page: ToolOutputPage): Promise<Uint8Array>;
   readonly id: string;
-  cancelAndCheck?(binding: AssignmentEngineBinding):Promise<boolean>;
+  /** Expiry cannot conservatively charge a known, still-unacknowledged bill. */
+  unpaidAttempts?(binding: AssignmentEngineBinding): Promise<readonly string[]>;
+  cancelAndCheck?(binding: AssignmentEngineBinding, payer?: () => Promise<{
+    readonly assignmentId: string;
+    readonly modelCallResourceMeter: import("./ports.js").ModelCallResourceMeter;
+  }>): Promise<boolean>;
   verifyWriterStop?(binding: AssignmentEngineBinding, openFactDigest: string): Promise<void>;
   inspect(binding: AssignmentEngineBinding): Promise<"missing" | "active" | "recoverable" | "terminal" | {readonly status:"uncertain"; readonly terminalSeq:number}>;
 }
@@ -594,6 +600,8 @@ export type GovernorRecord =
     }
   | {
       t: "consume";
+      /** Actual metering for a model response that exceeded the per-request estimate. */
+      modelUsage?: import("../types/llm.js").TokenUsage;
       usageSeq: number;
       rootReservationId: string;
       reservationId: string;

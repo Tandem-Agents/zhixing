@@ -22,7 +22,7 @@ import {
   materializeInteractionDisplay,
   validateInteractionDisplay,
 } from "./interaction-display.js";
-import { assertProtocolIdentifier } from "./validation.js";
+import { assertProtocolIdentifier, validateTokenUsage } from "./validation.js";
 import { validateMessage, validateMessageInputIdentity } from "./values.js";
 
 export type StreamDataFramePayload = Exclude<
@@ -1510,32 +1510,6 @@ function validateTurnOrigin(value: NonNullable<StreamFrameMeta["turnOrigin"]>): 
         throw new TypeError("Stream postTurnControl capability must be boolean");
       }
     }
-  }
-}
-
-function validateTokenUsage(value: TokenUsage): void {
-  assertPlainObject(value, "Token usage");
-  assertExactKeys(
-    value,
-    [
-      ...(value.cacheReadTokens === undefined ? [] : ["cacheReadTokens"]),
-      ...(value.cacheWriteTokens === undefined ? [] : ["cacheWriteTokens"]),
-      "inputTokens",
-      "outputTokens",
-      ...(value.totalInputTokens === undefined ? [] : ["totalInputTokens"]),
-    ],
-    "Token usage",
-  );
-  assertNonNegativeInteger(value.inputTokens, "Input tokens");
-  assertNonNegativeInteger(value.outputTokens, "Output tokens");
-  if (value.totalInputTokens !== undefined) {
-    assertNonNegativeInteger(value.totalInputTokens, "Total input tokens");
-  }
-  if (value.cacheReadTokens !== undefined) {
-    assertNonNegativeInteger(value.cacheReadTokens, "Cache read tokens");
-  }
-  if (value.cacheWriteTokens !== undefined) {
-    assertNonNegativeInteger(value.cacheWriteTokens, "Cache write tokens");
   }
 }
 

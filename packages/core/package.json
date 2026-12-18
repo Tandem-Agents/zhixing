@@ -1,7 +1,7 @@
 {
   "name": "@zhixing-ai/core",
   "version": "0.1.0",
-  "description": "知行核心引擎 — AsyncGenerator Agent Loop、事件系统、工具管线",
+  "description": "知行领域契约、事件系统、上下文窗口、工具定义、安全基础与耐久状态",
   "type": "module",
   "exports": {
     "./logging": {
@@ -312,6 +312,7 @@
     "vitest": "^3.1.1"
   },
   "dependencies": {
+    "@zhixing-ai/agent-engine": "workspace:*",
     "acorn": "8.16.0",
     "cron-parser": "5.5.0",
     "fuse.js": "7.3.0"

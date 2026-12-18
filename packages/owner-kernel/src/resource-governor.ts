@@ -674,6 +674,7 @@ export class AnchorResourceGovernor
     lease: ResourceLease,
     usage: {
       usageId: string;
+      modelUsage?: import("@zhixing-ai/core/types").TokenUsage;
       tokens?: number;
       calls?: number;
       costMinor?: number;
@@ -711,6 +712,8 @@ export class AnchorResourceGovernor
         kind: "append",
         entries: [governorRecord({
           t: "consume",
+          ...(usage.modelUsage && (usage.tokens ?? 0) > (state.usageReservations.get(usage.usageId)?.usage.tokens ?? Infinity)
+            && { modelUsage: usage.modelUsage }),
           usageSeq,
           rootReservationId: reservation.rootReservationId,
           reservationId: validated.reservationId,

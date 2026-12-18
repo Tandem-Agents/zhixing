@@ -1,3 +1,4 @@
+import { isTokenUsageShape } from "../protocol/validation.js";
 import { rethrowUnloadedProtocolIdentity } from "../protocol/verification-identities.js";
 import { isAdvancementSubmissionReceipt } from "./submission.js";
 import type {
@@ -764,31 +765,6 @@ function isReviewUsageShape(value: unknown): boolean {
     ]) &&
     (usage.judge === undefined || isTokenUsageShape(usage.judge)) &&
     (usage.run === undefined || isTokenUsageShape(usage.run))
-  );
-}
-
-function isTokenUsageShape(value: unknown): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const usage = value as Record<string, unknown>;
-  return (
-    hasExactKeys(usage, [
-      ...(usage.cacheReadTokens !== undefined ? ["cacheReadTokens"] : []),
-      ...(usage.cacheWriteTokens !== undefined ? ["cacheWriteTokens"] : []),
-      "inputTokens",
-      "outputTokens",
-      ...(usage.totalInputTokens !== undefined ? ["totalInputTokens"] : []),
-    ]) &&
-    [
-      usage.inputTokens,
-      usage.outputTokens,
-      usage.cacheReadTokens,
-      usage.cacheWriteTokens,
-      usage.totalInputTokens,
-    ].every(
-      (entry) =>
-        entry === undefined ||
-        (Number.isSafeInteger(entry) && (entry as number) >= 0),
-    )
   );
 }
 

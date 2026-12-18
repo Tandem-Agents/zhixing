@@ -455,6 +455,7 @@ export interface ResourceReservationPort {
     lease: ResourceLease,
     usage: {
       usageId: string;
+      modelUsage?: import("../types/llm.js").TokenUsage;
       tokens?: number;
       calls?: number;
       costMinor?: number;
@@ -673,9 +674,12 @@ export interface ModelCallBudgetSnapshot {
   readonly maxReservableCalls: number;
 }
 
+type MeterBill = { readonly tokens: number; readonly modelUsage?: import("../types/llm.js").TokenUsage };
+
 export interface LeaseBudgetTracker {
   snapshot(): ModelCallBudgetSnapshot;
-  pendingReservations(): Iterable<readonly [string, number]>;
+  pendingReservations(): Iterable<readonly [string, number, MeterBill["modelUsage"]?]>;
+  recordBill?(usageId: string, bill: MeterBill): void;
   recordReserved(usageId: string, tokenUpperBound: number): void;
   recordConsumed(usageId: string, tokens: number): void;
 }
@@ -705,20 +709,28 @@ export function createLeaseBudgetTracker(
     budget.maxCostMinor >= 0
       ? budget.maxCostMinor
       : 0;
-  const pendingTokensByUsageId = new Map<string, number>();
+  const pending = new Map<string, number | MeterBill>();
   const consumedUsageIds = new Set<string>();
   let consumedTokens = 0;
   let consumedCalls = 0;
 
   return {
-    pendingReservations: () => pendingTokensByUsageId.entries(),
+    *pendingReservations() {
+      for (const [id, hold] of pending) yield typeof hold === "number"
+        ? [id, hold] as const : [id, hold.tokens, hold.modelUsage] as const;
+    },
+    recordBill(usageId, bill) {
+      const current = pending.get(usageId);
+      if (typeof current === "number") pending.set(usageId, bill);
+      else if (current && current.tokens !== bill.tokens) throw new TypeError("Conflicting outstanding model bill");
+    },
     snapshot(): ModelCallBudgetSnapshot {
       let pendingTokens = 0;
-      for (const tokens of pendingTokensByUsageId.values()) {
-        pendingTokens += tokens;
+      for (const hold of pending.values()) {
+        pendingTokens += typeof hold === "number" ? hold : hold.tokens;
       }
       const committedTokens = consumedTokens + pendingTokens;
-      const committedCalls = consumedCalls + pendingTokensByUsageId.size;
+      const committedCalls = consumedCalls + pending.size;
       return {
         leaseMaxTokens,
         leaseMaxCalls,
@@ -730,15 +742,15 @@ export function createLeaseBudgetTracker(
       };
     },
     recordReserved(usageId: string, tokenUpperBound: number): void {
-      if (consumedUsageIds.has(usageId) || pendingTokensByUsageId.has(usageId)) {
+      if (consumedUsageIds.has(usageId) || pending.has(usageId)) {
         return;
       }
-      pendingTokensByUsageId.set(usageId, tokenUpperBound);
+      pending.set(usageId, tokenUpperBound);
     },
     recordConsumed(usageId: string, tokens: number): void {
       if (consumedUsageIds.has(usageId)) return;
       consumedUsageIds.add(usageId);
-      pendingTokensByUsageId.delete(usageId);
+      pending.delete(usageId);
       consumedTokens += tokens;
       consumedCalls += 1;
     },
@@ -756,13 +768,19 @@ export function modelAttemptUsageId(assignmentId: string, attemptId: string): st
 /** Recovered attempts keep their identity even when a new provider client is bound. */
 export interface ModelCallResourceMeter {
   readonly budgetSnapshot?: () => ModelCallBudgetSnapshot;
-  reserve(input: { readonly tokenUpperBound: number } & (
+  readonly availableTokens?: () => Promise<number>;
+  reserve(input: { readonly tokenUpperBound: number; readonly maxOutputTokens?: number; readonly signal?: AbortSignal } & (
     | { readonly callIndex: number; readonly attemptId?: never }
     | { readonly callIndex?: never; readonly attemptId: string }
-  )): Promise<{ readonly usageId: string }>;
+  )): Promise<{
+    readonly usageId: string;
+    readonly enter?: <T>(begin: () => Promise<T>) => Promise<T>;
+    readonly close?: (usage?: import("../types/llm.js").TokenUsage | "undelivered") => Promise<void>;
+  }>;
   consume(input: {
     readonly usageId: string;
     readonly tokens: number;
+    readonly modelUsage?: import("../types/llm.js").TokenUsage;
   }): Promise<void>;
 }
 
@@ -772,7 +790,7 @@ export function bindLeaseMeter(
   scope: string,
   post: (
     method: "reserveUsage" | "consume",
-    usage: { usageId: string; tokens?: number; calls: number },
+    usage: { usageId: string; tokens?: number; calls: number; modelUsage?: import("../types/llm.js").TokenUsage },
   ) => Promise<void>,
   tracker = createLeaseBudgetTracker(lease.budget),
 ): { meter: ModelCallResourceMeter; nextCallIndex: () => number } {
@@ -787,8 +805,16 @@ export function bindLeaseMeter(
         tracker.recordReserved(usageId, input.tokenUpperBound);
         return { usageId };
       },
-      async consume({ usageId, tokens }) {
-        await post("consume", { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1 });
+      async consume({ usageId, tokens, modelUsage }) {
+        // Keep a reported amount separate from acknowledgement. On a lost
+        // reply the original id, bill and payer are the only valid retry.
+        tracker.recordBill?.(usageId, { tokens, modelUsage });
+        const usage = { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1, ...(modelUsage && { modelUsage }) };
+        try { await post("consume", usage); }
+        catch (error) {
+          if (error instanceof TypeError) throw error;
+          await post("consume", usage);
+        }
         tracker.recordConsumed(usageId, tokens);
       },
     },

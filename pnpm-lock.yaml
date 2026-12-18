@@ -145,6 +145,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@zhixing-ai/agent-engine':
+        specifier: workspace:*
+        version: link:../agent-engine
       acorn:
         specifier: 8.16.0
         version: 8.16.0
@@ -204,6 +207,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.29.0
         version: 1.29.0(zod@4.4.3)
+      '@zhixing-ai/agent-engine':
+        specifier: workspace:*
+        version: link:../agent-engine
       '@zhixing-ai/core':
         specifier: workspace:*
         version: link:../core

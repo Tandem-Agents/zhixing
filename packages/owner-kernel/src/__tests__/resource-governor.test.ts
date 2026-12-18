@@ -6,6 +6,7 @@ import {
 } from "@zhixing-ai/core/authority";
 import type {
   AssignmentResourceLease,
+  GovernorRecord,
   AuthorityCapability,
   AuthorityCallContext,
   Signature,
@@ -436,6 +437,27 @@ describe("AnchorResourceGovernor", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () =
     expect(decided.stale).toEqual(decided.none);
     expect(decided.malformed).toEqual(decided.none);
     expect((decided.none as readonly unknown[]).length).toBeGreaterThan(0);
+  });
+
+  it("charges a measured control correction once without exceeding the original hard grant", async () => {
+    const { governor, restart } = await createHarness();
+    const lease = await governor.acquireRoot(
+      { kind: "control", id: "control-correction", attempt: 1 },
+      { maxCalls: 1, maxTokens: 10 },
+      { admissionClass: "advancement", entry: "advancement-control" },
+      hostContext,
+    );
+    const hold = { usageId: "control-correction-1", calls: 1, tokens: 5 };
+    await governor.reserveUsage(lease, hold, hostContext);
+    await expect(governor.consume(lease, { ...hold, tokens: 8 }, hostContext)).rejects.toThrow();
+    await expect(governor.consume(lease, { ...hold, tokens: 11,
+      modelUsage: { inputTokens: 9, outputTokens: 2 } }, hostContext)).rejects.toThrow();
+    const bill = { ...hold, tokens: 8, modelUsage: { inputTokens: 6, outputTokens: 2, cacheReadTokens: 3 } };
+    await governor.consume(lease, bill, hostContext);
+    const peer = restart();
+    await peer.consume(lease, bill, hostContext);
+    expect((await peer.snapshot()).usages.get(hold.usageId)?.usage).toMatchObject({ tokens: 8, calls: 1 });
+    await peer.settleAndRelease(lease, hostContext);
   });
 
   it("conservatively consumes unfinished metered usage when settling a control root", async () => {
@@ -1139,7 +1161,7 @@ async function activateAssignment(
     origin,
     hostContext,
   );
-  const lease = await fixture.governor.prepareAssignmentRoot({
+  const lease = await fixture.governor.prepareAssignmentRoot<"conversation">({
     assignmentId,
     executorId: "executor-1",
     workload: { kind: "run", id: runId, attempt: 1 },
@@ -1154,7 +1176,7 @@ async function activateAssignment(
     ? await createAssignedRecord(fixture, lease, assignmentId, runId, capabilities)
     : undefined;
   await fixture.governor.coordinate(async () => {
-    await fixture.log.append([
+    await fixture.log.append<GovernorRecord | NonNullable<typeof assigned>>([
       ...(assigned
         ? [{
             stream: "run:conversation-1",
