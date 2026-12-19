@@ -7,7 +7,7 @@
 
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { NetworkPolicy } from "@zhixing-ai/network";
-import { McpStageError, McpStdioSpawnError, type McpFailureStage } from "./failure.js";
+import { McpStageError, McpStdioSpawnError, waitForMcpClose, type McpFailureStage } from "./failure.js";
 import type {
   CreatedTransport,
   CreateTransportOptions,
@@ -34,57 +34,92 @@ export type CreateTransportFn = (
   options: CreateTransportOptions,
 ) => CreatedTransport;
 
-/** 一次成功建链的产物 —— 调用方决定保留（hub）还是立即关闭（probe）。 */
-export interface ConnectedClient {
-  client: Client;
-  tools: McpToolDescriptor[];
-  /** 释放 transport 的额外资源（http 连接池）；stdio 为空。 */
-  disposeTransport?: () => Promise<void>;
-}
-
-/**
- * 造 transport → connect → 首次 tools/list。成功返回产物（client 仍连着）；失败先释放
- * 已创建的 transport 资源（kill 已 spawn 的 stdio 子进程 / 关 http 连接池）再抛。
- */
-export async function connectAndListTools(
+/** One transport per attempt, from startup through its final close receipt. */
+export function createMcpConnection(
   spec: McpServerSpec,
   opts: {
-    /** 省略时按 spec 造真实 transport。 */
     createTransport?: CreateTransportFn;
     proxy?: NetworkPolicy["proxy"];
     timeoutMs: number;
-    /** 中断信号 —— abort 时连接 / 列工具立即失败，建链资源随 catch 释放（一次性探测的取消用）。 */
     signal?: AbortSignal;
-    createStdioProcess?: CreateTransportOptions['createStdioProcess'];
+    createStdioProcess?: CreateTransportOptions["createStdioProcess"];
+    onDisconnect?: (error?: McpStageError) => void;
   },
-): Promise<ConnectedClient> {
+) {
+  const lifetime = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([lifetime.signal, opts.signal]) : lifetime.signal;
+  const stopped = new AbortController();
   let created: CreatedTransport | undefined;
-  let stage: McpFailureStage = spec.transport === "stdio" ? "spawn" : "connect";
-  try {
-    const createTransport = opts.createTransport ?? defaultTransport ?? await loadDefaultTransport();
-    created = createTransport(spec, { proxy: opts.proxy, ...(opts.createStdioProcess ? { createStdioProcess: opts.createStdioProcess, signal: opts.signal } : {}) });
-    const SdkClient = sdkClient ?? await loadSdkClient();
-    const client = new SdkClient(CLIENT_INFO, { capabilities: {} });
-    const reqOptions = { timeout: opts.timeoutMs, signal: opts.signal };
-    stage = "connect";
-    await client.connect(created.transport, reqOptions);
-    stage = "list-tools";
-    const listed = await client.listTools({}, reqOptions);
-    return {
-      client,
-      tools: listed.tools.map(toDescriptor),
-      disposeTransport: created.dispose,
-    };
-  } catch (err) {
-    if (created) {
-      await created.transport.close().catch(() => {});
-      await created.dispose?.().catch(() => {});
-    }
-    if (err instanceof McpStdioSpawnError || err instanceof McpStageError) {
-      throw err;
-    }
-    throw new McpStageError(stage, err);
+  let closing: Promise<void> | undefined;
+
+  // The SDK also requests close on a failed handshake. Only this owner closes
+  // the transport. A timeout ends the wait, never the receipt subscription.
+  function close(cancelStartup = false): Promise<void> {
+    // A pending launch checks this signal before resuming a suspended process.
+    // An established service gets its normal stdin/transport shutdown first.
+    if (cancelStartup) lifetime.abort();
+    return closing ??= Promise.resolve().then(async () => {
+      if (!created) return stopped.abort();
+      const { transport, dispose } = created;
+      const stop = Promise.resolve().then(() => stopped.signal.aborted ? undefined : transport.close())
+        .then(() => stopped.abort());
+      const release = dispose && Promise.resolve().then(dispose);
+      const results = await waitForMcpClose(Promise.allSettled([stop, release]));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    }).catch(error => {
+      throw new McpStageError("disconnected", error);
+    }).finally(() => lifetime.abort());
   }
+
+  async function connectAndListTools() {
+    let stage: McpFailureStage = spec.transport === "stdio" ? "spawn" : "connect";
+    const timeout = setTimeout(() => lifetime.abort(Error("MCP connection timeout")), opts.timeoutMs);
+    try {
+      const create = opts.createTransport ?? defaultTransport ?? await loadDefaultTransport();
+      const SdkClient = sdkClient ?? await loadSdkClient();
+      lifetime.signal.throwIfAborted();
+      if (closing) throw Error("MCP connection closed");
+      created = create(spec, { proxy: opts.proxy, createStdioProcess: opts.createStdioProcess, signal });
+      const client = new SdkClient(CLIENT_INFO, { capabilities: {} });
+      // SDK initialization can fire and forget close(). Keep the actual
+      // outcome for the owner waiting on the same operation.
+      client.close = () => close().catch(() => {});
+      client.onclose = () => {
+        stopped.abort();
+        opts.onDisconnect?.();
+      };
+      client.onerror = error => {
+        if (error instanceof McpStageError && error.stage === "disconnected") {
+          opts.onDisconnect?.(error);
+          lifetime.abort(error);
+        }
+      };
+      signal.throwIfAborted();
+      stage = "connect";
+      // SDK request timeouts start only *after* transport.start().
+      let interrupted!: () => void;
+      const interruption = new Promise<never>((_, reject) => {
+        interrupted = () => reject(signal.reason);
+        signal.addEventListener("abort", interrupted, { once: true });
+      });
+      const request = { timeout: opts.timeoutMs, signal };
+      try {
+        await Promise.race([client.connect(created.transport, request), interruption]);
+      } finally {
+        signal.removeEventListener("abort", interrupted);
+      }
+      stage = "list-tools";
+      const listed = await client.listTools({}, request);
+      return { client, tools: listed.tools.map(toDescriptor) };
+    } catch (err) {
+      if (err instanceof McpStdioSpawnError || err instanceof McpStageError) throw err;
+      throw new McpStageError(stage, err);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return { connectAndListTools, close, stopped: stopped.signal, signal };
 }
 
 /** SDK 的 tool 描述 → 知行中性 McpToolDescriptor（只取映射层需要的字段）。 */

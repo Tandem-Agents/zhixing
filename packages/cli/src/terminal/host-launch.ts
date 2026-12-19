@@ -8,7 +8,7 @@ import type { TerminalMessage } from '@zhixing-ai/terminal-ui/protocol';
 import { adoptTerminalSocket, TerminalPrivateEndpoint, isTerminalPrivateEndpoint } from '@zhixing-ai/terminal-ui/parent-transport';
 import { PassThrough } from 'node:stream';
 import type { DaemonChild } from '../serve/daemon.js';
-import { windowsProcessPlan } from './windows-process-plan.js';
+import { windowsProcessPlan } from '@zhixing-ai/core/interrupt';
 
 /** The existing N daemon owner receives only its original launch-plan channel.
  * S receives fixed creation metadata, never this channel's business payload. */

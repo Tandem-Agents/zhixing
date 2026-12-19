@@ -8,8 +8,7 @@
 
 import type { NetworkPolicy } from "@zhixing-ai/network";
 import {
-  connectAndListTools,
-  type ConnectedClient,
+  createMcpConnection,
   type CreateTransportFn,
 } from "./connect.js";
 import {
@@ -44,21 +43,17 @@ export async function probeServer(
   spec: McpServerSpec,
   options: ProbeOptions = {},
 ): Promise<ProbeResult> {
-  const createTransport = options.createTransport;
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
-  let connected: ConnectedClient | undefined;
+  const connection = createMcpConnection(spec, { ...options, timeoutMs });
   try {
-    connected = await connectAndListTools(spec, {
-      createTransport,
-      proxy: options.proxy,
-      timeoutMs,
-      signal: options.signal,
-      createStdioProcess: options.createStdioProcess,
-    });
-    return { ok: true, tools: connected.tools };
+    try {
+      const { tools } = await connection.connectAndListTools();
+      return { ok: true, tools };
+    } finally {
+      await connection.close();
+    }
   } catch (err) {
-    // 失败时 connectAndListTools 已释放建链资源；这里只输出白名单无秘密失败描述。
     const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
     const failure = classifyMcpPublicFailure(defaultStage, err);
     return {
@@ -66,11 +61,5 @@ export async function probeServer(
       error: formatMcpShortError(failure),
       failure,
     };
-  } finally {
-    // 成功路径：探测用完即关，不把连接留给 hub。
-    if (connected) {
-      await connected.client.close().catch(() => {});
-      await connected.disposeTransport?.().catch(() => {});
-    }
   }
 }

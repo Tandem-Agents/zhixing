@@ -3,7 +3,7 @@ import { mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { windowsProcessPlan } from '../windows-process-plan.js';
+import { windowsProcessPlan } from '@zhixing-ai/core/interrupt';
 import { createTempDir } from '@zhixing-ai/test-utils';
 
 describe.runIf(process.platform === 'win32')('Windows owned process plans', () => {

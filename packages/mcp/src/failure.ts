@@ -13,6 +13,7 @@ export type McpFailureReason =
   | "http-auth"
   | "http-status"
   | "protocol-error"
+  | "unsupported-schema"
   | "tool-error-result"
   | "network-blocked"
   | "closed"
@@ -198,6 +199,7 @@ export function classifyMcpPublicFailure(
 
 /** 生成不含原始文本、URL 或凭据的短分类码（兼容 legacy `server.error` 字段）。 */
 export function formatMcpShortError(failure: McpPublicFailure): string {
+  if (failure.reason === "unsupported-schema") return "已跳过参数规则不受支持的工具";
   const base = `${failure.stage}:${failure.reason}`;
   const withStatus = failure.statusCode !== undefined ? `${base}(${failure.statusCode})` : base;
   return failure.reason === "network-blocked" ? `${withStatus} (SSRF blocked)` : withStatus;
@@ -219,4 +221,12 @@ export function formatMcpPublicFailure(
     ...(failure.contentBytes !== undefined ? { contentBytes: failure.contentBytes } : {}),
   };
   return `MCP failure ${JSON.stringify(payload)}`;
+}
+
+/** A close deadline limits the caller's wait. Only the transport can prove exit. */
+export function waitForMcpClose<T>(receipt: Promise<T>): Promise<T> {
+  let cutoff: ReturnType<typeof setTimeout>;
+  return Promise.race([receipt, new Promise<never>((_, reject) => {
+    cutoff = setTimeout(() => reject(Error("MCP process termination unconfirmed")), 6000);
+  })]).finally(() => clearTimeout(cutoff));
 }

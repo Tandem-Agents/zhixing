@@ -8,6 +8,8 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import { createMcpHub } from "../hub.js";
+import { mapServerTools } from "../mapping.js";
+import { McpStageError } from "../failure.js";
 import type { McpServerSpec } from "../types.js";
 
 /**
@@ -109,6 +111,151 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
 }
 
 describe("McpHub — 连接 / 发现 / 调用 / 关闭", () => {
+  it("waits for the opening transport when disposed during tools/list", async () => {
+    const listed = deferred(), finishList = deferred(), finishClose = deferred();
+    const [transport, peer] = InMemoryTransport.createLinkedPair();
+    const server = new Server({ name: "local", version: "1" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      listed.resolve();
+      await finishList.promise;
+      return { tools: [] };
+    });
+    await server.connect(peer);
+    const release = transport.close.bind(transport);
+    transport.close = vi.fn(async () => { await finishClose.promise; await release(); });
+    const hub = createMcpHub([spec("local")], { createTransport: () => ({ transport }) });
+    const opening = hub.connectAll();
+    await listed.promise;
+    let closed = false;
+    const closing = hub.dispose().then(() => { closed = true; });
+    try {
+      await vi.waitFor(() => expect(transport.close).toHaveBeenCalled());
+      expect(closed).toBe(false);
+    } finally {
+      finishClose.resolve();
+      finishList.resolve();
+      await Promise.all([opening, closing]);
+    }
+    expect(hub.catalog()).toEqual([]);
+  });
+
+  it.each(["opening", "connected"])("releases only the original %s owner on late proof and opens the latest target once", async phase => {
+    const tools = [{ name: "echo", inputSchema: { type: "object" } }];
+    const old = await startTestServer(tools), next = await startTestServer(tools), other = await startTestServer(tools);
+    const gate = deferred(), originalClose = old.close.bind(old);
+    // InMemoryTransport recursively closes its peer. Count host requests,
+    // letting the paired transport call the SDK implementation directly.
+    const shutdown = vi.fn(async () => {
+      await gate.promise;
+      old.close = originalClose;
+      await originalClose();
+    });
+    old.close = shutdown;
+    const started = deferred(), finish = deferred();
+    if (phase === "opening") old.start = async () => { started.resolve(); await finish.promise; };
+    const calls: string[] = [];
+    let launch: AbortSignal | undefined;
+    const hub = createMcpHub([spec("a")], { createTransport: (target, options) => {
+      if (!calls.length) launch = options.signal;
+      calls.push(target.command!);
+      return { transport: calls.length === 1 ? old : target.serverId === "b" ? other : next };
+    } });
+    const b = { ...spec("b"), command: "other" };
+    vi.useFakeTimers();
+    try {
+      const connecting = hub.connectAll();
+      if (phase === "opening") await started.promise;
+      else await connecting;
+      const replacing = hub.applyConfig([{ ...spec("a"), command: "stale" }, b]);
+      expect(launch?.aborted).toBe(phase === "opening");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toEqual(["noop", "other"]);
+      expect(hub.catalog().map(c => c.server.serverId)).toEqual(["b"]);
+      expect((await hub.callTool("a", "echo", {}, {})).executionEvidence?.effectNotStarted).toBe(true);
+      expect((await hub.callTool("b", "echo", {}, {})).isError).toBeFalsy();
+      await vi.advanceTimersByTimeAsync(6000);
+      await Promise.all([connecting, replacing]);
+      await hub.applyConfig([b]);
+      await hub.applyConfig([b, { ...spec("a"), command: "current" }]);
+      await hub.connectAll();
+      expect(hub.serverStatusesV2()[1]?.failure?.stage).toBe("disconnected");
+      expect(calls).toEqual(["noop", "other"]);
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toEqual(["noop", "other", "current"]);
+      finish.resolve();
+      old.onclose?.();
+      await Promise.all([hub.connectAll(), hub.connectAll()]);
+      expect((await hub.callTool("a", "echo", {}, {})).content).toContain("called echo");
+      expect(shutdown).toHaveBeenCalledOnce();
+      expect(calls).toHaveLength(3);
+    } finally {
+      gate.resolve();
+      finish.resolve();
+      vi.useRealTimers();
+      await hub.dispose();
+    }
+  });
+
+  it("keeps a frozen call across compatible reconnects without routing it to another effect or service", async () => {
+    const make = (readOnlyHint: boolean) => startTestServer([{
+      name: "run", inputSchema: { type: "object" }, annotations: { readOnlyHint },
+    }]);
+    const [old, compatible, changed, replacement] = await Promise.all([make(true), make(true), make(false), make(false)]);
+    const transports = [old, compatible, changed, replacement];
+    const hub = createMcpHub([spec("a")], { createTransport: () => ({ transport: transports.shift()! }) });
+    const mapped = () => {
+      const { server, tools } = hub.catalog()[0]!;
+      return mapServerTools(server, tools, hub.callTool)[0]!;
+    };
+    const context = { workingDirectory: "/synthetic" };
+    try {
+      await hub.connectAll();
+      const read = mapped();
+      await old.close();
+      await hub.connectAll();
+      expect((await read.call({}, context)).content).toContain("called run");
+      await compatible.close();
+      await hub.connectAll();
+      expect((await read.call({}, context)).executionEvidence?.effectNotStarted).toBe(true);
+      const write = mapped();
+      await hub.applyConfig([{ ...spec("a"), command: "replacement" }]);
+      expect((await write.call({}, context)).executionEvidence?.effectNotStarted).toBe(true);
+      expect((await mapped().call({}, context)).content).toContain("called run");
+    } finally { await hub.dispose(); }
+  });
+
+  it.each(["handshake", "initialize", "replace", "passive failure"])("does not restart over an unconfirmed stdio owner after %s", async phase => {
+    vi.useFakeTimers();
+    const transport = await startTestServer([{ name: "read", inputSchema: { type: "object" } }]);
+    if (phase === "handshake") transport.start = async () => { throw Error("handshake"); };
+    if (phase === "initialize") transport.send = async () => { throw Error("initialize"); };
+    const release = transport.close.bind(transport);
+    transport.close = async () => { throw Error("no receipt"); };
+    const createTransport = vi.fn(() => ({ transport }));
+    const hub = createMcpHub([spec("local")], { createTransport });
+    try {
+      await hub.connectAll();
+      if (phase === "replace") await hub.applyConfig([{ ...spec("local"), args: ["new"] }]);
+      if (phase === "passive failure") transport.onerror?.(new McpStageError("disconnected", Error("no receipt")));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(hub.serverStatusesV2()[0]?.failure?.stage).toBe("disconnected");
+      await hub.applyConfig([]);
+      expect(hub.serverStatusesV2()).toEqual([]);
+      await hub.applyConfig([spec("local")]);
+      await hub.connectAll();
+      expect((await hub.callTool("local", "read", {}, {})).executionEvidence?.effectNotStarted).toBe(true);
+      expect(createTransport).toHaveBeenCalledTimes(1);
+      expect(hub.catalog()).toEqual([]);
+      expect(hub.serverStatusesV2()[0]?.failure?.stage).toBe("disconnected");
+    } finally {
+      await hub.dispose();
+      transport.close = release;
+      await release();
+      vi.useRealTimers();
+    }
+  });
+
   it("区分未连接、已回执的错误和对端受理后断线", async () => {
     const [client, peer] = InMemoryTransport.createLinkedPair();
     const server = new Server({ name: "test", version: "1" }, { capabilities: { tools: {} } });

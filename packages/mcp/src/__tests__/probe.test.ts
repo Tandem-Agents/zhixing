@@ -33,6 +33,14 @@ function startProbeServer(opts: { failList?: boolean } = {}) {
 }
 
 describe("probeServer — 一次性探测", () => {
+  it("列出工具但进程退出未确认时不报探测成功", async () => {
+    const { clientTransport, closeSpy } = startProbeServer();
+    closeSpy.mockRejectedValueOnce(Error("synthetic owner failure"));
+    const result = await probeServer(spec, { createTransport: () => ({ transport: clientTransport }) });
+    expect(result).toMatchObject({ ok: false, failure: { stage: "disconnected" } });
+    await clientTransport.close();
+  });
+
   it("连上并列工具，返回 ok + tools，用完关闭连接", async () => {
     const { clientTransport, closeSpy } = startProbeServer();
     const result = await probeServer(spec, {

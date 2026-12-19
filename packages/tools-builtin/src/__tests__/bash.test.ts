@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { FileArtifactSpillStore } from "@zhixing-ai/agent-engine/durable";
+import { createBuiltinToolPort } from "../tool-port.js";
 import { createBashTool } from "../bash.js";
 
 describe("Bash Tool", () => {
@@ -99,6 +101,20 @@ describe("Bash Tool", () => {
   }, 15_000);
 
   // ─── stdout + stderr ───
+
+  it("keeps the raw process tail when formatting exceeds the tool's character budget", async () => {
+    const [bash] = createBuiltinToolPort([tool], { workingDirectory: tmpDir });
+    const spillPort = new FileArtifactSpillStore({ rootDir: path.join(tmpDir, "output") });
+    const command = "node -e \"process.stdout.write('x'.repeat(36000)+'TAIL')\"";
+    const output = await bash!.execute({ command }, { runId: "run", callKey: "key", writerEpoch: 1,
+      dispatchPermit: "once", effectIdempotencyKey: "run:key", abortSignal: new AbortController().signal, spillPort });
+    if (typeof output === "string" || output.kind !== "completed") throw Error("missing command result");
+    expect(output.isError).toBe(false);
+    expect(output.outputTruncated).toBe(true);
+    expect(String(output.content)).toContain("[exit code: 0]");
+    expect(output.spillRef?.totalBytes).toBe(36004);
+    expect(Buffer.from(await spillPort.readPage(output.spillRef!.spillId, 36000, 4)).toString()).toBe("TAIL");
+  }, 15000);
 
   it("同时捕获 stdout 和 stderr", async () => {
     const isWindows = process.platform === "win32";

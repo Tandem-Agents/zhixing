@@ -6,17 +6,14 @@
  * 连接池，需在断开时显式释放（dispose）；stdio 无额外资源（子进程由 transport.close kill）。
  */
 
-import {
-  getDefaultEnvironment,
-  StdioClientTransport,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createSafeFetch, type NetworkPolicy } from "@zhixing-ai/network";
 import { filterDangerousEnv } from "./env-security.js";
 import { extractErrorCode, McpStdioSpawnError } from "./failure.js";
 import type { McpServerSpec } from "./types.js";
-import { OwnedMcpStdioTransport, type McpStdioProcessFactory } from './owned-stdio.js';
+import { MCP_FRAME_BYTES, OwnedMcpStdioTransport, startStdioProcess, type McpStdioProcessFactory } from './owned-stdio.js';
 
 /**
  * 包裹 stdio transport 的未完成 `start()` 阶段，捕获子进程 spawn 错误（如 ENOENT）
@@ -78,31 +75,11 @@ export function createTransport(
         `MCP server "${spec.serverId}" 声明为 stdio 但未提供 command`,
       );
     }
-    if (options.createStdioProcess) {
-      const env = { ...getDefaultEnvironment(), ...(spec.env ? filterDangerousEnv(spec.env).safe : {}) };
-      return {
-        transport: wrapStdioTransportStart(
-          new OwnedMcpStdioTransport(() =>
-            options.createStdioProcess!(spec.command!, spec.args ?? [], env, options.signal),
-          ),
-        ),
-      };
-    }
+    const create = options.createStdioProcess ?? startStdioProcess;
+    const env = { ...getDefaultEnvironment(), ...(spec.env ? filterDangerousEnv(spec.env).safe : {}) };
     return {
-      transport: wrapStdioTransportStart(
-        new StdioClientTransport({
-          command: spec.command,
-          args: spec.args ?? [],
-          // 无附加 env 时不传：SDK 默认用 getDefaultEnvironment() 安全白名单（只继承
-          // PATH / HOME 等，不继承整个 process.env）。有 server 专属 env / 凭证时，
-          // 叠加在该白名单基线之上——但叠加前先过 filterDangerousEnv 剔除"启动型注入"
-          // 危险变量（NODE_OPTIONS / LD_* / DYLD_* 等），否则一份显式 env 就能借这些
-          // 变量在 spawn 时注入代码 / 库。
-          ...(spec.env && {
-            env: { ...getDefaultEnvironment(), ...filterDangerousEnv(spec.env).safe },
-          }),
-        }),
-      ),
+      transport: wrapStdioTransportStart(new OwnedMcpStdioTransport(() =>
+        create(spec.command!, spec.args ?? [], env, options.signal))),
     };
   }
 
@@ -113,8 +90,37 @@ export function createTransport(
   // 防护），不走 SDK 默认的全局 fetch。fetch 持有连接池，断开时经 dispose 释放。
   const fetch = createSafeFetch({ proxy: options.proxy });
   const transport = new StreamableHTTPClientTransport(new URL(spec.url), {
-    fetch,
+    fetch: async (url, init) => limitMcpResponse(await fetch(url, init)),
     ...(spec.headers && { requestInit: { headers: spec.headers } }),
   });
   return { transport, dispose: () => fetch.close() };
+}
+
+/** JSON has a single envelope. SSE has one per blank-line-delimited event. */
+export function limitMcpResponse(response: Response): Response {
+  if (!response.body) return response;
+  const events = response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream");
+  let size = 0, line = 0, cr = false;
+  const check = () => { if (size > MCP_FRAME_BYTES) throw Error("MCP message size limit exceeded"); };
+  const stream = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (events) {
+        for (const byte of chunk) {
+          if (byte === 10 && cr) { cr = false; continue; }
+          cr = byte === 13;
+          size++;
+          check();
+          if (cr || byte === 10) {
+            if (!line) size = 0;
+            line = 0;
+          } else line++;
+        }
+      } else {
+        size += chunk.byteLength;
+        check();
+      }
+      controller.enqueue(chunk);
+    },
+  }));
+  return new Response(stream, response);
 }

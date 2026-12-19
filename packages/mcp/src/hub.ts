@@ -5,22 +5,20 @@
  * 与一个 McpCallFn；把目录映射成知行 ToolDefinition 是映射层的事，hub 不反向依赖
  * 装配 / cli。
  *
- * 运行时韧性：已配置（启用）的 server 收敛到 connected —— 无论首次连接失败、首次 tools/list
- * 超时，还是连上后被对端断开，hub 都以指数退避在后台持续重试，连上即恢复，用户无需手动重连。
- * 最近一次失败原因记在状态里供面板展示。
+ * 建链失败及被动断开后按指数退避重连。旧 stdio 进程未证停时保留其服务编号，
+ * 收到停止回执后按当前配置恢复。仅确认策略变化不重建连接。
  *
  * 空 server 列表时所有方法天然 no-op（connectAll 空跑、catalog 返回 []、callTool
  * 返回 isError、dispose 空），故 hub 引用恒非空、调用方无需任何判空分支。
  */
 
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { LogRecordPort, LogResult } from "@zhixing-ai/core/logging";
 import { pickMcpExplicitConfirmPolicy } from "@zhixing-ai/core/mcp-management";
 import type { NetworkPolicy } from "@zhixing-ai/network";
 import {
-  connectAndListTools,
-  type ConnectedClient,
+  createMcpConnection,
   type CreateTransportFn,
 } from "./connect.js";
 import {
@@ -102,303 +100,192 @@ export interface McpHubOptions {
   createTransport?: CreateTransportFn;
 }
 
-interface Connection {
-  context: McpServerContext;
-  client?: Client;
-  tools: McpToolDescriptor[];
-  status: "connected" | "connecting";
-  error?: string;
-  failure?: McpPublicFailure;
-  /** 释放 transport 的额外资源（http 连接池）；stdio 为空。 */
-  disposeTransport?: () => Promise<void>;
-}
+type Session = ReturnType<typeof createMcpConnection>;
+type Owner = {
+  state: "active";
+  transport: McpTransportKind;
+  session: Session;
+  opening: Promise<void>;
+  connected?: Awaited<ReturnType<Session["connectAndListTools"]>>;
+};
+type Connection =
+  | Owner
+  | { state: "closing"; done: Promise<boolean> }
+  | { state: "unconfirmed"; failure: McpPublicFailure }
+  | { state: "retry"; timer: ReturnType<typeof setTimeout>; failure?: McpPublicFailure };
 
 export function createMcpHub(
   specs: readonly McpServerSpec[],
   options: McpHubOptions = {},
 ): McpHub {
-  const connectTimeoutMs =
-    options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  const createTransport = options.createTransport;
-  const networkProxy = options.networkProxy;
+  // Configuration controls demand. Only the owner of the previous transport
+  // can hand the server ID back, even if demand temporarily disappears.
   const connections = new Map<string, Connection>();
-  const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  // 当前规格集 —— connectAll 连这些；applyConfig 据此 diff 出增量并更新。
-  let currentSpecs: readonly McpServerSpec[] = specs;
+  const declarations = new WeakMap<McpToolDescriptor, symbol>();
+  let desired = targets(specs);
 
-  function toServerContext(spec: McpServerSpec): McpServerContext {
-    return {
-      serverId: spec.serverId,
-      transport: spec.transport,
-      ...pickMcpExplicitConfirmPolicy(spec),
-    };
+  // A transport replacement invalidates old mapped tools. A reconnect or
+  // policy-only refresh can retain compatible declarations for existing runs.
+  function targets(specs: readonly McpServerSpec[], previous?: Map<string, { spec: McpServerSpec; identity: symbol }>) {
+    return new Map(specs.map(input => {
+      const spec = structuredClone(input);
+      const old = previous?.get(spec.serverId);
+      const identity = old && specEqual(old.spec, spec) ? old.identity : Symbol();
+      return [spec.serverId, { spec, identity }];
+    }));
   }
 
-  function resolveLatestContext(fallbackSpec: McpServerSpec): McpServerContext {
-    const latest = currentSpecs.find((s) => s.serverId === fallbackSpec.serverId) ?? fallbackSpec;
-    return toServerContext(latest);
+  function matches(expected: McpToolDescriptor, actual: McpToolDescriptor): boolean {
+    return expected === actual || (declarations.get(expected) === declarations.get(actual) &&
+      (expected.readOnlyHint === true) === (actual.readOnlyHint === true) &&
+      isDeepStrictEqual(expected.inputSchema, actual.inputSchema));
   }
 
-  // 建链复用 connect 原语（与一次性探测同一套安全连接路径）；失败由调用方决定落
-  // connected 还是排后台重试。
-  function establish(spec: McpServerSpec): Promise<ConnectedClient> {
-    options.records?.record(() => ({ event: "connecting", data: { server: spec.serverId, transport: spec.transport } }));
-    return connectAndListTools(spec, {
-      createTransport,
-      proxy: networkProxy,
-      timeoutMs: connectTimeoutMs,
-    });
-  }
-
-  /**
-   * 把建链产物落进 connections 并安装断线监听。
-   *
-   * onclose 监听 Client 的**公开**回调（SDK 内部已占用 transport.onclose，公开层不与之
-   * 冲突）—— 对端断开 transport 时触发后台重连。主动 close（disconnectOne / dispose）
-   * 前会先解绑，故不会误触发。
-   */
-  function setConnected(
-    spec: McpServerSpec,
-    context: McpServerContext,
-    est: ConnectedClient,
-  ): void {
-    est.client.onclose = () => onPassiveDisconnect(spec);
-    connections.set(spec.serverId, {
-      context,
-      client: est.client,
-      tools: est.tools,
-      status: "connected",
-      disposeTransport: est.disposeTransport,
-    });
-    options.records?.record(() => ({ event: "connected", result: "success", data: { server: spec.serverId, toolCount: est.tools.length } }));
-  }
-
-  /**
-   * 进入后台重试 —— 标记 connecting（error 带最近一次失败原因，对端干净断开时无）并排下一次
-   * 退避重连。首次连接失败、首次 tools/list 超时、连上后断开统一走这里，使已配置 server 收敛
-   * 到 connected：连上即恢复，无需用户手动重连。
-   */
-  function enterRetry(
-    spec: McpServerSpec,
-    context: McpServerContext,
-    failure: McpPublicFailure | undefined,
-    attempt: number,
-  ): void {
-    const error = failure ? formatMcpShortError(failure) : undefined;
+  function retry(id: string, attempt: number, failure?: McpPublicFailure): void {
+    const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** attempt, RECONNECT_MAX_DELAY_MS);
+    const timer = setTimeout(() => {
+      if (connections.get(id) !== waiting) return;
+      connections.delete(id);
+      void connectOne(id, attempt + 1);
+    }, delay);
+    timer.unref();
+    const waiting: Connection = { state: "retry", timer, failure };
+    connections.set(id, waiting);
     options.records?.record(() => ({
-      event: "retry",
-      result: "unknown",
-      data: {
-        server: spec.serverId,
-        ...(failure
-          ? {
-              failureStage: failure.stage,
-              failureReason: failure.reason,
-              ...(failure.statusCode !== undefined ? { statusCode: failure.statusCode } : {}),
-            }
-          : {}),
-        attempt,
+      event: "retry", result: "unknown", data: {
+        server: id, attempt,
+        ...(failure && { failureStage: failure.stage, failureReason: failure.reason }),
+        ...(failure?.statusCode !== undefined && { statusCode: failure.statusCode }),
       },
     }));
-    connections.set(spec.serverId, {
-      context,
-      tools: [],
-      status: "connecting",
-      ...(error !== undefined ? { error } : {}),
-      ...(failure !== undefined ? { failure } : {}),
+  }
+
+  /** Withdraw synchronously. Active shutdown, failed startup and passive
+   * disconnect all await the same bounded close of this specific owner. */
+  function disconnect(id: string, reconnect?: { attempt: number; failure?: McpPublicFailure }): Promise<boolean> {
+    const conn = connections.get(id);
+    if (!conn) return Promise.resolve(true);
+    if (conn.state === "closing") return conn.done;
+    if (conn.state === "unconfirmed") return Promise.resolve(false);
+    if (conn.state === "retry") {
+      clearTimeout(conn.timer);
+      connections.delete(id);
+      return Promise.resolve(true);
+    }
+    const { session, transport } = conn;
+    const done = session.close(!conn.connected).then(() => true, () => false).then(confirmed => {
+      options.records?.record({ event: "closed", result: confirmed ? "success" : "unknown", data: { server: id } });
+      if (transport === "stdio" && !session.stopped.aborted) {
+        const held: Connection = { state: "unconfirmed", failure: { stage: "disconnected", reason: "unknown" } };
+        connections.set(id, held);
+        session.stopped.addEventListener("abort", () => {
+          if (connections.get(id) !== held) return;
+          connections.delete(id);
+          void connectOne(id);
+        }, { once: true });
+      } else {
+        connections.delete(id);
+        if (reconnect && desired.has(id)) retry(id, reconnect.attempt, reconnect.failure);
+      }
+      return confirmed;
     });
-    scheduleReconnect(spec, attempt);
+    connections.set(id, { state: "closing", done });
+    return done;
   }
 
-  /** 对端断开已连接 server 的回调 —— 转 connecting 并排首次重连（取最新策略上下文）。 */
-  function onPassiveDisconnect(spec: McpServerSpec): void {
-    const conn = connections.get(spec.serverId);
-    // 只处理"仍标记 connected"的连接：重复触发 / 已被主动移除时直接忽略（幂等）。
-    if (!conn || conn.status !== "connected") return;
-    // 释放断掉那条连接的 transport 资源（http 连接池）；transport 自身已被对端关闭。
-    if (conn.disposeTransport) void conn.disposeTransport().catch(() => {});
-    enterRetry(spec, resolveLatestContext(spec), undefined, 0);
+  async function connectOne(id: string, attempt = 0): Promise<void> {
+    const target = desired.get(id);
+    if (!target) return;
+    const { spec, identity } = target;
+    const prior = connections.get(id);
+    if (prior?.state === "closing") await prior.done;
+    const current = connections.get(id);
+    if (desired.get(id)?.identity !== identity) return;
+    if (current?.state === "active") return current.opening;
+    if (current?.state === "unconfirmed" || current?.state === "closing") return;
+    if (current) clearTimeout(current.timer);
+
+    const session = createMcpConnection(spec, {
+      createTransport: options.createTransport,
+      proxy: options.networkProxy,
+      timeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+      onDisconnect: error => {
+        if (connections.get(id) === owner && owner.connected) void disconnect(id, {
+          attempt: 0, failure: error && classifyMcpPublicFailure("disconnected", error),
+        });
+      },
+    });
+    const owner: Owner = {
+      state: "active", transport: spec.transport, session,
+      opening: Promise.resolve().then(async () => {
+        options.records?.record(() => ({ event: "connecting", data: { server: id, transport: spec.transport } }));
+        try {
+          const connected = await session.connectAndListTools();
+          if (connections.get(id) !== owner) return;
+          if (session.stopped.aborted || session.signal.aborted) throw Error("MCP connection closed");
+          for (const tool of connected.tools) declarations.set(tool, identity);
+          owner.connected = connected;
+          options.records?.record(() => ({
+            event: "connected", result: "success", data: { server: id, toolCount: connected.tools.length },
+          }));
+        } catch (error) {
+          if (connections.get(id) !== owner) return;
+          const stage = spec.transport === "stdio" ? "spawn" : "connect";
+          await disconnect(id, { attempt, failure: classifyMcpPublicFailure(stage, error) });
+        }
+      }),
+    };
+    connections.set(id, owner);
+    await owner.opening;
   }
 
-  function scheduleReconnect(
-    spec: McpServerSpec,
-    attempt: number,
-  ): void {
-    const delay = Math.min(
-      RECONNECT_BASE_DELAY_MS * 2 ** attempt,
-      RECONNECT_MAX_DELAY_MS,
-    );
-    const timer = setTimeout(() => {
-      reconnectTimers.delete(spec.serverId);
-      void attemptReconnect(spec, attempt);
-    }, delay);
-    // 重连定时器不应单独拖住进程退出（dispose 会显式清，这里是兜底）。
-    (timer as { unref?: () => void }).unref?.();
-    reconnectTimers.set(spec.serverId, timer);
-  }
-
-  async function attemptReconnect(
-    spec: McpServerSpec,
-    attempt: number,
-  ): Promise<void> {
-    // 定时器等待期间该 server 可能已被移除 / 改规格 —— 不再是当前期望目标则放弃。
-    if (!isCurrentSpec(spec)) return;
-    try {
-      const est = await establish(spec);
-      // 建链是异步的：期间该 server 可能被移除或被 applyConfig 改规格，这条新连接已是孤儿，
-      // 必须解绑监听并关闭，避免泄漏子进程 / 连接池（仅看状态会误采纳——改规格后它又是 connecting）。
-      if (!isCurrentSpec(spec)) {
-        est.client.onclose = undefined;
-        await est.client.close().catch(() => {});
-        await est.disposeTransport?.().catch(() => {});
-        return;
-      }
-      setConnected(spec, resolveLatestContext(spec), est);
-    } catch (err) {
-      // 仍是当前目标才排下一次（退避递增、记录原因）；否则说明已被移除 / 改规格，停手。
-      if (isCurrentSpec(spec)) {
-        const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
-        enterRetry(spec, resolveLatestContext(spec), classifyMcpPublicFailure(defaultStage, err), attempt + 1);
-      }
+  function statuses(extended: boolean): McpServerStatusV2[] {
+    const result: McpServerStatusV2[] = [];
+    for (const [serverId, { spec: { transport } }] of desired) {
+      const conn = connections.get(serverId);
+      if (!conn) continue;
+      const connected = conn.state === "active" ? conn.connected : undefined;
+      const failure = "failure" in conn && conn.failure;
+      result.push({
+        serverId, transport, status: connected ? "connected" : "connecting",
+        toolCount: connected?.tools.length ?? 0,
+        ...(failure && { error: formatMcpShortError(failure) }),
+        ...(extended && failure && { failure }),
+      });
     }
-  }
-
-  function cancelReconnect(serverId: string): void {
-    const timer = reconnectTimers.get(serverId);
-    if (timer) {
-      clearTimeout(timer);
-      reconnectTimers.delete(serverId);
-    }
-  }
-
-  /**
-   * 这条 spec 是否仍是当前期望的连接目标 —— serverId 仍在 currentSpecs 且规格未变。
-   *
-   * 重连建链是异步的：期间 server 可能被移除、或被 applyConfig 改了规格（此时它会以**新**
-   * 规格重新进入 connecting）。只看 connecting 状态无法区分"还是原来那次重连"，故按身份判定，
-   * 防止过期建链被误采纳成 connected。
-   */
-  function isCurrentSpec(spec: McpServerSpec): boolean {
-    return currentSpecs.some(
-      (s) => s.serverId === spec.serverId && specEqual(s, spec),
-    );
-  }
-
-  async function connectOne(spec: McpServerSpec): Promise<void> {
-    if (!isCurrentSpec(spec)) return;
-    try {
-      const est = await establish(spec);
-      if (!isCurrentSpec(spec)) {
-        est.client.onclose = undefined;
-        await est.client.close().catch(() => {});
-        await est.disposeTransport?.().catch(() => {});
-        return;
-      }
-      setConnected(spec, resolveLatestContext(spec), est);
-    } catch (err) {
-      if (isCurrentSpec(spec)) {
-        // 首次连接失败不终止：进入后台退避重试，server 就绪后自愈（首次 npx 下载 / 临时宕机）。
-        const defaultStage = spec.transport === "stdio" ? "spawn" : "connect";
-        enterRetry(spec, resolveLatestContext(spec), classifyMcpPublicFailure(defaultStage, err), 0);
-      }
-    }
-  }
-
-  async function disconnectOne(serverId: string): Promise<void> {
-    let confirmed = true;
-    cancelReconnect(serverId);
-    const conn = connections.get(serverId);
-    if (conn?.client) {
-      // 主动 close 前先解绑 onclose —— 否则 close 触发 onclose 会误排重连（删了又连回来）。
-      conn.client.onclose = undefined;
-      await conn.client.close().catch(() => { confirmed = false; });
-    }
-    if (conn?.disposeTransport) {
-      await conn.disposeTransport().catch(() => { confirmed = false; });
-    }
-    connections.delete(serverId);
-    options.records?.record({ event: "closed", result: confirmed ? "success" : "unknown", data: { server: serverId } });
+    return result;
   }
 
   return {
     async connectAll() {
-      await Promise.allSettled(currentSpecs.map(connectOne));
+      await Promise.allSettled([...desired.keys()].map(id => connectOne(id)));
     },
 
     async applyConfig(newSpecs) {
-      const newById = new Map(newSpecs.map((s) => [s.serverId, s] as const));
-      const oldById = new Map(
-        currentSpecs.map((s) => [s.serverId, s] as const),
-      );
-      // 断开：被移除的 server，以及规格变更的（先断后连）。
-      const toDisconnect = [...oldById.keys()].filter((id) => {
-        const next = newById.get(id);
-        return !next || !specEqual(oldById.get(id)!, next);
-      });
-      // 连接：新增的 server，以及规格变更的。
-      const toConnect = [...newById.values()].filter((s) => {
-        const prev = oldById.get(s.serverId);
-        return !prev || !specEqual(prev, s);
-      });
-      currentSpecs = [...newSpecs];
-      // 仅确认策略字段（requireExplicitConfirmation / explicitConfirmTools）变更而底层传输规格未变的连接：
-      // 原地刷新 context，不误断已建立的底层连接，后续目录快照立即反映新策略。
-      for (const [id, next] of newById.entries()) {
-        const prev = oldById.get(id);
-        if (prev && specEqual(prev, next)) {
-          const existing = connections.get(id);
-          if (existing) {
-            existing.context = toServerContext(next);
-          }
-        }
-      }
-      await Promise.allSettled(toDisconnect.map(disconnectOne));
-      await Promise.allSettled(toConnect.map(connectOne));
+      const previous = desired;
+      desired = targets(newSpecs, previous);
+      const ids = new Set([...previous.keys(), ...desired.keys()]);
+      await Promise.allSettled([...ids].map(async id => {
+        const before = previous.get(id), next = desired.get(id);
+        if (before && before.identity === next?.identity) return;
+        if (before) await disconnect(id);
+        if (next && desired.get(id)?.identity === next.identity) await connectOne(id);
+      }));
     },
 
     catalog() {
       const result: McpServerCatalog[] = [];
-      for (const conn of connections.values()) {
-        if (conn.status === "connected") {
-          result.push({ server: conn.context, tools: conn.tools });
-        }
+      for (const [serverId, { spec }] of desired) {
+        const conn = connections.get(serverId);
+        if (conn?.state !== "active" || !conn.connected) continue;
+        const server = { serverId, transport: spec.transport, ...pickMcpExplicitConfirmPolicy(spec) };
+        result.push({ server, tools: [...conn.connected.tools] });
       }
       return result;
     },
 
-    serverStatuses() {
-      // 以 currentSpecs 为序（贴合用户配置顺序）联结运行态；连接尚未落定的极短窗口跳过。
-      const result: McpServerStatus[] = [];
-      for (const spec of currentSpecs) {
-        const conn = connections.get(spec.serverId);
-        if (!conn) continue;
-        result.push({
-          serverId: spec.serverId,
-          transport: spec.transport,
-          status: conn.status,
-          toolCount: conn.tools.length,
-          ...(conn.error !== undefined ? { error: conn.error } : {}),
-        });
-      }
-      return result;
-    },
-
-    serverStatusesV2() {
-      const result: McpServerStatusV2[] = [];
-      for (const spec of currentSpecs) {
-        const conn = connections.get(spec.serverId);
-        if (!conn) continue;
-        result.push({
-          serverId: spec.serverId,
-          transport: spec.transport,
-          status: conn.status,
-          toolCount: conn.tools.length,
-          ...(conn.error !== undefined ? { error: conn.error } : {}),
-          ...(conn.failure !== undefined ? { failure: conn.failure } : {}),
-        });
-      }
-      return result;
-    },
+    serverStatuses: () => statuses(false),
+    serverStatusesV2: () => statuses(true),
 
     callTool: async (serverId, toolName, input, callOptions) => {
       const records = callOptions.records ?? options.records;
@@ -408,8 +295,11 @@ export function createMcpHub(
       let failure: McpPublicFailure | undefined;
       let outputChars: number | undefined;
       const conn = connections.get(serverId);
-      if (!conn || conn.status !== "connected" || !conn.client) {
-        const unavailableFailure: McpPublicFailure = conn?.failure ?? {
+      const expected = callOptions.declaration;
+      if (conn?.state !== "active" || !conn.connected ||
+          (expected && (expected.name !== toolName ||
+            !conn.connected.tools.some(tool => tool.name === toolName && matches(expected, tool))))) {
+        const unavailableFailure: McpPublicFailure = (conn && "failure" in conn ? conn.failure : undefined) ?? {
           stage: "disconnected",
           reason: "closed",
         };
@@ -435,10 +325,10 @@ export function createMcpHub(
       }
       records?.record(() => ({ event: "requested", refs, data: { server: serverId, tool: toolName } }));
       try {
-        const outcome = await conn.client.callTool(
+        const outcome = await conn.connected.client.callTool(
           { name: toolName, arguments: input },
           undefined,
-          { signal: callOptions.signal },
+          { signal: callOptions.signal ? AbortSignal.any([callOptions.signal, conn.session.signal]) : conn.session.signal },
         );
         const callOutcome = outcome as McpCallOutcome;
         const returned = toToolResult(callOutcome);
@@ -501,20 +391,12 @@ export function createMcpHub(
     },
 
     async dispose() {
-      for (const id of [...reconnectTimers.keys()]) cancelReconnect(id);
-      // 清空期望规格集 —— 在途的重连建链复查时即判为孤儿丢弃，不会在关停后又连回来。
-      currentSpecs = [];
-      const closed = await Promise.allSettled(
-        [...connections.values()].flatMap((conn) => {
-          if (conn.client) {
-            // 解绑后再关 —— 否则 close 触发 onclose 会在退出途中误排重连。
-            conn.client.onclose = undefined;
-          }
-          return [conn.client?.close(), conn.disposeTransport?.()];
-        }),
-      );
-      connections.clear();
-      options.records?.record({ event: "closed", result: closed.every((entry) => entry.status === "fulfilled") ? "success" : "unknown", data: { server: "all" } });
+      desired.clear();
+      const closed = await Promise.allSettled([...connections.keys()].map(id => disconnect(id)));
+      options.records?.record({
+        event: "closed", result: closed.every(entry => entry.status === "fulfilled" && entry.value) ? "success" : "unknown",
+        data: { server: "all" },
+      });
     },
   };
 }

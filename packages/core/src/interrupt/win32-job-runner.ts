@@ -35,6 +35,7 @@ const WIN32_JOB_RUNNER_CS = String.raw`
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -345,12 +346,13 @@ internal static class ZhixingWin32JobRunner {
   }
 
   // Only the runner writes to stdout before the suspended command is resumed.
-  private static bool ParentAllows(char phase) {
+  private static bool ParentAllows(char phase, bool stdio = false) {
     try {
       Stream output = Console.OpenStandardOutput();
       output.WriteByte((byte)phase);
       output.Flush();
-      return Console.In.ReadLine() == "GO";
+      // Do not let a text reader prefetch the first bytes of a binary protocol.
+      return stdio ? Console.OpenStandardInput().ReadByte() == 'G' : Console.In.ReadLine() == "GO";
     } catch {
       return false;
     }
@@ -653,6 +655,7 @@ internal static class ZhixingWin32JobRunner {
     string commandB64 = "";
     int graceMs = 1500;
     bool simulateBindFailure = false;
+    bool stdio = false;
 
     for (int i = 0; i < args.Length; i++) {
       if (args[i] == "--cwd" && i + 1 < args.Length) {
@@ -666,13 +669,15 @@ internal static class ZhixingWin32JobRunner {
         if (int.TryParse(args[++i], out parsed) && parsed >= 0) graceMs = parsed;
       } else if (args[i] == "--simulate-bind-failure") {
         simulateBindFailure = true;
+      } else if (args[i] == "--stdio") {
+        stdio = true;
       }
     }
 
     string command = Encoding.UTF8.GetString(Convert.FromBase64String(commandB64));
     string comspec = Environment.GetEnvironmentVariable("COMSPEC");
     if (string.IsNullOrEmpty(comspec)) comspec = "cmd.exe";
-    string fullCmdLine = "\"" + comspec + "\" /d /s /c \"" + command + "\"";
+    string fullCmdLine = stdio ? command : "\"" + comspec + "\" /d /s /c \"" + command + "\"";
 
     IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
     bool jobConfigured = false;
@@ -695,14 +700,17 @@ internal static class ZhixingWin32JobRunner {
       lpSecurityDescriptor = IntPtr.Zero,
       bInheritHandle = true
     };
-    IntPtr hNul = CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+    // Only the command inherits this read end. EOF from the parent closes it
+    // gracefully; the same Job still owns descendants after the root exits.
+    var input = stdio ? new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable) : null;
+    IntPtr hNul = stdio ? IntPtr.Zero : CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
     IntPtr hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     IntPtr hErr = GetStdHandle(STD_ERROR_HANDLE);
 
     var si = new STARTUPINFO();
     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = hNul;
+    si.hStdInput = stdio ? input.ClientSafePipeHandle.DangerousGetHandle() : hNul;
     si.hStdOutput = hOut;
     si.hStdError = hErr;
 
@@ -720,6 +728,7 @@ internal static class ZhixingWin32JobRunner {
       out pi
     );
 
+    if (stdio) input.DisposeLocalCopyOfClientHandle();
     if (hNul != IntPtr.Zero && hNul != new IntPtr(-1)) {
       CloseHandle(hNul);
     }
@@ -753,7 +762,7 @@ internal static class ZhixingWin32JobRunner {
       return 1;
     }
 
-    bool started = ParentAllows('R') && ResumeThread(pi.hThread) != uint.MaxValue;
+    bool started = ParentAllows('R', stdio) && ResumeThread(pi.hThread) != uint.MaxValue;
     CloseHandle(pi.hThread);
     if (!started) TerminateJobObject(hJob, 137);
 
@@ -761,10 +770,14 @@ internal static class ZhixingWin32JobRunner {
     int doneFlag = 0;
     var controlThread = new Thread(() => {
       try {
-        string line;
-        while ((line = Console.In.ReadLine()) != null) {
-          if (line.Trim().Equals("KILL", StringComparison.OrdinalIgnoreCase)) {
-            break;
+        if (stdio) {
+          try { Console.OpenStandardInput().CopyTo(input, 8192); }
+          finally { input.Dispose(); }
+          if (WaitForSingleObject(pi.hProcess, (uint)graceMs) == WAIT_OBJECT_0) return;
+        } else {
+          string line;
+          while ((line = Console.In.ReadLine()) != null) {
+            if (line.Trim().Equals("KILL", StringComparison.OrdinalIgnoreCase)) break;
           }
         }
       } catch {

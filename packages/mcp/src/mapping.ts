@@ -90,6 +90,7 @@ function mapOne(
       try {
         // 转发用 MCP 原始工具名（descriptor.name），而非消毒后的知行名。
         return await callTool(server.serverId, descriptor.name, input, {
+          declaration: descriptor,
           signal: context.abortSignal,
           records: context.mcpRecords,
           toolCallId: context.toolCallId,

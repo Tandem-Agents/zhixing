@@ -16,12 +16,11 @@ import {
 } from "@zhixing-ai/core/interrupt";
 import { type ToolDefinition, type ToolResult } from "@zhixing-ai/core";
 import type { ArtifactSpillPort } from "@zhixing-ai/agent-engine/contracts";
-import { BoundedStreamCollector } from "./streaming-output.js";
+import { BoundedStreamCollector, decodeUtf8BoundarySafe } from "./streaming-output.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RESULT_CHARS = 30_000;
 const MAX_OUTPUT_BUFFER_BYTES = 10 * 1024 * 1024;
-const MAX_INLINE_STREAM_BYTES = 256 * 1024;
 const BASH_SYSTEM_PROMPT_HINTS: readonly string[] = [
   "- Use `bash` for system commands, package management, git operations, and tasks not covered by other tools",
 ];
@@ -86,18 +85,10 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
         };
       }
 
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      const effectiveInlineBytes =
-        context.maxInlineOutputBytes !== undefined
-          ? Math.max(512, Math.min(MAX_INLINE_STREAM_BYTES, context.maxInlineOutputBytes - 512))
-          : MAX_INLINE_STREAM_BYTES;
-      const stdoutCollector = new BoundedStreamCollector({
-        maxInlineBytes: effectiveInlineBytes,
-      });
-      const stderrCollector = new BoundedStreamCollector({
-        maxInlineBytes: effectiveInlineBytes,
-      });
+      // Reserve both stream labels and the exit status before accepting the raw prefix.
+      const effectiveInlineBytes = Math.max(0,
+        Math.min(MAX_RESULT_CHARS, context.maxInlineOutputBytes ?? Infinity) - 512);
+      const stdout: Buffer[] = [], stderr: Buffer[] = [];
       const rawCombinedCollector = new BoundedStreamCollector({
         maxTotalBytes: MAX_OUTPUT_BUFFER_BYTES,
         maxInlineBytes: effectiveInlineBytes,
@@ -106,6 +97,13 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
           ? { maxSpillCaptureBytes: context.maxSpillCaptureBytes }
           : {}),
       });
+
+      function receive(output: Buffer[], chunk: Uint8Array) {
+        const remaining = effectiveInlineBytes - rawCombinedCollector.currentTotalBytes;
+        if (!rawCombinedCollector.push(chunk)) return false;
+        if (remaining > 0) output.push(Buffer.from(chunk.subarray(0, remaining)));
+        return true;
+      }
 
       try {
         const res = await execManagedCommand(command, {
@@ -116,22 +114,8 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
           ...(options.overrideExitProofForTest
             ? { overrideExitProofForTest: options.overrideExitProofForTest }
             : {}),
-          onStdoutChunk: (chunk) => {
-            if (stdoutBytes + stderrBytes + chunk.length > MAX_OUTPUT_BUFFER_BYTES) {
-              return false;
-            }
-            stdoutBytes += chunk.length;
-            stdoutCollector.push(chunk);
-            return rawCombinedCollector.push(chunk);
-          },
-          onStderrChunk: (chunk) => {
-            if (stdoutBytes + stderrBytes + chunk.length > MAX_OUTPUT_BUFFER_BYTES) {
-              return false;
-            }
-            stderrBytes += chunk.length;
-            stderrCollector.push(chunk);
-            return rawCombinedCollector.push(chunk);
-          },
+          onStdoutChunk: chunk => receive(stdout, chunk),
+          onStderrChunk: chunk => receive(stderr, chunk),
         });
 
         if (res.terminatedBy === "timeout" || res.terminatedBy === "abort") {
@@ -165,21 +149,14 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
           };
         }
 
-        const [outRes, errRes, rawCombinedRes] = await Promise.all([
-          stdoutCollector.finalize(),
-          stderrCollector.finalize(),
-          rawCombinedCollector.finalize(),
-        ]);
-        const stdoutText = outRes.outputTruncated
-          ? `${outRes.text}\n[output_truncated: totalBytes=${outRes.totalBytes}, sha256=${outRes.sha256}]`
-          : outRes.text;
-        const stderrText = errRes.outputTruncated
-          ? `${errRes.text}\n[output_truncated: totalBytes=${errRes.totalBytes}, sha256=${errRes.sha256}]`
-          : errRes.text;
-
+        const rawCombinedRes = await rawCombinedCollector.finalize();
         const parts: string[] = [];
+        const stdoutText = decodeUtf8BoundarySafe(Buffer.concat(stdout), rawCombinedRes.outputTruncated);
+        const stderrText = decodeUtf8BoundarySafe(Buffer.concat(stderr), rawCombinedRes.outputTruncated);
         if (stdoutText) parts.push(stdoutText);
         if (stderrText) parts.push(`[stderr]\n${stderrText}`);
+        if (rawCombinedRes.outputTruncated)
+          parts.push("[output_truncated: totalBytes=" + rawCombinedRes.totalBytes + ", sha256=" + rawCombinedRes.sha256 + "]");
         if (parts.length === 0) parts.push("(no output)");
         parts.push(`\n[exit code: ${res.exitCode}]`);
 
@@ -197,13 +174,11 @@ export function createBashTool(options: CreateBashToolOptions = {}): ToolDefinit
           };
         }
 
-        const anyTruncated =
-          outRes.outputTruncated || errRes.outputTruncated || rawCombinedRes.outputTruncated;
 
         return {
           content: parts.filter(Boolean).join("\n"),
           isError: res.exitCode !== 0,
-          ...(anyTruncated ? { outputTruncated: true } : {}),
+          ...(rawCombinedRes.outputTruncated ? { outputTruncated: true } : {}),
           outputSha256: rawCombinedRes.sha256,
           totalOutputBytes: rawCombinedRes.totalBytes,
           ...(rawCombinedRes.spillRef ? { spillRef: rawCombinedRes.spillRef } : {}),

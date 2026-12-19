@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTransport } from "../transport.js";
+import { createTransport, limitMcpResponse } from "../transport.js";
 
 describe("createTransport", () => {
   it("stdio：构造成功（仅构造，不 spawn 子进程）", () => {
@@ -32,4 +32,13 @@ describe("createTransport", () => {
       createTransport({ serverId: "demo", transport: "http" }),
     ).toThrow(/url/);
   });
+});
+
+it("rejects oversized JSON or one SSE frame while allowing a long sequence of bounded events", async () => {
+  const part = "x".repeat(600000);
+  const events = { headers: { "content-type": "text/event-stream" } };
+  const valid = ("data:" + part + "\r\n\r\n").repeat(2);
+  await expect(limitMcpResponse(new Response(valid, events)).text()).resolves.toBe(valid);
+  for (const init of [events, {}])
+    await expect(limitMcpResponse(new Response("data:" + part + "\ndata:" + part, init)).text()).rejects.toThrow("size limit");
 });

@@ -64,7 +64,7 @@ export interface McpToolDescriptor {
   name: string;
   /** 工具描述（可能很长，映射时截断）。 */
   description?: string;
-  /** MCP 原始 inputSchema —— 透传给 LLM；映射层只校验顶层为 object。 */
+  /** MCP 原始 inputSchema。只发布能够按原约束校验的工具。 */
   inputSchema: unknown;
   /** `annotations.readOnlyHint` —— 缺省按 fail-closed 视为有副作用。 */
   readOnlyHint?: boolean;
@@ -73,14 +73,18 @@ export interface McpToolDescriptor {
 /**
  * 调用某个 MCP 工具的通道 —— 由 hub 实现、注入给 mapping（依赖倒置）。
  *
- * 约定：实现方（hub）负责把 MCP 调用结果翻译成知行 ToolResult（content 文本 +
- * isError），并把协议 / 连接错误也转成 isError 的 ToolResult 而非抛异常。映射层
- * 仍会再包一层 try/catch 作为防御，符合 tool-executor 对工具"错误即 isError、不
- * 抛异常"的隔离契约。
+ * hub 将协议与连接错误转换为可展示的工具错误。调用已送出且无法确认结果时，
+ * 还需保留执行证据，避免将未知效果当成普通失败。取消信号沿调用链向上传播。
  */
 export type McpCallFn = (
   serverId: string,
   toolName: string,
   input: Record<string, unknown>,
-  options: { signal?: AbortSignal; records?: import("@zhixing-ai/core/logging").LogRecordPort; toolCallId?: string },
+  options: {
+    signal?: AbortSignal;
+    records?: import("@zhixing-ai/core/logging").LogRecordPort;
+    toolCallId?: string;
+    /** Tool originally presented to a mapped caller, if any. */
+    declaration?: McpToolDescriptor;
+  },
 ) => Promise<ToolResult>;

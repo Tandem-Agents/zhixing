@@ -1,11 +1,12 @@
 import { watchDeadline } from "./deadline.js";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { LogRecordPort } from "../logging/contracts.js";
+import { windowsProcessPlan } from "./windows-process-plan.js";
 import {
   ensureWin32JobRunnerExe,
   ensureWin32JobRunnerExeSync,
@@ -109,6 +110,39 @@ export async function execManagedCommand(
   command: string,
   options: ExecManagedCommandOptions,
 ): Promise<ManagedCommandResult> {
+  return runManaged(command, options);
+}
+
+interface StdioConnection {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly terminate: () => void;
+}
+
+/** A protocol owns the byte streams until it ends stdin. The process owner
+ * retains tree termination and exit verification, including on natural EOF. */
+export async function spawnManagedStdio(
+  executable: string, args: readonly string[], env: NodeJS.ProcessEnv, signal?: AbortSignal,
+): Promise<StdioConnection & { readonly closed: Promise<ManagedCommandResult> }> {
+  signal?.throwIfAborted();
+  const cwd = process.cwd();
+  let command = executable;
+  if (process.platform === "win32") {
+    if ([executable, ...args].some(part => part.includes("\0"))) throw new TypeError("Invalid process argument");
+    const plan = await windowsProcessPlan(executable, args, env, cwd);
+    command = [quoteWin32Arg(plan.executable), ...(plan.verbatim ? plan.args : plan.args.map(quoteWin32Arg))].join(" ");
+  }
+  return new Promise((resolve, reject) => {
+    const closed = runManaged(command, { cwd, timeoutMs: 10_000, signal }, {
+      env, args, ready: connection => resolve({ ...connection, closed }),
+    });
+    void closed.then(() => reject(Error("Process stopped before opening stdio")), reject);
+  });
+}
+
+async function runManaged(
+  command: string, options: ExecManagedCommandOptions,
+  stdio?: { env: NodeJS.ProcessEnv; args: readonly string[]; ready(connection: StdioConnection): void },
+): Promise<ManagedCommandResult> {
   const deadline = Date.now() + Math.max(1, options.timeoutMs);
   const notStarted = (): ManagedCommandResult => ({
     exitCode: options.signal?.aborted ? 130 : 124,
@@ -157,6 +191,7 @@ export async function execManagedCommand(
       String(killGraceMs),
       "--command-b64",
       Buffer.from(command, "utf8").toString("base64"),
+      ...(stdio ? ["--stdio"] : []),
       ...(options.simulateWin32BindFailureForTest ? ["--simulate-bind-failure"] : []),
     ];
 
@@ -164,9 +199,11 @@ export async function execManagedCommand(
     const child: ChildProcess = isWin
       ? spawn(winRunnerExe!, winArgs, {
           cwd: options.cwd,
+          env: stdio?.env,
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         })
+      : stdio ? spawn(command, stdio.args, { cwd: options.cwd, env: stdio.env, detached: true, stdio: "pipe" })
       : spawn(command, {
           cwd: options.cwd,
           shell: true,
@@ -366,7 +403,7 @@ export async function execManagedCommand(
         try {
           if (isWin) {
             try {
-              child.stdin?.write("KILL\n");
+              if (!stdio) child.stdin?.write("KILL\n");
               child.stdin?.end();
             } catch {
               // runner stdin already closed
@@ -419,8 +456,15 @@ export async function execManagedCommand(
       })();
     };
 
+    const connected = () => {
+      if (!stdio || settled || terminating) return;
+      // The deadline bounds startup, not the lifetime of a shared service.
+      timeoutTimer?.();
+      timeoutTimer = null;
+      stdio.ready({ child: child as ChildProcessWithoutNullStreams, terminate: () => escalateAndTerminate("abort") });
+    };
     let awaitingResume = isWin;
-    child.stdout?.on("data", (chunk: Buffer | string) => {
+    const readOutput = (chunk: Buffer | string) => {
       if (settled || terminating) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (awaitingResume) {
@@ -431,15 +475,19 @@ export async function execManagedCommand(
         }
         if (Date.now() >= deadline) return escalateAndTerminate("timeout");
         awaitingResume = false;
-        child.stdin!.write("GO\n");
+        if (stdio) child.stdout!.pause().off("data", readOutput);
+        child.stdin!.write(stdio ? "G" : "GO\n");
+        connected();
         return;
       }
       const keepGoing = options.onStdoutChunk?.(buf);
       if (keepGoing === false) {
         escalateAndTerminate("output_limit");
       }
-    });
-    child.stderr?.on("data", (chunk: Buffer | string) => {
+    };
+    if (isWin || !stdio) child.stdout?.on("data", readOutput);
+    else child.once("spawn", connected);
+    if (!stdio) child.stderr?.on("data", (chunk: Buffer | string) => {
       if (settled || terminating) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const keepGoing = options.onStderrChunk?.(buf);
@@ -481,6 +529,9 @@ export async function execManagedCommand(
             while (isPosixProcessGroupAlive(child.pid) && Date.now() < drainDeadline) {
               await sleepMs(15);
             }
+          }
+          if (stdio && !isWin && child.pid !== undefined && isPosixProcessGroupAlive(child.pid)) {
+            return escalateAndTerminate("abort");
           }
           await finishAfterExit("natural_exit");
         } catch (err) {

@@ -10,11 +10,13 @@ export { waitForRead, wrapStreamWithAbortRace } from "./stream-race.js";
 
 export { wrapStreamWithWatchdog } from "./watchdog.js";
 
+export { windowsProcessPlan } from "./windows-process-plan.js";
 export { gracefulKill } from "./graceful-kill.js";
 export {
   UnverifiedProcessTerminationError,
   Win32JobBindFailedError,
   execManagedCommand,
+  spawnManagedStdio,
   isPidAlive,
   spawnDetachedBackgroundProcess,
   spawnDetachedBackgroundProcessAsync,
