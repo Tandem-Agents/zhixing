@@ -1,6 +1,7 @@
-import type { EngineLimits, NormalizedTokenUsage, StructuredEngineError, UsageLimitCode } from "./contracts.js";
+import { getTotalTokens, type EngineLimits, type NormalizedTokenUsage, type StructuredEngineError, type UsageLimitCode } from "./contracts.js";
 
-export const NON_COOPERATIVE_ABORT_GRACE_MS = 50;
+import { MODEL_STREAM_LIMITS, NON_COOPERATIVE_ABORT_GRACE_MS } from "./model-frames.js";
+export { NON_COOPERATIVE_ABORT_GRACE_MS };
 
 /** Applies only while an invocation is active. A parked job or approval has its own due time. */
 export function activeToolTimeout(timeoutMs?: number) {
@@ -55,9 +56,7 @@ export class ModelStreamLimitError extends Error {
 const optionalLimits = ["deadlineMs", "softMaxTotalTokens", "softMaxInputTokensPerAttempt"] as const satisfies readonly (keyof EngineLimits)[];
 
 export const RUN_LIMITS = {
-  modelIdleTimeoutMs: 60_000,
-  maxModelStreamBytes: 128 * 1024 * 1024,
-  maxModelStreamFrames: 1_000_000,
+  ...MODEL_STREAM_LIMITS,
   maxSteps: 32,
   maxModelRetriesPerStep: 2,
   maxConcurrentTools: 4,
@@ -83,7 +82,7 @@ export function usageLimit(
   limits: EngineLimits, total: NormalizedTokenUsage, attempt?: NormalizedTokenUsage,
 ): UsageLimitCode | undefined {
   if (limits.softMaxTotalTokens !== undefined &&
-      total.totalInputTokens + total.outputTokens > limits.softMaxTotalTokens) return "budget_exceeded";
+      getTotalTokens(total) > limits.softMaxTotalTokens) return "budget_exceeded";
   if (limits.softMaxInputTokensPerAttempt !== undefined && attempt &&
       attempt.totalInputTokens > limits.softMaxInputTokensPerAttempt) return "context_overflow";
 }

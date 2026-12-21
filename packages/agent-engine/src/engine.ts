@@ -3,16 +3,17 @@ import { effectiveLimits, narrowLimits, RUN_LIMITS, scheduleDeadline } from "./r
 import { releaseForeground } from "./foreground.js";
 import { recordedVisibility, restoreVisibility, textActionBinding } from "./strategy-binding.js";
 import {
-  acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeToolSpecData,
+  acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeCatalog,
   ForegroundPolicy, claimPolicy, idleWarningRatio, enforceRecordedRules, matchBudgetAuthority, requireRunHeader, runSpecSettings, serializeRunSpecHeader, verifiedPricing,
 } from "./run-spec.js";
 import { recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure,
-  readParkedWake, readRecoveryView, type RunControlSnapshot } from "./journal-state-reducer.js";
+  readParkedWake, readRecoveryView, jobBindingEvidence, lateEffectEntries, type RunControlSnapshot } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import { setTimeout as waitMs } from "node:timers/promises";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import {
   ExternalStateInvalidatedTerminalError,
+  deliverReceipts,
   RunCommitChannel,
 } from "./commit-channel.js";
 import {
@@ -80,11 +81,30 @@ import { WriterLivenessTracker } from "./writer-liveness.js";
 
 const DEFAULT_MAX_RETAINED_CLOSED_RUNS = 256;
 
-function driverControl(journal: JournalPort, channel: RunCommitChannel): Pick<ActiveRunContext,
-  "onRevocation" | "notifyRevocation" | "admitStart" | "tryAcquireExecutionSlot"> {
+function driverControl(journal: JournalPort, channel: RunCommitChannel, current: () => ActiveRunContext): Pick<ActiveRunContext,
+  "onRevocation" | "notifyRevocation" | "admitStart" | "tryAcquireExecutionSlot" | "pendingControl"> {
   let checks: Set<() => void> | undefined;
+  const resources = journalResources(journal);
+  const pending = () => {
+    const held = resources.pendingControls;
+    if (!held?.size) return;
+    const own = held.get(channel.runId);
+    if (own) return own;
+    // Use the same live edges as authorization. Promotion ends the old parent's control.
+    const policy = current().policyGate;
+    if (policy instanceof ForegroundPolicy) {
+      for (const id of Object.keys(policy.capture().parents ?? {})) {
+        const inherited = held.get(id);
+        if (inherited) return inherited;
+      }
+    }
+  };
   return {
-    ...driverAdmission(journal, channel),
+    ...driverAdmission(journal, channel, () => current().budgetLease),
+    pendingControl: {
+      isCancelPending: () => !!pending(),
+      waitForPendingCancel: () => pending()?.values().next().value ?? Promise.resolve(),
+    },
     onRevocation(check: () => void) {
       (checks ??= new Set()).add(check);
       return () => checks!.delete(check);
@@ -94,6 +114,7 @@ function driverControl(journal: JournalPort, channel: RunCommitChannel): Pick<Ac
 }
 
 export interface CreateAgentEngineOptions {
+  readonly readEffectReceipt?: import("./contracts.js").ReadEffectReceipt;
   readonly modelPort: ModelPort;
   /** Defaults to zero-I/O `MemoryJournal` when omitted. */
   readonly journal?: JournalPort;
@@ -119,16 +140,6 @@ function toolIdentity(tool: EngineToolSpec, declaration = toolDeclaration(tool))
   return sha256Hex(canonicalJsonStringify(declaration));
 }
 
-function freezeCatalog(tools: readonly EngineToolSpec[]): readonly EngineToolSpec[] {
-  const seen = new Set<string>();
-  return Object.freeze(tools.map(tool => {
-    if (seen.has(tool.name)) throw new TypeError(`Duplicate tool name "${tool.name}".`);
-    seen.add(tool.name);
-    assertSupportedToolSchema(tool.schema);
-    return freezeToolSpecData(tool);
-  }));
-}
-
 function catalogIdentities(tools: readonly EngineToolSpec[], declarations?: ReturnType<typeof toolDeclaration>[]) {
   return Object.fromEntries(tools.map((tool, i) => [tool.name, toolIdentity(tool, declarations?.[i])]));
 }
@@ -136,6 +147,27 @@ function catalogIdentities(tools: readonly EngineToolSpec[], declarations?: Retu
 function openingHistory(snap: JournalRunSnapshot): readonly CanonicalItem[] | undefined {
   const index = openingInputIndex(snap);
   return index === undefined ? undefined : snap.items.slice(0, index);
+}
+
+/** Outstanding charges follow the original foreground edges, including sealed children.
+ * A handoff, cancellation or missing acknowledgement cannot change the payer. */
+export async function* outstandingModelCharges(
+  journal: JournalPort, snapshot: JournalRunSnapshot,
+): AsyncGenerator<{ state: JournalRunSnapshot; pending: readonly import("./contracts.js").PersistedBudgetIntentRecord[] }> {
+  const state = snapshot.budgetIntents ? snapshot :
+    (await readRecoveryView(journal, snapshot.runId, snapshot))?.snapshot ?? snapshot;
+  if (!state.persistedSpec?.budgetSpec?.externalAuthorityRequired) return;
+  const { paymentAction } = await import("./attempt-state.js");
+  const pending = Object.values(state.budgetIntents ?? {}).filter(hold => paymentAction(hold) !== "none");
+  if (pending.length) yield { state, pending };
+  for (const [id, relation] of childMembership(state.facts)) {
+    if (relation !== "foreground") continue;
+    const child = await journal.snapshot(id);
+    const spawn = state.facts.findLast(f => f.type === "subrun_spawned" && f.childRunId === id);
+    if (spawn?.type !== "subrun_spawned" || !spawn.childInputId || child?.openInputId !== spawn.childInputId ||
+        recordedParent(child) !== state.runId) throw new Error("Missing foreground payment identity.");
+    yield* outstandingModelCharges(journal, child);
+  }
 }
 
 export function createAgentEngine(options: CreateAgentEngineOptions): EngineControlSurface {
@@ -249,7 +281,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       import("./recovery-orchestrator.js"), runTree ? undefined : prepareCoordination(),
     ]);
     if (sharedJournal) budgets().bindAuthority();
-    recoveryOrchestrator ??= new DurableRecoveryOrchestrator(journal, sharedLocks(), writerLiveness);
+    recoveryOrchestrator ??= new DurableRecoveryOrchestrator(journal, sharedLocks(), writerLiveness, undefined, options.readEffectReceipt);
   }
   async function prepareColdControl(snapshot: JournalRunSnapshot) {
     bindAuthority(snapshot.authorityId);
@@ -405,38 +437,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   const isRunAborted = (ctx: ActiveRunContext): boolean =>
     ctx.cancelAccepted || ctx.deadlineExceeded || ctx.abortController.signal.aborted;
 
-  const notifyCancelPendingWaiters = (ctx: ActiveRunContext): void => {
-    if (ctx.cancelPendingWaiters.size === 0) return;
-    const waiters = [...ctx.cancelPendingWaiters];
-    ctx.cancelPendingWaiters.clear();
-    for (const wake of waiters) {
-      wake();
-    }
-  };
-
-  const waitWhileCancelPending = (ctx: ActiveRunContext): Promise<void> => {
-    if (
-      ctx.cancelPendingCount <= 0 ||
-      isRunAborted(ctx) ||
-      ctx.closingTerminalParams !== undefined ||
-      ctx.commitChannel.closed
-    ) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      const onAbort = (): void => {
-        ctx.cancelPendingWaiters.delete(wake);
-        resolve();
-      };
-      const wake = (): void => {
-        ctx.abortController.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      ctx.cancelPendingWaiters.add(wake);
-      ctx.abortController.signal.addEventListener("abort", onAbort, { once: true });
-    });
-  };
-
   async function approvalDecision(
     ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal, bufferedOnly: true,
   ): Promise<ApprovalWaitOutcome | undefined>;
@@ -515,6 +515,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     const maxExternalResealRetries = isIrrevocable ? 4 : 0;
 
     for (let resealAttempt = 0; resealAttempt <= maxExternalResealRetries; resealAttempt++) {
+      if (ctx.finishingReads?.size) await Promise.all(ctx.finishingReads);
       await ctx.commitChannel.flushPendingOutcomes();
       unconsumedInputs = isIrrevocable ? ctx.inbox.peekUnconsumedLocked() : [];
 
@@ -556,12 +557,21 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       };
 
       const entries: JournalRecord["entry"][] = [];
+      const jobs = sharedJournal && ctx.unconfirmedEffects.length ? await ctx.commitChannel.decisionSnapshot(true) : undefined;
+      if (jobs) for (const { callKey } of ctx.unconfirmedEffects) {
+        const writer = jobs.checkpoint?.intentStates[callKey];
+        if (writer?.jobId === undefined) continue;
+        const evidence = jobBindingEvidence(jobs, writer, writer.jobId);
+        if (evidence.match) entries.push(...lateEffectEntries(jobs, writer, writer.jobId, evidence, 0));
+      }
       const privateAuto = ownedMemoryJournal && autoIds.has(ctx.runId);
       const releaseAfterSeal = privateAuto && writerLiveness.hasActiveHolders(ctx.runId);
       if (privateAuto && !releaseAfterSeal) entries.push({ kind: "release_ephemeral" });
       entries.push({ kind: "fact", event: terminalFact });
       try {
-        finalVersion = await commitJournal(ctx, entries);
+        finalVersion = await commitJournal(ctx, entries, { validateAdmission() {
+          if (jobs && ctx.commitChannel.version > jobs.version) throw new ExternalStateInvalidatedTerminalError(ctx.runId);
+        } });
       } catch (err) {
         if (
           err instanceof ExternalStateInvalidatedTerminalError &&
@@ -586,7 +596,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     }
     ctx.approvalWaiters.clear();
     ctx.activeScheduler = undefined;
-    notifyCancelPendingWaiters(ctx);
 
     const terminal: RunTerminal = deepCloneAndFreeze(observed?.terminal ?? {
       ...draftTerminal,
@@ -652,7 +661,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     withRunControlLock,
     commitJournal: (ctx, entries) => commitJournal(ctx, entries),
     retryExitedSealLocked,
-    notifyCancelPendingWaiters,
     rehomeForegroundDescendants,
     resumeRun: (id, epoch, version) => resumeRun(id, { writerEpoch: epoch + 1 }, undefined, version),
   });
@@ -786,8 +794,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     withRunControlLock,
     commitJournal,
     isRunAborted,
-    notifyCancelPendingWaiters,
-    waitWhileCancelPending,
     tryBufferedApproval: (ctx, ticket, signal) => approvalDecision(ctx, ticket, signal, true),
     waitForApprovalDecision: approvalDecision,
     sealAndCloseTerminalLocked,
@@ -930,21 +936,21 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     if (!terminal) throw new Error("Closed run is missing its terminal.");
     // Reattaching the original payer may acknowledge a failed or lost
     // payment. No driver, new claim or replacement terminal is needed.
-    if (!snap.budgetIntents) snap = (await readRecoveryView(journal, runId, snap))?.snapshot ?? snap;
-    const header = snap.persistedSpec;
     const payer = claimOpts?.governance?.budgetLease ?? options.defaultGovernance?.budgetLease;
-    if (!claimOpts?.reconnect?.cancelOnly && header?.budgetSpec?.externalAuthorityRequired && payer) {
+    if (!claimOpts?.reconnect?.cancelOnly && payer) {
       const { reconcileAttempts } = await import("./attempt-budget.js");
-      const { paymentAction } = await import("./attempt-state.js");
-      const pending = Object.values(snap.budgetIntents ?? {}).filter(hold => paymentAction(hold) !== "none");
-      if (pending.length) {
+      for await (const { state, pending } of outstandingModelCharges(journal, snap)) {
+        const { runId, terminal, persistedSpec: header } = state;
+        if (!terminal || !header?.budgetSpec) throw new Error("An active foreground bill requires its original driver.");
         const { lease } = matchBudgetAuthority(header.budgetSpec, payer);
         if (!lease) throw new Error("Cannot reconcile payment without the original budget authority.");
-        const { budgetLease } = await budgets().hydrateRunBudgetLease({ runId, snap, externalPayer: lease });
-        const channel = new RunCommitChannel(runId, journal, snap.writerEpoch, snap.version,
-          new DualSpeedEventHub(RUN_LIMITS), fn => withRunControlLock(runId, fn));
-        channel.restoreCounters({ writerEpoch: snap.writerEpoch, version: snap.version, nextSeq: terminal.terminalSeq });
-        const refusal = await reconcileAttempts(budgetLease, pending, { items: snap.items }, channel,
+        const { budgetLease } = await budgets().hydrateRunBudgetLease({ runId, snap: state, externalPayer: lease });
+        const channel = new RunCommitChannel(runId, journal, state.writerEpoch, state.version,
+          new DualSpeedEventHub(RUN_LIMITS), fn => withRunControlLock(runId, fn),
+          listener => durableControlPlane.observeRun(runId, listener));
+        channel.restoreCounters({ writerEpoch: state.writerEpoch, version: state.version, nextSeq: state.facts.at(-1)?.seq ?? terminal.terminalSeq });
+        channel.markClosed();
+        const refusal = await reconcileAttempts(budgetLease, pending, { items: state.items }, channel,
           new AbortController().signal, () => RUN_LIMITS.budgetRevocationGraceMs, verifiedPricing(header));
         if (refusal) throw refusal.failure;
       }
@@ -994,15 +1000,17 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     runId: string, previousEpoch: number, version: number, requestedEpoch?: number,
     claimId = crypto.randomUUID(), maxInputQueueSize?: number, source?: "active" | "wake",
     constraints?: Pick<Extract<JournalRecord["entry"], { kind: "writer_claim" }>, "runDeadlineAtMs" | "limits" | "policy">,
-    owner?: ActiveRunContext,
+    owner?: ActiveRunContext, restrictions?: ReturnType<typeof matchBudgetAuthority>["restrictions"],
   ): Promise<WriterClaim> {
     const nextEpoch = requestedEpoch ?? previousEpoch + 1;
     for (let retry = 0; ; retry++) {
       try {
         // The narrow claimRun shortcut cannot bind a decision to its version or carry limits.
-        if (!owner && !source && !constraints && maxInputQueueSize === undefined && journal.claimRun)
+        const budget = restrictions && journal.commitMultiRun && await budgets().claimBudget(runId, restrictions);
+        if (!owner && !budget && !source && !constraints && maxInputQueueSize === undefined && journal.claimRun)
           return await journal.claimRun(runId, nextEpoch, claimId);
         const entries = [{ kind: "writer_claim" as const, previousWriterEpoch: previousEpoch, claimId, maxInputQueueSize, ...constraints }];
+        const guards: import("./contracts.js").JournalTransactionOperation[] = [];
         if (owner) {
           const parent = await journal.snapshot(owner.runId);
           if (!journal.commitMultiRun || !parent || !isCurrentWriter(parent, owner.commitChannel.writerEpoch) ||
@@ -1010,10 +1018,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
             throw new Error("The child no longer belongs to this foreground owner.");
           // Detach and reconnect compete at the same two versions. A stale
           // parent cannot bump a promoted child's epoch even after lost ACK.
-          await journal.commitMultiRun([
-            { runId: owner.runId, writerEpoch: parent.writerEpoch, expectedVersion: parent.version, entries: [] },
-            { runId, writerEpoch: nextEpoch, expectedVersion: version, entries },
-          ]);
+          guards.push({ runId: owner.runId, writerEpoch: parent.writerEpoch, expectedVersion: parent.version, entries: [] });
+        }
+        if (budget) guards.push(budget);
+        if (guards.length) {
+          await journal.commitMultiRun!([...guards, { runId, writerEpoch: nextEpoch, expectedVersion: version, entries }]);
           return { version: version + entries.length, writerEpoch: nextEpoch, closed: false };
         }
         const committed = await journal.append(runId, version, nextEpoch, entries);
@@ -1323,13 +1332,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         bufferedApprovals: new Map(),
         consumedApprovalIds: new Set(),
         approvalWaiters: new Map(),
-        ...driverControl(journal, commitChannel),
+        ...driverControl(journal, commitChannel, () => ctx),
         revokedTools: new Set(parentNow?.revokedTools),
         allToolsRevoked: parentNow?.allToolsRevoked ?? false,
         currentStep: 0,
         cancelAccepted: false,
-        cancelPendingCount: 0,
-        cancelPendingWaiters: new Set(),
         deadlineExceeded: false,
         items,
         settlements: [],
@@ -1399,10 +1406,12 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
   async function resumeRun(runId: string, claimOpts?: ResumeRunOptions, owner?: ActiveRunContext,
     wakeVersion?: number): Promise<RunHandle> {
+      const pending = deliverReceipts(journal, runId);
+      if (pending) await pending;
       const reconnect = claimOpts?.reconnect;
       const warnRatio = idleWarningRatio(claimOpts?.modelIdleWarnThresholdRatio);
       let handoff: RecoveryHandoff | undefined;
-      return withRunControlLock(runId, async () => {
+      const result = await withRunControlLock(runId, async () => {
         const existing = activeRuns.get(runId);
         const requested = claimOpts?.writerEpoch;
         const hasBindings = claimOpts?.tools !== undefined || claimOpts?.governance !== undefined ||
@@ -1429,7 +1438,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         if (requested !== undefined && requested <= snap.writerEpoch) {
           throw new StaleWriterEpochError(runId, requested, snap.writerEpoch);
         }
-        if (snap.terminal) return attachSealed(snap, claimOpts);
+        if (snap.terminal) return snap;
         const current = existing && isCurrentWriter(snap, existing.commitChannel.writerEpoch) ? existing : undefined;
         if (current && (attachOnly || reconnect)) return activeHandle(current, snap);
         if (!current) {
@@ -1454,6 +1463,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         const suppliedGate = claimOpts?.governance?.policyGate ?? (retained ? undefined : options.defaultGovernance?.policyGate);
         const requestedStrategy = snap.persistedSpec?.toolIdentities && !snap.persistedSpec.toolVisibility ? undefined :
           claimOpts?.toolVisibilityStrategy ?? retained?.spec.toolVisibilityStrategy;
+        const candidate = reconnect?.cancelOnly ? undefined :
+          claimOpts?.governance?.budgetLease ?? retained?.budgetLease ?? options.defaultGovernance?.budgetLease;
+        const binding = matchBudgetAuthority(snap.persistedSpec?.budgetSpec, candidate);
         const requestedPolicy = claimPolicy(snap.persistedSpec, original, suppliedGate, claimOpts?.toolVisibilityStrategy?.policyGate);
         const constraints = requestedPolicy || Object.keys(claimOpts?.limits ?? {}).some(k => k !== "maxInputQueueSize") ? {
           limits, policy: requestedPolicy,
@@ -1489,7 +1501,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           return activeHandle(current);
         }
         const claim = await acquireWriter(runId, snap.writerEpoch, snap.version, requested, claimId, capacity,
-          wakeVersion === undefined ? undefined : "wake", constraints, owner).catch(async error => {
+          wakeVersion === undefined ? undefined : "wake", constraints, owner, binding.restrictions).catch(async error => {
           if (!waiter || error instanceof StaleWriterEpochError) throw error;
           // Keep the original request identity when the claim reply and its first observations were unavailable.
           const observed = await confirmWriterClaim(runId, snap.version, wanted, claimId, error).catch(() => undefined);
@@ -1514,7 +1526,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         if (waiter && !claim.closed) handoff = { waiter, epoch: claimedEpoch };
         if (claim.closed) {
           const sealed = await journal.snapshot(runId);
-          if (sealed?.terminal) return attachSealed(sealed, claimOpts);
+          if (sealed?.terminal) return sealed;
         }
         // Retry only authoritative reconstruction of the same confirmed generation. No second claim or tool execution.
         const recover = () => readClaimedRecovery(runId, claimedEpoch);
@@ -1524,7 +1536,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         });
         if (reconstructed.closed && reconstructed.terminal) {
           recoveryOrchestrator?.releaseRun(runId);
-          return attachSealed(lineage.snap, claimOpts);
+          return lineage.snap;
         }
 
         const claimedVersion = reconstructed.version;
@@ -1589,20 +1601,12 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
         const promotion = promotedFact ?? enclosingPromotedFact;
         const hydratedDetachedTransferId = promotion?.transferId;
-        const currentBudget = waiter && waiter.writerEpoch === snap.writerEpoch &&
-          waiter.appliedDetachedTransferId === hydratedDetachedTransferId
-          ? waiter.budgetLease : undefined;
-        const candidate = reconnect?.cancelOnly ? undefined :
-          claimOpts?.governance?.budgetLease ?? current?.budgetLease ?? options.defaultGovernance?.budgetLease;
-        const binding = hydratedDetachedTransferId === undefined
-          ? matchBudgetAuthority(header?.budgetSpec, candidate) : {};
-        const external = hydratedDetachedTransferId === undefined && header?.budgetSpec?.externalAuthorityRequired === true;
-        // A waiter can retain the fail-closed placeholder from an earlier unbound claim.
-        const reusable = external
-          ? matchBudgetAuthority(header?.budgetSpec, currentBudget).lease
-          : currentBudget;
-        const supplied = external && (claimOpts?.governance?.budgetLease || reconnect?.cancelOnly)
-          ? binding.lease : reusable ?? binding.lease;
+        const supplied = promotion ? undefined : binding.lease;
+        const external = !promotion && header?.budgetSpec?.externalAuthorityRequired === true;
+        // Single-stream adapters guard their update against the confirmed writer
+        // before recovery can execute even an already-approved operation.
+        if (!promotion && binding.restrictions && !journal.commitMultiRun)
+          await budgets().claimBudget(runId, binding.restrictions, { writerEpoch: claimedEpoch, expectedVersion: claimedVersion });
         const budgetAuthorityMissing = external && !supplied;
         const effectiveBudget = budgetAuthorityMissing
           ? new InMemoryBudgetLease({ hardBudget: true, maxTotalTokens: 0, maxCostMicros: 0 })
@@ -1694,13 +1698,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           bufferedApprovals: new Map(),
           consumedApprovalIds: new Set(),
           approvalWaiters: new Map(),
-          ...driverControl(journal, commitChannel),
+          ...driverControl(journal, commitChannel, () => ctx),
           revokedTools: restoredRevokedTools,
           allToolsRevoked: restoredAllToolsRevoked,
           currentStep: reconstructed.currentStep,
           cancelAccepted: restoredCancelAccepted,
-          cancelPendingCount: 0,
-          cancelPendingWaiters: new Set(),
           deadlineExceeded: false,
           items,
           reportedCalls: new Set(reconstructed.settledFactsByCallKey.keys()),
@@ -1731,6 +1733,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         if (handoff) await deliverActivationFailure(runId, handoff, error);
         throw error;
       });
+      // A sealed run has no driver to claim. A payer or a late withdrawal
+      // can itself need the control lock to append its receipt.
+      return "waitForTerminal" in result ? result : attachSealed(result, claimOpts);
   }
 
   async function reconnectForeground(parent: ActiveRunContext, facts: readonly FactEvent[], payer?: BudgetLease) {

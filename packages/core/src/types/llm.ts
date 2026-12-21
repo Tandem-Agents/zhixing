@@ -11,6 +11,10 @@
  * 我们的抽象更薄 — Provider 只管 LLM 通信，其他职责上移。
  */
 
+import {
+  MODEL_STREAM_LIMITS, ModelFrameSequence, ModelOutput, NON_COOPERATIVE_ABORT_GRACE_MS, isCompleteTurn,
+  checkedAttemptUsage, getTotalTokens, readModelReply, type ModelChargeObserver, type NormalizedTokenUsage,
+} from "@zhixing-ai/agent-engine/contracts";
 import { AgentError } from "./errors.js";
 import type {
   Message,
@@ -21,8 +25,12 @@ import type {
 import type { ToolSpec } from "./tools.js";
 import {
   validateMessagesAgainstInputCapabilities,
+  resolveModelInputCapabilities,
+  type ModelInputCapabilityOverride,
   type ModelInputCapabilities,
 } from "./user-input.js";
+
+export { getTotalTokens };
 
 // ─── 停止原因 ───
 
@@ -37,6 +45,27 @@ export type StopReason =
   | "stop_sequence";
 
 // ─── Token 统计 ───
+
+/** Own all content crossing an asynchronous metering or observation boundary.
+ * Only cancellation remains live. */
+export function copyChatRequest({ abortSignal, ...data }: ChatRequest): ChatRequest {
+  return { ...structuredClone(data), ...(abortSignal && { abortSignal }) };
+}
+
+/** Bound the frozen input independently of the output ceiling. Image costs
+ * require model-specific evidence, never the byte length of a URL or encoding. */
+export function chatInputUpperBound(request: ChatRequest, contextWindow?: number): number | undefined {
+  const { model, messages, systemPrompt, tools, toolChoice, inlineToolDeltas, thinking, stopSequences, temperature } = request;
+  if (messages.some(message => message.content.some(block => block.type === "image"))) {
+    // With no per-image quote the entire declared input capacity is the only
+    // conservative bound. It is never inferred from the current grant.
+    return contextWindow && Number.isSafeInteger(contextWindow) && contextWindow > 0 ? contextWindow : undefined;
+  }
+  const bytes = Buffer.byteLength(JSON.stringify({
+    model, systemPrompt, messages, tools, toolChoice, inlineToolDeltas, thinking, stopSequences, temperature,
+  }));
+  return bytes + 64 + messages.length * 16 + ((tools?.length ?? 0) + (inlineToolDeltas?.length ?? 0)) * 32;
+}
 
 export interface TokenUsage {
   /**
@@ -53,6 +82,8 @@ export interface TokenUsage {
    * {@link getTotalInputTokens}。
    */
   inputTokens: number;
+  /** 供应方报告的总数超出已知输入和输出时，仅用于保守占额。 */
+  unattributedTokens?: number;
   /** 总输出，包含推理。 */
   outputTokens: number;
   /** 总输出中的推理部分。未报告时留空，显式 0 表示无推理。 */
@@ -107,6 +138,63 @@ export function getTotalInputTokens(usage: TokenUsage): number {
   return usage.totalInputTokens ?? usage.inputTokens;
 }
 
+/** Inclusive counts for one transport attempt. A partial reading establishes
+ * a lower bound even though it cannot release any of the reserved amount. */
+export type ModelUsageReading = NormalizedTokenUsage;
+
+export function normalizeUsage(usage: TokenUsage, authoritative?: boolean): ModelUsageReading {
+  const total = getTotalInputTokens(usage);
+  const valid = Number.isSafeInteger(usage.inputTokens) && usage.inputTokens >= 0 &&
+    Number.isSafeInteger(total) && total >= usage.inputTokens;
+  const totalInputTokens = valid ? total : Math.max(
+    Number.isSafeInteger(total) ? total : 0, Number.isSafeInteger(usage.inputTokens) ? usage.inputTokens : 0, 0,
+  );
+  const cacheReadTokens = usage.cacheReadTokens ?? 0;
+  const cacheWriteTokens = usage.cacheWriteTokens ?? 0;
+  return {
+    totalInputTokens, cacheReadTokens, cacheWriteTokens,
+    uncachedInputTokens: Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens),
+    outputTokens: usage.outputTokens,
+    ...(usage.reasoningTokens !== undefined && { reasoningTokens: usage.reasoningTokens }),
+    ...(usage.unattributedTokens !== undefined && { unattributedTokens: usage.unattributedTokens }),
+    authoritative: valid && (usage.unattributedTokens ?? 0) === 0 &&
+      (authoritative ?? (totalInputTokens > 0 || usage.outputTokens > 0)),
+  };
+}
+
+export function modelReading(frame: StreamMessageEnd | StreamError): ModelUsageReading | undefined {
+  const reading = frame.attemptUsage;
+  if (frame.type === "error") return reading && { ...reading, authoritative: false };
+  if (!frame.usage) return reading;
+  const reported = normalizeUsage(frame.usage, frame.usageAuthoritative);
+  if (!reading) return reported;
+  // A protocol-specific breakdown cannot hide a higher reported amount.
+  return checkedAttemptUsage(reading, {
+    ...reported, ...(reading.costMicros !== undefined && { costMicros: reading.costMicros }),
+  });
+}
+
+export function toTokenUsage(usage: ModelUsageReading): TokenUsage {
+  return {
+    inputTokens: usage.uncachedInputTokens,
+    outputTokens: usage.outputTokens,
+    ...(usage.unattributedTokens && { unattributedTokens: usage.unattributedTokens }),
+    ...(usage.reasoningTokens !== undefined && { reasoningTokens: usage.reasoningTokens }),
+    ...(usage.totalInputTokens !== usage.uncachedInputTokens && { totalInputTokens: usage.totalInputTokens }),
+    ...(usage.cacheReadTokens && { cacheReadTokens: usage.cacheReadTokens }),
+    ...(usage.cacheWriteTokens && { cacheWriteTokens: usage.cacheWriteTokens }),
+  };
+}
+
+/** An incomplete bill can only increase the commitment. Keeping the original
+ * hold for a smaller or missing reading lets the owner apply its expiry rule. */
+export function modelConsumption(reading: ModelUsageReading | undefined, reservedTokens: number) {
+  if (!reading) return;
+  const tokens = getTotalTokens(reading);
+  if (!reading.authoritative && !(tokens > reservedTokens)) return;
+  return { tokens, ...(tokens > reservedTokens && { modelUsage: toTokenUsage(reading) }) };
+}
+
 /** 合并两个 TokenUsage（累加） */
 export function mergeUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   const reasoningKnown =
@@ -127,6 +215,8 @@ export function mergeUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
     // 与 inputTokens 累加正交 —— 既有读 inputTokens 的消费方逐字节不变。
     totalInputTokens: getTotalInputTokens(a) + getTotalInputTokens(b),
     outputTokens: a.outputTokens + b.outputTokens,
+    ...(a.unattributedTokens || b.unattributedTokens
+      ? { unattributedTokens: (a.unattributedTokens ?? 0) + (b.unattributedTokens ?? 0) } : {}),
     ...(reasoningKnown ? { reasoningTokens: (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) } : {}),
     ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
     ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
@@ -316,6 +406,7 @@ export interface ChatRequest {
  */
 export type StreamEvent = { outputIndex?: number } & (
   | StreamMessageStart
+  | { type: "usage"; usage: ModelUsageReading; frameSeq?: number }
   | StreamTextDelta
   | StreamThinkingBlockStart
   | StreamThinkingDelta
@@ -336,6 +427,8 @@ export interface StreamMessageStart {
 export interface StreamTextDelta {
   type: "text_delta";
   text: string;
+  /** A refusal is visible to the user, never a submitted decision. */
+  readonly refusal?: true;
   /** 可选块身份，用于在同一响应内区分多个独立文本输出项（如 commentary 与 final_answer）。 */
   blockId?: string;
   /** 可选协议文本元状态（如 OpenAI Responses assistant `phase` / `itemId`）。 */
@@ -406,6 +499,7 @@ export interface StreamToolCallEnd {
 }
 
 export interface StreamMessageEnd {
+  readonly attemptUsage?: ModelUsageReading;
   type: "message_end";
   stopReason: StopReason;
   /**
@@ -428,7 +522,15 @@ export interface StreamMessageEnd {
   frameSeq?: number;
 }
 
+/** A fine-grained reason may make a legacy completion less permissive,
+ * never turn an explicit truncation or a missing tool into a text reply. */
+export function modelStopReason({ rawStopReason: raw, stopReason: mapped }: StreamMessageEnd) {
+  if (raw === undefined || raw === mapped) return mapped;
+  return raw === "content_filter" || raw === "max_tokens" ? raw : "incomplete";
+}
+
 export interface StreamError {
+  readonly attemptUsage?: ModelUsageReading;
   type: "error";
   error: Error;
   frameSeq?: number;
@@ -445,6 +547,7 @@ export interface LLMProvider {
   readonly sourceConnectionId?: string;
   /** 非秘密端点来源指纹（origin + basePath）。 */
   readonly sourceOriginKey?: string;
+  readonly sourceAuthDomain?: string;
   /** 声明该协议对前序消息改写敏感，要求 `<turn-context>` 采用追加式发送视图投影（如 `openai-responses`）。 */
   readonly appendOnlyTurnContext?: boolean;
   /** 目标连接/协议在未完成工具往返中是否强制要求思考签名/推理载荷连贯（默认按协议规则推导）。 */
@@ -466,6 +569,7 @@ export interface LLMProvider {
    * Budget 兜底由 resolveModelInfo 的 protocolDefaults / CONSERVATIVE_FALLBACK 承担。
    */
   readonly models: readonly ModelInfo[];
+  readonly modelInputCapabilities?: Record<string, ModelInputCapabilityOverride>;
 
   /**
    * 发起流式对话请求。
@@ -477,7 +581,7 @@ export interface LLMProvider {
    * - 可取消：通过 AbortSignal 或 generator.return()
    * - 类型安全：每个 yield 都有明确类型
    */
-  chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined>;
+  chat(request: ChatRequest, observeUsage?: (usage: ModelUsageReading) => void): AsyncGenerator<StreamEvent, void, undefined>;
 
   /**
    * 估算消息列表的 token 数量。
@@ -590,56 +694,245 @@ export interface TextCallLLMResult {
   readonly usage?: TokenUsage;
 }
 
+/** Validate the frozen request against the receiving connection, even for
+ * lightweight calls that do not use a conversational projector. */
+export function assertModelRequest(
+  request: Pick<ChatRequest, "model" | "messages" | "thinking" | "abortSignal">,
+  provider?: LLMProvider,
+): void {
+  request.abortSignal?.throwIfAborted();
+  const invalid = validatePreSendCompatibility({
+    messages: request.messages,
+    inputCapabilities: resolveModelInputCapabilities({
+      model: request.model,
+      providerModels: provider?.models,
+      overrides: provider?.modelInputCapabilities, protocol: provider?.protocol,
+      hasImageUrl: request.messages.some(m => m.content.some(b => b.type === "image" && b.source.type === "url")),
+    }),
+    ...(provider && { target: { ...copyProviderMetadata(provider), model: request.model, thinking: request.thinking } }),
+  });
+  if (invalid) throw invalid;
+}
+
+/** Evidence belongs to a single physical request. A disputed answer is
+ * unusable, but even a discarded terminal frame can raise the charge. */
+export class ModelResponse {
+  private readonly sequence = new ModelFrameSequence<StreamEvent>();
+  private frames = 0;
+  private bytes = 0;
+  private readonly output = new ModelOutput();
+  private readonly toolIndices = new Map<string, number>();
+  received = false;
+  end?: StreamMessageEnd;
+  error?: Error;
+
+  constructor(private remainingTextChars = 0) {}
+
+  get text() {
+    return this.output.segments.map(part => part.kind === "text" ? part.text : "").join("");
+  }
+
+  get reading(): ModelUsageReading | undefined {
+    return this.sequence.reading(this.output.conflict);
+  }
+
+  /** Observers may suppress duplicates locally while passing the original
+   * frames to the engine so its configured limits include repeated traffic. */
+  accept(event: StreamEvent): boolean {
+    const reading = event.type === "usage" ? event.usage :
+      event.type === "message_end" || event.type === "error" ? modelReading(event) : undefined;
+    const identity = this.sequence.accept(event, event.type === "message_start" ? "start" :
+      event.type === "message_end" ? "end" : event.type === "error" ? "error" : undefined, reading);
+    if (identity === "conflict") this.output.conflict = true;
+    if (event.type === "message_start" ? !!event.messageId : event.type !== "error") this.received = true;
+    for (const value of Object.values(event)) if (typeof value === "string") this.bytes += Buffer.byteLength(value);
+    if ("protocolState" in event && event.protocolState) {
+      for (const value of Object.values(event.protocolState)) if (typeof value === "string") this.bytes += Buffer.byteLength(value);
+    }
+    if (++this.frames > MODEL_STREAM_LIMITS.maxModelStreamFrames || this.bytes > MODEL_STREAM_LIMITS.maxModelStreamBytes)
+      throw new Error("Model stream exceeds its byte or frame limit.");
+
+    if (identity === "replay") return false;
+    if (!this.output.conflict) {
+      const { outputIndex } = event;
+      switch (event.type) {
+        case "message_start":
+          this.output.identify(event.messageId);
+          break;
+        case "message_end":
+          this.end = structuredClone(event);
+          this.output.identify(event.responseId);
+          if (!this.output.finish()) this.error ??= new Error("Incomplete model output");
+          break;
+        case "thinking_block_start": case "thinking_delta": case "thinking_block_end":
+          this.output.thought(outputIndex, event.type === "thinking_block_start" ? "start"
+            : event.type === "thinking_block_end" ? "end" : undefined);
+          break;
+        case "text_delta": {
+          const text = this.remainingTextChars > 0 ? event.text.slice(0, this.remainingTextChars) : "";
+          this.remainingTextChars -= text.length;
+          this.output.text(outputIndex, event.blockId, event.protocolState, text);
+          break;
+        }
+        case "tool_call_start": case "tool_call_delta": case "tool_call_end": {
+          const index = event.sourceIndex ?? this.toolIndices.get(event.id) ?? this.toolIndices.size;
+          this.toolIndices.set(event.id, index);
+          this.output.tool(index, outputIndex);
+          break;
+        }
+        case "error":
+          this.error = event.error;
+          break;
+      }
+    }
+    if (this.output.conflict) this.error ??= new Error("Conflicting model response frames");
+    return !this.output.conflict;
+  }
+
+  get stopReason() { return this.end && modelStopReason(this.end); }
+  get completeText() {
+    const reason = this.stopReason;
+    return !this.error && !this.output.hasTools && !!reason && isCompleteTurn(reason);
+  }
+
+  /** A caller can stop waiting for a receipt. The original reservation
+   * still owns any late grant, and only its own close can release it. */
+  static async charge<R>(
+    signal: AbortSignal | undefined, start: (active: AbortSignal) => Promise<R>, late?: (value: R) => Promise<void>,
+  ): Promise<R> {
+    const cutoff = new AbortController();
+    const active = signal ? AbortSignal.any([signal, cutoff.signal]) : cutoff.signal;
+    const timer = setTimeout(() => cutoff.abort(new Error("Model charge timed out")), MODEL_STREAM_LIMITS.modelIdleTimeoutMs);
+    try {
+      const payment = start(active);
+      const reply = await readModelReply(active, () => payment.then(value => ({ value })));
+      if ("value" in reply) return reply.value;
+      void payment.then(late).catch(() => {});
+      throw active.reason;
+    } finally { clearTimeout(timer); }
+  }
+
+  async *read(
+    open: (signal: AbortSignal) => AsyncIterable<StreamEvent>,
+    signal?: AbortSignal,
+    charge?: {
+      enter?<T>(first: () => Promise<T>): Promise<T>;
+      observer?: ModelChargeObserver;
+      settle(error?: unknown): Promise<void>;
+    },
+  ): AsyncGenerator<StreamEvent, void, undefined> {
+    let source: AsyncIterator<StreamEvent> | undefined;
+    let failure: unknown;
+    const idle = new AbortController();
+    const observer = charge?.observer;
+    const owner = observer?.signal && signal ? AbortSignal.any([signal, observer.signal]) : observer?.signal ?? signal;
+    const active = owner ? AbortSignal.any([idle.signal, owner]) : idle.signal;
+    const pull = () => this.sequence.pull(active, () => source!.next(),
+      event => this.accept(event), () => this.output.conflict, observer)
+      .then(reply => !("aborted" in reply) && !reply.done && reply.amendment
+        ? ModelFrameSequence.acknowledge(active, reply.amendment).then(() => reply) : reply);
+    const first = () => {
+      active.throwIfAborted();
+      source = open(active)[Symbol.asyncIterator]();
+      return pull();
+    };
+    const timeout = setTimeout(() => idle.abort(new Error("Model stream idle timeout")), MODEL_STREAM_LIMITS.modelIdleTimeoutMs);
+    try {
+      for (;;) {
+        const next = await (source ? pull() : charge?.enter
+          ? ModelFrameSequence.enter(active, charge.enter, first) : first());
+        if ("aborted" in next) throw active.reason;
+        if (next.done) { source = undefined; break; }
+        if (!next.received) continue;
+        const event = next.value;
+        if (event.type !== "message_start" && event.type !== "thinking_block_start" &&
+            !(event.type === "text_delta" && !event.text) && !(event.type === "thinking_delta" && !event.thinking) &&
+            !(event.type === "tool_call_delta" && !event.argsFragment)) timeout.refresh();
+        yield next.value;
+        if (next.value.type === "error") return;
+      }
+      if (this.error) throw this.error;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      const stopped = active.aborted ? active : owner;
+      if (source && !active.aborted) idle.abort(failure ?? this.error);
+      // A generator queues return() behind a pending next(). Start settlement
+      // from the evidence we own without waiting for the transport to exit.
+      const payment = charge && ModelResponse.charge(stopped, () => charge.settle(failure ?? this.error));
+      if (source?.return) {
+        let grace: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const closing = source.return().catch(() => undefined);
+          if (!charge) await Promise.race([closing, new Promise<void>(resolve => {
+            grace = setTimeout(resolve, NON_COOPERATIVE_ABORT_GRACE_MS);
+          })]);
+        } catch { /* A cleanup failure cannot change the accepted evidence. */ }
+        finally { clearTimeout(grace); }
+      }
+      await payment;
+    }
+  }
+}
+
 /** A text or schema answer becomes usable only after exactly one normal terminal frame. */
 export async function collectModelCompletion(
-  stream: AsyncIterable<StreamEvent>,
+  source: AsyncIterable<StreamEvent> | ((active: AbortSignal) => AsyncIterable<StreamEvent>),
   signal?: AbortSignal,
   schemaToolName?: string,
+  maxTextChars = Infinity,
 ): Promise<TextCallLLMResult & { toolCall?: { name: string; input: object } }> {
-  const text: string[] = [];
-  let end: StreamMessageEnd | undefined;
-  let pending: { id: string; name: string; fragments: string[] } | undefined;
-  let toolCall: { name: string; input: object } | undefined;
-  signal?.throwIfAborted();
-  for await (const frame of stream) {
+  const response = new ModelResponse(maxTextChars);
+  const open = typeof source === "function" ? source : () => source;
+  let length = 0;
+  let tool: (StreamToolCallStart & { outputIndex?: number; fragments: string[]; closed: boolean }) | undefined;
+  let invalid: Error | undefined;
+  for await (const frame of response.read(open, signal)) {
     signal?.throwIfAborted();
     if (frame.type === "error") throw frame.error;
-    if (end) throw new Error("Unexpected model data after message_end");
+    // Do not adopt a malformed answer or abandon its eventual bill.
+    if (invalid) continue;
     switch (frame.type) {
-      case "text_delta":
-        text.push(frame.text);
-        break;
-      case "tool_call_start":
-        if (pending || toolCall || !schemaToolName || frame.name !== schemaToolName)
-          throw new Error("Unexpected model tool submission");
-        pending = { id: frame.id, name: frame.name, fragments: [] };
-        break;
-      case "tool_call_delta":
-        if (!pending || pending.id !== frame.id) throw new Error("Unmatched model tool arguments");
-        pending.fragments.push(frame.argsFragment);
-        break;
-      case "tool_call_end": {
-        if (!pending || pending.id !== frame.id) throw new Error("Unmatched model tool submission");
-        const input: unknown = JSON.parse(pending.fragments.join(""));
-        if (!input || typeof input !== "object" || Array.isArray(input))
-          throw new Error("Expected an object from the model");
-        toolCall = { name: pending.name, input };
-        pending = undefined;
+      case "text_delta": {
+        if (frame.refusal) {
+          invalid = new Error("The model declined the requested completion.");
+          break;
+        }
+        length += frame.text.length;
+        if (length > maxTextChars) {
+          const marker = "[... truncated]".slice(0, maxTextChars);
+          return { text: response.text.slice(0, maxTextChars - marker.length).replace(/[\uD800-\uDBFF]$/u, "") + marker };
+        }
         break;
       }
-      case "message_end":
-        end = frame;
+      case "tool_call_start":
+        if (tool || !schemaToolName || frame.name !== schemaToolName || !frame.id ||
+            (frame.sourceIndex !== undefined && frame.sourceIndex !== 0))
+          invalid = new Error("Unexpected model tool submission");
+        else tool = { ...frame, fragments: [], closed: false };
+        break;
+      case "tool_call_delta":
+      case "tool_call_end":
+        if (!tool || tool.closed || tool.id !== frame.id || tool.sourceIndex !== frame.sourceIndex ||
+            tool.outputIndex !== frame.outputIndex) invalid = new Error("Unmatched model tool submission");
+        else if (frame.type === "tool_call_delta") tool.fragments.push(frame.argsFragment);
+        else tool.closed = true;
+        break;
     }
   }
   signal?.throwIfAborted();
-  const reason = end?.rawStopReason ?? end?.stopReason;
-  if (!end || pending || (toolCall ? reason !== "tool_use" : reason !== "end_turn" && reason !== "stop_sequence"))
+  if (invalid) throw invalid;
+  const { end } = response;
+  const reason = response.stopReason;
+  if (!end || (tool ? !tool.closed || reason !== "tool_use" : !response.completeText))
     throw new Error(`Incomplete model response (${reason ?? "missing message_end"})`);
-  return {
-    text: text.join(""),
-    ...(toolCall ? { toolCall } : {}),
-    ...(end.usageAuthoritative !== false && end.usage ? { usage: end.usage } : {}),
-  };
+  const result = { text: response.text, ...(response.reading?.authoritative ? { usage: end.usage } : {}) };
+  if (!tool) return result;
+  const input: unknown = JSON.parse(tool.fragments.join(""));
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Expected an object from the model");
+  return { ...result, toolCall: { name: tool.name, input } };
 }
 
 export type TextCallLLMFn = (
@@ -860,17 +1153,21 @@ export type LLMProviderMetadata = Pick<
   | "protocol"
   | "sourceConnectionId"
   | "sourceOriginKey"
+  | "sourceAuthDomain"
   | "appendOnlyTurnContext"
   | "requiresThinkingReplayInToolRoundtrip"
+  | "modelInputCapabilities"
 >;
 
 /** 供所有 LLMProvider 代理包装层一次性透传只读元数据，避免包装丢协议或来源身份。 */
 export function copyProviderMetadata(provider: LLMProvider): LLMProviderMetadata {
   return {
     ...(provider.protocol !== undefined ? { protocol: provider.protocol } : {}),
+    ...(provider.modelInputCapabilities && { modelInputCapabilities: provider.modelInputCapabilities }),
     ...(provider.sourceConnectionId !== undefined
       ? { sourceConnectionId: provider.sourceConnectionId }
       : {}),
+    ...(provider.sourceAuthDomain && { sourceAuthDomain: provider.sourceAuthDomain }),
     ...(provider.sourceOriginKey !== undefined
       ? { sourceOriginKey: provider.sourceOriginKey }
       : {}),
@@ -890,6 +1187,7 @@ export interface ThinkingSourceTarget {
   readonly protocol?: ModelAdapterId;
   readonly sourceConnectionId?: string;
   readonly sourceOriginKey?: string;
+  readonly sourceAuthDomain?: string;
   readonly model?: string;
 }
 
@@ -898,7 +1196,7 @@ export interface ThinkingSourceTarget {
  * 来源不明的旧记录（缺失 `protocolState`）一律返回 false，绝不冒充同来源。
  */
 export function isSameTrustedThinkingSource(
-  state: ThinkingProtocolState | undefined,
+  state: ThinkingProtocolState | TextProtocolState | undefined,
   target: ThinkingSourceTarget,
 ): boolean {
   if (!state) return false;
@@ -906,7 +1204,7 @@ export function isSameTrustedThinkingSource(
   if (!target.sourceConnectionId || state.sourceConnectionId !== target.sourceConnectionId) {
     return false;
   }
-  if (!target.sourceOriginKey || state.sourceOriginKey !== target.sourceOriginKey) {
+  if (!target.sourceOriginKey || state.sourceOriginKey !== target.sourceOriginKey || state.sourceAuthDomain !== target.sourceAuthDomain) {
     return false;
   }
   return true;

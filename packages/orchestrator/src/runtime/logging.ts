@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { PROCESS_LOG_SOURCE } from "@zhixing-ai/core/interrupt";
 import type { IEventBus } from "@zhixing-ai/core/events";
 import { LOG_FAILURE_FIELDS, type BindLogSource, type LogDraft, type LogRecordPort, type LogRef, type LogSource } from "@zhixing-ai/core/logging";
-import type { AgentEventMap, ChatRequest, StreamEvent } from "@zhixing-ai/core/types";
+import { ModelResponse, type AgentEventMap, type ChatRequest, type StreamEvent } from "@zhixing-ai/core/types";
 import { runContextStorage } from "./run-context.js";
 
 const fields = {
@@ -118,7 +118,8 @@ export async function* observeProviderCall(
   if (child) refs.push({ kind: "task", id: child });
   const started = performance.now();
   let result: LogDraft["result"] = "unknown", error: unknown;
-  let outputChars = 0, inputTokens: number | undefined, outputTokens: number | undefined;
+  const response = new ModelResponse();
+  let outputChars = 0;
   records.record(() => ({ event: "requested", refs, data: {
     model: request.model, provider, messageCount: request.messages.length,
     toolCount: request.tools?.length ?? 0, tools: request.tools?.slice(0, 33).map((tool) => tool.name),
@@ -127,22 +128,21 @@ export async function* observeProviderCall(
   try {
     for await (const item of call(request)) {
       try {
-      if (item.type === "text_delta") outputChars += item.text.length;
-      else if (item.type === "error") { result = "failure"; error = item.error; }
-      else if (item.type === "message_end") {
-        if (result !== "failure") result = "success";
-        inputTokens = item.usage.inputTokens; outputTokens = item.usage.outputTokens;
-      }
+        if (response.accept(item) && item.type === "text_delta") outputChars += item.text.length;
+        if (response.error) { result = "failure"; error = response.error; }
       } catch { /* A malformed observation never changes the provider stream. */ }
       yield item;
     }
+    if (result !== "failure")
+      result = response.completeText || response.stopReason === "tool_use" ? "success" : "failure";
   } catch (cause) {
     result = request.abortSignal?.aborted ? "cancelled" : "failure";
     error = cause;
     throw cause;
   } finally {
+    const reading = response.reading;
     records.record(() => ({ event: "returned", refs,
       result: result === "unknown" && request.abortSignal?.aborted ? "cancelled" : result,
-      data: { model: request.model, provider, error: error instanceof Error ? error.message : error === undefined ? undefined : "模型适配器返回异常", outputChars, inputUnits: inputTokens, outputUnits: outputTokens, duration: performance.now() - started } }));
+      data: { model: request.model, provider, error: error instanceof Error ? error.message : error === undefined ? undefined : "模型适配器返回异常", outputChars, inputUnits: reading?.totalInputTokens, outputUnits: reading?.outputTokens, duration: performance.now() - started } }));
   }
 }

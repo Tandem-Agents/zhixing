@@ -1,13 +1,4 @@
-/**
- * WebFetch distill 模式的 prompt 模板与流式收集器。
- *
- * 切分目的:
- * - prompt 模板独立可调(未来可加多语言/风格变体),与工具主体解耦
- * - collectStream 是通用的 text_delta 累积器,可被其他 light LLM consumer 复用
- *   (如未来 WebSearch 的搜索结果摘要)
- */
-
-import type { StreamEvent } from "@zhixing-ai/core";
+import { collectModelCompletion } from "@zhixing-ai/core/types";
 
 export const DISTILL_SYSTEM_PROMPT = `You extract specific information from web content based on a user's prompt.
 
@@ -28,21 +19,9 @@ export function buildDistillPrompt(url: string, content: string, prompt: string)
 
 /** Stop reading as soon as the summary exceeds the view, including for a slow model. */
 export async function collectStream(
-  stream: AsyncGenerator<StreamEvent, void, undefined>,
+  stream: Parameters<typeof collectModelCompletion>[0],
   maxChars = 100_000,
   signal?: AbortSignal,
 ): Promise<string> {
-  let summary = "";
-  for await (const event of stream) {
-    signal?.throwIfAborted();
-    if (event.type !== "text_delta") continue;
-    const remaining = maxChars - summary.length;
-    summary += event.text.slice(0, remaining);
-    if (event.text.length > remaining) {
-      const marker = "[... truncated]";
-      return summary.slice(0, Math.max(0, maxChars - marker.length)) + marker.slice(0, maxChars);
-    }
-  }
-  signal?.throwIfAborted();
-  return summary;
+  return (await collectModelCompletion(stream, signal, undefined, maxChars)).text;
 }

@@ -1,6 +1,6 @@
 import {
   emptyUsage,
-  getTotalInputTokens,
+  getTotalTokens,
   mergeUsage,
   type TokenUsage,
 } from "../types/llm.js";
@@ -139,11 +139,7 @@ export function sumAdvancementUsage(
     if (review.usage?.judge) judge = mergeUsage(judge, review.usage.judge);
     if (review.usage?.run) run = mergeUsage(run, review.usage.run);
   }
-  const totalTokens =
-    getTotalInputTokens(judge) +
-    judge.outputTokens +
-    getTotalInputTokens(run) +
-    run.outputTokens;
+  const totalTokens = getTotalTokens(judge) + getTotalTokens(run);
   return { judge, run, totalTokens };
 }
 

@@ -1,7 +1,8 @@
 import {
   isTextFileMaterial, isTextProtocolState, isThinkingProtocolState, isToolResultDisposition, isToolOutputRef,
-  type ContentBlock, type Message, type TokenUsage,
+  type ContentBlock, type Message,
 } from "@zhixing-ai/core/types";
+export { isTokenUsageShape as isTokenUsage } from "@zhixing-ai/core/protocol";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -21,27 +22,6 @@ export function hasExactKeys(
 
 export function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
-}
-
-export function isTokenUsage(value: unknown): value is TokenUsage {
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(
-      value,
-      ["inputTokens", "outputTokens"],
-      ["totalInputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"],
-    ) ||
-    !isFiniteNumber(value.inputTokens) ||
-    !isFiniteNumber(value.outputTokens)
-  ) {
-    return false;
-  }
-  return [
-    value.totalInputTokens,
-    value.reasoningTokens,
-    value.cacheReadTokens,
-    value.cacheWriteTokens,
-  ].every((entry) => entry === undefined || isFiniteNumber(entry));
 }
 
 function isContentBlock(value: unknown): value is ContentBlock {

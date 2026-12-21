@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { createRuntimeExecution } from "@zhixing-ai/runtime-host";
+import { createBuiltinToolPort } from "@zhixing-ai/tools-builtin";
+import { adaptMcpHub } from "../../runtime/mcp-runtime-adapter.js";
 import { buildSystemPrompt } from "@zhixing-ai/orchestrator/runtime";
 import { WORKING_MODE_TEXT } from "../workscene-agent-guidance.js";
 import { ZHIXING_IDENTITY, ZHIXING_VALUES } from "../zhixing-agent-profile.js";
@@ -79,20 +82,80 @@ logTools: readonly import("@zhixing-ai/core").ToolDefinition[] = []) {
 describe("Workscene product runtime projection", () => {
   const jobWorkspace = { deviceId: "device-1", bindingRef: "binding-1", workspaceBindingRevision: 3 };
 
+  it("isolates one unsupported MCP schema before signing, mounting or sending a model request", async () => {
+    const callTool = vi.fn(async () => ({ content: "unused" }));
+    const { tools } = adaptMcpHub({
+      catalog: () => [{ server: { serverId: "demo", transport: "http" }, tools: [
+        { name: "time", inputSchema: { type: "object", properties: { when: { type: "string", format: "date-time" } } } },
+        { name: "echo", inputSchema: { type: "object" } },
+      ] }],
+      callTool,
+    } as never);
+    const assembly = fixture(tools as never);
+    const allowed = "mcp__demo__echo", unavailable = "mcp__demo__time";
+    const job = { kind: "agent-turn" as const, prompt: "task", tools: [unavailable] };
+    expect(assembly.jobCapabilities().tools).toContain(allowed);
+    expect(assembly.jobCapabilities().tools).not.toContain(unavailable);
+    expect(() => assembly.job(job, { tools: [unavailable], mcpServers: ["demo"] }, null)).toThrow("unavailable tools");
+    const mounted = assembly.main().runtimeTools.extraTools.filter(tool => tool.name.startsWith("mcp__"));
+    expect(mounted.map(t => t.name)).toEqual([allowed]);
+    const requests: string[][] = [];
+    const engine = createRuntimeExecution({
+      model: () => ({ canContinue: () => false, async *stream(req) {
+        requests.push(req.tools.map(t => t.name));
+        yield { type: "text_delta", text: "ok" };
+        yield { type: "turn_end", stopReason: "end_turn" };
+      } }),
+      tools: (items, workingDirectory) => createBuiltinToolPort(items, { workingDirectory }),
+    });
+    const messages = [{ role: "user", content: [{ type: "text", text: "hello" }] }];
+    const answer = await engine.run({
+      messages, tools: mounted, envelope: {
+        modelInput: { messages }, identity: { turnIndex: 0 }, control: {}, correctness: {}, observation: {},
+      },
+      provider: { id: "fixture", models: [], async *chat() {} }, model: "test",
+      toolContext: { workingDirectory: "." }, systemPrompt: () => "plain",
+    } as never);
+    expect(answer.agentResult.reason).toBe("completed");
+    expect(requests).toEqual([[allowed]]);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
   it("signs only runnable job defaults without a workspace, keeps explicit empty and refuses incompatible grants", () => {
     const assembly = fixture();
     const job = { kind: "agent-turn", prompt: "task" } as const;
     const frozen = assembly.jobCapabilities();
     expect(frozen.tools).not.toContain("read");
+    const selected = (tools: string[]) => assembly.job({ ...job, tools }, { tools, mcpServers: [] }, null);
+    expect(() => selected(["Task"])).toThrow("unavailable tools: Task");
+    expect(selected(["Task", "web_fetch"]).profile.enabledTools).toEqual(["web_fetch", "Task"]);
     expect(assembly.job(job, frozen, null).profile.enabledTools).toContain("web_fetch");
     expect(assembly.job({ ...job, tools: [] }, { tools: [], mcpServers: [] }, null).profile.enabledTools).toEqual([]);
     for (const workspace of [null, undefined])
       expect(() => assembly.job(job, { tools: ["read"], mcpServers: [] }, workspace)).toThrow("unavailable tools");
   });
+  it("uses the signed connection or role before instruction defaults", () => {
+    const assembly = fixture();
+    const job = {
+      kind: "agent-turn", prompt: "task", model: "legacy",
+      modelSelection: { mode: "follow-role", role: "light", maxOutputPreference: 73 },
+    } as const;
+    const grants = { tools: [], mcpServers: [] };
+    const model = { mode: "connection", connectionId: "signed", model: "owned", maxOutputPreference: 71 } as const;
+    const explicit = assembly.job(job, grants, null, model);
+    expect(explicit.modelSelection).toEqual({ ...model, mode: "override" });
+    expect(explicit.modelOverride).toBeUndefined();
+    expect(explicit.primaryRoleOverrides).toBeUndefined();
+    expect(assembly.job(job, grants, null)).toMatchObject({
+      primaryRole: "light", primaryRoleOverrides: { maxOutputPreference: 73 },
+    });
+  });
   it("projects logs into applicable local/remote runtimes while respecting frozen job grants", () => {
     const tools = ["log_search", "log_read"].map(name => ({ name }) as import("@zhixing-ai/core").ToolDefinition);
     const assembly = fixture(undefined, [], [], tools);
     const manifest = assembly.jobCapabilities();
+    expect(() => assembly.job({ kind: "agent-turn", prompt: "trace" },
+      { tools: ["Task", "log_search", "log_read"], mcpServers: [] })).toThrow("unavailable tools: Task");
     for (const projection of [assembly.main(), assembly.scene({ scene: scene().scene, absolutePath: null }), assembly.ephemeral(), assembly.job({ kind: "agent-turn", prompt: "trace" }, manifest)]) {
       for (const tool of tools) expect(projection.runtimeTools.extraTools).toContainEqual(tool);
     }
@@ -334,6 +397,8 @@ describe("Workscene product runtime projection", () => {
     ]);
     expect(restrictedJob.runtimeTools.executionMcpServers).toEqual(["alpha", "beta"]);
     expect(restrictedJob.modelOverride).toBe("job-model");
+    expect(allJob.hasWorkspace).toBe(false);
+    expect(restrictedJob.hasWorkspace).toBe(true);
     const ephemeralPrompt = await ephemeral.windowPrompt.project();
     const jobPrompt = await allJob.windowPrompt.project();
     expect(ephemeralPrompt.content).toBe(
@@ -485,7 +550,7 @@ describe("Anchor conversation runtime routing", () => {
 
   it("uses the first scene snapshot while the reread supplies only the resolved root", async () => {
     const projections = fixture();
-    const issue = vi.fn(async () => ({}) as never);
+    const issue = vi.fn<Parameters<typeof createWorksceneConversationRuntimeFactory>[0]["issue"]>(async () => ({}) as never);
     const projectConversationRuntime = vi
       .fn()
       .mockResolvedValueOnce(scene({
@@ -531,7 +596,7 @@ describe("Anchor conversation runtime routing", () => {
     const create = createWorksceneConversationRuntimeFactory({
       issue,
       projections,
-      projectConversationRuntime: vi.fn(async () => ({ kind: "main" })),
+      projectConversationRuntime: vi.fn(async () => ({ kind: "main" as const })),
       resolveWorkspaceRoot: vi.fn(),
       prepareWorkspaceRoot: vi.fn(),
     });

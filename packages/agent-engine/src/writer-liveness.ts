@@ -1,10 +1,13 @@
 import { ExecutionStartRefusedError, type EngineToolSpec, type ToolCompletedOutcome, type ToolSettlementItem, type WriterIdentity, type WriterStopState } from "./contracts.js";
-import { applyWriterStop, beginWriterRecovery, writersStopped } from "./journal-state-reducer.js";
+import { deliverReceipts } from "./commit-channel.js";
+import { applyWriterStop, beginWriterRecovery, completionReceipt, sameEffect, writerEvidenceEntries, writersStopped,
+  type Completion, type DispatchEvidence, type IssuedWriter } from "./journal-state-reducer.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
 import { type JobInspector, shouldStopJob } from "./job-actions.js";
 import type {
   ExternalJobCancelOutcome,
+  JournalPort,
   ThrownToolExecutionEvidence,
   ToolAcceptedOutcome,
   ToolExecutionOutcome,
@@ -37,6 +40,10 @@ export class BoundedToolAbortError extends Error {
   }
 }
 
+export function normalizeExecution(outcome: ToolExecutionOutcome | string): ToolExecutionOutcome {
+  return typeof outcome === "string" ? { kind: "completed", content: outcome, isError: false } : outcome;
+}
+
 export function completedFields(outcome: ToolCompletedOutcome) {
   // Only copy the declared receipt fields. A tool cannot supply a call identity or a decision.
   const { content, isError, writeReceipt, outputTruncated, outputSha256, totalOutputBytes, spillRef, spillStatus, spillError } = outcome;
@@ -54,12 +61,18 @@ export function completedFields(outcome: ToolCompletedOutcome) {
   };
 }
 
-export function effectOutcomeOf(result: Pick<ToolSettlementItem, "status">) {
-  return result.status === "uncertain" ? "uncertain" : result.status === "ok" ? "committed" : "failed";
+export function committedOutcome(tool: string, outcome?: ToolCompletedOutcome): ToolCompletedOutcome {
+  return outcome ?? { kind: "completed", content: `Reconciled committed effect for "${tool}".` };
+}
+
+export function effectOutcomeOf(result: Pick<ToolSettlementItem, "status" | "writeReceipt">) {
+  if (result.status === "uncertain") return "uncertain";
+  return (result.writeReceipt?.committed ?? result.status === "ok") ? "committed" : "failed";
 }
 
 interface ExecutionContext {
   readonly callKey: string;
+  readonly effectIdempotencyKey: string;
   readonly dispatchPermit: string;
   readonly writer: boolean;
   readonly executionMode?: EngineToolSpec["executionMode"];
@@ -78,7 +91,7 @@ interface ExecutionContext {
 type ExecutionResult = ToolCompletedOutcome | ToolAcceptedOutcome | { kind: "rejected"; error: unknown };
 type ExecutionDecision =
   | { kind: "accepted"; outcome: ToolAcceptedOutcome; stopped: Promise<boolean> }
-  | { kind: "settled"; writerStopped: boolean; finalCommitEpochFenced?: boolean;
+  | { kind: "settled"; writerStopped: boolean; noExternalJob?: true; finalCommitEpochFenced?: boolean;
       fields: Omit<ToolSettlementItem, "kind" | "seq" | "callKey" | "toolName" | "providerCallId"> };
 
 interface NormalizedThrownWriterEvidence {
@@ -166,8 +179,7 @@ function extractThrownWriterEvidence(err: unknown): NormalizedThrownWriterEviden
 }
 
 
-type SaveProof = (writer: IssuedWriter & { readonly callKey: string }, proof: ExternalJobCancelOutcome) => Promise<void>;
-type IssuedWriter = WriterIdentity & { readonly writerEpoch: number };
+type SaveProof = (writer: IssuedWriter & { readonly callKey: string }, proof: DispatchEvidence) => Promise<void>;
 export type WriterUpdate = Omit<Extract<import("./contracts.js").JournalRecord["entry"], { kind: "writer_state_update" }>, "kind">;
 
 function matchesAcceptance(job: ToolAcceptedOutcome, ctx: ExecutionContext) {
@@ -182,35 +194,45 @@ export class RunWriterLivenessGuard {
     private readonly saveProof?: SaveProof,
   ) {}
 
-  withProofPublisher(saveProof: SaveProof) {
-    return new RunWriterLivenessGuard(this.tracker, this.runId, saveProof);
+  withJournal(journal: JournalPort, refresh?: SaveProof) {
+    const { runId } = this;
+    return new RunWriterLivenessGuard(this.tracker, runId, async (issued, proof) => {
+      await deliverReceipts(journal, runId, head => writerEvidenceEntries(head, issued, proof),
+        () => refresh?.(issued, proof).catch(() => undefined));
+    });
   }
 
   /** Publish evidence with the outcome. After displacement relay only the
    * proof for the original permit, never a stale settlement or a new grant. */
-  async publish<T extends WriterUpdate>(owner: IssuedWriter | undefined, update: T,
-    save?: (entry: T) => Promise<void | false> | void) {
+  async publish<T extends WriterUpdate, R = void | false>(owner: IssuedWriter | undefined, update: T,
+    save?: (entry: T) => Promise<R> | R) {
     let received = false;
     try {
       const answer = await save?.(update);
       received = !!save && answer !== false;
       return answer;
     } finally {
+      const result = update.settledSnapshot;
       if (!received && owner) void this.relayProof({
         ...owner, callKey: update.callKey, jobId: update.jobId ?? owner.jobId,
       }, {
         writerStopped: update.writerLiveness === "terminated_verified",
+        noExternalJob: update.noExternalJob,
         finalCommitEpochFenced: update.finalCommitEpochFenced,
-      });
+      }, result?.executionStarted && (result.status === "ok" || result.status === "error") ? result : undefined);
     }
   }
 
-  relayProof(writer: IssuedWriter & { readonly callKey: string }, evidence: ExternalJobCancelOutcome) {
+  relayProof(writer: IssuedWriter & { readonly callKey: string }, evidence: Omit<DispatchEvidence, "completion">, result?: Completion) {
     // Failure to publish is not proof of a stop.
     const writerStopped = evidence.writerStopped === true;
     const finalCommitEpochFenced = evidence.finalCommitEpochFenced === true;
-    if (writerStopped || finalCommitEpochFenced || writer.jobId !== undefined)
-      return this.saveProof?.(writer, { writerStopped, finalCommitEpochFenced }).catch(() => undefined);
+    const noExternalJob = evidence.noExternalJob === true;
+    const { callKey, writerEpoch, dispatchPermit, dispatchVersion, jobId } = writer;
+    if (result || writerStopped || finalCommitEpochFenced || noExternalJob || jobId !== undefined)
+      return this.saveProof?.({ callKey, writerEpoch, dispatchPermit, dispatchVersion, jobId }, {
+        writerStopped, finalCommitEpochFenced, noExternalJob, completion: result && completionReceipt(result),
+      });
   }
 
   confirmJobStopped(callKey: string, jobId: string, dispatchPermit?: string, dispatchVersion?: number): void {
@@ -249,8 +271,13 @@ export class RunWriterLivenessGuard {
     }
     if (result.kind === "completed") {
       if (writer) this.recordLocalStoppedNoJob(callKey, dispatchPermit);
+      if (!sameEffect(ctx, result)) return {
+        kind: "settled", writerStopped: true, noExternalJob: true,
+        fields: { status: writer ? "uncertain" : "error", executionStarted: true, isError: true,
+          content: [{ type: "text", text: "The tool returned a receipt for a different operation." }] },
+      };
       const fields = completedFields(result);
-      return { kind: "settled", writerStopped: true,
+      return { kind: "settled", writerStopped: true, noExternalJob: true,
         fields: ctx.priorEffectUnknown && fields.isError && !result.writeReceipt?.committed
           ? { ...fields, status: "uncertain" } : fields };
     }
@@ -259,13 +286,14 @@ export class RunWriterLivenessGuard {
     // Completion can race nested settlement after the grace timer wins.
     const pending = bounded?.onExecOutcome;
     const evidence = extractThrownWriterEvidence(pending ? undefined : error);
+    const noExternalJob = !invoked || evidence.noExternalJob;
     const writerStopped = !writer || !invoked || evidence.writerStopped;
     const uncertain = ctx.priorEffectUnknown || (invoked && !evidence.effectFailedCleanly &&
       (writer || (!!pending && ctx.executionMode === "background_job")));
     if (writer) {
       // A still-running call may yet identify its job. Until then it remains in flight.
       if (!pending) this.recordLocalOutcome(callKey, {
-        writerStopped, jobOutcome: !invoked || evidence.noExternalJob ? "no_job" : "unknown_job",
+        writerStopped, jobOutcome: noExternalJob ? "no_job" : "unknown_job",
       }, dispatchPermit);
       if (!writerStopped && releaseLockOnce) this.tracker.registerLiveWriterLock(this.runId, callKey, releaseLockOnce);
     }
@@ -280,7 +308,7 @@ export class RunWriterLivenessGuard {
       ? peer ? "terminated_by_peer_call" : !invoked && ctx.durabilityBlocked ? "durability_required"
         : aborted ? "cancelled_before_dispatch" : "dispatch_failed" : undefined);
     return {
-      kind: "settled", writerStopped, finalCommitEpochFenced: evidence.finalCommitEpochFenced, fields: {
+      kind: "settled", writerStopped, ...(noExternalJob && { noExternalJob: true }), finalCommitEpochFenced: evidence.finalCommitEpochFenced, fields: {
         status, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
         isError: reason !== "terminated_by_peer_call",
         ...(reason ? { notStartedReason: reason } : {}),
@@ -295,12 +323,12 @@ export class RunWriterLivenessGuard {
     const { callKey, dispatchPermit } = ctx;
     const { ownerEpoch, deadlineMs, targetResources, jobId } = outcome;
     const owner = { callKey, writerEpoch: ownerEpoch, dispatchPermit, jobId };
-    void this.relayProof(owner, outcome);
+    void this.relayProof(owner, { finalCommitEpochFenced: outcome.finalCommitEpochFenced });
     const decision = await ctx.inspectJob?.(callKey, jobId, { dispatchPermit, ownerEpoch, deadlineMs, targetResources });
     if (decision?.kind === "leave") return;
-    if (decision?.kind === "receipt" && decision.writerStopped) {
+    if (decision?.kind === "stopped") {
+      this.tracker.bindWriterJobId(this.runId, callKey, jobId);
       this.confirmJobStopped(callKey, jobId, dispatchPermit);
-      await this.relayProof(owner, { writerStopped: true });
       return;
     }
     await this.retainOrReleaseAcceptedJobLock({
@@ -311,21 +339,25 @@ export class RunWriterLivenessGuard {
   private observeLate(outcome: Promise<LateToolExecutionResult>, ctx: ExecutionContext): void {
     const { callKey, dispatchPermit } = ctx;
     void outcome.then(async result => {
-      if (result.kind === "resolved" && typeof result.outcome !== "string") {
-        if (result.outcome.kind === "accepted") {
-          if (matchesAcceptance(result.outcome, ctx)) await this.finishLateJob(result.outcome, ctx);
+      let completed: ToolCompletedOutcome | undefined;
+      if (result.kind === "resolved") {
+        const response = normalizeExecution(result.outcome);
+        if (response.kind === "accepted") {
+          if (matchesAcceptance(response, ctx)) await this.finishLateJob(response, ctx);
           return;
         }
-        if (result.outcome.kind !== "completed") return;
+        if (response.kind !== "completed") return;
+        completed = response;
       }
-      if (!ctx.writer) return;
       const facts = result.kind === "rejected" ? extractThrownWriterEvidence(result.error) : undefined;
       const writerStopped = facts?.writerStopped ?? true;
-      this.recordLocalOutcome(callKey, {
-        writerStopped, jobOutcome: !facts || facts.noExternalJob ? "no_job" : "unknown_job",
+      const noExternalJob = !facts || facts.noExternalJob;
+      if (ctx.writer) this.recordLocalOutcome(callKey, {
+        writerStopped, jobOutcome: noExternalJob ? "no_job" : "unknown_job",
       }, dispatchPermit);
-      if (!ctx.releaseLockOnce || !writerStopped)
-        await this.relayProof({ callKey, writerEpoch: ctx.writerEpoch, dispatchPermit }, facts ?? { writerStopped });
+      if (ctx.writer || noExternalJob)
+        await this.relayProof({ callKey, writerEpoch: ctx.writerEpoch, dispatchPermit },
+          facts ?? { writerStopped, noExternalJob }, ctx.writer ? completed : undefined);
     }).catch(() => undefined);
   }
 
@@ -369,7 +401,7 @@ export class RunWriterLivenessGuard {
         dispatchPermit, controllerEpoch, attached: true, ownerEpoch: outcome.ownerEpoch,
         deadlineMs: outcome.deadlineMs, targetResources: outcome.targetResources,
       }).then(async action => {
-        if (action.kind === "receipt" && action.writerStopped) releaseUnified();
+        if (action.kind === "stopped") releaseUnified();
         if (action.kind !== "stop") return;
         await this.retainOrReleaseAcceptedJobLock({
           callKey, dispatchPermit, outcome: { ...outcome, controlHandle: handle }, tryCancel: true, late: true,
@@ -390,7 +422,7 @@ export class RunWriterLivenessGuard {
         dispatchPermit, controllerEpoch: input.controllerEpoch, ownerEpoch: outcome.ownerEpoch,
         deadlineMs: outcome.deadlineMs, targetResources: outcome.targetResources,
       });
-      if (action.kind === "receipt" && action.writerStopped) releaseUnified();
+      if (action.kind === "stopped") releaseUnified();
       if (action.kind !== "stop") return verified;
     }
     const cancelled = Promise.resolve().then(() => handle.cancel!()).then(
@@ -398,7 +430,7 @@ export class RunWriterLivenessGuard {
         if (res?.writerStopped === true) return releaseUnified();
         if (res?.finalCommitEpochFenced === true)
           return this.relayProof({ callKey, writerEpoch: outcome.ownerEpoch, dispatchPermit,
-            dispatchVersion: input.dispatchVersion, jobId: outcome.jobId }, res);
+            dispatchVersion: input.dispatchVersion, jobId: outcome.jobId }, { finalCommitEpochFenced: true });
       }, () => undefined,
     );
     let graceTimer: ReturnType<typeof setTimeout> | undefined;

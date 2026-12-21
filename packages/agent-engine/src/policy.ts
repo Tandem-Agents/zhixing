@@ -155,6 +155,31 @@ export class IntersectedSubRunPolicyGate implements PolicyGate {
   }
 }
 
+/** Intersect the disposition of a pending approval once, when the child is accepted. */
+export function childApprovalPolicy(parent?: UnattendedApprovalPolicy, child?: UnattendedApprovalPolicy): UnattendedApprovalPolicy | undefined {
+  if (!child || parent?.mode === "auto_deny") return parent;
+  if (child.mode === "auto_deny") return child;
+  const profile = (policy?: UnattendedApprovalPolicy) =>
+    policy?.mode === "narrow_allow_within_profile" ? policy.allowedTools : undefined;
+  const approval = (policy?: UnattendedApprovalPolicy) => !policy ? "interactive" as const :
+    policy.mode === "park_for_assignee" ? policy : policy.mode === "narrow_allow_within_profile" ? policy.approval : undefined;
+  const left = profile(parent), right = profile(child);
+  const allowedTools = left && right ? left.filter(name => right.includes(name)) : left ?? right;
+  const a = approval(parent), b = approval(child);
+  if (a && b && a !== "interactive" && b !== "interactive" && a.assignee !== b.assignee)
+    return { mode: "auto_deny", reason: "Approval assignees disagree." };
+  const ticket = a && a !== "interactive" ? a : b;
+  if (ticket && ticket !== "interactive") {
+    const required = {
+      assignee: ticket.assignee,
+      maxApprovalWaitMs: Math.min(ticket.maxApprovalWaitMs, b && b !== "interactive" ? b.maxApprovalWaitMs : Infinity),
+    };
+    return allowedTools ? { mode: "narrow_allow_within_profile", allowedTools, approval: required }
+      : { mode: "park_for_assignee", ...required };
+  }
+  return { mode: "narrow_allow_within_profile", allowedTools: allowedTools ?? [], ...((a || b) && { approval: "interactive" as const }) };
+}
+
 /**
  * Wraps any `PolicyGate` with declarative unattended approval handling (§4.2 4.1):
  *   - NEVER overrides an explicit `deny` from `baseGate` (zero privilege escalation);
@@ -181,21 +206,20 @@ export function wrapPolicyGateWithUnattendedPolicy(
         policyRev: decision.policyRev,
       };
     }
-    if (policy.mode === "narrow_allow_within_profile") {
-      if (narrowAllowed?.has(toolName)) {
-        return {
-          decision: "allow",
-          policyRev: decision.policyRev,
-          ...(decision.terminateAfterCall ? { terminateAfterCall: true } : {}),
-        };
-      }
+    if (narrowAllowed && !narrowAllowed.has(toolName)) {
       return {
         decision: "deny",
         reason: `Unattended narrow profile denied approval-required tool "${toolName}".`,
         policyRev: decision.policyRev,
       };
     }
-    const maxDeadline = Date.now() + Math.max(1, Math.floor(policy.maxApprovalWaitMs));
+    const approval = policy.mode === "park_for_assignee" ? policy : policy.approval;
+    if (!approval) return {
+      decision: "allow", policyRev: decision.policyRev,
+      ...(decision.terminateAfterCall ? { terminateAfterCall: true } : {}),
+    };
+    if (approval === "interactive") return decision;
+    const maxDeadline = Date.now() + Math.max(1, Math.floor(approval.maxApprovalWaitMs));
     const boundedDeadline =
       Number.isFinite(decision.ticket.deadlineMs) && decision.ticket.deadlineMs > 0
         ? Math.min(decision.ticket.deadlineMs, maxDeadline)
@@ -204,7 +228,7 @@ export function wrapPolicyGateWithUnattendedPolicy(
       ...decision,
       ticket: {
         ...decision.ticket,
-        subject: policy.assignee,
+        subject: approval.assignee,
         deadlineMs: boundedDeadline,
         requiresCrossRestartDurability: true,
       },
@@ -222,7 +246,7 @@ export function wrapPolicyGateWithUnattendedPolicy(
     },
     async reauthorizeOnAcquire(ctx) {
       const dec = await recheckPolicy(baseGate, ctx);
-      if (ctx.approvedRequestId !== undefined && policy.mode === "narrow_allow_within_profile") return dec;
+      if (ctx.approvedRequestId !== undefined && policy.mode === "narrow_allow_within_profile" && !policy.approval) return dec;
       return transform(dec, ctx.toolName);
     },
   };

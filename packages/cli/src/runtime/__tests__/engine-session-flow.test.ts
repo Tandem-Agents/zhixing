@@ -6,7 +6,8 @@ import type { AgentEventMap } from "../../../../core/src/types/agent-events.js";
 import type { LLMProvider, TokenUsage } from "../../../../core/src/types/llm.js";
 import type { ToolDefinition } from "../../../../core/src/types/tools.js";
 import { userMessage } from "../../../../core/src/types/messages.js";
-import { exerciseSession, openSession } from "./engine-probe.js";
+import { exerciseSession, gate, openSession } from "./engine-probe.js";
+import { TerminalOutputProjection } from "../../terminal/output.js";
 import { MockLLMProvider, mockTextProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import { COMMITMENT_SIGNAL } from "@zhixing-ai/core/types";
 import type { Probe } from "./engine-probe.js";
@@ -39,8 +40,14 @@ function baseParams(provider: LLMProvider, overrides?: Partial<Probe>): Probe {
   };
 }
 
-function filterYields(yields: AgentYield[], type: AgentYield["type"]): AgentYield[] {
-  return yields.filter((y) => y.type === type);
+function filterYields<T extends AgentYield["type"]>(yields: AgentYield[], type: T) {
+  return yields.filter((y): y is Extract<AgentYield, { type: T }> => y.type === type);
+}
+
+function receivedToolResult(provider: MockLLMProvider) {
+  const result = provider.calls[1]?.messages.at(-1)?.content[0];
+  if (result?.type !== "tool_result") throw Error("missing tool result on second request");
+  return result;
 }
 
 // ─── 测试 ───
@@ -57,7 +64,9 @@ describe("引擎", () => {
         boundary === 1 ? [incoming] : [],
       );
       const close = vi.fn(async () => {});
-      const { result } = await exerciseSession(baseParams(provider, { inputPort: { receive, close } }));
+      const { result, yields } = await exerciseSession(baseParams(provider, { inputPort: { receive, close } }));
+      expect(yields.map(event => event.type === "text_delta" ? event.text : event.type))
+        .toEqual(["first", "assistant_message", "second", "assistant_message"]);
       expect(result.reason).toBe("completed");
       expect(result.usage).toMatchObject({ inputTokens: 200, outputTokens: 100 });
       expect(provider.calls[0]!.messages).toEqual([userMessage("Hello")]);
@@ -145,7 +154,7 @@ describe("引擎", () => {
 
       const textDeltas = filterYields(yields, "text_delta");
       expect(textDeltas).toHaveLength(1);
-      expect(textDeltas[0].type === "text_delta" && textDeltas[0].text).toBe("你好，世界！");
+      expect(textDeltas[0]!.text).toBe("你好，世界！");
 
       const assistantMsgs = filterYields(yields, "assistant_message");
       expect(assistantMsgs).toHaveLength(1);
@@ -207,9 +216,9 @@ describe("引擎", () => {
       } as unknown as LLMProvider;
       const eventBus = new EventBus<AgentEventMap>();
       const runEndPayloads: Array<{ reason: string; errorType?: string }> = [];
-      eventBus.on("agent:run_end", (data) =>
-        runEndPayloads.push({ reason: data.reason, errorType: data.errorType }),
-      );
+      eventBus.on("agent:run_end", (data) => {
+        runEndPayloads.push({ reason: data.reason, errorType: data.errorType });
+      });
 
       const { result } = await exerciseSession(baseParams(provider, { eventBus }));
 
@@ -222,7 +231,7 @@ describe("引擎", () => {
       const provider = mockTextProvider("ok");
       const eventBus = new EventBus<AgentEventMap>();
       const runEndPayloads: AgentEventMap["agent:run_end"][] = [];
-      eventBus.on("agent:run_end", (data) => runEndPayloads.push(data));
+      eventBus.on("agent:run_end", (data) => { runEndPayloads.push(data); });
 
       await exerciseSession(baseParams(provider, { eventBus }));
 
@@ -250,16 +259,16 @@ describe("引擎", () => {
       // 验证工具事件序列
       const toolStarts = filterYields(yields, "tool_start");
       expect(toolStarts).toHaveLength(1);
-      expect(toolStarts[0].type === "tool_start" && toolStarts[0].name).toBe("read_file");
+      expect(toolStarts[0]!.name).toBe("read_file");
 
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      expect(toolEnds[0].type === "tool_end" && toolEnds[0].result.content).toBe("Content of /a.txt");
+      expect(toolEnds[0]!.result.content).toBe("Content of /a.txt");
 
       // 验证 turn_complete
       const turns = filterYields(yields, "turn_complete");
       expect(turns).toHaveLength(1);
-      expect(turns[0].type === "turn_complete" && turns[0].turnCount).toBe(1);
+      expect(turns[0]!.turnCount).toBe(1);
 
       // LLM 被调用了两次
       expect(provider.callCount).toBe(2);
@@ -303,15 +312,15 @@ describe("引擎", () => {
     }));
     const drive = (async () => {
       for await (const event of openSession(baseParams(provider, { tools }))) {
-        if (event.type === "tool_end") ended.push(event.id);
+        if (event.type === "tool_end") ended.push(event.name);
       }
     })();
     try {
-      await vi.waitFor(() => expect(ended).toEqual([fast]), { timeout: 3000 });
+      await vi.waitFor(() => expect(ended).toEqual(["read_" + fast]), { timeout: 3000 });
       expect([...started].sort()).toEqual(["a", "b"]);
       expect(provider.calls).toHaveLength(1);
     } finally { release(); await drive; }
-    expect(ended).toEqual([fast, fast === "a" ? "b" : "a"]);
+    expect(ended).toEqual(["read_" + fast, fast === "a" ? "read_b" : "read_a"]);
     const results = provider.calls[1]!.messages.flatMap(m => m.content.flatMap(block =>
       block.type === "tool_result" ? [block.toolUseId] : []));
     expect(results).toEqual(["a", "b"]);
@@ -525,20 +534,13 @@ describe("引擎", () => {
       // 工具返回了错误
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.isError).toBe(true);
-        expect(toolEnds[0].result.content).toContain("disk full");
-      }
+      expect(toolEnds[0]!.result.isError).toBe(true);
+      expect(toolEnds[0]!.result.content).toContain("disk full");
 
       // LLM 第二次调用收到了错误的 tool_result
       expect(provider.callCount).toBe(2);
-      const secondCall = provider.calls[1];
-      const lastMsg = secondCall.messages[secondCall.messages.length - 1];
-      const toolResult = lastMsg.content[0];
-      expect(toolResult.type).toBe("tool_result");
-      if (toolResult.type === "tool_result") {
-        expect(toolResult.isError).toBe(true);
-      }
+      const toolResult = receivedToolResult(provider);
+      expect(toolResult.isError).toBe(true);
     });
 
     it("user-facing 错误 → tool_result 原样使用 error.message，不加前缀", async () => {
@@ -579,24 +581,17 @@ describe("引擎", () => {
       // 查看 tool_end 的 content——应该是 user-facing 原文，无前缀
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.isError).toBe(true);
-        const content = toolEnds[0].result.content;
-        expect(content).not.toContain("Tool execution failed");
-        expect(content).toContain("用户拒绝了这次工具调用");
-        expect(content).toContain("不要用 rm -rf，改用 rm -i");
-      }
+      expect(toolEnds[0]!.result.isError).toBe(true);
+      const content = toolEnds[0]!.result.content;
+      expect(content).not.toContain("Tool execution failed");
+      expect(content).toContain("用户拒绝了这次工具调用");
+      expect(content).toContain("不要用 rm -rf，改用 rm -i");
 
       // LLM 第二次调用应该看到原始反馈（用于自我纠错）
       expect(provider.callCount).toBe(2);
-      const secondCall = provider.calls[1];
-      const lastMsg = secondCall.messages[secondCall.messages.length - 1];
-      const toolResult = lastMsg.content[0];
-      expect(toolResult.type).toBe("tool_result");
-      if (toolResult.type === "tool_result") {
-        expect(toolResult.content).toContain("不要用 rm -rf，改用 rm -i");
-        expect(toolResult.content).not.toContain("Tool execution failed");
-      }
+      const toolResult = receivedToolResult(provider);
+      expect(toolResult.content).toContain("不要用 rm -rf，改用 rm -i");
+      expect(toolResult.content).not.toContain("Tool execution failed");
     });
 
     it("工具未找到 → 错误作为 tool_result 返回给 LLM", async () => {
@@ -611,10 +606,8 @@ describe("引擎", () => {
 
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.isError).toBe(true);
-        expect(toolEnds[0].result.content).toContain('Unknown tool "nonexistent"');
-      }
+      expect(toolEnds[0]!.result.isError).toBe(true);
+      expect(toolEnds[0]!.result.content).toContain('Unknown tool "nonexistent"');
     });
 
     it("工具返回 isError=true → 作为错误 tool_result 返回，不终止循环", async () => {
@@ -653,21 +646,14 @@ describe("引擎", () => {
       // 1. tool_end yield 保留原始 ToolResult（含 committedToUser，供 REPL/渲染层使用）
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.committedToUser).toBe(true);
-      }
+      expect(toolEnds[0]!.result.committedToUser).toBe(true);
 
       // 2. 传递给 LLM 的 tool_result 消息 content 末尾必须含 COMMITMENT_SIGNAL
       //    （这是 LLM 实际"看到"的抑制信号）
       expect(provider.callCount).toBe(2);
-      const secondCall = provider.calls[1];
-      const lastMsg = secondCall.messages[secondCall.messages.length - 1];
-      const toolResult = lastMsg.content[0];
-      expect(toolResult.type).toBe("tool_result");
-      if (toolResult.type === "tool_result") {
-        expect(toolResult.content).toContain("Task created successfully");
-        expect(toolResult.content).toContain(COMMITMENT_SIGNAL);
-      }
+      const toolResult = receivedToolResult(provider);
+      expect(toolResult.content).toContain("Task created successfully");
+      expect(toolResult.content).toContain(COMMITMENT_SIGNAL);
     });
 
     it("committedToUser 缺失或 false → 不附加 COMMITMENT_SIGNAL", async () => {
@@ -683,12 +669,8 @@ describe("引擎", () => {
       const { result } = await exerciseSession(baseParams(provider, { tools: [normalTool] }));
 
       expect(result.reason).toBe("completed");
-      const secondCall = provider.calls[1];
-      const lastMsg = secondCall.messages[secondCall.messages.length - 1];
-      const toolResult = lastMsg.content[0];
-      if (toolResult.type === "tool_result") {
-        expect(toolResult.content).not.toContain(COMMITMENT_SIGNAL);
-      }
+      const toolResult = receivedToolResult(provider);
+      expect(toolResult.content).not.toContain(COMMITMENT_SIGNAL);
     });
   });
 
@@ -697,6 +679,68 @@ describe("引擎", () => {
   // ──────────────────────────────────────
 
   describe("流式事件", () => {
+    it.each(["live", "slow", "backlog"] as const)("orders each response at the terminal (%s)", async pace => {
+      const acknowledged = gate(), second = gate(), resume = gate(), buffered = gate();
+      const shown: string[] = [], gaps: unknown[] = [], events: AgentYield[] = [];
+      const output = new TerminalOutputProjection(async part => {
+        if (part.role === "assistant") shown.push(part.text);
+      }, async () => {}, async error => { gaps.push(error); },
+      { last: 0, work: action => action(), amend: async () => {}, seal: async () => {} });
+      const release = output.hold();
+      const read = vi.fn(async () => ({ content: "read-ok" }));
+      let attempts = 0;
+      const run = openSession(baseParams(mockTextProvider("unused"), {
+        tools: [makeTool("read", read)],
+        deps: { async *callLLM() {
+          const usage = { inputTokens: 2, outputTokens: 1 };
+          if (++attempts === 1) {
+            yield { type: "text_delta", text: "A" };
+            yield { type: "tool_call_start", id: "key", name: "read" };
+            yield { type: "tool_call_delta", id: "key", argsFragment: "{}" };
+            yield { type: "tool_call_end", id: "key" };
+            await acknowledged.promise;
+            yield { type: "text_delta", blockId: "same", text: "B" };
+            yield { type: "message_end", stopReason: "tool_use", usage };
+          } else {
+            second.resolve();
+            if (pace !== "backlog") await resume.promise;
+            yield { type: "text_delta", blockId: "same", text: "CD" };
+            buffered.resolve();
+            yield { type: "message_end", stopReason: "end_turn", usage };
+          }
+        } },
+      }));
+      try {
+        for (;;) {
+          const next = await run.next();
+          if (next.done) { expect(next.value.reason).toBe("completed"); break; }
+          const delta = next.value;
+          events.push(delta);
+          const notification = { conversationId: "c", sessionId: "c", turnId: "t", delta };
+          output.accept(delta, { kind: "delta", conversationId: "c", turnId: "t", notification });
+          if (delta.type === "tool_start") {
+            acknowledged.resolve();
+            if (pace !== "live") await second.promise;
+            if (pace === "backlog") await buffered.promise;
+          }
+          if (delta.type === "turn_complete") resume.resolve();
+        }
+        output.end("c", "t");
+        release(); await output.drain();
+        expect([attempts, read.mock.calls.length]).toEqual([2, 1]);
+        const starts = filterYields(events, "tool_start");
+        expect(starts).toHaveLength(1);
+        expect(filterYields(events, "tool_end")).toMatchObject([{ id: starts[0]!.id, result: { content: "read-ok" } }]);
+        expect(gaps).toEqual([]);
+        expect(shown.join("")).toBe("ABCD");
+        expect(events.flatMap(e => e.type === "text_delta" ? [e.text] : e.type === "turn_complete" ? ["turn"] :
+          e.type === "assistant_message" ? [e.message.content.flatMap(b => b.type === "text" ? [b.text] : []).join("")] : []))
+          .toEqual(["A", "B", "AB", "turn", "CD", "CD"]);
+      } finally {
+        acknowledged.resolve(); resume.resolve(); release(); await output.close();
+      }
+    });
+
     it("消费者通过手动迭代接收完整事件序列", async () => {
       const provider = new MockLLMProvider([
         { toolCalls: [{ id: "tc1", name: "echo", input: { msg: "hi" } }] },
@@ -733,10 +777,24 @@ describe("引擎", () => {
     expect(firstAssistantIdx).toBeLessThan(turnCompleteIdx);
     expect(events[firstAssistantIdx]).toMatchObject({ type: "assistant_message",
       message: { content: [expect.objectContaining({ type: "tool_use", id: "tc1", name: "echo" })] } });
-    expect(events[toolStartIdx]).toMatchObject({id:"tc1",name:"echo",input:{msg:"hi"}});
-    expect(events[toolEndIdx]).toMatchObject({id:"tc1",name:"echo"});
+    const start = events[toolStartIdx];
+    if (start?.type !== "tool_start") throw Error("missing start");
+    expect(start).toMatchObject({ id: expect.any(String), name: "echo", input: { msg: "hi" } });
+    expect(events[toolEndIdx]).toMatchObject({ id: start.id, name: "echo" });
       expect(toolStartIdx).toBeLessThan(toolEndIdx);
       expect(toolEndIdx).toBeLessThan(turnCompleteIdx);
+    });
+
+    it("ends live thinking at the originating reply when an input arrives at natural close", async () => {
+      const provider = new MockLLMProvider([{ thinking: "first" }, { thinking: "next", text: "answer" }]);
+      const { yields, result } = await exerciseSession(baseParams(provider, {
+        inputPort: { receive: async ({ boundary }) => boundary === 1 ? [userMessage("follow-up")] : [], close: async () => {} },
+      }));
+      expect(result.reason).toBe("completed");
+      expect(yields.map(e => e.type === "thinking_delta" ? e.thinking : e.type)).toEqual([
+        "thinking_block_start", "first", "thinking_block_end", "assistant_message",
+        "thinking_block_start", "next", "thinking_block_end", "text_delta", "assistant_message",
+      ]);
     });
 
     it("thinking_delta 正确传递", async () => {
@@ -754,7 +812,7 @@ describe("引擎", () => {
       ]);
       const thinkingDeltas = filterYields(yields, "thinking_delta");
       expect(thinkingDeltas).toHaveLength(1);
-      expect(thinkingDeltas[0].type === "thinking_delta" && thinkingDeltas[0].thinking).toBe(
+      expect(thinkingDeltas[0]!.thinking).toBe(
         "Let me think about this...",
       );
     });
@@ -766,12 +824,10 @@ describe("引擎", () => {
 
       const assistantMsgs = filterYields(yields, "assistant_message");
       expect(assistantMsgs).toHaveLength(1);
-      if (assistantMsgs[0].type === "assistant_message") {
-        const msg = assistantMsgs[0].message;
-        expect(msg.content).toHaveLength(2);
-        expect(msg.content[0].type).toBe("thinking");
-        expect(msg.content[1].type).toBe("text");
-      }
+      const msg = assistantMsgs[0]!.message;
+      expect(msg.content).toHaveLength(2);
+      expect(msg.content[0]!.type).toBe("thinking");
+      expect(msg.content[1]!.type).toBe("text");
     });
   });
 
@@ -837,10 +893,10 @@ describe("引擎", () => {
       );
 
       expect(toolEvents).toHaveLength(2);
-      expect(toolEvents[0].name).toBe("tool:call_start");
-      expect(toolEvents[1].name).toBe("tool:call_end");
+      expect(toolEvents[0]!.name).toBe("tool:call_start");
+      expect(toolEvents[1]!.name).toBe("tool:call_end");
 
-      const endData = toolEvents[1].data as { success: boolean; resultSize: number };
+      const endData = toolEvents[1]!.data as { success: boolean; resultSize: number };
       expect(endData.success).toBe(true);
       expect(endData.resultSize).toBeGreaterThan(0);
     });
@@ -920,18 +976,18 @@ describe("引擎", () => {
       );
 
       expect(provider.calls).toHaveLength(1);
-      const req = provider.calls[0];
+      const req = provider.calls[0]!;
       expect(req.model).toBe("claude-sonnet");
       expect(req.systemPrompt).toBe("You are helpful");
       expect(req.tools).toHaveLength(1);
-      expect(req.tools![0].name).toBe("my_tool");
+      expect(req.tools![0]!.name).toBe("my_tool");
     });
 
     it("无工具时 tools 为 undefined", async () => {
       const provider = mockTextProvider("OK");
       await exerciseSession(baseParams(provider, { tools: [] }));
 
-      expect(provider.calls[0].tools).toBeUndefined();
+      expect(provider.calls[0]!.tools).toBeUndefined();
     });
 
     it("多轮调用中消息历史正确积累", async () => {
@@ -943,13 +999,13 @@ describe("引擎", () => {
       await exerciseSession(baseParams(provider, { tools: [makeTool("t")] }));
 
       // 第一次调用：[user message]
-      expect(provider.calls[0].messages).toHaveLength(1);
+      expect(provider.calls[0]!.messages).toHaveLength(1);
 
       // 第二次调用：[user message, assistant(tool_use), user(tool_result)]
-      expect(provider.calls[1].messages).toHaveLength(3);
-      expect(provider.calls[1].messages[1].role).toBe("assistant");
-      expect(provider.calls[1].messages[2].role).toBe("user");
-      expect(provider.calls[1].messages[2].content[0].type).toBe("tool_result");
+      expect(provider.calls[1]!.messages).toHaveLength(3);
+      expect(provider.calls[1]!.messages[1]!.role).toBe("assistant");
+      expect(provider.calls[1]!.messages[2]!.role).toBe("user");
+      expect(provider.calls[1]!.messages[2]!.content[0]!.type).toBe("tool_result");
     });
   });
 
@@ -1049,19 +1105,13 @@ describe("引擎", () => {
 
       const toolEnds = filterYields(yields, "tool_end");
       expect(toolEnds).toHaveLength(1);
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.content).toContain("[output_truncated:");
-        expect(toolEnds[0].result.content.split("\n")[0]).toBe("x".repeat(50));
-        expect(toolEnds[0].result.content.length).toBeLessThan(200);
-      }
+      expect(toolEnds[0]!.result.content).toContain("[output_truncated:");
+      expect(toolEnds[0]!.result.content.split("\n")[0]).toBe("x".repeat(50));
+      expect(toolEnds[0]!.result.content.length).toBeLessThan(200);
 
       // 截断后的结果也传递给了 LLM
-      const secondCall = provider.calls[1];
-      const toolResultMsg = secondCall.messages[secondCall.messages.length - 1];
-      const toolResult = toolResultMsg.content[0];
-      if (toolResult.type === "tool_result") {
-        expect(toolResult.content).toContain("[output_truncated:");
-      }
+      const toolResult = receivedToolResult(provider);
+      expect(toolResult.content).toContain("[output_truncated:");
     });
 
     it("未超出 maxResultChars 时不截断", async () => {
@@ -1083,9 +1133,7 @@ describe("引擎", () => {
       const { yields } = await exerciseSession(baseParams(provider, { tools: [smallTool] }));
 
       const toolEnds = filterYields(yields, "tool_end");
-      if (toolEnds[0].type === "tool_end") {
-        expect(toolEnds[0].result.content).toBe("short result");
-      }
+      expect(toolEnds[0]!.result.content).toBe("short result");
     });
 
     it("错误结果不截断", async () => {
@@ -1107,11 +1155,9 @@ describe("引擎", () => {
       const { yields } = await exerciseSession(baseParams(provider, { tools: [errTool] }));
 
       const toolEnds = filterYields(yields, "tool_end");
-      if (toolEnds[0].type === "tool_end") {
-        // 错误消息完整保留，不被截断
-        expect(toolEnds[0].result.content).not.toContain("[truncated:");
-        expect(toolEnds[0].result.content).toContain("very long error");
-      }
+      // 错误消息完整保留，不被截断
+      expect(toolEnds[0]!.result.content).not.toContain("[truncated:");
+      expect(toolEnds[0]!.result.content).toContain("very long error");
     });
   });
 
@@ -1374,14 +1420,9 @@ describe("引擎", () => {
 
     // ─── 端到端 abort 路径:cleanup 注入 partial/placeholder 让 messages 协议合规 ───
 
-    it("Tool 阶段 abort(串行路径):newMessages 协议合规 (每个 tool_use 配对 tool_result)", async () => {
-      // 验证 cleanup 注入 placeholder 让 messages 协议合规 ——
-      // 否则下一轮 LLM 调用会因残缺 tool_use 报 400。
-      //
-      // "前 K 完成 + 后 N-K 未启动" 边界是串行分支特有形态(并发分支入口已启动全 N 个);
-      // 显式 isParallelSafe=false 锁定串行路径。并发路径的协议合规另有专属覆盖
-      // (tool-executor.test.ts · 并发模式 abort 段)。
+    it.each([false, true])("Tool 阶段 abort 保留配对，只报告已闭合回合，先闭合=%s", async closed => {
       const ctrl = new AbortController();
+      const cancelled = gate();
       let toolCount = 0;
       const provider = new MockLLMProvider([
         {
@@ -1399,48 +1440,45 @@ describe("引擎", () => {
           toolCount++;
           if (toolCount === 2) {
             ctrl.abort();
+            cancelled.resolve();
           }
           return { content: `done-${toolCount}` };
         }),
         isParallelSafe: false,
+        ...(closed && { effectClass: "stateful_local" as const, isReadOnly: false }),
       };
 
-      const yields: AgentYield[] = [];
-      const gen = openSession(
-        baseParams(provider, {
-          tools: [tool],
-          abortSignal: ctrl.signal,
-        }),
-      );
-
-      let result: import("@zhixing-ai/core/types").AgentResult | undefined;
-      while (true) {
-        const { value, done } = await gen.next();
-        if (done) {
-          result = value;
-          break;
-        }
-        yields.push(value);
-      }
-
-      expect(result?.reason).toBe("aborted");
-
-      // turn_complete yield 过 (with llmResult.usage,反映 LLM 实际 tokens)
-      const turnCompletes = filterYields(yields, "turn_complete");
-      expect(turnCompletes).toHaveLength(1);
-      if (turnCompletes[0]?.type === "turn_complete") {
-        expect(turnCompletes[0].usage.outputTokens).toBeGreaterThan(0);
-      }
+      // An admitted read can cancel before the terminal frame. A mutation must wait for it.
+      const { result, yields } = await exerciseSession(baseParams(provider, {
+        tools: [tool], abortSignal: ctrl.signal,
+        deps: { async *callLLM(request) {
+          for await (const frame of provider.chat(request)) {
+            if (frame.type === "message_end" && !closed) {
+              await cancelled.promise;
+              return;
+            }
+            yield frame;
+          }
+        } },
+      }));
+      expect(result.reason).toBe("aborted");
+      expect(toolCount).toBe(2);
+      const turns = filterYields(yields, "turn_complete");
+      expect(turns).toHaveLength(closed ? 1 : 0);
+      if (closed) expect(turns[0]!.usage.outputTokens).toBe(50);
 
       // tool_end yield: tc1 + tc2 完成 + tc3 placeholder
       const toolEnds = filterYields(yields, "tool_end");
-      expect(toolEnds.length).toBeGreaterThanOrEqual(3);
+      expect(toolEnds).toHaveLength(3);
       // 检查 tc3 是 placeholder (isError=true,content 含 "cancelled")
-      const tc3End = toolEnds.find((e) => e.type === "tool_end" && e.id === "tc3");
+      const starts = yields.filter(e => e.type === "tool_start");
+      expect(starts).toHaveLength(3);
+      const tc3End = toolEnds.find((e) => e.type === "tool_end" && e.id === starts[2]!.id);
       expect(tc3End).toBeDefined();
       if (tc3End?.type === "tool_end") {
         expect(tc3End.result.isError).toBe(true);
-        expect(tc3End.result.content.toLowerCase()).toContain("cancel");
+        if (closed) expect(tc3End.result.content.toLowerCase()).toContain("cancel");
+        else expect(tc3End.result.content).toMatch(/cancel|interruption/i);
       }
     });
 
@@ -1505,19 +1543,11 @@ describe("引擎", () => {
       }
       expect(toolUseIds).toEqual(new Set(["tc1", "tc2", "tc3"]));
 
-      // tool_end yields:每个 tool_use id 必须出现且仅出现一次 (1:1 对应)
-      const toolEnds = filterYields(yields, "tool_end");
-      const toolEndIdCounts = new Map<string, number>();
-      for (const te of toolEnds) {
-        if (te.type !== "tool_end") continue;
-        toolEndIdCounts.set(te.id, (toolEndIdCounts.get(te.id) ?? 0) + 1);
-      }
-
-      // 验证 1:1 对应 + 无重复
-      expect(toolEndIdCounts.get("tc1")).toBe(1); // 完成的工具
-      expect(toolEndIdCounts.get("tc2")).toBe(1); // 修复前会是 2 (catch + placeholder), 修复后只有 placeholder
-      expect(toolEndIdCounts.get("tc3")).toBe(1); // 未执行的 placeholder
-      expect(toolEndIdCounts.size).toBe(3); // 没有意外的 toolUseId
+      const starts = yields.filter(e => e.type === "tool_start").map(e => e.id);
+      const ends = yields.filter(e => e.type === "tool_end").map(e => e.id);
+      expect(new Set(starts).size).toBe(3);
+      expect(starts).toHaveLength(3);
+      expect(ends.sort()).toEqual(starts.sort());
     });
 
     it("流中取消只保留已观察到的文本进度，不伪造完整回合", async () => {

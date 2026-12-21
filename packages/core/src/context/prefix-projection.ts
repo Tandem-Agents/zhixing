@@ -1,7 +1,7 @@
 /**
  * 追加式发送视图投影与前缀代际状态（设计 §5.6）
  *
- * 仅供声明 `appendOnlyTurnContext === true` 的前缀敏感协议（如 `openai-responses`）使用：
+ * 每次在完整配对之后追加变化的运行上下文：
  * - `state.messages` 仍是唯一事实链，绝不写入 `<turn-context>`；
  * - 锚定的 `<turn-context>` 与本次实时生成的尾段 `<turn-context>` 均以普通 `user` 角色消息
  *   进入发送视图（绝不提权写入 `developer` 或 `instructions`）；
@@ -39,8 +39,6 @@ export class AppendOnlyTurnContextState {
    * 值 = 当次实际送出的 `<turn-context>` 文本。
    */
   #anchoredByNextAssistantIndex = new Map<number, string>();
-  /** 仅用于跨 run 复用时校验前序消息谱系未被外部替换（例如 /resume、/clear、切源）。 */
-  #committedLineageLength = 0;
   /** 上轮存在跨轮不保留的瞬态发送项变化，需在下一 run 入口开启新代际。 */
   #pendingTransientReset = false;
 
@@ -49,7 +47,6 @@ export class AppendOnlyTurnContextState {
     // 这些既有已结算轮次属于上一代前缀，当前新代际从现有历史之后诚实起步。
     const hasPriorAssistant = initialMessages.some((m) => m.role === "assistant");
     this.#validFromStateIndex = hasPriorAssistant ? initialMessages.length : 0;
-    this.#committedLineageLength = initialMessages.length;
   }
 
   get generation(): number {
@@ -89,7 +86,6 @@ export class AppendOnlyTurnContextState {
     this.#generation += 1;
     this.#anchoredByNextAssistantIndex.clear();
     this.#validFromStateIndex = Math.max(0, nextValidFromStateIndex);
-    this.#committedLineageLength = this.#validFromStateIndex;
     this.#pendingTransientReset = false;
   }
 
@@ -104,10 +100,6 @@ export class AppendOnlyTurnContextState {
     if (!turnContextText) return;
     if (stateLengthBeforeAssistant < this.#validFromStateIndex) return;
     this.#anchoredByNextAssistantIndex.set(stateLengthBeforeAssistant, turnContextText);
-    this.#committedLineageLength = Math.max(
-      this.#committedLineageLength,
-      stateLengthBeforeAssistant + 1,
-    );
   }
 
   /**
@@ -146,14 +138,17 @@ export class AppendOnlyTurnContextState {
     }
 
     // 若 tail 尚未有已锚定槽位且 liveTurnContext 非空，则作为普通 user 消息追加到尾部
-    const tailMessage = liveTurnContext ? userMessage(liveTurnContext) : undefined;
+    const previous = anchoredEntries.at(-1);
+    const changed = liveTurnContext && (!previous ||
+      this.#anchoredByNextAssistantIndex.get(previous.stateSlot) !== liveTurnContext) ? liveTurnContext : null;
+    const tailMessage = changed ? userMessage(changed) : undefined;
     if (tailMessage) {
       projected.push(tailMessage);
     }
 
     return {
       messagesForLLM: projected,
-      ephemeralTailText: liveTurnContext,
+      ephemeralTailText: changed,
       ...(tailMessage ? { ephemeralTailMessage: tailMessage } : {}),
       ephemeralMessagesAfterAnchor: (anchorBaselineMessageCount: number): readonly Message[] => {
         const extra: Message[] = [];

@@ -9,7 +9,7 @@ import type { AgentEventMap } from "../types/agent-events.js";
 import { getTotalInputTokens, type TokenUsage, type ChatRequest } from "../types/llm.js";
 import type { Message } from "../types/messages.js";
 import type { ToolSpec } from "../types/tools.js";
-import type { AppendOnlyTurnContextState } from "./prefix-projection.js";
+import { AppendOnlyTurnContextState } from "./prefix-projection.js";
 import type { TurnContextInjector } from "./turn-context.js";
 import { createSegmentLedger } from "./segment/coverage.js";
 
@@ -42,6 +42,7 @@ export interface WindowPolicyInput {
   readonly eventBus?: IEventBus<AgentEventMap>;
   readonly anchor?: TokenAnchor;
   readonly windowLifecycle?: WindowLifecycle;
+  readonly defer?: (apply: () => Promise<void>) => void;
 }
 
 function requireSegmentLedger(ledger?: SegmentLedger): SegmentLedger {
@@ -67,7 +68,7 @@ export async function applyWindowPolicy(params: WindowPolicyInput) {
       conversationId: params.conversationId,
       abortSignal: params.abortSignal,
       ledger: requireSegmentLedger(segmentLedger),
-    });
+    }, params.defer);
     segmentLedger = seg.ledger;
     if (seg.modified && seg.newSegmentMessages) {
       messages = seg.newSegmentMessages;
@@ -76,31 +77,33 @@ export async function applyWindowPolicy(params: WindowPolicyInput) {
       anchorInvalidated = true;
     }
   }
-  if (windowChange) {
-    await params.windowLifecycle?.onChange(windowChange);
-  }
-  if (params.turnCount > 0 && params.tokenEstimator && params.eventBus) {
-    const sendView = params.prepareSendView(messages);
-    const activeAnchor = anchorInvalidated ? undefined : params.anchor;
-    const ephemeralMessagesAfterAnchor =
-      activeAnchor && sendView.ephemeralMessagesAfterAnchor
-        ? sendView.ephemeralMessagesAfterAnchor(activeAnchor.baselineMessageCount)
-        : undefined;
-    const totalTokens = computeContextTokens({
-      estimator: params.tokenEstimator,
-      systemPrompt: sendView.systemPrompt,
-      stateMessages: messages,
-      providerMessages: sendView.providerMessages,
-      tools: sendView.tools,
-      anchor: activeAnchor,
-      prefixGeneration: sendView.prefixGeneration,
-      ephemeralMessagesAfterAnchor,
-    });
-    await params.eventBus.emit("context:tokens_snapshot", {
-      totalTokens,
-      turnCount: params.turnCount,
-    });
-  }
+  const publish = async () => {
+    if (windowChange) await params.windowLifecycle?.onChange(windowChange);
+    if (params.turnCount > 0 && params.tokenEstimator && params.eventBus) {
+      const sendView = params.prepareSendView(messages);
+      const activeAnchor = anchorInvalidated ? undefined : params.anchor;
+      const ephemeralMessagesAfterAnchor =
+        activeAnchor && sendView.ephemeralMessagesAfterAnchor
+          ? sendView.ephemeralMessagesAfterAnchor(activeAnchor.baselineMessageCount)
+          : undefined;
+      const totalTokens = computeContextTokens({
+        estimator: params.tokenEstimator,
+        systemPrompt: sendView.systemPrompt,
+        stateMessages: messages,
+        providerMessages: sendView.providerMessages,
+        tools: sendView.tools,
+        anchor: activeAnchor,
+        prefixGeneration: sendView.prefixGeneration,
+        ephemeralMessagesAfterAnchor,
+      });
+      await params.eventBus.emit("context:tokens_snapshot", {
+        totalTokens,
+        turnCount: params.turnCount,
+      });
+    }
+  };
+  if (windowChange && params.defer) params.defer(publish);
+  else await publish();
   return { messages, anchorInvalidated, segmentLedger, ...(compact && { compact }) };
 }
 
@@ -121,16 +124,17 @@ export interface ModelWindowOptions {
 
 /** A window owns projection and token accounting. It never schedules model or tool calls. */
 export function createModelWindow(options: ModelWindowOptions) {
-  const { prefixState, injector, estimator, segmentManager, eventBus, messages } = options;
+  const { injector, estimator, segmentManager, eventBus, messages } = options;
+  const prefixState = options.prefixState ?? (injector && new AppendOnlyTurnContextState(messages));
   const signal = options.abortSignal ?? new AbortController().signal;
   const opening = createSegmentLedger(messages, Math.max(0, messages.length - 1));
   let anchor: TokenAnchor | undefined;
   let context: string | null = null;
-  let awaitingUsage: { request: ChatRequest; requestSize: number } | undefined;
+  let measured: { request: ChatRequest; requestSize: number; tail?: string | null } | undefined;
   const view = (stateMessages: readonly Message[]): PreparedSendView => {
     const head = options.prefix?.() ?? [];
     const projection = prefixState?.project(stateMessages, context);
-    const messagesForLLM = projection?.messagesForLLM ?? injector?.inject(stateMessages, { block: context }) ?? stateMessages;
+    const messagesForLLM = projection?.messagesForLLM ?? stateMessages;
     return {
       systemPrompt: options.systemPrompt(),
       stateMessages,
@@ -151,7 +155,7 @@ export function createModelWindow(options: ModelWindowOptions) {
         summary === undefined
           ? input.messages
           : [...buildCompactSummaryPair(summary), ...input.messages.slice(1)];
-      const { providerMessages, systemPrompt, invalidatedPrefixBeforeIndex } = view(state);
+      const { providerMessages, systemPrompt, invalidatedPrefixBeforeIndex, ephemeralTailText } = view(state);
       const request = {
         ...input,
         systemPrompt,
@@ -160,14 +164,14 @@ export function createModelWindow(options: ModelWindowOptions) {
       };
       // Only the last full view can receive usage. Policy previews and native
       // wire suffixes must not become calibration samples.
-      awaitingUsage = { request, requestSize: state.length };
+      measured = { request, requestSize: state.length, tail: ephemeralTailText };
       return request;
     },
-    onUsage(usage: TokenUsage) {
-      if (!awaitingUsage) return;
-      const { request, requestSize } = awaitingUsage;
-      awaitingUsage = undefined;
-      const tokens = getTotalInputTokens(usage);
+    onResponse(usage?: TokenUsage) {
+      if (!measured) return;
+      const { request, requestSize, tail } = measured;
+      measured = undefined;
+      const tokens = usage ? getTotalInputTokens(usage) : 0;
       if (tokens > 0) {
         estimator?.calibrate(
           estimator.estimateMessages(request.messages) +
@@ -181,9 +185,11 @@ export function createModelWindow(options: ModelWindowOptions) {
           prefixGeneration: prefixState?.generation,
         };
       }
-      prefixState?.commitTurnContext(requestSize, context);
+      prefixState?.commitTurnContext(requestSize, tail ?? null);
     },
-    async prepareWindow(state: readonly Message[], turnCount: number, prior?: WindowCompact) {
+    async prepareWindow(state: readonly Message[], turnCount: number, prior?: WindowCompact, run?: AbortSignal) {
+      const abortSignal = run ? AbortSignal.any([signal, run]) : signal;
+      const actions: (() => Promise<void>)[] = [];
       // Count only pairs actually covered by the checkpoint adopted by the engine.
       const ledger: SegmentLedger = !prior
         ? opening
@@ -198,7 +204,7 @@ export function createModelWindow(options: ModelWindowOptions) {
         messages: state,
         conversationId: options.conversationId,
         turnCount,
-        abortSignal: signal,
+        abortSignal, defer: action => actions.push(action),
         segmentManager,
         eventBus,
         tokenEstimator: estimator,
@@ -211,9 +217,14 @@ export function createModelWindow(options: ModelWindowOptions) {
       const kept = new Set(updated.messages.slice(2));
       const lastRemoved = state.findLastIndex((message) => !kept.has(message));
       if (lastRemoved < 0) return;
-      anchor = undefined;
-      prefixState?.reset(updated.messages.length);
-      return { compact: updated.compact, lastRemoved };
+      return {
+        compact: updated.compact, lastRemoved,
+        async activate() {
+          anchor = undefined;
+          prefixState?.reset(updated.messages.length);
+          for (const apply of actions) await apply();
+        },
+      };
     },
   };
 }

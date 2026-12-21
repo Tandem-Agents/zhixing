@@ -72,10 +72,14 @@ describe("production boundaries through Recorder, native Store and public reader
     const abort = new AbortController();
     const effect = tool("effect", async () => { abort.abort(); throw Error("remote interruption; token=private-value"); });
     const interrupted = await drain(invoke(f,[effect],[["effect","inflight"],["effect","never-started"]],abort.signal));
-    expect(interrupted.output.filter(item => item.type === "tool_end").map(event=>event.id)).toEqual(["inflight","never-started"]);
+    const ends = interrupted.output.filter(item => item.type === "tool_end").map(event => event.id);
+    expect(ends).toHaveLength(2);
+    expect(new Set(ends).size).toBe(2);
+    const limited = batch.output.find(item => item.type === "tool_end" && item.result.isError);
+    expect(limited).toBeDefined();
     expect(interrupted.result.reason).not.toBe("completed");
     const all = await records(f);
-    for (const [id, result] of [["limited", "refused"], ["inflight", "unknown"], ["never-started", "cancelled"]]) {
+    for (const [id, result] of [[limited.id, "refused"], [ends[0], "unknown"], [ends[1], "cancelled"]]) {
       expect(all).toContainEqual(expect.objectContaining({ event: "toolFinished", result, refs: expect.arrayContaining([{ kind: "toolCall", id }]) }));
     }
     expect(JSON.stringify(all)).not.toContain("private-value");
@@ -85,17 +89,22 @@ describe("production boundaries through Recorder, native Store and public reader
     const abort = new AbortController();
     const success = tool("success", async () => ({ content: "done" }));
     const generator = invoke(f,[success],[["success","consumer-cancel"]],abort.signal);
-    for (;;) { const step = await generator.next(); if (step.done) throw Error("missing result"); if (step.value.type === "tool_end") { abort.abort(); await generator.return(undefined as never); break; } }
+    let delivered: string;
+    for (;;) { const step = await generator.next(); if (step.done) throw Error("missing result"); if (step.value.type === "tool_end") { delivered = step.value.id; abort.abort(); await generator.return(undefined as never); break; } }
     const parallelAbort = new AbortController();
     let done!: () => void;
     const completed = new Promise<void>(resolve => { done = resolve; });
     const first = { effectClass:"pure_read" as const, conflictDomain:"one", ...tool("first", async () => { done(); return { content: "done" }; }), isParallelSafe: true };
     const second = { effectClass:"stateful_local" as const, conflictDomain:"two", ...tool("second", async () => { await completed; await new Promise(resolve => setImmediate(resolve)); parallelAbort.abort(); throw Error("cancelled effect"); }), isParallelSafe: true };
     const parallel = await drain(invoke(f,[first,second],[["first","first"],["second","second"]],parallelAbort.signal));
-    expect(parallel.output.filter(item => item.type === "tool_end" && !item.result.isError).map(event=>event.id)).toEqual(["first"]);
+    const paired = parallel.output.filter(item => item.type === "tool_end");
+    expect(paired.filter(item => !item.result.isError).map(event => event.name)).toEqual(["first"]);
+    const firstId = paired.find(e => e.name === "first").id;
+    const secondId = paired.find(e => e.name === "second").id;
+    expect(new Set([delivered, firstId, secondId]).size).toBe(3);
     expect(parallel.result.reason).not.toBe("completed");
     const all = await records(f);
-    for (const [id, result] of [["consumer-cancel", "success"], ["first", "success"], ["second", "unknown"]]) expect(all.filter(item => item.event === "toolFinished" && item.refs.some(ref => ref.kind === "toolCall" && ref.id === id))).toEqual([expect.objectContaining({ result })]);
+    for (const [id, result] of [[delivered, "success"], [firstId, "success"], [secondId, "unknown"]]) expect(all.filter(item => item.event === "toolFinished" && item.refs.some(ref => ref.kind === "toolCall" && ref.id === id))).toEqual([expect.objectContaining({ result })]);
   }, 15000);
   it.each(["deny", "cancelled", "allow-once"] as const)("records the actual broker decision %s with its call identity", async (decision) => {
     const f = await fixture();
@@ -103,7 +112,7 @@ describe("production boundaries through Recorder, native Store and public reader
     const bash = { ...tool("bash", async () => { invoked++; return { content: "done" }; }), needsPermission: true, permissionArgumentKey: "command" };
     const broker = new ConfirmationBroker();
     broker.onRequest(request => queueMicrotask(() => broker.resolve(request.id, { kind: decision } as never)));
-    const execute = invokeWithPolicy({ pipeline: new SecurityPipeline({ sessionType: "interactive", toolBoundaryRegistry: BoundaryRegistry.fromTools([bash]) }), securityApproval: { contextId: { kind: "main" }, recordApproval: async () => ({ kind: "recorded" }) }, broker, originalExecute: (selected, input, context) => selected.call(input, context) });
+    const execute = invokeWithPolicy({ pipeline: new SecurityPipeline({ sessionType: "interactive", toolBoundaryRegistry: BoundaryRegistry.fromTools([bash]) }), securityApproval: { contextId: { kind: "main" }, persistentApprovals: false, recordApproval: async () => ({ kind: "recorded" }) }, broker, originalExecute: (selected, input, context) => selected.call(input, context) });
     await runContextStorage.run({ bus: f.bus, lineage: "main", logPorts: f.ports }, async () => { try { await execute(bash, { command: "curl https://example.com" }, { workingDirectory: f.home, toolCallId: "confirmed-call" }); } catch { /* expected refusal */ } });
     expect(invoked).toBe(decision === "allow-once" ? 1 : 0);
     const all = await records(f);
@@ -123,10 +132,10 @@ describe("production boundaries through Recorder, native Store and public reader
     const logs = recordingFixture(), raw: string[] = [];
     const stream = new Writable({ write(chunk, _encoding, done) { raw.push(String(chunk)); done(); } });
     const stop = observeBackgroundOutput(logs.bind(STDIO_LOG_SOURCE, { scope: "storage" }), [["stdout", stream as never]]);
-    await new Promise<void>(resolve => stream.write("token=private-output", resolve));
+    await new Promise<void>((resolve, reject) => stream.write("token=private-output", error => error ? reject(error) : resolve()));
     expect(() => stream.write({ invalid: true } as never)).toThrow();
     stop();
-    await new Promise<void>(resolve => stream.write("late-private-output", resolve));
+    await new Promise<void>((resolve, reject) => stream.write("late-private-output", error => error ? reject(error) : resolve()));
     await logs.finish();
     expect(raw.join("")).toBe("");
     expect(logs.records()).toHaveLength(1);

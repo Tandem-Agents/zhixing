@@ -211,7 +211,7 @@ export type AgentEventMap = {
     model: string;
     duration: number;
     usage: TokenUsage;
-    /** 模型是否真的报了用量；false 表示请求在用量到达前中止或失败，usage 只是占位零值。缺省按已报处理。 */
+    /** false 表示缺少可信终账。usage 仍保留已知用量，完全缺报时才为占位零值。缺省按已报处理。 */
     usageReported?: boolean;
     stopReason: StopReason;
   };
@@ -692,6 +692,8 @@ export function projectSessionEvent(
       ...(p.usageReported === false ? { usageReported: false } : {}), usage: {
       inputTokens: u.inputTokens, outputTokens: u.outputTokens,
       ...(u.totalInputTokens === undefined ? {} : { totalInputTokens: u.totalInputTokens }),
+      ...(u.unattributedTokens === undefined ? {} : { unattributedTokens: u.unattributedTokens }),
+      ...(u.reasoningTokens === undefined ? {} : { reasoningTokens: u.reasoningTokens }),
       ...(u.cacheReadTokens === undefined ? {} : { cacheReadTokens: u.cacheReadTokens }),
       ...(u.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: u.cacheWriteTokens }),
     } } };

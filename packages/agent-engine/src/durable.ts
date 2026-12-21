@@ -1,5 +1,6 @@
 /** Full entry for hosts using file storage, recovery or cross-run coordination. */
 export * from "./index.js";
+export { outstandingModelCharges } from "./engine.js";
 export {
   FileArtifactSpillStore,
   type FileArtifactSpillStoreOptions,

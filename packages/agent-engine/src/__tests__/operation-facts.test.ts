@@ -1,8 +1,10 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { expect, it, vi } from "vitest";
 import {
   createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, MemoryJournal, ResourceLockCoordinator,
-  type EngineToolSpec, type JournalRecord, type ModelPort, type ModelStreamFrame, type PolicyGate,
+  type EngineToolSpec, type JournalRecord, type ModelPort, type ModelStreamFrame, type PolicyGate, type ToolExecutionRuntimeContext,
 } from "../durable.js";
 import { createCodeModeOrchestrationStrategy } from "../strategies.js";
 
@@ -34,6 +36,109 @@ function firstTurn(names = [base.name] as string[], nested = false) {
   };
   return { modelPort, requests };
 }
+
+/** Freeze the last synchronous check while a real control append is unresolved. */
+function pendingControl(journal: MemoryJournal, site: "tool" | "adapter" | "auxiliary", fail: boolean) {
+  const admit = journal.admitStart.bind(journal), append = journal.append.bind(journal);
+  const ready = latch(), offer = latch(), checked = latch(), pending = latch(), commit = latch();
+  const permits: (string | undefined)[] = [];
+  journal.admitStart = async (request, begin) => {
+    if (request.kind === "tool" ? site === "auxiliary" : !request.attemptId?.startsWith("aux:"))
+      return admit(request, begin);
+    permits.push(request.kind === "tool" ? request.dispatchPermit : request.attemptId);
+    if (permits.length !== (site === "adapter" ? 2 : 1)) return admit(request, begin);
+    ready.open();
+    await offer.wait;
+    return admit(request, (...args) => {
+      checked.open();
+      begin(...args);
+    });
+  };
+  journal.append = async (...args) => {
+    if (args[3].some(e => e.kind === "fact" && (e.event.type === "cancel_accepted" || e.event.type === "permission_revoked"))) {
+      pending.open();
+      await commit.wait;
+      if (fail) throw Error("rejected");
+    }
+    return append(...args);
+  };
+  return { ready, offer, checked, pending, commit, permits };
+}
+
+it.each((["tool", "adapter", "auxiliary"] as const).flatMap(site =>
+  ["failed", "unrelated", "revoked", "cancelled"].map(action => ({ site, action }))))(
+  "waits for the control outcome at $site entry ($action)", async ({ site, action }) => {
+    const journal = new MemoryJournal(), cut = pendingControl(journal, site, action === "failed");
+    const { modelPort } = firstTurn(site === "auxiliary" ? [] : [base.name]);
+    const calls: string[] = [], starts: string[] = [];
+    const tool: EngineToolSpec = { ...base, async execute(_, ctx) {
+      calls.push(ctx.dispatchPermit);
+      const begin = async () => { starts.push(ctx.dispatchPermit); return "ok"; };
+      return site === "adapter" ? ctx.atStart!(begin) : begin();
+    } };
+    const engine = createAgentEngine({ journal, modelPort });
+    const handle = await engine.open("r", { target, input: "save", tools: [tool],
+      contextTransform: { id: "meter", async beforeModelStep({ modelCharges }) {
+        if (site !== "auxiliary") return;
+        const hold = await modelCharges!.reserve({ estimatedInputTokens: 1, effectiveMaxOutputTokens: 1 });
+        try {
+          await hold.enter(async () => { starts.push(hold.attemptId); });
+        } finally { await hold.finish(); }
+      } },
+    }, "i");
+    const terminal = handle.waitForTerminal();
+    await Promise.race([cut.ready.wait, terminal.then(() => { throw Error("missed entry"); })]);
+    const control = engine.submit("r", "control", action === "failed" || action === "cancelled"
+      ? { type: "cancel" } : { type: "revoke_permission", toolName: action === "revoked" ? base.name : "other" })
+      .then(r => r.status, e => e.message);
+    try {
+      await cut.pending.wait;
+      cut.offer.open();
+      await cut.checked.wait;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(starts).toEqual([]);
+    } finally { cut.commit.open(); }
+    expect(await control).toBe(action === "failed" ? "rejected" : "consumed");
+    const result = await terminal;
+    const cancelled = action === "cancelled", denied = action === "revoked" && site !== "auxiliary";
+    expect(result.status).toBe(cancelled ? "cancelled" : "completed");
+    expect(result.cancelAccepted).toBe(cancelled);
+    expect(result.unconfirmedEffects).toEqual([]);
+    const permit = cut.permits[0];
+    expect(permit).toBeTruthy();
+    expect(new Set(cut.permits).size).toBe(1);
+    expect(starts).toEqual(cancelled || denied ? [] : [permit]);
+    const snapshot = await journal.snapshot("r");
+    if (site === "auxiliary") {
+      expect(snapshot?.facts.filter(f => f.type === "budget_updated" && f.attemptId === permit)).toHaveLength(cancelled ? 0 : 1);
+      return;
+    }
+    expect(calls).toEqual(site === "adapter" ? [permit] : starts);
+    expect(snapshot?.facts.filter(f => f.type === "tool_dispatched")).toMatchObject([{ dispatchPermit: permit }]);
+    expect(result.settlements).toMatchObject([denied ? { status: "denied", notStartedReason: "permission_revoked" }
+      : cancelled ? { status: "cancelled", notStartedReason: "cancelled_before_dispatch" } : { status: "ok" }]);
+  });
+
+it("keeps a nested adapter open until it returns and rejects late entry", async () => {
+  const { modelPort } = firstTurn([base.name], true);
+  const policyGate = new DefaultPolicyGate({ allowedTools: [base.name, "run_tool_batch"] });
+  let after!: () => Promise<string>;
+  const write = vi.fn(async () => "saved");
+  const tool: EngineToolSpec = { ...base, async execute(_, ctx) {
+    after = () => ctx.atStart!(write);
+    await Promise.resolve();
+    return after();
+  } };
+  const engine = createAgentEngine({ modelPort });
+  const run = await engine.open("r", { target, input: "save", tools: [tool],
+    governance: { policyGate }, toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate }),
+  }, "i");
+  const result = await run.waitForTerminal();
+  expect(result.status).toBe("completed");
+  expect(write).toHaveBeenCalledOnce();
+  await expect(after()).rejects.toMatchObject({ reason: "dispatch_superseded" });
+  expect(write).toHaveBeenCalledOnce();
+});
 
 it.each(["unavailable", "moved", "no authority", "entered", "ok"])(
   "counts actual business entry after adapter preparation: %s", async cut => {
@@ -72,6 +177,37 @@ it.each(["unavailable", "moved", "no authority", "entered", "ok"])(
     expect(await journal.listUnverifiedWritersInDomain("docs")).toHaveLength(cut === "entered" ? 1 : 0);
   },
 );
+
+it.each(["withdrawn", "cancelled", "entered"] as const)(
+  "pairs an adapter waiting for actual entry from the original control: %s", async cut => {
+    const journal = new MemoryJournal(), { modelPort } = firstTurn();
+    const queued = latch(), proceed = latch(), starts: string[] = [];
+    const hold = async () => { queued.open(); await proceed.wait; };
+    const tool: EngineToolSpec = { ...base, async execute(_, ctx) {
+      if (cut !== "entered") await hold();
+      return ctx.atStart!(async () => {
+        starts.push(ctx.callKey);
+        if (cut === "entered") await hold();
+        return "completed before stop";
+      });
+    } };
+    const engine = createAgentEngine({ journal, modelPort });
+    const handle = await engine.open("r", { target, input: "save", tools: [tool] }, "i");
+    const pending = handle.waitForTerminal();
+    try {
+      await Promise.race([queued.wait, pending.then(() => { throw Error("missed adapter entry"); })]);
+      expect((await journal.snapshot("r"))?.facts.some(f => f.type === "tool_dispatched")).toBe(true);
+      const command = cut === "cancelled" ? { type: "cancel" } as const :
+        { type: "revoke_permission", toolName: base.name } as const;
+      expect((await engine.submit("r", "stop", command)).status).toBe("consumed");
+    } finally { proceed.open(); }
+    const result = await pending;
+    expect(starts).toEqual(cut === "entered" ? [result.settlements[0]!.callKey] : []);
+    expect(result.settlements).toMatchObject([cut === "entered" ? { status: "ok", executionStarted: true }
+      : cut === "withdrawn" ? { status: "denied", notStartedReason: "permission_revoked" }
+        : { status: "cancelled", notStartedReason: "cancelled_before_dispatch" }]);
+    expect(result.unconfirmedEffects).toEqual([]);
+  });
 
 it.each(["version", "capability", "durability", "mode", "same"])("holds the step declaration across a catalog change: %s", async change => {
   const { modelPort } = firstTurn();
@@ -302,10 +438,14 @@ it.each(["missing", "thrown", "edited", "recheck", "unchanged"])("retains the re
   }) };
   const run = await engine.open("r", { target, input: "x", tools: [tool], governance: { policyGate } }, "i");
   for await (const { event } of engine.observe(run)) {
-    if (event.type === "approval_requested") await engine.submit(run, "yes", {
-      type: "approval_decision", requestId: event.ticket.requestId, approved: true,
-      ...(cut === "edited" && { editedArgs: { other: true } }),
-    });
+    if (event.type === "approval_requested") {
+      expect(event.ticket).not.toHaveProperty("modelCharges");
+      expect(event.ticket.expectedResourceVersion).toBe("v1");
+      await engine.submit(run, "yes", {
+        type: "approval_decision", requestId: event.ticket.requestId, approved: true,
+        ...(cut === "edited" && { editedArgs: { other: true } }),
+      });
+    }
     if (event.type === "run_terminal") break;
   }
   const result = await run.waitForTerminal();
@@ -593,4 +733,856 @@ it.each([false, true])("returns the actual nested job result across cancellation
       { name: "save", status: moved ? "uncertain" : "ok", ...(!moved && { output: "recorded" }) },
     ]);
   } finally { release.open(); }
+}, 15000);
+
+it.each(["ok", "wrong", "nested"] as const)(
+  "uses a completion accepted before interrupted settlement commits (%s)", async mode => {
+    const rootDir = await createTempDir("job-version");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const { modelPort, requests } = firstTurn(["save"], mode === "nested");
+    const policyGate = new DefaultPolicyGate({ allowedTools: ["save", "run_tool_batch"] });
+    const bound = { governance: { policyGate }, toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate }) };
+    const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+    const peer = createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false });
+    let callKey = "", starts = 0;
+    const cancel = vi.fn(async () => ({ writerStopped: true }));
+    const tools: EngineToolSpec[] = [{
+      ...base, executionMode: "background_job",
+      async execute(_, ctx) {
+        callKey = ctx.callKey;
+        starts++;
+        return { kind: "accepted", ownerEpoch: ctx.writerEpoch, targetResources: ["docs:A"],
+          jobId: "j", deadlineMs: Date.now() + 30000, controlHandle: { cancel } };
+      },
+      async reconcile(jobId) { return { state: "running", jobId }; },
+    }];
+    const handle = await owner.open("r", { target, tools, input: "save", ...bound }, "input");
+    await vi.waitFor(async () => expect((await handle.getSnapshot())?.parked).toBe(true), { timeout: 5000 });
+    await journal.compactRun("r");
+    await owner.submit(handle, "stop", { type: "cancel" });
+    let cut = 0;
+    const receipt = {
+      type: "external_job_result" as const, callKey, jobId: mode === "wrong" ? "other" : "j", writerStopped: true,
+      outcome: { kind: "completed" as const, content: "confirmed-A",
+        writeReceipt: { committed: true, target: "docs:A", effectIdempotencyKey: "r:" + callKey } },
+    };
+    const append = journal.append.bind(journal);
+    journal.append = async (...args) => {
+      if (!cut && args[3].some(e => e.kind === "writer_state_update" && e.settledSnapshot?.callKey === callKey)) {
+        cut = args[1];
+        expect(cancel).toHaveBeenCalledOnce();
+        expect((await peer.submit("r", "done", receipt)).status).toBe("accepted_in_run");
+        const state = await journal.snapshot("r", { checkpoint: true });
+        expect(state!.version).toBeGreaterThan(cut);
+        expect(state!.checkpoint!.intentStates[callKey]!.settledSnapshot).toBeUndefined();
+      }
+      return append(...args);
+    };
+    const result = await (await owner.resume("r", { tools, ...bound })).waitForTerminal();
+    expect(cut).toBeGreaterThan(0);
+    expect(requests).toHaveLength(1);
+    expect(starts).toBe(1);
+    expect(cancel).toHaveBeenCalledOnce();
+    const matched = mode !== "wrong";
+    expect(result.status).toBe(matched ? "cancelled" : "uncertain");
+    expect(result.unconfirmedEffects).toHaveLength(matched ? 0 : 1);
+    expect(JSON.stringify(result.settlements).includes("confirmed-A")).toBe(matched);
+    await journal.compactRun("r");
+    expect((await peer.submit("r", "done", receipt)).status).toBe(matched ? "consumed" : "sealed_unconsumed");
+    expect((await journal.snapshot("r"))?.terminal).toEqual(result);
+  }, 15000,
+);
+
+it.each([
+  ["memory", "owner", "drained"], ["memory", "peer", "drained"], ["file", "peer", "drained"],
+  ["nested", "peer", "drained"], ["file", "peer", "outstanding"], ["file", "peer", "other"],
+  ["memory", "peer", "wrong effect"], ["file", "peer", "stronger"],
+  ["file", "peer", "effect only"], ["nested", "peer", "number only"],
+] as const)("matches the original completion when acceptance follows the seal (%s, %s, %s)", async (store, origin, evidence) => {
+  const rootDir = store === "memory" ? undefined : await createTempDir("late-job");
+  const journal = rootDir ? new FileTransactionalJournal({ rootDir }) : new MemoryJournal();
+  const reader = () => rootDir ? new FileTransactionalJournal({ rootDir }) : journal;
+  const locks = new ResourceLockCoordinator();
+  const { modelPort, requests } = firstTurn(["save"], store === "nested");
+  const owner = createAgentEngine({ journal, modelPort, lockCoordinator: locks });
+  const peer = createAgentEngine({ journal: reader(), modelPort });
+  const policyGate = new DefaultPolicyGate({ allowedTools: ["save", "run_tool_batch"] });
+  const entered = latch(), finish = latch();
+  const cancel = vi.fn(async () => undefined);
+  let starts = 0, callKey = "", dispatchPermit = "", effectIdempotencyKey = "";
+  const tool: EngineToolSpec = {
+    ...base, ...(rootDir && { executionMode: "background_job" }),
+    async execute(_, ctx) {
+      starts++;
+      ({ callKey, dispatchPermit, effectIdempotencyKey } = ctx);
+      entered.open();
+      await finish.wait;
+      return { kind: "accepted", ownerEpoch: ctx.writerEpoch, targetResources: ["docs:A"], jobId: "j",
+        deadlineMs: Date.now() + 30000, controlHandle: { cancel } };
+    },
+  };
+  const run = await owner.open("r", { target, tools: [tool], input: "save",
+    ...(store === "nested" && { governance: { policyGate }, toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate }) }),
+  }, "input");
+  try {
+    await entered.wait;
+    const anonymous = evidence === "effect only" || evidence === "number only";
+    const drained = evidence === "drained" || evidence === "stronger" || anonymous;
+    const matched = drained || evidence === "outstanding";
+    const done = { type: "external_job_result" as const, ...(!anonymous && { callKey }), jobId: evidence === "other" ? "other" : "j",
+      writerStopped: evidence !== "outstanding" && evidence !== "stronger",
+      outcome: { kind: "completed" as const, content: "saved", writeReceipt: { committed: true,
+        target: "docs:A", ...(evidence !== "number only" && {
+          effectIdempotencyKey: evidence === "wrong effect" ? "other" : effectIdempotencyKey }) } } };
+    expect((await (origin === "peer" ? peer : owner).submit("r", "done", done)).status).toBe("accepted_in_run");
+    if (evidence === "stronger") await owner.submit("r", "drained", { ...done,
+      writerStopped: true, outcome: { ...done.outcome, content: "duplicate" } });
+    await owner.submit("r", "cancel", { type: "cancel" });
+    const terminal = await run.waitForTerminal();
+    expect(terminal).toMatchObject({ status: "uncertain", cancelAccepted: true });
+    expect(terminal.unconfirmedEffects).toContainEqual(expect.objectContaining({ callKey, effectIdempotencyKey }));
+    if (journal instanceof FileTransactionalJournal) await journal.compactRun("r");
+    const cold = reader();
+    expect(await cold.isWriterVerifiedTerminated("r", callKey)).toBe(false);
+    expect(locks.activeHoldCount).toBe(1);
+    const append = journal.append.bind(journal);
+    const bindings: (readonly JournalRecord["entry"][])[] = [];
+    journal.append = async (...args) => {
+      const ack = await append(...args);
+      if (args[3].some(e => e.kind === "writer_state_update" && e.jobId === "j")) {
+        bindings.push(args[3]);
+        if (store === "nested") throw Error("lost acknowledgement of late binding");
+      }
+      return ack;
+    };
+    finish.open();
+    await vi.waitFor(async () => {
+      const snapshot = await cold.snapshot("r", { checkpoint: true });
+      expect(snapshot!.checkpoint!.intentStates[callKey]).toMatchObject({ jobId: "j", dispatchPermit, effectOutcome: "uncertain" });
+      if (matched) expect(snapshot!.facts).toContainEqual(expect.objectContaining({
+        type: "late_effect_reconciled", callKey, dispatchPermit, jobId: "j", outcomeSummary: "saved",
+      }));
+      else expect(cancel).toHaveBeenCalledOnce();
+      expect(locks.activeHoldCount).toBe(drained ? 0 : 1);
+    }, { timeout: 4000 });
+    if (journal instanceof FileTransactionalJournal) await journal.compactRun("r");
+    const after = (await reader().snapshot("r"))!;
+    expect(after.terminal).toEqual(terminal);
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]!.some(e => e.kind === "fact" && e.event.type === "late_effect_reconciled")).toBe(matched);
+    expect(after.facts.filter(f => f.type === "late_effect_reconciled")).toHaveLength(matched ? 1 : 0);
+    if (drained) expect(Object.keys(after.bufferedNotifications ?? {})).toHaveLength(0);
+    expect((await peer.submit("r", "done", done)).status).toBe("sealed_unconsumed");
+    expect(await cold.isWriterVerifiedTerminated("r", callKey)).toBe(drained);
+    expect(await cold.listUnverifiedWritersInDomain("docs")).toHaveLength(drained ? 0 : 1);
+    expect(cancel).toHaveBeenCalledTimes(matched ? 0 : 1);
+    if (!drained) await peer.submit("r", "proof", {
+      type: "writer_termination_proof", callKey, dispatchPermit, jobId: "j", evidence: "writes drained",
+    });
+    await vi.waitFor(() => expect(locks.activeHoldCount).toBe(0));
+    expect(starts).toBe(1);
+    expect(requests).toHaveLength(1);
+  } finally { finish.open(); }
+}, 15000);
+
+it.each(["lost", "other effect", "stopped", "no job", "inline", "disjoint", "same", "two effects", "one effect", "wrong then valid"] as const)(
+  "admits only the original completion while a second acceptance is outstanding (%s)", async mode => {
+    const rootDir = await createTempDir("job-owners");
+    const reader = () => new FileTransactionalJournal({ rootDir });
+    const journal = reader(), locks = new ResourceLockCoordinator();
+    const { modelPort, requests } = firstTurn(["saveA", "saveB"]);
+    const both = latch(), answer = latch();
+    const starts = new Map<string, ToolExecutionRuntimeContext>();
+    const cancels: string[] = [];
+    const tools: EngineToolSpec[] = ["A", "B"].map(tag => ({
+      ...base, name: "save" + tag, executionMode: "background_job", resolveResources: () => ["docs:" + tag],
+      async execute(_, ctx) {
+        if (starts.has(tag)) throw new Error("Repeated dispatch");
+        starts.set(tag, ctx);
+        if (starts.size === 2) both.open();
+        await both.wait;
+        if (tag === "B") {
+          await answer.wait;
+          if (mode === "inline") return "inline";
+          if (mode === "no job") throw Object.assign(Error("unconfirmed local write"), { noExternalJob: true });
+          if (mode === "stopped") throw Object.assign(Error("drained"), { writerStopped: true, effectFailedCleanly: true });
+          if (mode !== "same" && mode !== "disjoint" && mode !== "two effects") throw Error("lost acceptance");
+        }
+        return { kind: "accepted", jobId: tag === "B" && mode === "disjoint" ? "2" : "1",
+          ownerEpoch: ctx.writerEpoch, deadlineMs: Date.now() + 30000, targetResources: ["docs:" + tag],
+          controlHandle: { async cancel() { cancels.push(tag); } } };
+      },
+      async reconcile() { return { state: "unknown" }; },
+    }));
+    const owner = createAgentEngine({ journal, modelPort, autoResumeParked: false, lockCoordinator: locks });
+    const peer = createAgentEngine({ journal: reader(), modelPort, autoResumeParked: false });
+    const handle = await owner.open("jobs", { target, input: "save", tools, limits: { maxConcurrentTools: 2 } }, "i");
+    try {
+      await both.wait;
+      const a = starts.get("A")!, b = starts.get("B")!;
+      await vi.waitFor(async () => {
+        const intents = (await journal.snapshot("jobs", { checkpoint: true }))!.checkpoint!.intentStates;
+        expect(intents[a.callKey]!.jobId).toBe("1");
+        expect(intents[b.callKey]!.jobId).toBeUndefined();
+      }, { timeout: 4000 });
+      const deliver = (tag: string, key?: string) => peer.submit("jobs", "done-" + tag, {
+        type: "external_job_result", jobId: "1", writerStopped: true, outcome: {
+          kind: "completed", content: "result-" + tag, writeReceipt: { committed: true,
+            target: "docs:" + tag, ...(key && { effectIdempotencyKey: key }) },
+        },
+      });
+      if (mode === "wrong then valid") {
+        await deliver("wrong", "different operation");
+        expect(await journal.isWriterVerifiedTerminated("jobs", a.callKey)).toBe(false);
+      }
+      if (mode === "other effect" || mode === "two effects") await deliver("B", b.effectIdempotencyKey);
+      const byEffect = mode === "two effects" || mode === "one effect" || mode === "wrong then valid";
+      if (mode !== "other effect") await deliver("A", byEffect ? a.effectIdempotencyKey : undefined);
+      expect(await journal.isWriterVerifiedTerminated("jobs", a.callKey)).toBe(byEffect);
+      expect(await journal.isWriterVerifiedTerminated("jobs", b.callKey)).toBe(false);
+      answer.open();
+      await vi.waitFor(async () => expect((await handle.getSnapshot())?.parked).toBe(true), { timeout: 5000 });
+      const received = byEffect || mode === "no job" || mode === "inline" || mode === "disjoint";
+      await journal.compactRun("jobs");
+      const cold = reader();
+      expect((await cold.scanRunnable(Date.now())).runIds.includes("jobs")).toBe(received);
+      expect(await cold.isWriterVerifiedTerminated("jobs", a.callKey)).toBe(received);
+      const completedB = mode === "two effects";
+      expect(await cold.isWriterVerifiedTerminated("jobs", b.callKey)).toBe(completedB || mode === "inline" || mode === "stopped");
+      await peer.submit("jobs", "cancel", { type: "cancel" });
+      const result = await (await createAgentEngine({ modelPort, journal: cold }).resume("jobs", { tools })).waitForTerminal();
+      expect(result.settlements.map(s => [s.callKey, s.status, s.writeReceipt?.target])).toEqual([
+        [a.callKey, received ? "ok" : "uncertain", received ? "docs:A" : undefined],
+        [b.callKey, completedB || mode === "inline" ? "ok" : mode === "stopped" ? "error" : "uncertain", completedB ? "docs:B" : undefined],
+      ]);
+      const unresolved = result.settlements.filter(s => s.status === "uncertain").map(s => s.callKey);
+      expect(result.unconfirmedEffects.map(u => u.callKey).sort()).toEqual(unresolved.sort());
+      expect(result.status).toBe(unresolved.length ? "uncertain" : "cancelled");
+      expect(requests).toHaveLength(1);
+      const allowedStops = [...(received ? [] : ["A"]), ...(mode === "same" || mode === "disjoint" ? ["B"] : [])];
+      await vi.waitFor(() => expect(cancels.sort()).toEqual(allowedStops), { timeout: 4400 });
+      await cold.compactRun("jobs");
+      const retained = (await reader().listUnverifiedWritersInDomain("docs")).map(w => w.callKey).sort();
+      expect(retained).toEqual(unresolved);
+      for (const ctx of starts.values()) if (retained.includes(ctx.callKey)) {
+        await peer.submit("jobs", "drain-" + ctx.callKey, { type: "writer_termination_proof",
+          callKey: ctx.callKey, dispatchPermit: ctx.dispatchPermit, evidence: "drained after observation" });
+      }
+      await vi.waitFor(() => expect(locks.activeHoldCount).toBe(0), { timeout: 3000 });
+      expect((await reader().snapshot("jobs"))?.terminal).toEqual(result);
+    } finally { answer.open(); }
+  }, 16000,
+);
+
+it.each(["inline", "different", "same", "unknown", "after seal", "proof"] as const)(
+  "carries the original ownership cut through sealing and a late peer reply (%s)", async mode => {
+    const rootDir = await createTempDir("job-late-owner");
+    const journal = new FileTransactionalJournal({ rootDir }), locks = new ResourceLockCoordinator();
+    const { modelPort, requests } = firstTurn(["saveA", "saveB"]);
+    const owner = createAgentEngine({ modelPort, journal, lockCoordinator: locks });
+    const peer = createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }) });
+    const entered = latch(), accept = latch();
+    const starts = new Map<string, ToolExecutionRuntimeContext>();
+    const tools: EngineToolSpec[] = ["A", "B"].map(tag => ({
+      ...base, name: "save" + tag, resolveResources: () => ["docs:" + tag],
+      async execute(_, ctx) {
+        starts.set(tag, ctx);
+        if (starts.size === 2) entered.open();
+        await entered.wait;
+        if (tag === "B") {
+          await accept.wait;
+          if (mode === "inline" || mode === "proof") return "no job";
+          if (mode === "unknown" || mode === "after seal") throw Error("unconfirmed");
+        }
+        return { kind: "accepted", jobId: tag === "B" && mode === "different" ? "2" : "1",
+          ownerEpoch: ctx.writerEpoch, deadlineMs: Date.now() + 30000, targetResources: ["docs:" + tag] };
+      },
+    }));
+    const handle = await owner.open("late", { input: "save", target, tools }, "i");
+    try {
+      await entered.wait;
+      const a = starts.get("A")!, b = starts.get("B")!;
+      await vi.waitFor(async () => expect((await journal.snapshot("late"))!.recoveredWriters?.[a.callKey]?.jobId).toBe("1"), { timeout: 3000 });
+      const completion = { type: "external_job_result" as const, jobId: "1", writerStopped: true, outcome: {
+        kind: "completed" as const, content: "late evidence", writeReceipt: { committed: true, target: "docs:A",
+          ...(mode === "after seal" && { effectIdempotencyKey: a.effectIdempotencyKey }) },
+      } };
+      if (mode === "proof") await peer.submit("late", "drained", {
+        type: "writer_termination_proof", callKey: "", jobId: "1", evidence: "one job drained",
+      });
+      else if (mode !== "after seal") await peer.submit("late", "done", completion);
+      await owner.submit(handle, "cancel", { type: "cancel" });
+      const terminal = await handle.waitForTerminal();
+      expect(terminal.status).toBe("uncertain");
+      expect(terminal.unconfirmedEffects.map(u => u.callKey).sort()).toEqual([a.callKey, b.callKey].sort());
+      expect(locks.activeHoldCount).toBe(2);
+      await journal.compactRun("late");
+      if (mode === "after seal") {
+        await peer.submit("late", "bad", { ...completion, callKey: b.callKey });
+        expect(await journal.isWriterVerifiedTerminated("late", a.callKey)).toBe(false);
+        for (const id of ["done", "again"]) expect((await peer.submit("late", id, {
+          ...completion, outcome: { ...completion.outcome, content: id === "done" ? "late evidence" : "duplicate" },
+        })).status).toBe("run_closed");
+      }
+      accept.open();
+      const drainedA = mode !== "same" && mode !== "unknown";
+      const drainedB = mode === "inline" || mode === "proof";
+      await vi.waitFor(async () => {
+        const view = await journal.snapshot("late", { checkpoint: true });
+        if (mode === "same" || mode === "different")
+          expect(view!.checkpoint!.intentStates[b.callKey]!.jobId).toBe(mode === "same" ? "1" : "2");
+        expect(await journal.isWriterVerifiedTerminated("late", a.callKey)).toBe(drainedA);
+        expect(await journal.isWriterVerifiedTerminated("late", b.callKey)).toBe(drainedB);
+        expect(locks.activeHoldCount).toBe(Number(!drainedA) + Number(!drainedB));
+      }, { timeout: 3000 });
+      await journal.compactRun("late");
+      const final = (await new FileTransactionalJournal({ rootDir }).snapshot("late"))!;
+      expect(final.terminal).toEqual(terminal);
+      const reports = final.facts.filter(f => f.type === "late_effect_reconciled");
+      // A's stop proof alone cannot supply its result. B can still return its own final text.
+      expect(reports.filter(f => f.callKey === a.callKey)).toMatchObject(drainedA && mode !== "proof"
+        ? [{ dispatchPermit: a.dispatchPermit, jobId: "1", outcomeSummary: "late evidence", writerStopped: true }] : []);
+      expect(reports.filter(f => f.callKey === b.callKey)).toMatchObject(drainedB
+        ? [{ dispatchPermit: b.dispatchPermit, outcomeSummary: "no job", writerStopped: true }] : []);
+      expect(reports.filter(f => f.callKey !== a.callKey).every(f => f.callKey === b.callKey && !f.jobId && !f.writeReceipt)).toBe(true);
+      expect(requests).toHaveLength(1);
+      for (const ctx of starts.values()) await peer.submit("late", "release-" + ctx.callKey, {
+        type: "writer_termination_proof", callKey: ctx.callKey, dispatchPermit: ctx.dispatchPermit, evidence: "drained",
+      });
+      await vi.waitFor(() => expect(locks.activeHoldCount).toBe(0), { timeout: 3000 });
+    } finally { accept.open(); }
+  }, 12000,
+);
+
+it.each(["completion", "binding"] as const)("joins the %s arriving first during a blocked seal", async first => {
+  const journal = new MemoryJournal(), locks = new ResourceLockCoordinator();
+  const { modelPort, requests } = firstTurn();
+  const owner = createAgentEngine({ journal, modelPort, lockCoordinator: locks });
+  const peer = createAgentEngine({ journal, modelPort });
+  const entered = latch(), accept = latch(), sealing = latch(), commit = latch();
+  const cancel = vi.fn(async () => undefined);
+  let callKey = "", effectIdempotencyKey = "", starts = 0;
+  const append = journal.append.bind(journal);
+  journal.append = async (...args) => {
+    if (args[3].some(e => e.kind === "fact" && e.event.type === "run_terminal")) {
+      sealing.open();
+      await commit.wait;
+    }
+    return append(...args);
+  };
+  const tool: EngineToolSpec = { ...base, async execute(_, ctx) {
+    starts++;
+    ({ callKey, effectIdempotencyKey } = ctx);
+    entered.open();
+    await accept.wait;
+    return { kind: "accepted", ownerEpoch: ctx.writerEpoch, targetResources: ["docs:A"], jobId: "j",
+      deadlineMs: Date.now() + 30000, controlHandle: { cancel } };
+  } };
+  const handle = await owner.open("r", { target, input: "save", tools: [tool] }, "input");
+  const report = () => peer.submit("r", "done", { type: "external_job_result", callKey, jobId: "j",
+    writerStopped: true, outcome: { kind: "completed", content: "saved",
+      writeReceipt: { target: "docs:A", committed: true, effectIdempotencyKey } } });
+  try {
+    await entered.wait;
+    await owner.submit("r", "stop", { type: "cancel" });
+    await sealing.wait;
+    expect(locks.activeHoldCount).toBe(1);
+    if (first === "completion") await report();
+    accept.open();
+    if (first === "binding") {
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+      await report();
+    }
+    await vi.waitFor(() => expect(locks.activeHoldCount).toBe(0), { timeout: 2500 });
+    expect((await journal.snapshot("r"))!.closed).toBe(false);
+    commit.open();
+    const terminal = await handle.waitForTerminal();
+    const after = (await journal.snapshot("r"))!;
+    expect(terminal.status).toBe("uncertain");
+    expect(after.terminal).toEqual(terminal);
+    expect(after.facts.filter(f => f.type === "late_effect_reconciled")).toMatchObject([
+      { callKey, jobId: "j", outcomeSummary: "saved", writerStopped: true },
+    ]);
+    expect((await report()).status).toBe("consumed");
+    expect(cancel).toHaveBeenCalledTimes(first === "binding" ? 1 : 0);
+    expect(starts).toBe(1);
+    expect(requests).toHaveLength(1);
+  } finally { accept.open(); commit.open(); }
+});
+
+it.each(["verified", "unrelated", "stop only", "implicit", "failed", "text", "interrupted storage", "interrupted read"] as const)(
+  "keeps the initial terminal and reconciles a late execution by original effect identity (%s)", async mode => {
+    const journal = new FileTransactionalJournal({ rootDir: await createTempDir("late-receipt") });
+    const { modelPort, requests } = firstTurn();
+    const entered = latch(), finish = latch();
+    const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+    let key = "", permit = "", effect = "", starts = 0;
+    const confirmed = mode !== "unrelated" && mode !== "stop only";
+    const tool: EngineToolSpec = { ...base, async execute(_, ctx) {
+      starts++;
+      key = ctx.callKey;
+      permit = ctx.dispatchPermit;
+      effect = ctx.effectIdempotencyKey;
+      entered.open();
+      await finish.wait;
+      if (mode === "stop only") throw Object.assign(Error("unknown"), { writerStopped: true });
+      if (mode === "text") return "verified-A";
+      if (mode === "failed") return { kind: "completed", content: [], isError: true,
+        writeReceipt: { committed: false, target: "A" } };
+      return { kind: "completed", content: "verified-A", writeReceipt: { committed: true, target: "docs:A",
+        ...(mode !== "implicit" && { effectIdempotencyKey: mode === "unrelated" ? "other" : effect }) } };
+    } };
+    const handle = await engine.open("r", { target, input: "save", tools: [tool] }, "input");
+    try {
+      await entered.wait;
+      await engine.submit(handle, "cancel", { type: "cancel" });
+      const terminal = await handle.waitForTerminal();
+      expect(terminal.status).toBe("uncertain");
+      expect(await journal.listUnverifiedWritersInDomain("docs")).toHaveLength(1);
+      await journal.compactRun("r");
+      let attempts = 0;
+      if (mode === "interrupted read") {
+        const snapshot = journal.snapshot.bind(journal);
+        journal.snapshot = async (...args) => {
+          if (args[1]?.checkpoint && !attempts) {
+            attempts++;
+            throw Error("first decision snapshot unavailable");
+          }
+          return snapshot(...args);
+        };
+      }
+      const append = journal.append.bind(journal);
+      if (mode === "interrupted storage") journal.append = async (...args) => {
+        if (!args[3].some(e => e.kind === "fact" && e.event.type === "late_effect_reconciled")) return append(...args);
+        if (++attempts === 1) throw Error("before append");
+        await append(...args);
+        throw Error("lost confirmation");
+      };
+      finish.open();
+      await vi.waitFor(async () => {
+        expect(await journal.isWriterVerifiedTerminated("r", key)).toBe(true);
+        if (confirmed)
+          expect((await journal.snapshot("r"))!.facts.some(f => f.type === "late_effect_reconciled")).toBe(true);
+      }, { timeout: 4000 });
+      await journal.compactRun("r");
+      const state = await journal.snapshot("r");
+      const proofs = state!.facts.filter(f => f.type === "late_effect_reconciled");
+      expect(proofs).toHaveLength(confirmed ? 1 : 0);
+      if (mode === "interrupted storage") expect(attempts).toBe(2);
+      if (mode === "interrupted read") expect(attempts).toBe(1);
+      if (confirmed) expect(proofs[0]).toMatchObject({ callKey: key, dispatchPermit: permit, effectIdempotencyKey: effect,
+        outcomeSummary: mode === "failed" ? "Job failed" : "verified-A", writerStopped: true,
+        ...(mode === "failed" && { isError: true, writeReceipt: { committed: false, target: "A" } }) });
+      if (mode === "implicit") expect(proofs[0]!.writeReceipt).toEqual({ committed: true, target: "docs:A" });
+      expect(state!.terminal).toEqual(terminal);
+      expect(requests).toHaveLength(1);
+      expect(starts).toBe(1);
+    } finally { finish.open(); }
+  }, 12000,
+);
+
+it.each(["file", "private", "staggered", "proofs"] as const)(
+  "delivers each late operation through its own dispatch and releases its target (%s)", async mode => {
+    const root = await createTempDir("late-operations");
+    const file = (i: number) => join(root, i + ".txt");
+    const open = () => new FileTransactionalJournal({ rootDir: join(root, "ledger") });
+    const journal = mode === "file" ? open() : mode === "private" ? undefined : new MemoryJournal();
+    const locks = new ResourceLockCoordinator(), ready = latch();
+    const gates = Array.from({ length: 9 }, latch);
+    const started = new Map<number, Pick<ToolExecutionRuntimeContext, "callKey" | "effectIdempotencyKey" | "dispatchPermit">>();
+    const tools = gates.map((gate, i): EngineToolSpec => ({
+      ...base, name: "save" + i, resolveResources: () => ["docs:" + i],
+      async execute(_, { callKey, effectIdempotencyKey, dispatchPermit }) {
+        started.set(i, { callKey, effectIdempotencyKey, dispatchPermit });
+        if (started.size === gates.length) ready.open();
+        await gate.wait;
+        appendFileSync(file(i), "first\n");
+        if (mode === "proofs") throw Object.assign(Error("no result"), { writerStopped: true, noExternalJob: true });
+        return { kind: "completed", content: "return " + i, writeReceipt: {
+          committed: true, target: "docs:" + i, ...(i % 2 === 0 && { effectIdempotencyKey }),
+        } };
+      },
+    }));
+    const { modelPort, requests } = firstTurn(tools.map(t => t.name));
+    const engine = createAgentEngine({ journal, modelPort, lockCoordinator: locks });
+    const handle = await engine.open("original", { target, input: "save", tools,
+      limits: { maxConcurrentTools: tools.length, deadlineMs: 12000 } }, "i");
+    const end = handle.waitForTerminal();
+    try {
+      await Promise.race([ready.wait, end.then(() => { throw Error("not all operations started"); })]);
+      await engine.submit(handle, "stop", { type: "cancel" });
+      const terminal = await end;
+      expect(terminal.status).toBe("uncertain");
+      expect(terminal.unconfirmedEffects).toHaveLength(tools.length);
+      expect(locks.activeHoldCount).toBe(tools.length);
+      if (mode === "file") await open().compactRun("original");
+      for (const gate of gates) {
+        gate.open();
+        if (mode === "staggered") await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      const reader = mode === "file" ? open() : journal;
+      const results = async () => (await handle.getSnapshot())!.facts.filter(f => f.type === "late_effect_reconciled");
+      await vi.waitFor(async () => {
+        expect(locks.activeHoldCount).toBe(0);
+        if (reader) expect(await reader.listUnverifiedWritersInDomain("docs")).toEqual([]);
+        expect(await results()).toHaveLength(mode === "proofs" ? 0 : tools.length);
+      }, { timeout: 4000 });
+      if (mode === "file") await open().compactRun("original");
+      const state = (await (mode === "file" ? open().snapshot("original") : handle.getSnapshot()))!;
+      expect(state.terminal).toEqual(terminal);
+      const receipts = state.facts.filter(f => f.type === "late_effect_reconciled");
+      expect(receipts).toHaveLength(mode === "proofs" ? 0 : tools.length);
+      for (const [i, identity] of started) {
+        expect(readFileSync(file(i), "utf8")).toBe("first\n");
+        if (mode !== "proofs") expect(receipts.filter(f => f.callKey === identity.callKey)).toMatchObject([{
+          ...identity, outcomeSummary: "return " + i, writerStopped: true,
+          writeReceipt: { committed: true, target: "docs:" + i },
+        }]);
+      }
+      expect(requests).toHaveLength(1);
+      if (mode !== "file") return;
+      const fresh = createAgentEngine({ journal: open(), modelPort: firstTurn(tools.map(t => t.name)).modelPort });
+      const successor = await fresh.open("new", { input: "save again", target, limits: { deadlineMs: 5000 },
+        tools: tools.map((tool, i) => ({ ...tool, async execute() { appendFileSync(file(i), "new\n"); return "done"; } })),
+      }, "i");
+      expect((await successor.waitForTerminal()).status).toBe("completed");
+      for (const i of started.keys()) expect(readFileSync(file(i), "utf8")).toBe("first\nnew\n");
+      expect((await open().snapshot("original"))!.terminal).toEqual(terminal);
+    } finally { for (const gate of gates) gate.open(); }
+  }, 20000,
+);
+
+it.each(["active", "changing head", "slow conflict", "outage", "readback", "reattach", "report first", "execution first"] as const)(
+  "records one result when the original delivery meets another commit (%s)", async mode => {
+    const journal = new MemoryJournal(), { modelPort, requests } = firstTurn();
+    const owner = createAgentEngine({ journal, modelPort }), peer = createAgentEngine({ journal, modelPort });
+    const entered = latch(), finish = latch();
+    const reading = latch(), reply = latch();
+    let callKey = "", dispatchPermit = "", starts = 0, conflicts = 0, attempts = 0, readFault = false;
+    const h = await owner.open("r", { target, input: "save", tools: [{ ...base, async execute(_, ctx) {
+      ({ callKey, dispatchPermit } = ctx);
+      starts++;
+      entered.open();
+      await finish.wait;
+      return { kind: "completed", content: "ok", writeReceipt: { target: "docs:A", committed: true } };
+    } }] }, "i");
+    try {
+      await entered.wait;
+      if (mode !== "active") await owner.submit(h, "stop", { type: "cancel" });
+      const end = h.waitForTerminal();
+      if (mode !== "active") expect((await end).status).toBe("uncertain");
+      const report = () => peer.submit("r", "reported", {
+        type: "late_reconciliation_receipt", callKey, dispatchPermit, outcomeSummary: "reported independently",
+        writerStopped: mode === "execution first",
+      });
+      if (mode === "report first") await report();
+      if (mode === "reattach") {
+        const snapshot = journal.snapshot.bind(journal);
+        journal.snapshot = async (...args) => {
+          if (args[1]?.checkpoint && !readFault) {
+            readFault = true;
+            reading.open();
+            await reply.wait;
+          }
+          return snapshot(...args);
+        };
+      }
+      const append = journal.append.bind(journal);
+      journal.append = async (...args) => {
+        if (!args[3].some(e => e.kind === "fact" &&
+            e.event.type === (mode === "active" ? "tool_settled" : "late_effect_reconciled"))) return append(...args);
+        attempts++;
+        if (mode === "active" && attempts === 1) throw Error("first delivery interrupted");
+        if ((mode === "slow conflict" || mode === "outage") && attempts === 1) {
+          reading.open();
+          await reply.wait;
+          if (mode === "outage") throw Error("storage unavailable");
+        }
+        if (mode === "changing head" && conflicts < 11) {
+          await peer.submit("r", "new" + ++conflicts, { type: "append_input", parts: [{ type: "text", text: "next" }] });
+        }
+        if (mode === "readback" && attempts === 1) {
+          const read = journal.read.bind(journal);
+          journal.read = async (...args) => {
+            if (!readFault) { readFault = true; throw Error("readback interrupted"); }
+            return read(...args);
+          };
+          throw Error("append interrupted");
+        }
+        const committed = await append(...args);
+        if (mode === "readback") throw Error("confirmation lost");
+        return committed;
+      };
+      finish.open();
+      const t = await end;
+      if (mode === "slow conflict" || mode === "outage") {
+        await reading.wait;
+        if (mode === "slow conflict") expect((await peer.submit("r", "later", {
+          type: "append_input", parts: [{ type: "text", text: "next" }],
+        })).status).toBe("run_closed");
+        await new Promise(resolve => setTimeout(resolve, 3200));
+        reply.open();
+      }
+      if (mode === "reattach") {
+        await reading.wait;
+        expect(await (await peer.resume("r")).waitForTerminal()).toEqual(t);
+        expect(await journal.isWriterVerifiedTerminated("r", callKey)).toBe(true);
+        reply.open();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(attempts).toBe(1);
+      }
+      await vi.waitFor(async () => expect(await journal.isWriterVerifiedTerminated("r", callKey)).toBe(true));
+      if (mode === "execution first") await report();
+      const s = (await h.getSnapshot())!;
+      expect(s.terminal).toEqual(t);
+      expect(s.facts.filter(f => f.type === "tool_settled")).toHaveLength(1);
+      const late = s.facts.filter(f => f.type === "late_effect_reconciled");
+      expect(late).toHaveLength(mode === "active" ? 0 : 1);
+      if (mode !== "active") expect(late[0]).toMatchObject({ callKey, dispatchPermit,
+        outcomeSummary: mode === "report first" ? "reported independently" : "ok" });
+      else expect(t.settlements[0]?.writeReceipt?.committed).toBe(true);
+      if (mode === "changing head") expect(conflicts).toBe(11);
+      if (mode === "slow conflict" || mode === "outage") expect(attempts).toBe(2);
+      if (mode === "readback") {
+        expect(readFault).toBe(true);
+        expect(attempts).toBe(2);
+      }
+      expect(starts).toBe(1);
+      expect(requests).toHaveLength(mode === "active" ? 2 : 1);
+    } finally { finish.open(); reply.open(); }
+  }, 6500,
+);
+
+it.each(["job", "permit"])("recognizes a single job reported by its %s first", async first => {
+  const journal = new FileTransactionalJournal({ rootDir: await createTempDir("job-reports") });
+  const { modelPort, requests } = firstTurn();
+  const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  let callKey = "", dispatchPermit = "";
+  const h = await engine.open("r", { target, input: "save", tools: [{ ...base, executionMode: "background_job", async execute(_, ctx) {
+    ({ callKey, dispatchPermit } = ctx);
+    return { kind: "accepted", ownerEpoch: ctx.writerEpoch, jobId: "j", targetResources: ["docs:A"], deadlineMs: Date.now() + 30000 };
+  } }] }, "i");
+  for await (const { event } of engine.observe(h)) {
+    if (event.type === "run_parked" || event.type === "run_terminal") break;
+  }
+  expect((await h.getSnapshot())?.parked).toBe(true);
+  const peer = createAgentEngine({ journal, modelPort });
+  await peer.submit("r", "stop", { type: "cancel" });
+  const terminal = await (await peer.resume("r", { reconnect: { inputId: "i", cancelOnly: true } })).waitForTerminal();
+  expect(terminal.status).toBe("uncertain");
+  await journal.compactRun("r");
+  if (first === "job") {
+    const read = journal.snapshot.bind(journal);
+    journal.snapshot = async (...args) => {
+      const head = await read(...args);
+      return head && { ...head, recoveredWriters: undefined };
+    };
+  }
+  const report = (id: string, stopped: boolean) => peer.submit("r", id, {
+    type: "late_reconciliation_receipt", callKey, outcomeSummary: id, writerStopped: stopped,
+    ...(id === "job" ? { jobId: "j" } : { dispatchPermit }),
+  });
+  expect((await report(first, false)).status).toBe("consumed");
+  expect(await journal.isWriterVerifiedTerminated("r", callKey)).toBe(false);
+  expect((await report(first === "job" ? "permit" : "job", true)).status).toBe("consumed");
+  expect(await journal.isWriterVerifiedTerminated("r", callKey)).toBe(true);
+  const append = journal.append.bind(journal);
+  let advanced = 0;
+  journal.append = async (...args) => {
+    if (advanced < 7 && args[3].some(e => e.kind === "command_receipt" && e.commandId === "done")) {
+      await engine.submit("r", "next" + ++advanced, { type: "append_input", parts: [{ type: "text", text: "later" }] });
+    }
+    return append(...args);
+  };
+  const finished = { type: "external_job_result" as const, callKey, jobId: "j", writerStopped: true,
+    outcome: { kind: "completed" as const, content: "done" } };
+  const original = await peer.submit("r", "done", finished);
+  expect(advanced).toBe(7);
+  expect(original.status).toBe("run_closed");
+  expect(await peer.submit("r", "done", finished)).toEqual(original);
+  const state = (await h.getSnapshot())!;
+  expect(state.terminal).toEqual(terminal);
+  expect(state.facts.filter(f => f.type === "late_effect_reconciled")).toMatchObject([{ callKey, outcomeSummary: first }]);
+  expect(requests).toHaveLength(1);
+});
+
+it("a committed result awaiting its reply cannot block a second dispatch or an unrelated run", async () => {
+  const journal = new MemoryJournal(), ack = latch(), committed = latch(), ready = latch();
+  const gates = [latch(), latch()];
+  const names = ["a", "b"], { modelPort, requests } = firstTurn(names);
+  const owner = createAgentEngine({ journal, modelPort });
+  const writes: string[] = [];
+  let started = 0, withheld = 0;
+  const h = await owner.open("pending", { target, input: "both", tools: names.map((name, i) => ({
+    ...base, name, resolveResources: () => ["docs:" + name], async execute() {
+      if (++started === 2) ready.open();
+      await gates[i]!.wait;
+      writes.push(name);
+      return name;
+    },
+  })) }, "i");
+  try {
+    await ready.wait;
+    await owner.submit(h, "stop", { type: "cancel" });
+    const terminal = await h.waitForTerminal();
+    expect(terminal.unconfirmedEffects).toHaveLength(2);
+    const append = journal.append.bind(journal);
+    journal.append = async (...args) => {
+      const reply = await append(...args);
+      if (args[0] === "pending" && args[3].some(e => e.kind === "fact" &&
+          e.event.type === "late_effect_reconciled" && e.event.outcomeSummary === "a")) {
+        withheld++;
+        committed.open();
+        await ack.wait;
+      }
+      return reply;
+    };
+    gates[0]!.open();
+    await committed.wait;
+    gates[1]!.open();
+    const peer = createAgentEngine({ journal, modelPort: firstTurn().modelPort });
+    const independent = await peer.open("independent", { input: "another", target, tools: [{
+      ...base, async execute() { writes.push("independent"); return "ok"; },
+    }] }, "i");
+    expect((await independent.waitForTerminal()).status).toBe("completed");
+    await vi.waitFor(async () => expect((await h.getSnapshot())!.facts.filter(f => f.type === "late_effect_reconciled"))
+      .toMatchObject([{ outcomeSummary: "a" }, { outcomeSummary: "b" }]));
+    expect([started, withheld, requests.length]).toEqual([2, 1, 1]);
+    expect(writes.sort()).toEqual(["a", "b", "independent"]);
+    expect((await h.getSnapshot())!.terminal).toEqual(terminal);
+  } finally {
+    gates.forEach(gate => gate.open());
+    ack.open();
+  }
+});
+
+it.each(["original", "normal", "wrong", "post-commit error", "no change"] as const)(
+  "checks the actual execution's result before consuming it (%s)", async mode => {
+    const { modelPort, requests } = firstTurn();
+    const journal = mode === "original" ? undefined : new MemoryJournal();
+    const owner = createAgentEngine({ modelPort, journal });
+    const entered = latch(), finish = latch();
+    const tool: EngineToolSpec = { ...base, async execute() {
+      entered.open();
+      await finish.wait;
+      return { kind: "completed", content: "recorded", isError: mode === "post-commit error",
+        writeReceipt: { committed: mode !== "no change", target: "A",
+        ...(mode === "wrong" && { effectIdempotencyKey: "another" }) } };
+    } };
+    const h = await owner.open("r", { target, input: "save", tools: [tool] }, "i");
+    const end = h.waitForTerminal();
+    try {
+      await entered.wait;
+      if (mode === "original") await owner.submit(h, "c", { type: "cancel" });
+      else finish.open();
+      const terminal = await end;
+      const uncertain = mode === "original" || mode === "wrong";
+      expect(terminal.status).toBe(uncertain ? "uncertain" : "completed");
+      expect(terminal.settlements.map(s => s.status)).toEqual([uncertain ? "uncertain" : mode === "post-commit error" ? "error" : "ok"]);
+      if (journal) {
+        const issued = (await journal.snapshot("r", { checkpoint: true }))!.checkpoint!.intentStates[terminal.settlements[0]!.callKey]!;
+        expect(issued.effectOutcome).toBe(uncertain ? "uncertain" : mode === "no change" ? "failed" : "committed");
+      }
+      if (mode === "wrong") expect(terminal.settlements[0]!.writeReceipt).toBeUndefined();
+      finish.open();
+      if (mode === "original") await vi.waitFor(async () => {
+        const state = await h.getSnapshot();
+        expect(state!.terminal).toEqual(terminal);
+        expect(state!.facts.filter(f => f.type === "late_effect_reconciled")).toMatchObject([
+          { callKey: terminal.unconfirmedEffects[0]!.callKey, outcomeSummary: "recorded" },
+        ]);
+      });
+      // Only cancellation closes this tool turn. Otherwise the model receives its result, including uncertainty.
+      expect(requests).toHaveLength(mode === "original" ? 1 : 2);
+      expect(new Set(requests).size).toBe(requests.length);
+    } finally { finish.open(); }
+  },
+);
+
+it.each(["implicit", "wrong", "stop"] as const)(
+  "checks the issued identity when recovering through the original receipt authority (%s)", async mode => {
+    const journal = new MemoryJournal();
+    const { modelPort, requests } = firstTurn();
+    const entered = latch(), finish = latch();
+    const sent: string[][] = [], read: string[][] = [];
+    const owner = createAgentEngine({ modelPort, journal });
+    const h = await owner.open("r", { target, input: "save", tools: [{ ...base, async execute(_, ctx) {
+      sent.push([ctx.callKey, ctx.dispatchPermit, ctx.effectIdempotencyKey]);
+      entered.open();
+      await finish.wait;
+      throw Object.assign(Error("lost response"), { writerStopped: true });
+    } }] }, "i");
+    const prior = h.waitForTerminal().catch(() => undefined);
+    const peer = createAgentEngine({ modelPort, journal, autoResumeParked: false, async readEffectReceipt(issued) {
+      read.push([issued.callKey, issued.dispatchPermit!, issued.effectIdempotencyKey]);
+      if (mode === "stop") return { state: "unknown", writerStopped: true };
+      return { state: "committed", writerStopped: true,
+        outcome: { kind: "completed", content: "confirmed", writeReceipt: { target: "A", committed: true,
+          ...(mode === "wrong" && { effectIdempotencyKey: "other" }) } } };
+    } });
+    try {
+      await entered.wait;
+      await peer.submit("r", "c", { type: "cancel" });
+      const terminal = await (await peer.resume("r", { reconnect: { inputId: "i", cancelOnly: true } })).waitForTerminal();
+      expect(sent).toHaveLength(1);
+      expect(read).toEqual(sent);
+      expect(terminal.status).toBe(mode === "implicit" ? "cancelled" : "uncertain");
+      expect(terminal.settlements[0]?.writeReceipt?.committed).toBe(mode === "implicit" ? true : undefined);
+      expect(await journal.listUnverifiedWritersInDomain("docs")).toHaveLength(mode === "wrong" ? 1 : 0);
+      expect(requests).toHaveLength(1);
+    } finally { finish.open(); await prior; }
+  },
+);
+
+it("records a late committed lookup without a second output or a stop, then releases only on proof", async () => {
+  const rootDir = await createTempDir("committed-lookup");
+  const journal = new FileTransactionalJournal({ rootDir });
+  const { modelPort, requests } = firstTurn();
+  const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+  const peer = createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false });
+  const lookup = latch(), finish = latch();
+  let permit = "", starts = 0;
+  const ids: string[] = [];
+  const tool: EngineToolSpec = { ...base, executionMode: "background_job",
+    async execute(_, ctx) {
+      starts++;
+      permit = ctx.dispatchPermit;
+      return { kind: "accepted", ownerEpoch: ctx.writerEpoch, jobId: "j", targetResources: ["docs:A"], deadlineMs: Date.now() + 60000 };
+    },
+    async reconcile(id) {
+      ids.push(id);
+      lookup.open();
+      await finish.wait;
+      return { state: "committed" };
+    },
+  };
+  const h = await owner.open("r", { target, input: "save", tools: [tool] }, "i");
+  try {
+    for await (const { event } of owner.observe(h)) {
+      if (event.type === "run_parked" || event.type === "run_terminal") break;
+    }
+    expect((await h.getSnapshot())?.parked).toBe(true);
+    await journal.compactRun("r");
+    await peer.submit("r", "c", { type: "cancel" });
+    const resumed = await peer.resume("r", { tools: [tool] });
+    await lookup.wait;
+    const terminal = await resumed.waitForTerminal();
+    expect(terminal.status).toBe("uncertain");
+    const key = terminal.unconfirmedEffects[0]!.callKey;
+    finish.open();
+    const receipts = async () => (await journal.snapshot("r"))!.facts.filter(f => f.type === "late_effect_reconciled");
+    await vi.waitFor(async () => expect(await receipts()).toMatchObject([
+      { callKey: key, jobId: "j", dispatchPermit: permit, outcomeSummary: 'Reconciled committed effect for "save".' },
+    ]), { timeout: 4000 });
+    expect(await journal.listUnverifiedWritersInDomain("docs")).toHaveLength(1);
+    await peer.submit("r", "settled", { type: "external_job_result", callKey: key, jobId: "j",
+      writerStopped: true, outcome: { kind: "completed", content: "done" } });
+    await journal.compactRun("r");
+    expect(await receipts()).toHaveLength(1);
+    expect(await journal.listUnverifiedWritersInDomain("docs")).toHaveLength(0);
+    expect((await h.getSnapshot())!.terminal).toEqual(terminal);
+    expect(ids).toEqual(["j"]);
+    expect(starts).toBe(1);
+    expect(requests).toHaveLength(1);
+  } finally { finish.open(); }
 }, 15000);

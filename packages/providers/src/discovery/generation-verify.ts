@@ -8,7 +8,7 @@
  * - 在无宿主首配场景下由持有草稿秘密的 N 进程本地执行，绝不经普通 RPC 传递草稿密钥。
  */
 
-import type { ModelAdapterId, ModelInfo, StopReason, TokenUsage } from "@zhixing-ai/core";
+import { ModelResponse, type ModelAdapterId, type ModelInfo, type StopReason, type TokenUsage } from "@zhixing-ai/core";
 import {
   classifyProviderErrorDetail,
   sanitizeProviderErrorMessage,
@@ -241,27 +241,18 @@ export async function verifyModelGeneration(
 
   try {
     let textBuffer = "";
-    let usage: TokenUsage | undefined;
-    let stopReason: StopReason | undefined;
-    let streamError: Error | undefined;
-    let completed = false;
-
-    for await (const event of provider.chat({
+    const response = new ModelResponse();
+    for await (const event of response.read(abortSignal => provider.chat({
       model: input.modelId,
       messages: [{ role: "user", content: [{ type: "text", text: GENERATION_VERIFICATION_PROMPT }] }],
       maxTokens: maxTokensUsed,
-      abortSignal: controller.signal,
-    })) {
-      if (event.type === "text_delta") {
-        textBuffer += event.text;
-      } else if (event.type === "message_end") {
-        usage = event.usage;
-        stopReason = event.stopReason;
-        completed = true;
-      } else if (event.type === "error") {
-        streamError = event.error;
-      }
+      includeStreamMetadata: true,
+      abortSignal,
+    }), controller.signal)) {
+      if (event.type === "text_delta") textBuffer += event.text;
     }
+    const stopReason = response.end?.stopReason;
+    const usage = response.reading?.authoritative ? response.end?.usage : undefined;
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
     const verifiedAt = nowVerifiedAt();
@@ -291,15 +282,8 @@ export async function verifyModelGeneration(
       );
     };
 
-    const stopReasonStr = stopReason as string | undefined;
-    if (streamError || !completed || stopReasonStr === "error") {
-      const errObj =
-        streamError ??
-        new Error(
-          stopReasonStr === "error"
-            ? "生成验证收到异常结束态（stopReason=error）"
-            : "生成验证未收到完整协议结束事件",
-        );
+    if (response.error || (!response.completeText && response.stopReason !== "max_tokens")) {
+      const errObj = response.error ?? new Error("生成验证未收到完整协议结束事件");
       const classified = classifyProviderErrorDetail(errObj);
       const sanitizedMsg = sanitizeProviderErrorMessage(classified.userMessage, boundSecrets);
       const receipt: GenerationVerificationReceipt = {
@@ -330,7 +314,7 @@ export async function verifyModelGeneration(
     const previewText = textBuffer.trim().slice(0, 120);
 
     // 预算截断（finish_reason=length / stopReason=max_tokens）不得冒充“完成生成已验证”
-    if (stopReason === "max_tokens") {
+    if (response.stopReason === "max_tokens") {
       const userMessage =
         previewText.length > 0
           ? `生成验证被输出上限截断（maxTokens=${maxTokensUsed}，stopReason=max_tokens），未计为完整验证。`

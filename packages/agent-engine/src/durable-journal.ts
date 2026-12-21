@@ -1,5 +1,5 @@
 import { admitExecutionStart, backgroundPromotion } from "./start-admission.js";
-import { journalResources, nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
+import { journalResources, localLockKeys, nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
 import { RUN_LIMITS } from "./run-limits.js";
 import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -20,6 +20,7 @@ import {
   journalAddressId,
   journalAddressKey,
   type JournalPort,
+  type AdmitStart,
   type ExecutionStartRequest,
   type JournalRecord,
   type JournalTransactionOperation,
@@ -212,12 +213,12 @@ export class FileTransactionalJournal implements JournalPort {
     this.onAfterMultiRunCommitMarker = options.onAfterMultiRunCommitMarker;
   }
 
-  async admitStart(request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void): Promise<void> {
+  async admitStart(request: ExecutionStartRequest, begin: Parameters<AdmitStart>[1]): Promise<void> {
     await this.withExclusiveTx(() => this.checkStartLocked(request, begin));
   }
 
   private async checkStartLocked(
-    request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void, observe?: (scope: PersistedRunDoc) => void,
+    request: ExecutionStartRequest, begin: Parameters<AdmitStart>[1], observe?: (scope: PersistedRunDoc) => void,
     dispatched?: PersistedRunDoc,
   ): Promise<void> {
     const admission = admitExecutionStart(request, begin, !!observe || !!dispatched);
@@ -258,10 +259,10 @@ export class FileTransactionalJournal implements JournalPort {
       const waiters: WaitingSegment[] = [];
       // A crashed or parked writer no longer occupies capacity. Its intent still protects
       // the target. Only the exact intent under reconciliation can retain its own hold.
-      if (resources) {
+      if (resources?.keys.length) {
         const { replay, keys } = resources;
         for (const writer of await this.readWritersLocked(resources.conflictDomain)) {
-          if (!resourceKeySetsOverlap(keys, writer.targetResources)) continue;
+          if (!resourceKeySetsOverlap(keys, localLockKeys(writer))) continue;
           // Same-generation, unentered work can yield its segment to an
           // earlier edited call. A prior generation or an actual writer cannot.
           if (writer.runId === request.runId && writer.writerEpoch === writerEpoch &&

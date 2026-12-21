@@ -560,3 +560,33 @@ describe("Unit 2 · multi-thinking / empty-summary assembly, §2.3 compatibility
     }
   });
 });
+
+it.each(["changed", "stable", "unknown"] as const)("appends context at complete tool boundaries only (%s)", async mode => {
+  let n = 0;
+  const queries: ChatRequest[] = [];
+  const injector = new TurnContextInjector().register({
+    id: "activity", shouldInject: () => true, render: () => ({ title: "status", body: "step-" + (mode === "stable" ? 1 : ++n) }),
+  });
+  const provider: LLMProvider = { id: "test", models: [], async *chat(request) {
+    queries.push(request);
+    if (queries.length === 1) {
+      yield { type: "tool_call_start", id: "i", name: "observe" };
+      yield { type: "tool_call_delta", id: "i", argsFragment: "{}" };
+      yield { type: "tool_call_end", id: "i" };
+    } else yield { type: "text_delta", text: "done" };
+    yield { type: "message_end", stopReason: queries.length === 1 ? "tool_use" : "end_turn",
+      usageAuthoritative: mode !== "unknown", usage: { inputTokens: 3, outputTokens: 2 } };
+  } };
+  const { result } = await exerciseSession({
+    provider, model: "model", turnContextInjector: injector, messages: [{ role: "user", content: [{ type: "text", text: "do" }] }],
+    tools: [{ name: "observe", description: "observe", inputSchema: { type: "object" }, effectClass: "pure_read",
+      isReadOnly: true, call: async () => ({ content: "observed" }) }],
+  });
+  expect(result.reason).toBe("completed");
+  expect(queries).toHaveLength(2);
+  const [first, second] = queries.map(q => q.messages);
+  expect(second!.slice(0, first!.length)).toEqual(first);
+  expect(second!.slice(first!.length).map(m => m.content[0]?.type)).toEqual(
+    mode === "stable" ? ["tool_use", "tool_result"] : ["tool_use", "tool_result", "text"]);
+  if (mode !== "stable") expect(JSON.stringify(second!.at(-1))).toContain("step-2");
+});

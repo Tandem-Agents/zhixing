@@ -29,7 +29,7 @@ import {
   type TaskListReader,
 } from "../../../../core/src/context/segment/index.js";
 import type { ITokenEstimator } from "../../../../core/src/context/types.js";
-import { exerciseSession } from "./engine-probe.js";
+import { exerciseSession, gate } from "./engine-probe.js";
 import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
 import type { Probe } from "./engine-probe.js";
 
@@ -376,7 +376,7 @@ describe("真实引擎 × SegmentManager 集成", () => {
     expect(turn2Msgs.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("段切换 emit segment:* 事件流被外部 eventBus 接收", async () => {
+  it.each([true, false])("只对可采纳的压缩前缀发布切段事件，有可移除历史=%s", async available => {
     const eventBus = new EventBus<AgentEventMap>();
     const segmentEvents: { event: string; payload: unknown }[] = [];
     eventBus.onAny((event, payload) => {
@@ -402,6 +402,8 @@ describe("真实引擎 × SegmentManager 集成", () => {
     await exerciseSession(
       baseParams(provider, {
         segmentManager,
+        // The current instruction and the most recent tool pair both remain protected.
+        ...(available && { messages: WITH_WINDOW_PAIR }),
         conversationId: "conv-1",
         eventBus,
       }),
@@ -411,7 +413,7 @@ describe("真实引擎 × SegmentManager 集成", () => {
     expect(eventNames).toContain("segment:evaluation");
     expect(eventNames).toContain("segment:transition_start");
     expect(eventNames).toContain("segment:summarize_complete");
-    expect(eventNames).toContain("segment:new_started");
+    expect(eventNames.includes("segment:new_started")).toBe(available);
   });
 
   it("taskListReader 被调用，收到 conversationId", async () => {
@@ -615,3 +617,41 @@ describe("真实引擎 × 运行中追加输入 × 多次切段（真实 loop �
     expect(compacts).toEqual([1, 2, 2, 2]);
   });
 });
+
+it.each(["accepted", "oversize", "deadline"] as const)(
+  "publishes only an adopted segment and stops pending retries at the run deadline (%s)", async mode => {
+    const provider = new MockLLMProvider([{ text: "done" }]);
+    const persistence = fakePersistence(), onChange = vi.fn();
+    const blocked = gate();
+    const finished = gate();
+    const bus = new EventBus<AgentEventMap>();
+    const activated = vi.fn();
+    bus.on("segment:new_started", activated);
+    bus.on("segment:transition_failed", () => finished.resolve());
+    const callLLM = vi.fn(async () => {
+      if (mode === "deadline") {
+        await blocked.promise;
+        throw Error("unavailable");
+      }
+      return "<facts>" + "F".repeat(mode === "oversize" ? 5000 : 5) + "</facts>";
+    });
+    const segmentManager = createSegmentManager({
+      estimator: fakeEstimator(20), taskListReader: fakeReader(), persistence, callLLM,
+      capability: { optimalMaxTokens: 1, riskMaxTokens: 10000 }, eventBus: bus, retryBaseMs: 1, bufferTurns: 0,
+    });
+    const { result } = await exerciseSession(baseParams(provider, {
+      contextWindow: 2048, maxTokens: 32, deadlineMs: mode === "deadline" ? 250 : 5000, tools: [],
+      segmentManager, eventBus: bus, windowLifecycle: { onChange }, conversationId: "segment",
+      messages: WITH_WINDOW_PAIR, getSystemPrompt: () => onChange.mock.calls.length ? "new" : "old",
+    }));
+    blocked.resolve();
+    if (mode === "deadline") await finished.promise;
+    expect(callLLM).toHaveBeenCalledOnce();
+    expect(provider.calls).toHaveLength(mode === "deadline" ? 0 : 1);
+    if (mode !== "deadline") {
+      expect(result.reason).toBe("completed");
+      expect(provider.calls[0]!.systemPrompt).toBe(mode === "accepted" ? "new" : "old");
+    }
+    for (const publish of [activated, persistence.appendSegment, onChange])
+      expect(publish).toHaveBeenCalledTimes(mode === "accepted" ? 1 : 0);
+  });

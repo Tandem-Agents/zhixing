@@ -124,6 +124,7 @@ export interface TextProtocolState {
   readonly protocol: "openai-responses";
   readonly sourceConnectionId: string;
   readonly sourceOriginKey: string;
+  readonly sourceAuthDomain?: string;
   readonly sourceModel: string;
   readonly phase?: "commentary" | "final_answer";
   readonly itemId?: string;
@@ -133,6 +134,7 @@ const TEXT_PROTOCOL_STATE_ALLOWED_KEYS = new Set([
   "protocol",
   "sourceConnectionId",
   "sourceOriginKey",
+  "sourceAuthDomain",
   "sourceModel",
   "phase",
   "itemId",
@@ -147,6 +149,7 @@ export function isTextProtocolState(value: unknown): value is TextProtocolState 
   if (value.protocol !== "openai-responses") return false;
   if (!isBoundedIdentifierString(value.sourceConnectionId, MAX_PROVENANCE_ID_CHARS)) return false;
   if (!isBoundedIdentifierString(value.sourceOriginKey, MAX_SOURCE_ORIGIN_KEY_CHARS)) return false;
+  if (value.sourceAuthDomain !== undefined && !isBoundedIdentifierString(value.sourceAuthDomain, MAX_PROVENANCE_ID_CHARS)) return false;
   if (!isBoundedIdentifierString(value.sourceModel, MAX_PROVENANCE_ID_CHARS)) return false;
   if (
     value.phase !== undefined &&
@@ -179,6 +182,7 @@ export interface ThinkingProtocolState {
     | "google-interactions";
   readonly sourceConnectionId: string;
   readonly sourceOriginKey: string;
+  readonly sourceAuthDomain?: string;
   readonly sourceModel: string;
   readonly payloadVersion: number;
   readonly signature?: string;
@@ -190,6 +194,7 @@ const THINKING_PROTOCOL_STATE_ALLOWED_KEYS = new Set([
   "protocol",
   "sourceConnectionId",
   "sourceOriginKey",
+  "sourceAuthDomain",
   "sourceModel",
   "payloadVersion",
   "signature",
@@ -206,6 +211,7 @@ export function isThinkingProtocolState(value: unknown): value is ThinkingProtoc
   if (typeof value.protocol !== "string" || !VALID_PROTOCOLS.has(value.protocol)) return false;
   if (!isBoundedIdentifierString(value.sourceConnectionId, MAX_PROVENANCE_ID_CHARS)) return false;
   if (!isBoundedIdentifierString(value.sourceOriginKey, MAX_SOURCE_ORIGIN_KEY_CHARS)) return false;
+  if (value.sourceAuthDomain !== undefined && !isBoundedIdentifierString(value.sourceAuthDomain, MAX_PROVENANCE_ID_CHARS)) return false;
   if (!isBoundedIdentifierString(value.sourceModel, MAX_PROVENANCE_ID_CHARS)) return false;
   if (
     typeof value.payloadVersion !== "number" ||

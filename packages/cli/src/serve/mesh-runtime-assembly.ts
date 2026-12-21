@@ -34,6 +34,7 @@ import { readCheckpointLifecycle } from "@zhixing-ai/mesh/checkpoint-service";
 import { createMeshRunInput, createMeshConversationCommunication, registerConversationCommunicationMesh } from "./conversation-communication-mesh.js";
 import type { ConversationCommunicationTransport } from "./conversation-tools.js";
 import type { ExtensionManagementTransport } from "./extension-tools.js";
+import { OperationNotSubmitted } from "./operation-receipt.js";
 import { createMeshExtensionManagement, registerExtensionManagementMesh } from "./extension-management-mesh.js";
 import {
   isExtendedConversationDiscoverRequest,
@@ -1375,7 +1376,7 @@ export class MeshRuntimeAssembly
         ...(local ? { local: { communication: local, owner: this.options.localConversationOwner!.port() } } : {}),
         ...(anchor ? { anchor: { communication: anchor, owns: async id => {
           const status = await this.options.protocol!.conversationAdoptionStatus(id);
-          if (status.unavailableTransfer) throw new Error("目标对话正在接管中，请稍后重试");
+          if (status.unavailableTransfer) throw new OperationNotSubmitted("目标对话正在接管中，请稍后重试");
           return status.adopted || await this.options.protocol!.sessionExists(id);
         } } } : {}),
         remote,
@@ -1388,10 +1389,19 @@ export class MeshRuntimeAssembly
   }
 
   extensionManagementForAnchor(local?: ExtensionManagementTransport): ExtensionManagementTransport {
-    return { invoke: request => {
-      if (this.#currentAnchorDeviceId() === this.options.authority.deviceId && local) return local.invoke(request);
-      return createMeshExtensionManagement(() => this.connections.client(this.#currentAnchorDeviceId())).invoke(request);
-    } };
+    const owner = () => {
+      const id = this.#currentAnchorDeviceId();
+      return id === this.options.authority.deviceId && local
+        ? local : createMeshExtensionManagement(() => this.connections.client(id));
+    };
+    return {
+      snapshot: async () => {
+        const endpoint = owner();
+        if (!endpoint.snapshot) throw new Error("扩展只读目录不可用");
+        return endpoint.snapshot();
+      },
+      invoke: (request, context) => owner().invoke(request, context),
+    };
   }
 
   bindExtensionManagement(management: ExtensionManagementTransport,

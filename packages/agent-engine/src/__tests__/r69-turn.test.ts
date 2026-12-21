@@ -1,9 +1,11 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it } from "vitest";
 import type {
-  ContextTransformPort, EngineToolSpec, JournalPort, ModelPort, ModelStreamFrame, PolicyGate,
+  BudgetLease, ContextTransformPort, EngineToolSpec, JournalPort, ModelPort, ModelStreamFrame, PolicyGate,
 } from "../contracts.js";
 import { FileTransactionalJournal } from "../durable-journal.js";
+import { InMemoryBudgetLease } from "../retry-and-budget.js";
+import { createContextTransformPipeline } from "../strategies.js";
 import { createAgentEngine } from "../engine.js";
 
 const target = {
@@ -160,3 +162,62 @@ describe("One recorded turn across execution and recovery", () => {
     }, 15_000,
   );
 });
+
+it.each(["repair", "missing", "native", "cancel", "truncated", "disabled", "refusal"])(
+  "requires a valid native boundary before repair across a payer handoff (%s)", async mode => {
+    const rootDir = await createTempDir("repair-handoff");
+    const paid = barrier(), release = barrier();
+    const ledger = new InMemoryBudgetLease({ leaseId: "memory", maxTotalTokens: 5000 });
+    const bills: string[] = [], starts: unknown[] = [], contacts: string[] = [];
+    const budgetLease: BudgetLease = {
+      authorityId: "fixture", reserve: r => ledger.reserve(r), snapshot: () => ledger.snapshot(),
+      releaseUndelivered: id => ledger.releaseUndelivered(id),
+      async settle(req) {
+        bills.push(req.attemptId);
+        if (bills.length === 1) { paid.release(); await release.reached; }
+        return ledger.settle(req);
+      },
+    };
+    const stopReason = mode === "native" || mode === "missing" ? "tool_use" : mode === "truncated" ? "max_tokens" : "end_turn";
+    const modelPort: ModelPort = {
+      canContinue: () => false, countInputTokensUpperBound: () => 3,
+      async *stream({ attemptId }): AsyncIterable<ModelStreamFrame> {
+        contacts.push(attemptId);
+        if (contacts.length > 1) { yield { type: "turn_end", stopReason: "end_turn", usage }; return; }
+        yield { type: "text_delta", text: '```tool_call\n{"name":"save","arguments":{"n":2}}\n```',
+          ...(mode === "refusal" && { refusal: true as const }) };
+        if (mode === "native") yield* call(0, "save", '{"n":1}');
+        yield { type: "turn_end", stopReason, usage };
+      },
+    };
+    const tools: EngineToolSpec[] = [{ name: "save", version: "1", schema: { type: "object" }, effectClass: "external",
+      async execute(args) { starts.push(args.n); return "saved"; } }];
+    const spec = { tools, governance: { budgetLease }, contextTransform: createContextTransformPipeline({
+      weakModelTextToolRepair: { enabled: mode !== "disabled" },
+    }) };
+    const open = () => createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false });
+    const first = await open().open("receipt", { ...spec, target, input: "go", maxOutputTokens: 32 }, "in");
+    try {
+      await paid.reached;
+      const peer = open();
+      const before = await first.getSnapshot();
+      expect(before?.inFlightTurn).toMatchObject({ stopReason, budgetSettled: false, attemptId: contacts[0] });
+      expect(starts).toHaveLength(0);
+      if (mode === "cancel") await peer.submit("receipt", "cancel", { type: "cancel" });
+      const restored = await peer.resume("receipt", spec);
+      release.release();
+      const result = await restored.waitForTerminal();
+      const written = mode === "repair" || mode === "native";
+      expect(starts).toEqual(written ? [mode === "native" ? 1 : 2] : []);
+      expect(result.status).toBe(mode === "cancel" ? "cancelled" :
+        mode === "missing" || mode === "truncated" ? "failed" : "completed");
+      expect(contacts).toHaveLength(written ? 2 : 1);
+      expect([...new Set(bills)]).toEqual(contacts);
+      const calls = (await restored.getSnapshot())!.items.flatMap(item => item.kind === "assistant_turn"
+        ? item.blocks.filter(b => b.type === "tool_call") : []);
+      expect(calls.map(b => !!b.repairedFromText)).toEqual(written ? [mode === "repair"] : []);
+    } finally {
+      release.release();
+      await first.waitForTerminal();
+    }
+  }, 15_000);

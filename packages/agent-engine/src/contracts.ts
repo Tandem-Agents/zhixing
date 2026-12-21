@@ -3,6 +3,11 @@
  * for `@zhixing-ai/agent-engine`.
  */
 
+import type { NormalizedTokenUsage } from "./model-usage.js";
+export * from "./model-usage.js";
+import type { ModelChargeObserver } from "./model-frames.js";
+export { type ModelChargeObserver, MODEL_STREAM_LIMITS, ModelFrameSequence, ModelOutput, NON_COOPERATIVE_ABORT_GRACE_MS, readModelReply } from "./model-frames.js";
+
 // ─── JSON Schema Contracts ───
 
 export interface JsonSchemaProperty {
@@ -51,7 +56,7 @@ export interface JsonSchemaObject extends JsonSchemaProperty {
   readonly additionalProperties?: boolean | JsonSchemaProperty;
 }
 
-// ─── Model Origin, Modality & Normalized Usage ───
+// ─── Model Origin & Modality ───
 
 export type InputModality = "image" | "document";
 
@@ -90,86 +95,6 @@ export interface ModelTargetDescriptor extends ModelOrigin {
   readonly toolCallIdPattern?: RegExp;
 }
 
-import type { NormalizedTokenUsage } from "./model-usage.js";
-export * from "./model-usage.js";
-
-export function emptyNormalizedUsage(): NormalizedTokenUsage {
-  return {
-    totalInputTokens: 0,
-    uncachedInputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens: 0,
-    authoritative: true,
-  };
-}
-
-/** Snapshots of one attempt are alternatives, never additive charges. A disputed
- * split is unknown, so the pricing layer applies its existing worst-rate rule. */
-export function mergeAttemptUsage(
-  prior: NormalizedTokenUsage | undefined, raw: NormalizedTokenUsage,
-): NormalizedTokenUsage {
-  const count = (n?: number): n is number => n !== undefined && Number.isSafeInteger(n) && n >= 0;
-  const known = (n?: number) => count(n) ? n : 0;
-  const { totalInputTokens, uncachedInputTokens, cacheReadTokens, cacheWriteTokens,
-    outputTokens, reasoningTokens, costMicros } = raw;
-  const split = known(uncachedInputTokens) + known(cacheReadTokens) + known(cacheWriteTokens);
-  const validInputs = [totalInputTokens, uncachedInputTokens, cacheReadTokens, cacheWriteTokens].every(count) &&
-    split === totalInputTokens;
-  const validReasoning = reasoningTokens === undefined || (count(reasoningTokens) && reasoningTokens <= outputTokens);
-  const next: NormalizedTokenUsage = {
-    totalInputTokens: Math.max(known(totalInputTokens), split),
-    uncachedInputTokens: known(uncachedInputTokens),
-    cacheReadTokens: known(cacheReadTokens),
-    cacheWriteTokens: known(cacheWriteTokens),
-    outputTokens: Math.max(known(outputTokens), known(reasoningTokens)),
-    ...(count(reasoningTokens) && validReasoning ? { reasoningTokens } : {}),
-    ...(count(costMicros) ? { costMicros } : {}),
-    authoritative: raw.authoritative === true && validInputs && count(outputTokens) && validReasoning,
-  };
-  if (!prior) return next;
-  const sameInput = prior.totalInputTokens === next.totalInputTokens &&
-    prior.uncachedInputTokens === next.uncachedInputTokens && prior.cacheReadTokens === next.cacheReadTokens &&
-    prior.cacheWriteTokens === next.cacheWriteTokens;
-  const sameOutput = prior.outputTokens === next.outputTokens && prior.reasoningTokens === next.reasoningTokens;
-  if (sameInput && sameOutput && prior.costMicros === next.costMicros && prior.authoritative === next.authoritative)
-    return prior;
-  return {
-    totalInputTokens: Math.max(prior.totalInputTokens, next.totalInputTokens),
-    uncachedInputTokens: sameInput ? next.uncachedInputTokens : 0,
-    cacheReadTokens: sameInput ? next.cacheReadTokens : 0,
-    cacheWriteTokens: sameInput ? next.cacheWriteTokens : 0,
-    outputTokens: Math.max(prior.outputTokens, next.outputTokens),
-    ...(sameOutput && next.reasoningTokens !== undefined ? { reasoningTokens: next.reasoningTokens } : {}),
-    ...(prior.costMicros !== undefined || next.costMicros !== undefined
-      ? { costMicros: Math.max(prior.costMicros ?? 0, next.costMicros ?? 0) } : {}),
-    authoritative: false,
-  };
-}
-
-export function addNormalizedUsage(
-  a: NormalizedTokenUsage,
-  b: NormalizedTokenUsage,
-): NormalizedTokenUsage {
-  const costKnown = (u: NormalizedTokenUsage) => u.costMicros !== undefined ||
-    (u.authoritative && u.totalInputTokens === 0 && u.outputTokens === 0);
-  const reasoningKnown = (u: NormalizedTokenUsage) => u.reasoningTokens !== undefined || u.outputTokens === 0;
-  const costMicros = (a.costMicros !== undefined || b.costMicros !== undefined) && costKnown(a) && costKnown(b)
-    ? (a.costMicros ?? 0) + (b.costMicros ?? 0) : undefined;
-  const reasoningTokens = (a.reasoningTokens !== undefined || b.reasoningTokens !== undefined) &&
-    reasoningKnown(a) && reasoningKnown(b) ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) : undefined;
-  return {
-    totalInputTokens: a.totalInputTokens + b.totalInputTokens,
-    uncachedInputTokens: a.uncachedInputTokens + b.uncachedInputTokens,
-    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
-    cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
-    outputTokens: a.outputTokens + b.outputTokens,
-    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-    ...(costMicros !== undefined ? { costMicros } : {}),
-    authoritative: a.authoritative && b.authoritative,
-  };
-}
-
 // ─── Content Parts & Canonical Append-Only Ledger ───
 
 export interface ContentAddressedMediaRef {
@@ -185,6 +110,8 @@ export interface ContentAddressedMediaRef {
 export interface TextPart {
   readonly type: "text";
   readonly text: string;
+  /** Display the answer without interpreting it as a text tool proposal. */
+  readonly refusal?: true;
   readonly blockId?: string;
   readonly phase?: "commentary" | "final_answer";
   readonly itemId?: string;
@@ -261,6 +188,7 @@ export type ArtifactSpillStatus = "spilled" | "spill_failed" | "spill_incomplete
 export interface ToolWriteReceipt {
   readonly committed: boolean;
   readonly target: string;
+  /** May be omitted on a response bound to the original operation. If supplied it must match that operation. */
   readonly effectIdempotencyKey?: string;
   readonly resourceVersionAfter?: string;
 }
@@ -305,8 +233,10 @@ export interface AssistantTurnItem {
   readonly continuationToken?: ContinuationHandle;
 }
 
-export function isCompleteTurn(reason: AssistantTurnItem["stopReason"]): boolean {
-  return reason === "tool_use" || reason === "end_turn" || reason === "stop_sequence";
+/** A tool finish must be backed by a proposal from the model itself. */
+export function isCompleteTurn(reason: AssistantTurnItem["stopReason"], blocks: readonly AssistantBlock[] = []): boolean {
+  return reason === "tool_use" ? blocks.some(b => b.type === "tool_call" && !b.repairedFromText)
+    : reason === "end_turn" || reason === "stop_sequence";
 }
 
 export interface NestedCallOrigin {
@@ -316,8 +246,9 @@ export interface NestedCallOrigin {
 
 export interface ToolSettlementItem {
   readonly nested?: NestedCallOrigin;
-  /** The controlled tool entry point was reached, independently of the effect outcome. */
-  readonly executionStarted?: true;
+  /** True proves entry. Null means an earlier dispatch is unresolved even
+   * when notStartedReason explains why its replacement did not start. */
+  readonly executionStarted?: true | null;
   readonly kind: "tool_settlement";
   readonly seq: number;
   readonly callKey: string;
@@ -326,9 +257,13 @@ export interface ToolSettlementItem {
   readonly status: ToolSettlementStatus;
   readonly content: readonly InputPart[];
   readonly isError: boolean;
+  /** The executed binding came from this step's visibility strategy. */
+  readonly isMetaTool?: true;
   readonly isMetaWrapper?: boolean;
   readonly triggeredTerminateAfterCall?: boolean;
   readonly terminateCallFailed?: boolean;
+  /** This refusal ends the turn. Ordinary tool errors may still go back to the model. */
+  readonly fatalDispatchFailure?: true;
   readonly outputTruncated?: boolean;
   readonly outputSha256?: string;
   readonly totalOutputBytes?: number;
@@ -841,6 +776,7 @@ export interface ForegroundPort {
 
 /** Only final child evidence and the admitted call are visible to the text formatter. */
 export interface ForegroundResult {
+  readonly callKey: string;
   readonly args: Readonly<Record<string, unknown>>;
   readonly providerCallId: string;
   readonly runId: string;
@@ -906,6 +842,8 @@ export type ReadEffectReceipt = (issued: Readonly<Pick<JournalDispatchState,
 >>) => Promise<ReconcileResult>;
 
 export interface ReconcileResult {
+  /** committed is the authoritative operation result even when no separate output is available.
+   * Neither a job number nor proof of termination alone establishes a result. */
   readonly state: "committed" | "running" | "not_started" | "unknown";
   readonly jobId?: string;
   readonly outcome?: ToolCompletedOutcome;
@@ -925,6 +863,8 @@ export interface ToolExecutionRuntimeContext {
   readonly targetResources?: readonly NormalizedResourceKey[];
   /** Return completed output immediately. The engine owns clipping and deferred storage. */
   readonly deferOutput?: true;
+  /** Effective byte ceiling for tools that transform a separate raw stream. */
+  readonly maxInlineOutputBytes?: number;
   /** Submit the strategy's ordered leaves for durable execution. */
   readonly runBatch?: (plan: NestedBatchPlan) => Promise<ToolNestedBatchOutcome>;
   readonly runId: string;
@@ -955,6 +895,14 @@ export interface EngineToolSpec {
   readonly version?: string;
   /** Fail-closed default is "external" when omitted. */
   readonly effectClass?: ToolEffectClass;
+  /** Exact, trusted branches of one tool. All other inputs retain its declared ceiling. */
+  readonly operations?: {
+    readonly argument: string;
+    readonly pureReads?: readonly string[];
+    /** In a named domain without a resource resolver, the effect owner serializes these commands.
+     * The domain still binds authorization, source order and receipts. */
+    readonly ownerSerialized?: readonly string[];
+  };
   /** Defaults to "*" when omitted. */
   readonly conflictDomain?: string;
   readonly durabilityRequirement?: "memory_ok" | "durable_journal_required";
@@ -1000,7 +948,21 @@ export interface EngineToolSpec {
     args: Readonly<Record<string, unknown>>,
     ctx: ToolExecutionRuntimeContext,
   ) => Promise<ToolExecutionOutcome | string>;
-  readonly reconcile?: (callKeyOrJobId: string) => Promise<ReconcileResult>;
+  /** Inline receipts may use the original arguments to route a read to the owning authority. */
+  readonly reconcile?: (callKeyOrJobId: string, args?: Readonly<Record<string, unknown>>) => Promise<ReconcileResult>;
+}
+
+/** A branch must be selected by the validated input, never by a model-supplied annotation. */
+export function toolOperation(
+  tool: Pick<EngineToolSpec, "effectClass" | "operations"> | undefined,
+  args?: Readonly<Record<string, unknown>>,
+) {
+  const rule = tool?.operations;
+  const value = rule && args && Object.hasOwn(args, rule.argument) ? args[rule.argument] : undefined;
+  const effectClass = typeof value === "string" && Array.isArray(rule?.pureReads) && rule.pureReads.includes(value)
+    ? "pure_read" : tool?.effectClass ?? "external";
+  const ownerSerialized = typeof value === "string" && Array.isArray(rule?.ownerSerialized) && rule.ownerSerialized.includes(value);
+  return { effectClass, ownerSerialized };
 }
 
 export interface ApprovalTicketSpec {
@@ -1017,7 +979,25 @@ export interface ApprovalTicketSpec {
   readonly requiresCrossRestartDurability?: boolean;
 }
 
+/** A trusted adapter can make a metered single request inside this run. The scope
+ * holds no mutable balance and grants no control over any other attempt. */
+export interface ModelChargeScope {
+  reserve(input: {
+    readonly estimatedInputTokens: number;
+    readonly effectiveMaxOutputTokens: number;
+    readonly minOutputTokens?: number;
+    readonly abortSignal?: AbortSignal;
+  }): Promise<{
+    readonly observer: ModelChargeObserver;
+    readonly attemptId: string;
+    readonly effectiveMaxOutputTokens: number;
+    enter<T>(begin: () => Promise<T>, verify?: () => void): Promise<T>;
+    finish(usage?: NormalizedTokenUsage | "undelivered"): Promise<void>;
+  }>;
+}
+
 export interface PolicyAuthorizationContext {
+  readonly modelCharges?: ModelChargeScope;
   readonly attempt?: ToolAttemptView;
   readonly runId: string;
   readonly callKey: string;
@@ -1078,6 +1058,11 @@ export interface BudgetReservationRequest {
   readonly effectiveMaxOutputTokens: number;
   readonly pricing?: ModelPricingRates;
   readonly pricingKnown: boolean;
+  /** Live minimum charge while the payer still holds this quote. In-process
+   * payers can consult it directly, even when an adapter drops the observer.
+   * A serialized copy is not live. Separate authorities must share an atomic
+   * meter or propagate increases and recheck the hold at actual entry. */
+  readonly commitment?: { readonly tokens: number; readonly costMicros: number };
   /** Optional explicit micro-dollar reservation (e.g., cost-only detached budget slices). */
   readonly explicitCostMicros?: number;
   /** Optional abort signal so cooperative async budget leases cancel in-flight reserve immediately on run abort/deadline. */
@@ -1089,6 +1074,10 @@ export interface BudgetReservationReceipt {
   readonly reason?: "budget_exceeded" | "cost_upper_bound_unverifiable";
   readonly reservedTokens: number;
   readonly reservedCostMicros?: number;
+  /** A larger reading raises this hold without authorizing settlement. */
+  readonly observer?: ModelChargeObserver;
+  /** A delegated call must also enter the granting run's live authority. */
+  readonly enter?: <T>(begin: () => Promise<T>) => Promise<T>;
   /** Optional idempotent per-reservation revocation handle when a request is proven undelivered before leaving host. */
   readonly revoke?: () => Promise<void> | void;
 }
@@ -1100,6 +1089,9 @@ export interface BudgetSettlementInput {
   readonly pricing?: ModelPricingRates;
   /** True when stream failed before terminal usage frame or aborted after delivery. */
   readonly terminalUsageMissing: boolean;
+  /** Original quote, before any incomplete reading raised the lower bound. */
+  readonly reservedTokens?: number;
+  readonly reservedCostMicros?: number;
   /** Absolute deadline fixed when the attempt first became conservative. */
   readonly reconcileDeadlineMs?: number;
 }
@@ -1112,16 +1104,22 @@ export interface BudgetSnapshot {
   readonly reservedPendingTokens: number;
   readonly consumedCostMicros: number;
   readonly reservedPendingCostMicros: number;
+  /** The cost totals are lower bounds. At least one payment or reservation
+   * in this scope lacks a verified amount or upper bound. */
+  readonly costUnknown?: boolean;
   /** Irrevocably transferred-out tokens via `detachSubRun` (deducted from remaining headroom). */
   readonly transferredOutTokens?: number;
   /** Irrevocably transferred-out cost micros via `detachSubRun` (deducted from remaining headroom). */
   readonly transferredOutCostMicros?: number;
   /** True when any ancestor hard-budget scope in the active foreground lineage is exceeded. */
   readonly ancestorHardBudgetExceeded?: boolean;
+  /** An ancestor has a hard cost ceiling and cannot yet prove its balance. */
+  readonly ancestorCostUnverifiable?: boolean;
 }
 
 export interface BudgetLease {
-  /** Stable identity of an external budget account, independent of the current client. */
+  /** Stable identity of one external account across clients, engines and journals.
+   * Use distinct identities for independent accounts. Without one, reuse the same lease object. */
   readonly authorityId?: string;
   reserve(req: BudgetReservationRequest): Promise<BudgetReservationReceipt> | BudgetReservationReceipt;
   /** Resolve only after accepting the charge. An uncertain acknowledgement
@@ -1137,7 +1135,17 @@ export interface BudgetLease {
     readonly maxTotalTokens?: number;
     readonly maxCostMicros?: number;
   }): BudgetLease;
-  snapshot(): BudgetSnapshot;
+  /** A complete breakdown of outstanding grants proves which increases are
+   * already reflected in the totals. With only totals, unacknowledged growth
+   * must still be reserved above the original grants. */
+  snapshot(): BudgetSnapshot & {
+    /** Effective account total when this handle owns only some of the receipts. */
+    readonly committed?: { readonly tokens: number; readonly costMicros: number };
+    readonly pendingByAttempt?: Readonly<Record<string, {
+      readonly reservedTokens: number;
+      readonly reservedCostMicros?: number;
+    }>>;
+  };
 }
 
 export interface GovernancePort {
@@ -1182,12 +1190,18 @@ export interface ProjectedModelMessage {
 export interface PreparedModelInput {
   /** The measured send view may reduce, never exceed, the caller's output cap. */
   readonly maxOutputTokens?: number;
-  readonly tokenUpperBound: number;
+  /** A view with unpriced media still prepares a request, but cannot attest its input cost. */
+  readonly tokenUpperBound?: number;
+  /** If provided, the measured input remains valid down to this output ceiling. */
+  readonly minOutputTokens?: number;
   readonly inputDigest?: string;
   readonly canContinue: boolean;
 }
 
 export interface ModelStreamRequest {
+  /** A projecting adapter can report a cumulative reading before yielding its frame.
+   * This carries no input acknowledgement or permission to act. */
+  readonly observeUsage?: (usage: NormalizedTokenUsage) => void;
   readonly preparedInput?: PreparedModelInput;
   readonly priorToolActivity?: ToolActivity;
   readonly runId: string;
@@ -1231,6 +1245,7 @@ export type ModelStreamFrame = { readonly outputIndex?: number } & (
       readonly type: "text_delta";
       readonly frameSeq?: number;
       readonly text: string;
+      readonly refusal?: true;
       readonly blockId?: string;
       readonly phase?: "commentary" | "final_answer";
       readonly itemId?: string;
@@ -1255,6 +1270,12 @@ export type ModelStreamFrame = { readonly outputIndex?: number } & (
       readonly frameSeq?: number;
       readonly sourceIndex: number;
       readonly providerCallId: string;
+    }
+  | {
+      /** Cumulative progress may increase a hold. Only turn_end may release it. */
+      readonly type: "usage";
+      readonly frameSeq?: number;
+      readonly usage: NormalizedTokenUsage;
     }
   | {
       readonly type: "turn_end";
@@ -1287,6 +1308,8 @@ export type ModelStreamFrame = { readonly outputIndex?: number } & (
 );
 
 export interface ModelPort {
+  /** Await host prerequisites before admission. Recheck synchronously at the first pull. */
+  beforeStream?(request: ModelStreamRequest): Promise<(() => void) | void>;
   stream(request: ModelStreamRequest): AsyncIterable<ModelStreamFrame>;
   canContinue(prevOrigin: ModelOrigin, nextTarget: ModelTargetDescriptor): boolean;
   normalizeToolSchema?(schema: JsonSchemaObject): JsonSchemaObject;
@@ -1346,6 +1369,8 @@ export interface RunTerminal {
   readonly version: number;
   readonly status: RunTerminalStatus;
   readonly cancelAccepted: boolean;
+  /** Ordered text of the closing response on completion, even if empty.
+   * A non-completed run may retain earlier partial output. */
   readonly finalOutputText: string;
   readonly settlements: readonly ToolSettlementItem[];
   readonly unconfirmedEffects: readonly UnconfirmedEffectRecord[];
@@ -1390,6 +1415,8 @@ export type ProgressEvent =
       readonly type: "text_delta";
       readonly blockId: string;
       readonly text: string;
+      /** UTF-16 offset in the ordered visible text of this model response. */
+      readonly offset?: number;
       readonly progressGap?: boolean;
     }
   | {
@@ -1416,6 +1443,8 @@ export type FactEvent =
       readonly seq: number;
       readonly version: number;
       readonly type: "run_opened";
+      /** Run-local withdrawals already committed when this child joined its foreground tree. */
+      readonly inheritedRevocations?: "all" | readonly string[];
       readonly openedAtMs?: number;
       readonly inputId: string;
       readonly initialHistoryLength?: number;
@@ -1488,7 +1517,7 @@ export type FactEvent =
       readonly runId: string;
       readonly seq: number;
       readonly version: number;
-      /** A tool turn and all its results are now readable in source order. */
+      /** The assistant turn and any tool results are now readable in source order. */
       readonly type: "turn_committed";
       readonly attemptId: string;
       readonly step: number;
@@ -1582,6 +1611,10 @@ export type FactEvent =
       readonly version: number;
       readonly type: "late_effect_reconciled";
       readonly callKey: string;
+      /** Original dispatch identity. The optional receipt retains exactly the key supplied by the executor. */
+      readonly effectIdempotencyKey?: string;
+      readonly writeReceipt?: ToolWriteReceipt;
+      readonly isError?: boolean;
       readonly dispatchPermit?: string;
       /** Original dispatch_intent record version for a legacy writer without a permit. */
       readonly dispatchVersion?: number;
@@ -1727,6 +1760,7 @@ export interface DurableParkedDependentCallRecord {
 }
 
 export interface FrozenStepToolSnapshot {
+  readonly operations?: EngineToolSpec["operations"];
   readonly backgroundJob?: true;
   readonly requiresDurability?: true;
   readonly supportsIdempotentReplay?: true;
@@ -1814,6 +1848,7 @@ export interface WriterStopState extends WriterIdentity {
 }
 
 export interface DurableActiveWriterEntry {
+  readonly ownerSerialized?: true;
   readonly writerScope?: Readonly<WriterStopState>;
   readonly runId: string;
   readonly callKey: string;
@@ -1923,11 +1958,13 @@ export interface RetryCheckpoint {
 
 export interface PersistedBudgetIntentRecord {
   readonly attemptId: string;
-  /** Attempt exposed to transport, not yet covered by a settled turn or usage fact. */
-  readonly contact?: Pick<RetryCheckpoint, "step" | "used" | "repaired">;
+  /** A possible send owns a charge even without an assistant turn.
+   * Only conversational attempts carry a step and consume a retry. */
+  readonly contact?: "auxiliary" | Pick<RetryCheckpoint, "step" | "used" | "repaired">;
   readonly estimatedInputTokens: number;
   readonly effectiveMaxOutputTokens: number;
   readonly reservedTokens: number;
+  /** A verified upper bound. An unpriced partial reading is recorded only as actualCostMicros. */
   readonly reservedCostMicros?: number;
   readonly actualTokens?: number;
   readonly actualCostMicros?: number;
@@ -1939,7 +1976,7 @@ export interface PersistedBudgetIntentRecord {
   /** Still owed to the external payer, even after local expiry projects status "settled". */
   readonly paymentPending?: true;
   /** Keep the attempt's exact bill independent of transcript retention until acknowledged. */
-  readonly paymentBasis?: Pick<BudgetSettlementInput, "usage" | "terminalUsageMissing">;
+  readonly paymentBasis?: Pick<BudgetSettlementInput, "usage" | "terminalUsageMissing" | "reservedTokens" | "reservedCostMicros">;
   readonly conservativeSettled?: boolean;
   readonly reconcileDeadlineMs?: number;
   /** Charged the retained upper bound at the deadline, without a final meter reading. */
@@ -1967,6 +2004,8 @@ export interface JournalRecord {
     | { readonly kind: "fact"; readonly event: FactEvent }
     | {
         readonly kind: "dispatch_intent";
+        /** The named effect owner provides exclusion for this dispatch. */
+        readonly ownerSerialized?: true;
         readonly supportsIdempotentReplay?: boolean;
         readonly executionMode?: EngineToolSpec["executionMode"];
         readonly foreground?: true;
@@ -1997,6 +2036,8 @@ export interface JournalRecord {
       }
     | {
         readonly kind: "writer_state_update";
+        /** Only a non-job return, no invocation, or explicit execution evidence excludes job creation. */
+        readonly noExternalJob?: true;
         readonly acceptedJob?: Pick<DurableParkedExternalJobRecord, "ownerEpoch" | "deadlineMs" | "targetResources" | "controllerEpoch">;
         readonly batchPlan?: NestedBatchPlan;
         /** True when legacy leaf calls have only revealed a prefix. */
@@ -2067,6 +2108,7 @@ export interface ApprovalWaitOutcome {
 }
 
 export interface JournalDispatchState extends WriterStopState {
+  readonly ownerSerialized?: true;
   readonly supportsIdempotentReplay?: boolean;
   readonly nested?: NestedCallOrigin;
   readonly executionMode?: Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>["executionMode"];
@@ -2091,6 +2133,7 @@ export interface JournalDispatchState extends WriterStopState {
   readonly isMetaWrapper?: boolean;
   readonly terminateAfterCall?: boolean;
   jobId?: string;
+  noExternalJob?: true;
   acceptedJob?: Extract<JournalRecord["entry"], { kind: "writer_state_update" }>["acceptedJob"];
   effectOutcome: "pending" | "committed" | "failed" | "uncertain";
   finalCommitEpochFenced?: boolean;
@@ -2163,6 +2206,7 @@ export type ExecutionStartRequest = {
   readonly approvalDeadlineMs?: number;
 } & ({
   readonly kind: "model";
+  /** The paying attempt. Only an inputVersion marks an initial conversational pull. */
   readonly attemptId?: string;
   readonly appendCommandId?: string;
   /** Refuse with steer_pending if a steer was accepted after this inbox snapshot. */
@@ -2174,7 +2218,10 @@ export type ExecutionStartRequest = {
   readonly strategyTool?: true;
   readonly callKey?: string; readonly dispatchPermit?: string;
 });
-export type AdmitStart = (request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void) => void | Promise<void>;
+/** Forward the root row protected by this start so the driver can account for
+ * charges made by the same lease outside this journal without counting mirrors. */
+export type AdmitStart = (request: ExecutionStartRequest,
+  begin: (deadlineAtMs?: number, account?: JournalRunSnapshot["coordinationState"]) => void) => void | Promise<void>;
 export class ExecutionStartRefusedError extends Error {
   override readonly name = "ExecutionStartRefusedError";
   static unavailable(): ExecutionStartRefusedError {
@@ -2364,6 +2411,8 @@ export interface ToolVisibilityStrategy {
 }
 
 export interface ContextTransformContext {
+  readonly abortSignal?: AbortSignal;
+  readonly modelCharges?: ModelChargeScope;
   readonly scopeId?: string;
   readonly runId?: string;
   readonly step: number;
@@ -2398,6 +2447,8 @@ export interface ContextTransformPort {
   /** After the turn is durable, outside the control lock, before the atomic inbox check. */
   beforeNaturalClose?(ctx: Pick<ContextTransformContext, "runId" | "step" | "items">): Promise<void> | void;
   beforeModelStep?(ctx: ContextTransformContext): Promise<ContextTransformResult | void> | ContextTransformResult | void;
+  /** Activates only the candidate that crossed the committed adoption boundary. */
+  onCompactionAdopted?(checkpoint: CompactionCheckpointItem): Promise<void> | void;
   onContextOverflow?(ctx: ContextTransformContext): Promise<ContextTransformResult["compactionCandidate"] | undefined>;
   afterTextOnlyTurn?(ctx: {
     readonly step: number;
@@ -2454,6 +2505,8 @@ export type UnattendedApprovalPolicy =
     }
   | {
       readonly mode: "narrow_allow_within_profile";
+      /** An inherited human approval requirement survives a narrower tool profile. */
+      readonly approval?: "interactive" | { readonly assignee: string; readonly maxApprovalWaitMs: number };
       /** Tool names eligible to convert `require_approval` into `allow` (NEVER overrides an explicit `deny`). */
       readonly allowedTools: readonly string[];
     };

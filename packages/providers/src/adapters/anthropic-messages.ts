@@ -104,6 +104,7 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
     ...provenance,
     appendOnlyTurnContext: false,
     models: resolved.declaredModels,
+    ...(resolved.modelInputCapabilities && { modelInputCapabilities: resolved.modelInputCapabilities }),
 
     async prepare(): Promise<void> {
       await connect();
@@ -114,7 +115,7 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
-      const meter = new AttemptMeter();
+      const meter = new AttemptMeter(request.includeStreamMetadata === true);
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const messages = convertMessages(request.messages, provenance);
@@ -215,7 +216,7 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
       // Each delta is cumulative only for the fields it carries. Null or
       // absent cache counts must not erase an earlier observed component.
       const counts: Partial<AnthropicUsageLike> = {};
-      let billed = false, disputed = false;
+      let disputed = false;
       const observe = (raw: Anthropic.Messages.Usage | Anthropic.Messages.MessageDeltaUsage, final: boolean) => {
         let changed = false;
         for (const key of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] as const) {
@@ -229,8 +230,7 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
         if (!changed && !disputed) return;
         const usage = extractUsage({ input_tokens: 0, output_tokens: 0, ...counts });
         const closed = final && isTokenCount(raw.output_tokens);
-        meter.observe(usage, !disputed && closed && counts.input_tokens !== undefined, !billed && !disputed);
-        billed ||= closed;
+        meter.observe(usage, !disputed && closed && counts.input_tokens !== undefined, !closed);
       };
       let stopReason: StopReason = "end_turn";
       let rawStopReason: NonNullable<StreamMessageEnd["rawStopReason"]> = "incomplete";
@@ -252,9 +252,11 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
 
         const orderedEvents = async function* () {
           for await (const frame of iterateWithAbort(stream, request.abortSignal)) {
+            const prior = meter.current;
             if (frame.type === "message_start" && frame.message?.usage) observe(frame.message.usage, false);
             if (frame.type === "message_delta" && frame.usage)
               observe(frame.usage, frame.delta?.stop_reason != null || receivedStopReason);
+            if (meter.current !== prior) yield* meter.progress(nextSeq);
             if ("index" in frame) yield* order.accept(frame.index, frame);
             else {
               if (frame.type === "message_stop" || (frame.type === "message_delta" && frame.delta?.stop_reason))
@@ -265,6 +267,7 @@ export function createAnthropicProvider(input: ResolvedProvider): LLMProvider {
           yield* order.finish();
         };
         for await (const event of order.read(orderedEvents())) {
+          if (event.type === "usage") { yield event; continue; }
           if (receivedMessageStop || (receivedStopReason && event.type !== "message_stop" && event.type !== "message_delta")) {
             throw new Error("Conflicting Messages event after stop.");
           }

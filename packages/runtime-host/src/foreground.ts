@@ -11,9 +11,9 @@ import {
   formatChildResultAsToolResult,
   TASK_TOOL_CAPABILITY_DESCRIPTOR,
 } from "@zhixing-ai/orchestrator/tools";
-import { asUsage } from "./engine-transcript.js";
+import { digest } from "./engine-transcript.js";
 import { idleTimeout, modelError } from "./engine-session.js";
-import type { ToolResult } from "@zhixing-ai/core/types";
+import { toTokenUsage, type ToolResult } from "@zhixing-ai/core/types";
 
 type Task = NonNullable<RuntimeInvocation["task"]>;
 export const taskName = TASK_TOOL_CAPABILITY_DESCRIPTOR.name;
@@ -77,7 +77,7 @@ export function foregroundTool(
         {
           status,
           subAgentId: childId(value.runId),
-          usage: asUsage(value.usage),
+          usage: toTokenUsage(value.usage),
           finalAssistantText: value.finalOutputText,
           toolUses: value.toolUses,
           durationMs: value.durationMs ?? 0,
@@ -92,9 +92,9 @@ export function foregroundTool(
           }),
         },
         String(value.args.description ?? "Task"),
-        value.providerCallId,
+        digest(value.callKey),
       );
-      show(value.providerCallId, result);
+      show(value.callKey, result);
       task.leave(value.runId);
       return value.status === "completed" && result.isError ? { text: result.content, isError: true as const } : result.content;
     },
@@ -123,14 +123,13 @@ export async function observeTask(
     const turn = state.items.findLast(item => item.kind === "assistant_turn" && item.attemptId === dispatch.attemptId);
     const blocks = turn?.kind === "assistant_turn" ? turn.blocks : state.inFlightTurn?.assistantBlocks;
     const call = blocks?.find(block => block.type === "tool_call" && block.callKey === key);
-    const parentToolCallId = dispatch.providerCallId ?? (call?.type === "tool_call" ? call.providerCallId : undefined);
     const label = call?.type === "tool_call" && typeof call.args.description === "string" ? call.args.description : taskName;
-    if (parentToolCallId) await child.bus.emit("tool:child_start", { ...source, parentToolCallId, label });
+    await child.bus.emit("tool:child_start", { ...source, parentToolCallId: digest(key), label });
   } else {
     const result = view?.kind === "sub-agent-result" && view.subAgentId === source.childAgentId ? view : undefined;
     await child.bus.emit("tool:child_end", {
       ...source,
-      parentToolCallId: event.settlement.providerCallId,
+      parentToolCallId: digest(key),
       duration: result?.durationMs ?? 0,
       status: result?.status ?? (event.settlement.status === "cancelled" ? "aborted" : event.settlement.isError ? "failed" : "succeeded"),
     });

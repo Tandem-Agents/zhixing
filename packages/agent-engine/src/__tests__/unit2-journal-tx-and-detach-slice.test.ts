@@ -5013,22 +5013,16 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       writerStopped: true,
     };
 
-    // First submit: durable journal.append commits, then simulated lost confirmation throws!
+    // The operation is already durable when its append acknowledgement is lost.
     dropLateAppendAckOnce = true;
-    await expect(eng.submit(runId1, "cmd-late-72", lateCmd)).rejects.toThrow(
-      "simulated lost confirmation after durable late_reconciliation_receipt append",
-    );
+    const first = await eng.submit(runId1, "cmd-late-72", lateCmd);
     expect(dropLateAppendAckOnce).toBe(false);
-
-    // Retry EXACT same (runId, commandId, command) -> hits durable receipt path, returns `consumed`,
-    // AND releases the held resource lock (1 -> 0) so queued Run 2 immediately proceeds and completes!
-    const retryRec = await eng.submit(runId1, "cmd-late-72", lateCmd);
-    expect(retryRec.status).toBe("consumed");
+    expect(first.status).toBe("consumed");
 
     const term2 = await Promise.race([
       h2.waitForTerminal(),
       new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error("queued conflicting waiter stayed blocked after idempotent retry")), 3_000),
+        setTimeout(() => rej(new Error("queued conflicting waiter stayed blocked after commit")), 3_000),
       ),
     ]);
     expect(term2.status).toBe("completed");
@@ -5036,6 +5030,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
     expect(sharedLocks.activeHoldCount).toBe(0);
 
     // Cold journal verification: sealed `uncertain` terminal unchanged, exactly 1 `late_effect_reconciled` fact & 1 `consumed` receipt!
+    expect(await eng.submit(runId1, "cmd-late-72", lateCmd)).toEqual(first);
     const jCold = new FileTransactionalJournal({ rootDir: jDir });
     const coldSnap = (await jCold.snapshot(runId1))!;
     expect(coldSnap.terminal?.status).toBe("uncertain");

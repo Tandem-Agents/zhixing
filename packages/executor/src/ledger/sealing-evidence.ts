@@ -11,6 +11,7 @@ import {
   type AssignmentMutationOverlayRecord,
   type AssignmentRecord,
   type AssignmentStagedReceipt,
+  UnconfirmedAssignmentMutationError,
   type AuthorityCallContext,
   type AuthorityCapability,
   type CancelProofBody,
@@ -59,6 +60,7 @@ import {
   type JobEnvelope,
   type JobSealInput,
   type OwnerControlRequest,
+  type SealingEvidenceFacts,
   type StagedConversationMutationInput,
   type StagedJobMutationInput,
 } from "./contracts.js";
@@ -123,41 +125,26 @@ export class LedgerSealingEvidence {
   ): Promise<AssignmentStagedReceipt> {
     const candidate = snapshot(input, "Staged mutation input");
     const digest = stagedMutationDigest(candidate);
-    const transaction =
-      await this.#store.transactSealingEvidence<AssignmentStagedReceipt>(
+    const receipt = (recordSeq: number): AssignmentStagedReceipt => ({
+      kind: "assignment-mutation-staged", requestId: candidate.requestId, recordSeq, mutationDigest: digest,
+    });
+    const lookup = (facts: SealingEvidenceFacts) => {
+      if (!facts.hasMutationRequestId(candidate.requestId)) return;
+      const existing = facts.stagedMutationForRequestId(candidate.requestId);
+      if (!existing || canonicalize({
+        domain: existing.domain, mutation: existing.mutation, requestId: existing.requestId,
+        ...(existing.expected ? { expected: existing.expected } : {}),
+      }) !== canonicalize(candidate)) throw new Error("Staged mutation requestId has a conflicting payload");
+      return receipt(existing.seq);
+    };
+
+    let appending = false;
+    try {
+      const transaction = await this.#store.transactSealingEvidence<AssignmentStagedReceipt>(
         assignmentId,
         (facts) => {
-          if (facts.hasMutationRequestId(candidate.requestId)) {
-            const existing = facts.stagedMutationForRequestId(
-              candidate.requestId,
-            );
-            if (
-              !existing ||
-              canonicalize({
-                domain: existing.domain,
-                mutation: existing.mutation,
-                requestId: existing.requestId,
-                ...(existing.expected ? { expected: existing.expected } : {}),
-              }) !== canonicalize(candidate)
-            ) {
-              throw new Error(
-                "Staged mutation requestId has a conflicting payload",
-              );
-            }
-            return {
-              kind: "return",
-              value: {
-                kind: "assignment-mutation-staged",
-                requestId: existing.requestId,
-                recordSeq: existing.seq,
-                mutationDigest: stagedMutationDigest(
-                  mutableSnapshot<
-                    Extract<AssignmentRecord, { t: "staged-mutation" }>
-                  >(existing, "Staged mutation"),
-                ),
-              },
-            };
-          }
+          const prior = lookup(facts);
+          if (prior) return { kind: "return", value: prior };
           if (facts.phase !== "started" || facts.hasAborts) {
             throw new Error("Assignment can stage mutations only while started");
           }
@@ -176,25 +163,22 @@ export class LedgerSealingEvidence {
           } else {
             validateStagedMutationRecord(staged);
           }
-          return {
-            kind: "append",
-            entries: [
-              assignmentRecord(
-                assignmentId,
-                nextEntryFromSeq(facts.lastSeq, staged),
-              ),
-            ],
-            value: {
-              kind: "assignment-mutation-staged",
-              requestId: staged.requestId,
-              recordSeq: staged.seq,
-              mutationDigest: digest,
-            },
-          };
+          const entry = assignmentRecord(assignmentId, nextEntryFromSeq(facts.lastSeq, staged));
+          appending = true;
+          return { kind: "append", entries: [entry], value: receipt(staged.seq) };
         },
         { candidateReferences: collectArtifactRefs(candidate) },
       );
-    return transaction.value;
+      return transaction.value;
+    } catch (error) {
+      if (!appending) throw error;
+      // A failed acknowledgement can follow the durable append. Never restage to find out.
+      const prior = await this.#store.selectSealingEvidence(assignmentId, lookup).catch(cause => {
+        throw new UnconfirmedAssignmentMutationError("Staged mutation receipt unavailable", { cause });
+      });
+      if (prior) return prior;
+      throw error;
+    }
   }
 
   async readStagedMutationOverlay(

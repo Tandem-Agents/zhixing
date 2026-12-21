@@ -9,6 +9,7 @@ import {
   type ArtifactSpillPort,
   type ArtifactSpillRef,
 } from "@zhixing-ai/agent-engine";
+import { FileArtifactSpillStore } from "@zhixing-ai/agent-engine/durable";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createBashTool } from "../bash.js";
@@ -224,6 +225,34 @@ describe("tools-builtin file identity, bounded streaming, spill/receipt orthogon
     expect(finalized.spillRef?.spillId).toBe(res.spillRef?.spillId);
   });
 
+  it.each(["x".repeat(49991), "x".repeat(50996), "\n".repeat(32000), "t\n".repeat(11000)].map(
+    body => ({ size: Buffer.byteLength(body) + 4, body: body + "TAIL" }),
+  ))("preserves the original file prefix and tail through numbered display ($size bytes)", async ({ body, size }) => {
+    const [read] = createBuiltinToolPort([createReadTool()], { workingDirectory: tmpDir });
+    const spillPort = new FileArtifactSpillStore({ rootDir: path.join(tmpDir, "output") });
+    await fs.writeFile(path.join(tmpDir, "file"), body);
+    const output = await read!.execute({ path: "file" }, {
+      runId: "r", callKey: "call", dispatchPermit: "p", writerEpoch: 1, effectIdempotencyKey: "r:call",
+      abortSignal: new AbortController().signal, spillPort, deferOutput: true,
+    });
+    if (typeof output === "string" || output.kind !== "completed") throw Error("missing read output");
+    expect(output.totalOutputBytes).toBe(size);
+    expect(String(output.content).length).toBeLessThanOrEqual(50000);
+    if (size === 49995) {
+      expect(String(output.content).endsWith("TAIL")).toBe(true);
+      expect(output.spillRef).toBeUndefined();
+      return;
+    }
+    const ref = output.spillRef!;
+    expect(output.outputTruncated).toBe(true);
+    expect(ref.totalBytes).toBe(size);
+    expect(ref.inlineBytes).toBeGreaterThan(0);
+    expect(ref.inlineBytes).toBeLessThan(size);
+    const raw = await spillPort.readPage(ref.spillId, 0, size);
+    expect(Buffer.from(raw).toString()).toBe(body);
+    expect(ref.sha256).toBe(crypto.createHash("sha256").update(body).digest("hex"));
+  });
+
   it("reads large files via bounded streaming without full-file heap load", async () => {
     const bigFile = path.join(tmpDir, "big.log");
     const line = `${"a".repeat(200)}\n`;
@@ -253,11 +282,9 @@ describe("tools-builtin file identity, bounded streaming, spill/receipt orthogon
     const edit = createEditTool();
     const webFetch = createWebFetchTool();
     const bash = createBashTool();
-    const skillReadNormal = createSkillReadTool({ list: async () => [], load: async () => null });
-    const skillReadSys = createSkillReadTool(
-      { list: async () => [], load: async () => null },
-      { systemOnly: true },
-    );
+    const load = async () => { throw Error("unexpected catalog read"); };
+    const skillReadNormal = createSkillReadTool({ load });
+    const skillReadSys = createSkillReadTool({ load }, { systemOnly: true });
 
     expect(read.effectClass).toBe("pure_read");
     expect(glob.effectClass).toBe("pure_read");
@@ -409,6 +436,16 @@ describe("tools-builtin file identity, bounded streaming, spill/receipt orthogon
     );
     expect(readHead.toString("utf8")).toBe("HEAD_MARKER_0000");
     expect(readTail.toString("utf8")).toBe("TAIL_MARKER_9999");
+  });
+
+  it("retains the returned effect identity when adapting a tool receipt", async () => {
+    const [tool] = createBuiltinToolPort([{
+      name: "save", description: "save", inputSchema: { type: "object", properties: {} }, effectClass: "external",
+      async call() { return { content: "saved", writeReceipt: { committed: true, target: "A", effectIdempotencyKey: "other" } }; },
+    }], { workingDirectory: tmpDir });
+    expect(await tool!.execute({}, { runId: "r", callKey: "call", writerEpoch: 1, dispatchPermit: "permit",
+      effectIdempotencyKey: "current", abortSignal: new AbortController().signal }))
+      .toMatchObject({ writeReceipt: { effectIdempotencyKey: "other" } });
   });
 
   it("R2-#8: spillPort failure ('storage full') never erases committed writeReceipt or turns a committed write into status:'error'", async () => {
@@ -989,12 +1026,9 @@ describe("tools-builtin file identity, bounded streaming, spill/receipt orthogon
 
     // 3. `skill_admit` (`conflictDomain: "skill-catalog"` + `filePathArgumentKeys: ["path"]`) MUST lock BOTH
     //    the source file (`fs:...`) AND `domain:skill-catalog:*` so it serializes against `skill_save`!
-    const skillAdmit = createSkillAdmitTool({
-      admit: async () => ({ status: "rejected", reason: "stub" }),
-    } as never);
-    const skillSave = createSkillSaveTool({
-      save: async () => ({ outcome: "created", id: "s1", name: "s1", scrubbedCount: 0 }),
-    } as never);
+    const unexpected = async () => { throw Error("unexpected catalog write"); };
+    const skillAdmit = createSkillAdmitTool({ admit: unexpected }, "main");
+    const skillSave = createSkillSaveTool({ save: unexpected }, "main");
     const [admitSpec, saveSpec] = createBuiltinToolPort([skillAdmit, skillSave], {
       workingDirectory: tmpDir,
     });

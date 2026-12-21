@@ -2,9 +2,9 @@
  * 四协议适配器共享的来源身份、协议状态构造、绑定秘密收集与错误规范化/脱敏辅助函数（单一规则源）。
  */
 
-import { mergeAttemptUsage, type NormalizedTokenUsage } from "@zhixing-ai/agent-engine/contracts";
+import { AttemptUsage, type NormalizedTokenUsage } from "@zhixing-ai/agent-engine/contracts";
 import {
-  getTotalInputTokens,
+  normalizeUsage,
   isThinkingProtocolState,
   MAX_PROTOCOL_STATE_OPAQUE_BYTES,
   type ModelAdapterId,
@@ -21,7 +21,7 @@ import {
   markResponseStreamInterrupted,
   sanitizeProviderErrorMessage,
 } from "@zhixing-ai/core/resilience";
-import { computeSourceOriginKey } from "../resolve.js";
+import { computeSourceOriginKey, modelAuthDomain } from "../resolve.js";
 import type { ResolvedProvider } from "../types.js";
 import {
   boundedModelFetch,
@@ -34,6 +34,7 @@ export interface AdapterProvenance {
   readonly protocol: ModelAdapterId;
   readonly sourceConnectionId: string;
   readonly sourceOriginKey: string;
+  readonly sourceAuthDomain?: string;
 }
 
 /** Capture the same connection for the lazy SDK, transport and history replay.
@@ -41,7 +42,9 @@ export interface AdapterProvenance {
 export function bindAdapter(input: ResolvedProvider, protocol: ModelAdapterId) {
   const provider = { ...input, quirks: { ...input.quirks } };
   const { network, networkProxy, baseUrl } = provider;
+  const sourceAuthDomain = modelAuthDomain(provider);
   const provenance: AdapterProvenance = {
+    ...(sourceAuthDomain && { sourceAuthDomain }),
     protocol,
     sourceConnectionId: provider.connectionId ?? provider.id,
     sourceOriginKey: computeSourceOriginKey(baseUrl, protocol),
@@ -69,9 +72,7 @@ export function buildThinkingProtocolState(
   },
 ): ThinkingProtocolState {
   return {
-    protocol: provenance.protocol,
-    sourceConnectionId: provenance.sourceConnectionId,
-    sourceOriginKey: provenance.sourceOriginKey,
+    ...provenance,
     sourceModel,
     payloadVersion: 1,
     ...(extra?.signature ? { signature: extra.signature } : {}),
@@ -121,7 +122,7 @@ export function isSameTextProtocolSource(
   return (
     state.protocol === target.protocol &&
     state.sourceConnectionId === target.sourceConnectionId &&
-    state.sourceOriginKey === target.sourceOriginKey
+    state.sourceAuthDomain === target.sourceAuthDomain && state.sourceOriginKey === target.sourceOriginKey
   );
 }
 
@@ -423,42 +424,77 @@ export function withReasoning(usage: TokenUsage, count: unknown): TokenUsage {
     ? { ...usage, reasoningTokens: count } : usage;
 }
 
-export function normalizeUsage(usage: TokenUsage, authoritative?: boolean): NormalizedTokenUsage {
-  const totalInputTokens = getTotalInputTokens(usage);
-  const cacheReadTokens = usage.cacheReadTokens ?? 0;
-  const cacheWriteTokens = usage.cacheWriteTokens ?? 0;
-  return {
-    totalInputTokens, cacheReadTokens, cacheWriteTokens,
-    uncachedInputTokens: Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens),
-    outputTokens: usage.outputTokens,
-    ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
-    authoritative: authoritative ?? (totalInputTokens > 0 || usage.outputTokens > 0),
-  };
-}
-
 /** Wire reports refer to one attempt, even when a conflicting terminal
  * causes the adapter to return a stream error instead of a message end. */
 export class AttemptMeter {
-  current?: NormalizedTokenUsage;
+  private readonly evidence = new AttemptUsage();
+  get current() { return this.evidence.reading; }
   usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
 
-  observe(usage: TokenUsage, authoritative: boolean, replacesProgress = false): void {
-    if (replacesProgress) this.current = undefined;
-    const next = mergeAttemptUsage(this.current, normalizeUsage(usage, authoritative));
-    if (next === this.current) return;
-    this.usage = !this.current ? usage : {
+  constructor(private readonly includeMetadata: boolean) {}
+
+  /** Publish a lower bound before projecting any body or awaiting another wire event. */
+  *progress(nextSeq: () => number) {
+    if (this.includeMetadata && this.current) yield {
+      type: "usage" as const, usage: { ...this.current, authoritative: false }, frameSeq: nextSeq(),
+    };
+  }
+
+  /** Validate the wire values before the display projection can collapse
+   * an invalid count into an absent (and therefore optional) breakdown. */
+  observeInclusive(usage: TokenUsage, raw: {
+    input: readonly unknown[]; output: readonly unknown[]; cache: readonly unknown[];
+    total?: unknown; reasoning?: unknown; miss?: unknown; separateThoughts?: boolean;
+  }, provisional = false) {
+    const matches = (value: unknown, expected: number) => value === undefined || value === expected;
+    const cache = usage.cacheReadTokens ?? 0;
+    const sum = usage.inputTokens + usage.outputTokens;
+    const thoughts = usage.reasoningTokens ?? 0;
+    const known = (raw.input.some(isTokenCount) || (raw.cache.some(isTokenCount) && isTokenCount(raw.miss))) &&
+      raw.input.every(n => matches(n, usage.inputTokens)) &&
+      raw.output.some(isTokenCount) && raw.output.every(n => matches(n, usage.outputTokens) ||
+        (raw.separateThoughts && isTokenCount(n) && n + thoughts === usage.outputTokens)) &&
+      raw.cache.every(n => matches(n, cache)) && matches(raw.miss, usage.inputTokens - cache) &&
+      matches(raw.reasoning, thoughts) && (!raw.separateThoughts || !thoughts || isTokenCount(raw.total)) &&
+      Number.isSafeInteger(sum) && matches(raw.total, sum);
+    const reading = normalizeUsage(usage, known && !provisional);
+    if (known) return this.record(usage, reading, provisional);
+    // A disputed split cannot justify a discount. Preserve even a counter
+    // larger than the reported total for the same conservative hold as a
+    // native model port, without exposing an impossible split for display.
+    const high = (...values: unknown[]) => Math.max(0, ...values.filter(isTokenCount));
+    const totalInputTokens = Math.min(Number.MAX_SAFE_INTEGER, Math.max(usage.inputTokens,
+      high(...raw.input), high(...raw.cache) + high(raw.miss)));
+    const cacheReadTokens = high(...raw.cache);
+    const outputTokens = high(usage.outputTokens, ...raw.output);
+    const excess = high(raw.total) - totalInputTokens - high(outputTokens, raw.reasoning);
+    this.record(usage, {
+      ...reading, totalInputTokens, outputTokens, cacheReadTokens,
+      uncachedInputTokens: Math.max(0, totalInputTokens - cacheReadTokens),
+      ...(excess > 0 && { unattributedTokens: excess }),
+      ...(isTokenCount(raw.reasoning) && { reasoningTokens: raw.reasoning }),
+    }, provisional);
+  }
+
+  observe(usage: TokenUsage, authoritative: boolean, provisional: boolean): void {
+    this.record(usage, normalizeUsage(usage, authoritative), provisional);
+  }
+
+  private record(usage: TokenUsage, reading: NormalizedTokenUsage, provisional: boolean) {
+    const prior = this.current;
+    const next = this.evidence.observe(reading, !provisional);
+    if (next === prior) return;
+    this.usage = !prior && next.authoritative ? usage : {
       inputTokens: usage.totalInputTokens === undefined ? next.totalInputTokens : next.uncachedInputTokens,
       ...(usage.totalInputTokens !== undefined ? { totalInputTokens: next.totalInputTokens } : {}),
       ...(next.cacheReadTokens ? { cacheReadTokens: next.cacheReadTokens } : {}),
       ...(next.cacheWriteTokens ? { cacheWriteTokens: next.cacheWriteTokens } : {}),
       ...(next.reasoningTokens !== undefined ? { reasoningTokens: next.reasoningTokens } : {}),
       outputTokens: next.outputTokens,
+      ...(next.unattributedTokens && { unattributedTokens: next.unattributedTokens }),
     };
-    this.current = next;
   }
 }
-
-export type MeteredEvent = StreamEvent & { readonly attemptUsage?: NormalizedTokenUsage };
 
 /** Mixed item indices include text and reasoning. Delay only holes in the
  * known prefix, never the completion of an already identified predecessor. */
@@ -512,7 +548,7 @@ export class OutputOrder<T> {
     }
   }
 
-  async *read(events: AsyncIterable<T>): AsyncGenerator<T> {
+  async *read<U>(events: AsyncIterable<U>): AsyncGenerator<T | U> {
     try { yield* events; }
     catch (error) { yield* this.drain(); throw error; }
   }
@@ -530,7 +566,7 @@ export async function* withOptionalStreamMetadata(
 ): AsyncGenerator<StreamEvent, void, undefined> {
   if (includeMetadata) {
     for await (const event of events) {
-      const measured: MeteredEvent = meter.current && (event.type === "error" || event.type === "message_end")
+      const measured: StreamEvent = meter.current && (event.type === "error" || event.type === "message_end")
         ? { ...event, attemptUsage: meter.current } : event;
       yield measured;
     }

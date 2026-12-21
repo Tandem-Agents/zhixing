@@ -24,6 +24,8 @@ type PolicyReader = WeakRef<(id: string) => import("./run-spec.js").ParentAuthor
 
 interface JournalResources {
   authorityId?: string;
+  /** Only live submissions, shared by local drivers of the same ledger. */
+  pendingControls?: Map<string, Set<Promise<void>>>;
   /** Route a committed control to its in-process driver even while an acknowledgement is pending. */
   controls?: Map<string, {
     commit(state: import("./journal-state-reducer.js").ReducedRunJournalState): void;
@@ -119,6 +121,16 @@ export function writerKey(runId: string, callKey: string): string {
   return JSON.stringify([runId, callKey]);
 }
 
+/** The causal target is also the authorization and receipt boundary. Only the
+ * physical lease is omitted when another authority owns exclusion. */
+export function localLockKeys(scope: {
+  readonly targetResources: readonly NormalizedResourceKey[];
+  readonly ownerSerialized?: boolean;
+  readonly foreground?: boolean;
+}) {
+  return scope.ownerSerialized || scope.foreground ? [] : scope.targetResources;
+}
+
 const executingCalls = new WeakMap<ResourceLockLease, string>();
 
 /** The ordinary execution slot ends independently of a late writer's data lease. */
@@ -152,7 +164,7 @@ export async function acquireExecution(
   const segmentId = tryAcquireExecutionSlot && !covered ? randomUUID() : undefined;
   // A file-backed child cannot join a local wait queue before publishing
   // its dependency. The journal already checks active and historical writers.
-  if (options.prepare && !sharedLeaf) {
+  if (keys.length && options.prepare && !sharedLeaf) {
     await racePromiseWithAbortSignal(options.prepare(), signal);
     signal.throwIfAborted();
   }
@@ -195,7 +207,8 @@ export async function acquireExecution(
         if (tryAcquireExecutionSlot && !covered) {
           const probe = tryAcquireExecutionSlot({
             kind: "tool", runId, callKey, writerEpoch, toolName,
-            resources: !keys.length ? undefined : {
+            // A lock-free segment still owns capacity and can lend it to its child.
+            resources: {
               keys, mode, conflictDomain: options.conflictDomain, parentCallKey, replay: options.replay, segmentId,
               ownsPendingStart: options.ownsPendingStart,
               ...(sharedLeaf ? { waiting: {

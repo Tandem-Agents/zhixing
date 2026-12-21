@@ -99,3 +99,57 @@ it("freezes recursive strategy schemas for estimation and transmission without f
     expect(Object.isFrozen(req.tools[0]!.schema)).toBe(true);
   }
 });
+
+it.each(["cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "costMicros"] as const)(
+  "the last bill must cover every earlier %s reading before another request", async field => {
+    for (const mode of ["aligned", "replay", "lower", "repeated", "restored", "unclosed"]) {
+      const cache = field !== "reasoningTokens" && field !== "costMicros";
+      const rate = field === "cacheReadTokens" ? "cacheReadPerMillionMicros" :
+        cache ? "cacheWritePerMillionMicros" : "reasoningPerMillionMicros";
+      const pricing = { inputPerMillionMicros: 0, cacheReadPerMillionMicros: 0,
+        cacheWritePerMillionMicros: 0, outputPerMillionMicros: 1e6, [rate]: 10e6 };
+      const cap = cache ? 32 : 12;
+      const account = new InMemoryBudgetLease({ hardBudget: true, maxCostMicros: cap });
+      const low = { ...usage, outputTokens: 1, reasoningTokens: 0, ...(field === "costMicros" && { costMicros: 1 }) };
+      const high = { ...low, uncachedInputTokens: cache ? 1 : 3, [field]: cache ? 2 : field === "costMicros" ? 10 : 1 };
+      const initial = { type: "usage", frameSeq: 1, usage: { ...low, outputTokens: 0 } } as const;
+      const trusted = mode === "aligned" || mode === "restored";
+      let contacts = 0;
+      const engine = createAgentEngine({ modelPort: {
+        canContinue: () => false, countInputTokensUpperBound: () => 3,
+        async *stream(): AsyncGenerator<ModelStreamFrame> {
+          contacts++;
+          yield initial;
+          yield { type: "usage", frameSeq: 2, usage: high };
+          if (mode === "replay") yield initial;
+          if (mode === "lower" || mode === "restored") yield { ...initial, frameSeq: 3 };
+          if (mode === "repeated") yield { type: "usage", frameSeq: 3, usage: low };
+          if (mode === "unclosed") throw Object.assign(new Error("interrupted"), { zeroConsumption: true });
+          yield { type: "turn_end", frameSeq: 4, stopReason: "end_turn", usage: trusted ? high : low };
+        },
+      } });
+      const run = () => engine.run({ target: origin, input: "go", pricing, maxOutputTokens: 1,
+        governance: { budgetLease: account }, limits: { maxModelRetriesPerStep: 0 } });
+      const result = await run();
+      expect(result.usage.authoritative, mode).toBe(trusted);
+      expect(account.snapshot(), mode).toMatchObject({
+        consumedCostMicros: trusted ? cache ? 21 : 10 : 0, reservedPendingCostMicros: trusted ? 0 : cache ? 31 : 10,
+      });
+      expect((await run()).status, mode).toBe("limit_exceeded");
+      expect(contacts, mode).toBe(1);
+    }
+  });
+
+it("retains usage from a numbered transport error with a live cause", async () => {
+  const budgetLease = new InMemoryBudgetLease({ hardBudget: true, maxTotalTokens: 12 });
+  const error = new Error("interrupted", { cause: { close() {} } });
+  const engine = createAgentEngine({ modelPort: {
+    canContinue: () => false, countInputTokensUpperBound: () => 3,
+    async *stream() {
+      yield { type: "stream_error", frameSeq: 9, error, retryable: false, usage: { ...usage, outputTokens: 9000 } };
+    },
+  } });
+  const result = await engine.run({ target: origin, input: "go", maxOutputTokens: 2, governance: { budgetLease } });
+  expect(result.usage).toMatchObject({ authoritative: false, outputTokens: 9000 });
+  expect(budgetLease.snapshot()).toMatchObject({ reservedPendingTokens: 9003, consumedTokens: 0 });
+});

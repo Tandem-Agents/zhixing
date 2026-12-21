@@ -90,7 +90,7 @@ const {
       path: process.cwd(),
       source: "cwd-fallback" as const,
     })),
-    ensureWorkspaceDirMock: vi.fn(() => "exists" as const),
+    ensureWorkspaceDirMock: vi.fn(),
 }));
 
 function windowPromptProjection(
@@ -147,7 +147,7 @@ function createTestModelProvider(primaryRole: "main" | "power") {
   const makeRole = (current: MockLLMProvider, model: string): LLMRole => ({
     provider: current,
     model,
-    chat: (request) => current.chat(request),
+    chat: (request) => current.chat({ ...request, model }),
   });
   const mainRole = makeRole(provider, "mock-model");
   const powerOverride = powerRoleRef.current;
@@ -195,7 +195,7 @@ function createTestRuntimeEnvironment(
   });
 }
 
-const testToolImplementation: KernelToolImplementationPort = Object.freeze({
+const testToolImplementation = Object.freeze<KernelToolImplementationPort>({
   create: ({ requestedToolNames }) => {
     const supported = new Set([
       "read", "write", "edit", "glob", "grep", "bash", "web_fetch",
@@ -237,7 +237,7 @@ function createTestSecurityExecution(
     trustContext: Object.freeze({ kind: "global" as const }),
   }),
 ): KernelSecurityExecutionFactory {
-  return Object.freeze({
+  return Object.freeze<KernelSecurityExecutionFactory>({
     create(request) {
       const store =
         injectedStore ??
@@ -252,12 +252,12 @@ function createTestSecurityExecution(
         );
       }
       const contextId = Object.freeze(toPermissionContext(binding.contextId));
-      return Object.freeze({
+      return Object.freeze<KernelSecurityExecution>({
         contextId,
         trustContext: Object.freeze({ ...binding.trustContext }),
         permissionRuleSource: bindPermissionRuleExecutionSource(store, contextId),
         persistentApprovals: true,
-        recordApproval(approval) {
+        async recordApproval(approval) {
           if (approval.kind === "allow-once") {
             return Object.freeze({ kind: "recorded" as const });
           }
@@ -272,7 +272,7 @@ function createTestSecurityExecution(
             scope,
             ...(scope === "context" ? { contextId } : {}),
           });
-          store.create(contextId, rule);
+          await store.create(contextId, rule);
           return Object.freeze({ kind: "rule-created" as const, rule });
         },
         securitySnapshot() {
@@ -355,7 +355,7 @@ describe("assembleSession · run() lineage 契约", () => {
       await runKernel(runtime, { modelInput: { messages: [userMessage("原始任务")] }, identity: { turnIndex: 0 }, control: {}, observation: {},
         correctness: { inputPort: { receive: async ({ boundary }) => boundary === 1 ? [userMessage("补充约束")] : [], close: async () => {} } } });
       expect(intents).toEqual(["原始任务\n\n补充约束"]);
-    } finally { await runtime.dispose(); }
+    } finally { await runtime.dispose("session-dispose"); }
   });
   it("Turn 边界输入进入正式记录，逐条来源不丢失且不另开 Run", async () => {
     providerRef.current = new MockLLMProvider([{ text: "first" }, { text: "second" }]);
@@ -376,7 +376,7 @@ describe("assembleSession · run() lineage 契约", () => {
       expect(close).toHaveBeenCalledOnce();
       expect(received).toHaveBeenCalledOnce();
       expect(received.mock.calls[0]?.[0]).toEqual({ inputs: [{ text: "follow-up", identity: incoming.inputIdentity }] });
-    } finally { await runtime.dispose(); }
+    } finally { await runtime.dispose("session-dispose"); }
   });
   it("per-run EventBus 必须标记 lineage='main'(子 agent 派生路径的前提)", async () => {
     providerRef.current = new MockLLMProvider([{ text: "ok" }]);
@@ -436,8 +436,8 @@ describe("assembleSession · identity isolation", () => {
       expect(observed[1]).toContain("告诉SecondAgent哪里错了");
       expect(observed[1]).not.toContain("FirstAgent");
     } finally {
-      await first.dispose();
-      await second.dispose();
+      await first.dispose("session-dispose");
+      await second.dispose("session-dispose");
     }
     const defaultProvider = makeProvider();
     providerRef.current = defaultProvider;
@@ -449,7 +449,7 @@ describe("assembleSession · identity isolation", () => {
       expect(observed[2]).toContain("告诉知行哪里错了");
       expect(observed[2]).not.toContain("SecondAgent");
     } finally {
-      await replacement.dispose();
+      await replacement.dispose("session-dispose");
     }
   });
 });
@@ -914,7 +914,7 @@ describe("assembleSession · forceCompact 强制段切换", () => {
 
   it("摘要 LLM 失败且未达风险线 → 不截断、不改窗口，带回失败原因（与无可压缩内容区分）", async () => {
     // 不可重试错误（auth 不在 retryableTypes）：段管理器 4 次尝试各自快速失败
-    const authError = new AgentError("summarize auth fail", "auth");
+    const authError = new AgentError("summarize auth fail", "auth", false);
     providerRef.current = new MockLLMProvider([
       { error: authError },
       { error: authError },
@@ -935,7 +935,7 @@ describe("assembleSession · forceCompact 强制段切换", () => {
   });
 
   it("摘要 LLM 失败且达到风险线 → 应急地板：emergencyFloor 携根因与代价随返回值交付（降级知情）", async () => {
-    const authError = new AgentError("summarize auth fail", "auth");
+    const authError = new AgentError("summarize auth fail", "auth", false);
     providerRef.current = new MockLLMProvider([
       { error: authError },
       { error: authError },
@@ -1243,7 +1243,7 @@ describe("assembleSession · Task 装配契约（profile.enabledTools 驱动）"
       expect(request.tools).toEqual([]);
       expect(JSON.stringify(request.messages)).not.toMatch(/主助手身份|个人约定|共同价值/);
     }
-    await runtime.dispose();
+    await runtime.dispose("session-dispose");
   });
 
   it("meters main and Task child provider attempts through one run sequence", async () => {
@@ -1256,7 +1256,7 @@ describe("assembleSession · Task 装配契约（profile.enabledTools 驱动）"
       { text: "child result" },
       { text: "main result" },
     ]);
-    const reserved: number[] = [];
+    const reserved: Array<number | undefined> = [];
     const consumed: string[] = [];
     const meter: ModelCallResourceMeter = {
       async reserve({ callIndex }) {
@@ -1918,6 +1918,15 @@ describe("assembleSession · primaryRole 槽位", () => {
 describe("assembleSession · 生命周期钩子", () => {
   const SKILL_MARKER = "ZX_LIFECYCLE_SKILL_MARKER";
 
+  function sentBeforeTurnContext(messages: readonly Message[]) {
+    // The current turn's dynamic state is appended separately from the user's original request.
+    expect(messages.at(-1)).toEqual({
+      role: "user",
+      content: [{ type: "text", text: expect.stringMatching(/^<turn-context>\n[\s\S]+\n<\/turn-context>$/u) }],
+    });
+    return messages.slice(0, -1);
+  }
+
   it("首窗 onWindowOpen(instance-start, windowIndex=0) 在装配期触发,贡献的段进 systemPrompt", async () => {
     providerRef.current = new MockLLMProvider([{ text: "ok" }]);
     const opens: { reason: string; windowIndex: number }[] = [];
@@ -2021,10 +2030,13 @@ describe("assembleSession · 生命周期钩子", () => {
     });
 
     expect(seen).toEqual([{ turnId: "turn-1:direct", turnOrigin }]);
-    // 模型收到的当前用户消息：<context> 文字在前、原文在后，图片附在末尾
-    const sent = providerRef.current.calls[0]!.messages.at(-1)!;
-    expect(sent.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("原任务：看图修界面") });
-    expect(sent.content.at(-1)).toEqual({ type: "image", source: image });
+    expect(sentBeforeTurnContext(provider.calls[0]!.messages)).toEqual([{
+      role: "user",
+      content: [
+        { type: "text", text: "<context>\n原任务：看图修界面\n</context>\n\n执行上面的原任务" },
+        { type: "image", source: image },
+      ],
+    }]);
     // 持久化的用户消息仍是原文，不含注入的文字与图片
     expect(completion.artifacts.runRecord.messages[0]).toEqual(userMessage("执行上面的原任务"));
   });
@@ -2043,11 +2055,13 @@ describe("assembleSession · 生命周期钩子", () => {
         requiredUserContext: [{ text: "推进中的原任务：看图修界面", images: [image] }] } },
       control: {}, correctness: {}, observation: {},
     });
-    const sent = providerRef.current.calls[0]!.messages.at(-1)!;
-    const text = (sent.content[0] as { text: string }).text;
-    expect(text.indexOf("推进中的原任务：看图修界面")).toBeGreaterThanOrEqual(0);
-    expect(text.indexOf("推进中的原任务：看图修界面")).toBeLessThan(text.indexOf("钩子贡献"));
-    expect(sent.content.at(-1)).toEqual({ type: "image", source: image });
+    expect(sentBeforeTurnContext(providerRef.current.calls[0]!.messages)).toEqual([{
+      role: "user",
+      content: [
+        { type: "text", text: "<context>\n推进中的原任务：看图修界面\n\n钩子贡献\n</context>\n\n执行上面的原任务" },
+        { type: "image", source: image },
+      ],
+    }]);
     expect(completion.artifacts.runRecord.messages[0]).toEqual(userMessage("执行上面的原任务"));
   });
 
@@ -2069,7 +2083,7 @@ describe("assembleSession · 生命周期钩子", () => {
       const runtime = await assembleSession({extraTools: [control] });
       await runKernel(runtime, {
         modelInput: { messages: [userMessage("hi")] },
-        identity: { turnIndex: 0, turnContext: { turnId: "turn-1", ...(turnOrigin ? { turnOrigin } : {}) } },
+        identity: { turnIndex: 0, turnContext: { turnId: "turn-1", ...(turnOrigin ? { turnOrigin: { channel: "rpc", ...turnOrigin } } : {}) } },
         control: {}, correctness: {}, observation: {},
       });
     };
@@ -2137,7 +2151,7 @@ describe("assembleSession · 生命周期钩子", () => {
     const runtime = await assembleSession({
       decorateRunBus: (ctx) =>
         ctx.bus.on("lifecycle:hook_failed", (e) =>
-          failed.push({ hookId: e.hookId, phase: e.phase }),
+          void failed.push({ hookId: e.hookId, phase: e.phase }),
         ),
       lifecycle: [
         {
@@ -2174,10 +2188,10 @@ describe("assembleSession · 生命周期钩子", () => {
     const runtime = await assembleSession({
       decorateRunBus: (ctx) => {
         const offWarning = ctx.bus.on("lifecycle:warning", (event) =>
-          warnings.push(event),
+          void warnings.push(event),
         );
         const offHookFailed = ctx.bus.on("lifecycle:hook_failed", (event) =>
-          hookFailures.push(event),
+          void hookFailures.push(event),
         );
         return () => {
           offWarning();
@@ -2323,18 +2337,11 @@ describe("assembleSession · 生命周期钩子", () => {
       observation: {},
     });
 
-    expect(providerRef.current.calls[0]!.messages.map((m) => m.role)).toEqual([
-      "user",
-      "assistant",
-      "user",
-    ]);
-    expect(providerRef.current.calls[0]!.messages[0]).toEqual(
+    expect(sentBeforeTurnContext(providerRef.current.calls[0]!.messages)).toEqual([
       userMessage("prefix-user"),
-    );
-    expect(providerRef.current.calls[0]!.messages[1]).toEqual({
-      role: "assistant",
-      content: [{ type: "text", text: "prefix-ack" }],
-    });
+      { role: "assistant", content: [{ type: "text", text: "prefix-ack" }] },
+      userMessage("real user"),
+    ]);
     expect(result.artifacts.runRecord.messages).toHaveLength(2);
     expect(result.artifacts.runRecord.messages[0]).toEqual(userMessage("real user"));
   });
@@ -2483,7 +2490,7 @@ describe("assembleSession · 生命周期钩子", () => {
     const runtime = await assembleSession({
       decorateRunBus: (ctx) => {
         const off = ctx.bus.on("lifecycle:hook_failed", (event) =>
-          failures.push(event),
+          void failures.push(event),
         );
         return () => off();
       },
@@ -2720,9 +2727,8 @@ describe("assembleSession · 生命周期钩子", () => {
       lifecycle: [
         {
           id: "test-sub",
-          onWindowOpen: (ctx) => opens.push(ctx.windowIndex),
-          onWindowClose: (ctx) =>
-            closes.push({ reason: ctx.reason, windowIndex: ctx.windowIndex }),
+          onWindowOpen: (ctx) => { opens.push(ctx.windowIndex); },
+          onWindowClose: (ctx) => { closes.push({ reason: ctx.reason, windowIndex: ctx.windowIndex }); },
         },
       ],
     });
@@ -2852,9 +2858,6 @@ describe("assembleSession · 生命周期钩子", () => {
 
     const runtime = await assembleSession({
       extraTools: [probe],
-      // 放行 probe —— 测试环境无 confirmation renderer,默认 deny 会让 probe.call
-      // 不执行、gate 永不进入。allow 让工具真执行,run 在两 call 之间卡在 gate。
-      confirmationFallback: "allow",
       lifecycle: [
         {
           id: "test-sub",
@@ -3251,7 +3254,7 @@ describe("assembleSession · 生命周期钩子", () => {
     const closes: string[] = [];
     const runtime = await assembleSession({
       lifecycle: [
-        { id: "test-sub", onWindowClose: (ctx) => closes.push(ctx.reason) },
+        { id: "test-sub", onWindowClose: (ctx) => { closes.push(ctx.reason); } },
       ],
     });
     await runtime.dispose("assembly-rollback");
@@ -3454,14 +3457,29 @@ describe("production Kernel observation", () => {
     providerRef.current = new MockLLMProvider([{ toolCalls: [{ id: "broken-call", name: "broken", input: { privateBody: "unlogged-body" } }] }, { text: "recovered" }, { text: "auxiliary" }]);
     const runtime = await assembleSession({createLogRecords: createKernelLogFactory(logs.bind), extraTools: [{ name: "broken", description: "fixture", inputSchema: { type: "object" }, isReadOnly: true, needsPermission: false, call: async () => ({ isError: true, content: "ENOENT; token=hidden-test-secret" }) }] });
     runtime.confirmationBroker.onRequest(request => runtime.confirmationBroker.resolve(request.id, { kind: "allow-once" }));
+    const calls: string[] = [];
     try {
-      const result = await runtime.run({ modelInput: { messages: [userMessage("private-prompt")] }, identity: { conversationId: "conversation-one", runId: "run-one", assignmentId: "assignment-one", turnIndex: 0 }, control: {}, observation: {}, correctness: {} });
+      const result = await runtime.run({
+        modelInput: { messages: [userMessage("private-prompt")] },
+        identity: { conversationId: "conversation-one", runId: "run-one", assignmentId: "assignment-one", turnIndex: 0 },
+        control: {}, correctness: {},
+        observation: { onEvent(event) {
+          if (event.type === "tool_start" || event.type === "tool_end") calls.push(event.id);
+        } },
+      });
       expect(result.terminal.reason).toBe("completed");
-      await runtime.withRunObservation!({ conversationId: "perspective-conversation", refs: [{ kind: "run", id: "perspective-run" }] }, () => runtime.callText("light", "bounded probe"));
-    } finally { await runtime.dispose(); await logs.finish(); }
+      expect(deriveToolCalls(result.artifacts.runRecord.messages))
+        .toMatchObject([{ id: "broken-call", name: "broken", isError: true }]);
+      await runtime.withRunObservation!({ conversationId: "perspective-conversation", refs: [{ kind: "run", id: "perspective-run" }] }, () => runtime.callText("bounded probe", "light"));
+    } finally { await runtime.dispose("session-dispose"); await logs.finish(); }
     const records = logs.records();
     expect(logs.recorder.health().captureFailures).toBe(0);
-    expect(records).toContainEqual(expect.objectContaining({ source: "kernel", event: "toolFinished", result: "failure", data: expect.objectContaining({ error: expect.stringContaining("ENOENT") }), refs: expect.arrayContaining([{ kind: "toolCall", id: "broken-call" }]) }));
+    // Protocol ids can repeat on the next response. Progress and logs identify the actual invocation.
+    expect(calls).toEqual([expect.stringMatching(/.+/u), calls[0]]);
+    expect(calls[0]).not.toBe("broken-call");
+    const refs = expect.arrayContaining([{ kind: "toolCall", id: calls[0] }]);
+    expect(records).toContainEqual(expect.objectContaining({ source: "kernel", event: "toolStarted", refs }));
+    expect(records).toContainEqual(expect.objectContaining({ source: "kernel", event: "toolFinished", result: "failure", data: expect.objectContaining({ error: expect.stringContaining("ENOENT") }), refs }));
     const provider = records.filter((record) => record.source === "provider" && record.refs.some(ref => ref.id === "run-one"));
     expect(provider.length).toBeGreaterThanOrEqual(4);
     expect(records).toContainEqual(expect.objectContaining({ event: "configured", refs: expect.arrayContaining([{ kind: "run", id: "perspective-run" }]), data: expect.objectContaining({ toolSetVersion: expect.any(String) }) }));
@@ -3480,6 +3498,6 @@ describe("production Kernel observation", () => {
       expect(result.terminal.reason).toBe("completed");
       const original = new Error("original");
       await expect(runtime.withRunObservation!({}, async () => { throw original; })).rejects.toBe(original);
-    } finally { await runtime.dispose(); }
+    } finally { await runtime.dispose("session-dispose"); }
   });
 });

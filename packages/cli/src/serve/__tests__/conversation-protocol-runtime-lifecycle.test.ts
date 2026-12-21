@@ -5,11 +5,11 @@ import { protocolDigest } from "@zhixing-ai/core/protocol";
 import { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import { ConversationRunJournal } from "@zhixing-ai/owner-kernel/conversation-assignment";
 import { type RuntimeFactory, type SessionRuntime } from "@zhixing-ai/owner-kernel/types";
+import { meteredProviderCall } from "@zhixing-ai/orchestrator/runtime";
 import { projectSessionTurn } from "@zhixing-ai/rpc";
 import { createTempDir } from "@zhixing-ai/test-utils";
-import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ConversationProtocolRuntime, DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
+import { DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
 import { TEST_DURABLE_IO_TIMEOUT_MS, TEST_RUNTIME_AUTHORITY_FACTS, setupAuthorityRuntime, createProtocol, registerActiveConversation, getOrCreateActiveConversation, MemorySecretStore, seedPendingConversation } from "./conversation-protocol-runtime-fixture.js";
 
 describe("ConversationProtocolRuntime", () => {
@@ -216,8 +216,10 @@ describe("ConversationProtocolRuntime", () => {
     const recovered: Array<{
       question: string;
       source: string;
-      turnId: string;
-      metered: boolean;
+      turnId?: string;
+      attempts: Array<{ id?: string; usageId: string; max?: number }>;
+      sends: Array<number | undefined>;
+      paid: Array<{ usageId: string; tokens: number }>;
     }> = [];
     let restartedManager!: ConversationManager;
     const restartedProtocol = createProtocol({
@@ -225,13 +227,35 @@ describe("ConversationProtocolRuntime", () => {
       manager: () => restartedManager,
       interactions: new DurableConversationInteractionObserver(),
       executeRecoveredPerspective: async (input) => {
+        const meter = input.modelCallMetering!.meter;
+        const attempts: (typeof recovered)[number]["attempts"] = [], sends: Array<number | undefined> = [];
+        const paid: (typeof recovered)[number]["paid"] = [];
+        const send = meteredProviderCall({
+          ...input.modelCallMetering, defaultMaxOutputTokens: 10,
+          meter: {
+            ...meter,
+            async reserve(request) {
+              const held = await meter.reserve(request);
+              attempts.push({ id: request.attemptId, max: request.maxOutputTokens, usageId: held.usageId });
+              return held;
+            },
+            async consume(charge) {
+              await meter.consume(charge);
+              paid.push({ usageId: charge.usageId, tokens: charge.tokens });
+            },
+          },
+          async *call(request) {
+            sends.push(request.maxTokens);
+            yield { type: "message_end", stopReason: "end_turn", usageAuthoritative: true, usage: { inputTokens: 2, outputTokens: 2 } };
+          },
+        });
+        for await (const event of send({ model: "test", messages: [userMessageFromTurnInput(input.question)] }))
+          expect(event.type).toBe("message_end");
         recovered.push({
           question: input.question,
           source: input.source,
           turnId: input.turnContext.turnId,
-          // 恢复执行必须携带 assignment 计量序列——恢复路径外调与正常 durable 同构计费
-          metered: input.modelCallMetering !== undefined &&
-            typeof input.modelCallMetering.nextCallIndex === "function",
+          attempts, sends, paid,
         });
         const user = userMessageFromTurnInput(input.originalInput);
         const assistant: Message = {
@@ -272,9 +296,13 @@ describe("ConversationProtocolRuntime", () => {
           question: "Which option best preserves user intent?",
           source: "channel",
           turnId: "rpc:perspective-before-schedule",
-          metered: true,
+          attempts: [{ id: expect.stringMatching(/^aux:/), max: 10, usageId: expect.any(String) }],
+          sends: [10],
+          paid: [{ usageId: recovered[0]?.attempts[0]?.usageId, tokens: 4 }],
         },
       ]);
+      const attempt = recovered[0]!.attempts[0]!;
+      expect(attempt.usageId).toContain(attempt.id!);
       expect(committed.has(admitted.runId)).toBe(true);
       expect(
         restartedManager.list().find(
@@ -519,7 +547,7 @@ describe("ConversationProtocolRuntime", () => {
     const originalApply = ConversationRunJournal.prototype.applyControl;
     const responseLoss = vi
       .spyOn(ConversationRunJournal.prototype, "applyControl")
-      .mockImplementationOnce(async function (...args) {
+      .mockImplementationOnce(async function (this: ConversationRunJournal, ...args) {
         await originalApply.apply(this, args);
         throw new Error("lifecycle response lost after fsync");
       });

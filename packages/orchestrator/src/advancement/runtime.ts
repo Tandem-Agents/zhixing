@@ -122,6 +122,7 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
       models: provider.models,
       chat: (request) =>
         meteredProviderCall({
+          provider,
           call: (providerRequest) => provider.chat(providerRequest),
           meter,
           defaultMaxOutputTokens:
@@ -173,10 +174,11 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
           });
           return light.chat({ ...fullRequest, maxTokens });
         },
-        model,
+        model, light,
       );
     }
     const meteredChat = meteredProviderCall({
+      provider: light,
       call: (providerRequest) => light.chat(providerRequest),
       meter,
       defaultMaxOutputTokens: lightMaxOutput,
@@ -196,7 +198,7 @@ class DefaultAdvancementRuntime implements AdvancementRuntime {
           ...(request.maxTokens === undefined ? { maxTokens: lightMaxOutput } : {}),
           thinking: this.options.lightThinking,
         }),
-      model,
+      model, light,
     );
   }
 

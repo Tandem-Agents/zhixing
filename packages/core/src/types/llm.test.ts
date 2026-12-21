@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  collectModelCompletion,
   emptyUsage,
   mergeUsage,
   getTotalInputTokens,
@@ -248,4 +249,27 @@ describe("validateThinkingConfig · 形态相容单一规则源", () => {
       false,
     );
   });
+});
+
+it.each(["replay", "identity", "bill", "finish"])("captures reply values even when the provider reuses frame objects (%s)", async mode => {
+  const state = {
+    protocol: "openai-responses" as const, sourceConnectionId: "test", sourceOriginKey: "x",
+    sourceModel: "m", itemId: "msg",
+  };
+  const end: Extract<StreamEvent, { type: "message_end" }> = {
+    type: "message_end", frameSeq: 2, usage: { inputTokens: 3, outputTokens: 1 },
+    stopReason: "end_turn", rawStopReason: mode === "finish" ? "content_filter" : "end_turn",
+  };
+  async function* read(): AsyncGenerator<StreamEvent> {
+    const part = { type: "text_delta", frameSeq: 1, protocolState: state, blockId: "a", text: "answer" } as const;
+    yield part;
+    if (mode === "identity") state.itemId = "other";
+    yield part;
+    yield end;
+    if (mode === "bill") end.usage.inputTokens = 0;
+    if (mode === "finish") end.rawStopReason = "end_turn";
+  }
+  const result = collectModelCompletion(read);
+  if (mode === "finish" || mode === "identity") await expect(result).rejects.toThrow();
+  else await expect(result).resolves.toEqual({ text: "answer", usage: { inputTokens: 3, outputTokens: 1 } });
 });

@@ -244,6 +244,7 @@ export type {
 export {
   assertModelCapabilitySupported,
   computeSourceOriginKey,
+  modelAuthDomain,
   ProviderConfigError,
   resolveConnection,
   resolveFromConfig,

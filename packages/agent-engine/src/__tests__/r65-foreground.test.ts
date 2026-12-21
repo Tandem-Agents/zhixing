@@ -47,6 +47,46 @@ function pair(events: string[], suffix = "", effectClass: "pure_read" | "externa
 }
 
 describe("foreground calls hand execution back to their root", () => {
+  it.each(["parent", "peer", "failed"])("defers child entry until the parent's revocation resolves (%s)", async site => {
+    const journal = new MemoryJournal(), events: string[] = [];
+    const commit = journal.commitMultiRun.bind(journal), admit = journal.admitStart.bind(journal);
+    const modelPort = script(["delegate"], () => "leaf");
+    const engine = createAgentEngine({ journal, modelPort });
+    const sender = site === "peer" ? createAgentEngine({ journal, modelPort }) : engine;
+    let release!: () => void, offer!: () => void, child = "";
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const queued = new Promise<void>(resolve => { offer = resolve; });
+    journal.admitStart = async (request, begin) => {
+      if (request.kind !== "tool" || request.toolName !== "leaf") return admit(request, begin);
+      child = request.runId;
+      events.push("queued");
+      await queued;
+      return admit(request, (...args) => { events.push("checked"); begin(...args); });
+    };
+    journal.commitMultiRun = async (...args) => {
+      if (args[0].some(op => op.entries.some(e => e.kind === "fact" && e.event.type === "permission_revoked"))) {
+        offer();
+        await held;
+        if (site === "failed") throw Error("rejected");
+      }
+      return commit(...args);
+    };
+    const run = await engine.open("p", { target, input: "run", tools: pair(events) }, "i");
+    await vi.waitFor(() => expect(events).toContain("queued"), wait);
+    const control = sender.submit("p", "revoke", { type: "revoke_permission", toolName: "leaf" })
+      .then(r => r.status, error => error.message);
+    try {
+      await vi.waitFor(() => expect(events).toContain("checked"), wait);
+      expect(events).not.toContain("leaf");
+    } finally { release(); }
+    expect(await control).toBe(site === "failed" ? "rejected" : "consumed");
+    await run.waitForTerminal();
+    expect(events.filter(e => e === "leaf")).toHaveLength(site === "failed" ? 1 : 0);
+    expect((await journal.snapshot(child))?.terminal?.settlements).toMatchObject([
+      site === "failed" ? { status: "ok" } : { status: "denied", notStartedReason: "permission_revoked" },
+    ]);
+  });
+
   it("uses only the trusted task profile and keeps the task in user input under a single slot", async () => {
     const prompts: (string | undefined)[] = [];
     const requests: string[][] = [];

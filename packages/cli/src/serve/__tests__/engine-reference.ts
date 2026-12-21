@@ -25,7 +25,8 @@ export function referenceEngine({ modelPort, journal }: CreateAgentEngineOptions
   let cursor = 0;
   const epoch = 1;
   const signal = new AbortController().signal;
-  const result = Promise.withResolvers<RunTerminal>();
+  let resolve!: (terminal: RunTerminal) => void;
+  const result = new Promise<RunTerminal>(ready => { resolve = ready; });
   const messages: ProjectedModelMessage[] = [];
   const settlements: ToolSettlementItem[] = [];
   let approval: { id: string; approved?: boolean } | undefined;
@@ -66,7 +67,7 @@ export function referenceEngine({ modelPort, journal }: CreateAgentEngineOptions
         inputId,
         created: true,
         getSnapshot: () => store.snapshot(runId),
-        waitForTerminal: () => result.promise,
+        waitForTerminal: () => result,
       };
       return handle;
     },
@@ -357,7 +358,7 @@ export function referenceEngine({ modelPort, journal }: CreateAgentEngineOptions
         };
         const event: FactEvent = { ...header, type: "run_terminal", terminal };
         await append({ kind: "fact", event });
-        result.resolve(terminal);
+        resolve(terminal);
         yield { event, cursor: ++cursor };
         return;
       }

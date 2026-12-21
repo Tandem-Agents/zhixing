@@ -15,6 +15,7 @@ import {
   type ThrownToolExecutionEvidence,
   type ToolCompletedOutcome,
   type ToolEffectClass,
+  toolOperation,
 } from "@zhixing-ai/agent-engine/contracts";
 import type { ToolDefinition, ToolExecutionContext } from "@zhixing-ai/core";
 import {
@@ -53,7 +54,6 @@ const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
 // Local ports retain spent permits only for their lifetime. Evicting the
 // oldest key would silently turn an old dispatch into a new permission.
 const MAX_LOCAL_PERMITS = 65_536;
-const FILE_MUTATION_TOOL_NAMES = new Set(["write", "edit", "skill_materialize"]);
 
 class ToolPortEvidenceError extends Error implements ThrownToolExecutionEvidence {
   readonly effectNotStarted?: boolean;
@@ -87,6 +87,7 @@ export function adaptToolDefinitionToEngineSpec(
   // Fail-closed default: only tools explicitly declaring `effectClass` opt out of `"external"`.
   const effectClass: ToolEffectClass = tool.effectClass ?? "external";
   const conflictDomain = tool.conflictDomain ?? "*";
+  const operations = tool.operations && structuredClone(tool.operations);
   const maxOutputBytes =
     tool.maxResultChars !== undefined
       ? Math.max(1024, tool.maxResultChars * 4)
@@ -94,9 +95,9 @@ export function adaptToolDefinitionToEngineSpec(
   const unmanagedProtection: UnmanagedWriterProtectionMode =
     options.unmanagedWriterProtection ?? "os_mandatory_or_absent";
   const effectivePlatform = options.platformOverrideForTest ?? process.platform;
-  const isFileCasTool = FILE_MUTATION_TOOL_NAMES.has(tool.name);
+  const isFileCasTool = !!tool.fileCommit;
   const supportsCasPrecondition = isFileCasTool && unmanagedProtection !== "none";
-  const fileTarget = async (rawPath: string) => tool.name === "skill_materialize"
+  const fileTarget = async (rawPath: string) => tool.fileCommit === "materialize"
     ? (await materializationTarget(options.workingDirectory, rawPath.trim())).candidateTarget
     : resolveToolPath(rawPath, options.workingDirectory);
 
@@ -147,7 +148,7 @@ export function adaptToolDefinitionToEngineSpec(
     args: Readonly<Record<string, unknown>>,
     expectedResourceVersion: string,
   ): Promise<{ readonly supported: boolean; readonly reason?: string }> => {
-    if (!supportsCasPrecondition) {
+    if (!supportsCasPrecondition || (tool.fileCommit === "create" && expectedResourceVersion !== ABSENT_FILE_VERSION)) {
       return {
         supported: false,
         reason: `Tool "${tool.name}" does not support expectedResourceVersion CAS or unmanaged-writer exclusion.`,
@@ -174,26 +175,31 @@ export function adaptToolDefinitionToEngineSpec(
     ? async (args: Readonly<Record<string, unknown>>): Promise<string | null | undefined> => {
         const rawPath = typeof args["path"] === "string" ? args["path"] : undefined;
         if (!rawPath) return undefined;
+        if (tool.fileCommit === "create") return ABSENT_FILE_VERSION;
         const version = await computeFileResourceVersion(await fileTarget(rawPath));
         // A normal edit on POSIX checks its own read snapshot. A ticket or
         // argument that requires strong exclusion is still enforced separately.
-        if (tool.name === "edit" && version !== ABSENT_FILE_VERSION && effectivePlatform !== "win32" &&
+        if (tool.fileCommit === "edit" && version !== ABSENT_FILE_VERSION && effectivePlatform !== "win32" &&
             unmanagedProtection === "os_mandatory_or_absent") return null;
         return version;
       }
     : undefined;
 
-  const reconcile =
+  const reconcile: EngineToolSpec["reconcile"] =
     isFileCasTool && options.durableReceiptDir
-      ? (callKeyOrJobId: string) =>
-          reconcileDurableWriteReceipt(options.durableReceiptDir!, callKeyOrJobId)
-      : undefined;
+      ? (key) => reconcileDurableWriteReceipt(options.durableReceiptDir!, key)
+      : tool.readReceipt ? async (toolCallId, args) => {
+          const content = args && await tool.readReceipt!(args, { toolCallId, turnId: options.extraContext?.turnId });
+          return content === undefined ? { state: "unknown" } :
+            { state: "committed", writerStopped: true, outcome: { kind: "completed", content } };
+        } : undefined;
 
   return {
     name: tool.name,
     description: tool.description,
     schema,
     effectClass,
+    ...(operations && { operations: structuredClone(operations) }),
     conflictDomain,
     maxOutputBytes,
     ...(supportsCasPrecondition ? { supportsCasPrecondition: true } : {}),
@@ -225,7 +231,8 @@ export function adaptToolDefinitionToEngineSpec(
       };
 
       // Pre-effect writerEpoch + single-use dispatchPermit fence for mutating tools (§4.2 1.3).
-      if (effectClass !== "pure_read") {
+      const writer = toolOperation({ effectClass, operations }, args).effectClass !== "pure_read";
+      if (writer) {
         // §4.2 3.2: Explicitly refuse strong-precondition writes on targets/tools that lack CAS guarantee BEFORE effect!
         if (ctx.expectedResourceVersion !== undefined) {
           if (!supportsCasPrecondition) {
@@ -281,7 +288,7 @@ export function adaptToolDefinitionToEngineSpec(
         targetResources: ctx.targetResources,
         toolCallId: ctx.callKey,
         ...(ctx.spillPort ? { spillPort: ctx.spillPort } : {}),
-        maxInlineOutputBytes: maxOutputBytes,
+        maxInlineOutputBytes: Math.min(maxOutputBytes, ctx.maxInlineOutputBytes ?? Infinity),
         ...(options.maxSpillCaptureBytes !== undefined
           ? { maxSpillCaptureBytes: options.maxSpillCaptureBytes }
           : {}),
@@ -310,7 +317,7 @@ export function adaptToolDefinitionToEngineSpec(
         const invoke = () => tool.call({ ...args }, execContext);
         // Reads have had no asynchronous preparation here. Mutations may
         // have waited for a receipt or a permit since the port was entered.
-        result = await (ctx.atStart && effectClass !== "pure_read" ? ctx.atStart(invoke) : invoke());
+        result = await (ctx.atStart && writer ? ctx.atStart(invoke) : invoke());
       } catch (err) {
         if ((err as { code?: unknown })?.code === "stale_writer_epoch") {
           const msg = err instanceof Error ? err.message : String(err);
@@ -342,19 +349,12 @@ export function adaptToolDefinitionToEngineSpec(
         }
       }
 
-      const rawPath = typeof args["path"] === "string" ? args["path"] : undefined;
       const writeReceipt = result.writeReceipt
         ? {
             ...result.writeReceipt,
-            effectIdempotencyKey: ctx.effectIdempotencyKey,
+            effectIdempotencyKey: result.writeReceipt.effectIdempotencyKey ?? ctx.effectIdempotencyKey,
           }
-        : !result.isError && FILE_MUTATION_TOOL_NAMES.has(tool.name) && rawPath
-          ? {
-              committed: true,
-              target: resolveToolPath(rawPath, options.workingDirectory),
-              effectIdempotencyKey: ctx.effectIdempotencyKey,
-            }
-          : undefined;
+        : undefined;
 
       // R3-#7 / R4-#4: Strict single-byte-sequence reconciliation across (outputSha256, totalOutputBytes, spillRef):
       const hasReconciledToolSourceIdentity =

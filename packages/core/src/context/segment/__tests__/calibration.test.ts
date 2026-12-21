@@ -281,3 +281,17 @@ describe("wrapWithCalibration · estimate 输入对账", () => {
     expect(receivedMessages).toBe(expectedMessages);
   });
 });
+
+it.each(["same", "conflict", "truncated", "unknown", "tool"])(
+  "calibrates once from a complete summary with a reliable bill (%s)", async mode => {
+    const estimator = makeEstimator(120);
+    const end = { type: "message_end", frameSeq: 2, stopReason: "end_turn", usage: USAGE_NORMAL,
+      usageAuthoritative: mode !== "unknown" } as const;
+    const events: StreamEvent[] = [{ type: "text_delta", text: "summary", frameSeq: 0 }];
+    if (mode === "tool") events.push({ type: "tool_call_start", name: "call", id: "tool", frameSeq: 1 });
+    events.push(mode === "truncated" ? { ...end, rawStopReason: "incomplete" } : end);
+    if (mode === "same") events.push({ ...end });
+    if (mode === "conflict") events.push({ ...end, usage: { inputTokens: 340, outputTokens: 2 } });
+    await expect(collect(wrapWithCalibration(streamOf(events), calibrationOptions(estimator)))).resolves.toEqual(events);
+    expect(estimator.calibrateCalls).toEqual(mode === "same" ? [{ estimated: 240, actual: 150 }] : []);
+  });

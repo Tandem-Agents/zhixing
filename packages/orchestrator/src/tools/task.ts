@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { BoundaryCrossing } from "@zhixing-ai/core/security";
 import { conversationLogScope, restrictLogQueryTools } from "@zhixing-ai/core/logging/application";
 import {
-  getTotalInputTokens, userMessage,
+  getTotalInputTokens, getTotalTokens, userMessage,
   type JsonSchema, type SubAgentResultPresentationArtifact, type ToolDefinition, type ToolResult,
 } from "@zhixing-ai/core/types";
 import { createEventBus } from "@zhixing-ai/core/events";
@@ -254,7 +254,7 @@ export function formatChildResultAsToolResult(
  *     描述层重复 —— 单一真相源原则
  */
 function formatUsageTag(result: ChildAgentResult): string {
-  const totalTokens = getTotalInputTokens(result.usage) + result.usage.outputTokens;
+  const totalTokens = getTotalTokens(result.usage);
   const status = result.status === "completed" ? "succeeded" : result.status;
   const fields: string[] = [`status: ${status}`, `tokens: ${totalTokens}`];
   fields.push(`tool_uses: ${result.toolUses}`);

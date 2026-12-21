@@ -1,3 +1,4 @@
+import { wrapStreamWithAbortRace } from "@zhixing-ai/core/interrupt";
 import { createHash, randomUUID } from "node:crypto";
 import {
   copyProviderMetadata,
@@ -17,6 +18,7 @@ import { parseConversationId } from "@zhixing-ai/core/conversation";
 import { compareCanonicalStrings, protocolDigest } from "@zhixing-ai/core/protocol";
 import {
   computeSourceOriginKey,
+  modelAuthDomain,
   DEFAULT_MODEL_CATALOG_PORT,
   isAdapterImplemented,
   isLLMConfigV2,
@@ -495,18 +497,13 @@ export class ModelRuntimePort {
     entry.activeCount += 1;
 
     try {
+      controller.signal.throwIfAborted();
       const stream = entry.provider.chat({
         ...request,
         abortSignal: controller.signal,
       });
-      for await (const event of stream) {
-        if (controller.signal.aborted) {
-          throw controller.signal.reason instanceof Error
-            ? controller.signal.reason
-            : new Error("模型调用已中止");
-        }
-        yield event;
-      }
+      yield* wrapStreamWithAbortRace(stream, controller);
+      controller.signal.throwIfAborted();
     } finally {
       if (upstreamSignal) {
         upstreamSignal.removeEventListener("abort", onUpstreamAbort);
@@ -1123,6 +1120,7 @@ export class ModelRuntimePort {
         protocol: targetRole.resolved.protocol,
         sourceConnectionId: targetRole.resolved.connectionId ?? targetRole.resolved.id,
         sourceOriginKey,
+        sourceAuthDomain: modelAuthDomain(targetRole.resolved),
         model: targetRole.model,
         thinking,
       },

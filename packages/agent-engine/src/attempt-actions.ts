@@ -2,7 +2,7 @@ import { isCompleteTurn, type DurableTurnHeader, type ToolActivity, type ToolCal
 
 /** Decide from the original finish reason before treating a proposal as a completed turn. */
 export function permitsTurnCalls(turn: DurableTurnHeader): boolean {
-  return isCompleteTurn(turn.stopReason) && !turn.isConvergenceStep && !turn.hardBudgetExceededAfterSettle;
+  return isCompleteTurn(turn.stopReason, turn.assistantBlocks) && !turn.isConvergenceStep && !turn.hardBudgetExceededAfterSettle;
 }
 
 export function requiresClosedTurn(effect: ToolEffectClass | undefined, wrapper?: boolean) {
@@ -14,7 +14,7 @@ export function priorToolActivity(settlements: readonly ToolSettlementItem[]): T
   let activity: ToolActivity = "none";
   for (const result of settlements) {
     if (result.executionStarted) return "started";
-    if (!result.notStartedReason) activity = "unknown";
+    if (result.executionStarted === null || !result.notStartedReason) activity = "unknown";
   }
   return activity;
 }
@@ -25,12 +25,15 @@ export function decideCall(input: {
   readonly effectClass: ToolEffectClass;
   readonly complete: boolean;
   readonly predecessor: boolean;
+  readonly needsTarget?: boolean;
   readonly prior?: ToolSettlementItem;
 }) {
   if (input.prior) return { action: "settled", result: input.prior } as const;
   const { call } = input;
-  if (input.predecessor || (!input.complete && (
-    requiresClosedTurn(input.effectClass, call.isMetaWrapper) || call.repairedFromText || call.release === "after_turn"
-  ))) return { action: "wait" } as const;
+  if (!input.complete && call.repairedFromText) return { action: "wait" } as const;
+  if (!input.complete && (requiresClosedTurn(input.effectClass, call.isMetaWrapper) || call.release === "after_turn"))
+    return input.needsTarget ? { action: "preview" } as const : { action: "wait" } as const;
+  if (input.needsTarget) return { action: "locate" } as const;
+  if (input.predecessor) return { action: "wait" } as const;
   return { action: "admit", callKey: call.callKey } as const;
 }

@@ -5,13 +5,15 @@ import { isDeepStrictEqual } from "node:util";
 import { toolAttemptId } from "./call-identity.js";
 import {
   prepareAndReserveAttemptBudget,
+  modelCharges,
   reconcileAttempts,
   settleAttemptBudgetAfterStream,
+  contactDeadline,
   withContactDeadline,
 } from "./attempt-budget.js";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import type { UnmaterializedCheckpointRef } from "./checkpoint-driver.js";
-import { applyUsageLimit, assistantItem, decideTurn, finishCalls, pairedTurnEntries, completionEntries, recordToolOutcome, turnFailure, parkedTurn, unlockTurn, type TurnProgress } from "./turn.js";
+import { applyUsageLimit, assistantItem, decideTurn, finishCalls, pairedTurnEntries, completionEntries, recordToolOutcome, parkedTurn, unlockTurn, type TurnProgress } from "./turn.js";
 import { ExternalStateInvalidatedTerminalError } from "./commit-channel.js";
 import {
   type RetryCheckpoint,
@@ -84,8 +86,8 @@ import { consumeModelAttemptStream, racePromiseWithAbortSignal, readWhileActive 
 
 import { RUN_LIMITS, scheduleDeadline, usageLimit, NON_COOPERATIVE_ABORT_GRACE_MS, waitForPort } from "./run-limits.js";
 import { isDirectMemoryJournal } from "./memory-journal.js";
-import { releaseProjection } from "./strategy-binding.js";
-import { stepPolicy, verifiedPricing } from "./run-spec.js";
+import { directVisibility, releaseProjection } from "./strategy-binding.js";
+import { freezeCatalog, stepPolicy, verifiedPricing } from "./run-spec.js";
 
 const MAX_TRANSIENT_SEAL_RETRIES = 2;
 
@@ -129,8 +131,6 @@ export interface RunStepDriverDeps {
     options?: { readonly validateAdmission?: () => void },
   ) => Promise<number>;
   readonly isRunAborted: (ctx: ActiveRunContext) => boolean;
-  readonly notifyCancelPendingWaiters: (ctx: ActiveRunContext) => void;
-  readonly waitWhileCancelPending: (ctx: ActiveRunContext) => Promise<void>;
   readonly tryBufferedApproval: (ctx: ActiveRunContext, ticket: ApprovalTicketSpec, signal: AbortSignal) => Promise<ApprovalWaitOutcome | undefined>;
   readonly waitForApprovalDecision: (
     ctx: ActiveRunContext,
@@ -169,14 +169,29 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     withRunControlLock,
     commitJournal,
     isRunAborted,
-    notifyCancelPendingWaiters,
-    waitWhileCancelPending,
     tryBufferedApproval,
     waitForApprovalDecision,
     sealAndCloseTerminalLocked,
     teardownForegroundChildren,
     sealIrrevocableTerminal,
   } = deps;
+
+  // Every model call, including work performed by a tool or a window
+  // strategy, binds to the current payer at the same reservation cut.
+  const account = (ctx: ActiveRunContext) => ({
+    ...ctx.pendingControl,
+    runId: ctx.runId, spec: ctx.spec, commitChannel: ctx.commitChannel,
+    budgetLease: ctx.budgetLease, admitStart: ctx.admitStart, persistBudgetIntents: sharedJournal,
+    localAttempts: journal.isDurable ? undefined : deps.ownedMemoryJournal ?? deps.budgetCoordinator,
+    ...(sharedJournal && (ctx.parentRunId !== undefined || ctx.appliedDetachedTransferId !== undefined) && {
+      resolveBudgetLease: (id: string) => durableControlPlane.resolveAttemptLease(ctx, id),
+    }),
+    getEffectiveBudgetRevocationGraceMs: () => ctx.deadlineExceeded ? 0 : Math.max(0, Math.min(
+      ctx.spec.limits?.budgetRevocationGraceMs ?? RUN_LIMITS.budgetRevocationGraceMs,
+      (ctx.overrideDeadlineAtMs ?? Infinity) - Date.now(),
+    )),
+  });
+  const charges = (ctx: ActiveRunContext) => modelCharges(ctx, () => account(ctx));
 
   const appendContextDeltaIfChanged = async (
     ctx: ActiveRunContext,
@@ -208,11 +223,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       ...prefixEntries,
       ...(sharedJournal && pending ? [{ kind: "pending_terminal_after_turn" as const, state: pending }] : []),
       ...pairedTurnEntries(turn, rawSettlements, ctx.commitChannel.nextSeq(1 + rawSettlements.length)),
+      // A text-only reply may also be followed by another request before the run closes.
+      { kind: "fact", event: {
+        channel: "fact", runId: ctx.runId, seq: ctx.commitChannel.nextSeq(), version: 0,
+        type: "turn_committed", step: turn.step, attemptId: turn.attemptId,
+      } },
     ];
-    if (rawSettlements.length) entries.push({ kind: "fact", event: {
-      channel: "fact", runId: ctx.runId, seq: ctx.commitChannel.nextSeq(), version: 0,
-      type: "turn_committed", step: turn.step, attemptId: turn.attemptId,
-    } });
     await ctx.commitChannel.commitKnownOutcome(completionEntries(ctx, entries), {
       onCanonical: (item) => {
         const frozen = deepCloneAndFreeze(item);
@@ -242,7 +258,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     // Canonical items are immutable and append-only during a step.
     const length = ctx.items.length;
     const tail = ctx.items.at(-1);
-    const current = () => ctx.items.length === length && ctx.items.at(-1) === tail &&
+    const current = () => !isRunAborted(ctx) && !ctx.closingTerminalParams &&
+      ctx.items.length === length && ctx.items.at(-1) === tail &&
       ctx.branchId === candidate.branchId && projectionPolicyRev(ctx) === policyRev;
     if (!current()) return false;
     const baseDigest = computeCompactionBasePrefixDigest(ctx.items, candidate.cutBeforeSeq);
@@ -389,6 +406,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         { kind: "canonical", item: checkpoint },
         { kind: "fact", event: fact },
       ], { validateAdmission: () => { if (!current()) throw stale; } });
+      await ctx.spec.contextTransform?.onCompactionAdopted?.(checkpoint);
       return true;
     } catch (error) {
       if (error === stale) return false;
@@ -417,49 +435,43 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           previousCatalogRev,
           discoveredToolNames: ctx.discoveredTools,
         })
-      : {
-          catalogRev,
-          visibleTools: [...catalog]
-            .sort((a, b) => a.name.localeCompare(b.name, "en-US"))
-            .map((tool): ProjectedToolDeclaration => ({
-              name: tool.name,
-              ...(tool.description !== undefined ? { description: tool.description } : {}),
-              schema: tool.schema,
-              ...(tool.deferLoading ? { deferLoading: true } : {}),
-            })),
-        };
+      : directVisibility(catalog, catalogRev);
 
-    // The strategy's declarations and inline additions have the same freeze
-    // point as the default catalog, before any estimate, reservation or send.
-    const declaration = (tool: ProjectedToolDeclaration): ProjectedToolDeclaration => ({
-      ...tool,
-      schema: modelPort.normalizeToolSchema
-        ? modelPort.normalizeToolSchema(tool.schema)
-        : normalizeJsonSchemaDeterministically(tool.schema),
-    });
+    // Bind before projecting. A strategy can add capabilities, never replace
+    // a registration, including one omitted from this step's visible subset.
+    const catalogByName = new Map(catalog.map(tool => [tool.name, tool]));
+    const metaTools = plan.metaTools && freezeCatalog(plan.metaTools, catalogByName);
+    const metaToolNames = new Set(metaTools?.map(tool => tool.name));
+    const metaBatchWrapperNames = new Set(metaTools?.filter(tool => tool.isBatchWrapper).map(tool => tool.name));
+    const removed = new Set(plan.inlineToolDeltas?.flatMap(delta => delta.action === "remove" ? [delta.name] : []));
+    const declarations = new Map<string, ProjectedToolDeclaration>();
+    const declaration = (source: ProjectedToolDeclaration, inline = false): ProjectedToolDeclaration => {
+      const tool = catalogByName.get(source.name);
+      const prior = declarations.get(source.name);
+      // An unchanged baseline may be repeated inline or explicitly withdrawn.
+      // A withdrawn name need not still exist in the live catalog.
+      const repeated = prior && (!inline || !isDeepStrictEqual(prior, source));
+      const unbound = !tool || (tool.schema !== source.schema && !isDeepStrictEqual(tool.schema, source.schema));
+      if (repeated || (removed.has(source.name) ? inline : unbound)) {
+        throw new TypeError(`Invalid tool declaration for "${source.name}".`);
+      }
+      const projected = {
+        ...source,
+        schema: modelPort.normalizeToolSchema
+          ? modelPort.normalizeToolSchema(source.schema)
+          : normalizeJsonSchemaDeterministically(source.schema),
+      };
+      declarations.set(source.name, source);
+      return projected;
+    };
     const visibilityPlan: ToolVisibilityPlan = {
-      ...plan,
-      visibleTools: deepCloneAndFreeze(plan.visibleTools.map(declaration)),
+      catalogRev: plan.catalogRev,
+      visibleTools: deepCloneAndFreeze(plan.visibleTools.map(tool => declaration(tool))),
       ...(plan.inlineToolDeltas ? {
         inlineToolDeltas: deepCloneAndFreeze(plan.inlineToolDeltas.map(delta =>
-          delta.action === "add" ? { ...delta, tool: declaration(delta.tool) } : delta)),
+          delta.action === "add" ? { ...delta, tool: declaration(delta.tool, true) } : delta)),
       } : {}),
     };
-    const catalogByName = new Map<string, EngineToolSpec>();
-    const metaToolNames = new Set<string>();
-    const metaBatchWrapperNames = new Set<string>();
-    for (const tool of catalog) {
-      catalogByName.set(tool.name, tool);
-    }
-    if (visibilityPlan.metaTools) {
-      for (const meta of visibilityPlan.metaTools) {
-        catalogByName.set(meta.name, meta);
-        metaToolNames.add(meta.name);
-        if (meta.isBatchWrapper === true) {
-          metaBatchWrapperNames.add(meta.name);
-        }
-      }
-    }
     return { visibilityPlan, catalogByName, metaToolNames, metaBatchWrapperNames };
   };
 
@@ -495,12 +507,10 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       : visibilityPlan.visibleTools.length > 0
         ? ("auto" as const)
         : undefined;
-    let initialEstimate = Math.max(
-      1,
-      Math.ceil(Buffer.byteLength(canonicalJsonStringify(previewItemsBeforeTransform), "utf8") / 4),
-    );
+    let initialEstimate: number | undefined;
+    let previewProjected: ProjectedSendView | undefined;
     try {
-      const previewProjected = ctx.projector.clone().project({
+      previewProjected = ctx.projector.clone().project({
         branchId: ctx.branchId,
         items: previewItemsBeforeTransform,
         target: ctx.spec.target,
@@ -511,13 +521,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         systemPrompt: ctx.spec.systemPrompt,
         disableContinuation: ctx.inbox.forceFullReplay,
       });
-      initialEstimate = estimateProjectedRequestTokens({
-        systemPrompt: ctx.spec.systemPrompt,
-        fullProjectedMessages: previewProjected.fullProjectedMessages,
-        tools: visibilityPlan.visibleTools,
-        inlineToolDeltas: visibilityPlan.inlineToolDeltas,
-        toolChoice: stepToolChoice,
-      });
+      const messages = previewProjected.fullProjectedMessages;
       if (modelPort.countInputTokensUpperBound) {
         const counted = await racePromiseWithAbortSignal(
           Promise.resolve().then(() =>
@@ -526,7 +530,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               attemptId: `${ctx.runId}:step-${step}:precheck`,
               target: ctx.spec.target,
               systemPrompt: ctx.spec.systemPrompt,
-              messages: previewProjected.fullProjectedMessages,
+              messages,
               tools: visibilityPlan.visibleTools,
               ...(stepToolChoice ? { toolChoice: stepToolChoice } : {}),
               maxOutputTokens: effectiveMaxOutputTokens,
@@ -539,13 +543,23 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           ),
           ctx.abortController.signal,
         );
-        if (!counted.aborted) initialEstimate = measuredInputTokens(counted.value) ?? initialEstimate;
+        if (!counted.aborted) initialEstimate = measuredInputTokens(counted.value);
       }
     } catch {
-      // Fall back to canonical heuristic when preview projection hits capability mismatch (handled below).
+      // The send gate independently verifies the real outbound request.
     }
+    initialEstimate ??= previewProjected
+      ? estimateProjectedRequestTokens({
+          systemPrompt: ctx.spec.systemPrompt,
+          fullProjectedMessages: previewProjected.fullProjectedMessages,
+          tools: visibilityPlan.visibleTools,
+          inlineToolDeltas: visibilityPlan.inlineToolDeltas,
+          toolChoice: stepToolChoice,
+        })
+      : Math.max(1, Math.ceil(Buffer.byteLength(canonicalJsonStringify(previewItemsBeforeTransform), "utf8") / 4));
     const transformResult = await readWhileActive(ctx.abortController.signal, () => ctx.spec.contextTransform?.beforeModelStep?.({
       runId: ctx.runId, scopeId: ctx.strategyScopeId,
+      abortSignal: ctx.abortController.signal, modelCharges: charges(ctx),
       step,
       branchId: ctx.branchId,
       basePrefixDigest: sha256Hex(canonicalJsonStringify(ctx.items)),
@@ -599,18 +613,18 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       getLiveToolSpec: (toolName) => ctx.spec.tools?.find((t) => t.name === toolName),
       isToolRevoked: (toolName) => ctx.allToolsRevoked || ctx.revokedTools.has(toolName),
       isDispatchFenced: () =>
-        ctx.cancelAccepted || ctx.deadlineExceeded || ctx.closingTerminalParams !== undefined || !!ctx.inbox.pendingSteer(attemptId),
+        ctx.cancelAccepted || ctx.deadlineExceeded || ctx.closingTerminalParams !== undefined ||
+        (!!ctx.inbox.pendingSteer(attemptId) && "steer_pending"),
       isHardBudgetExceeded: () =>
         !ctx.budgetAuthorityMissing && isHardBudgetExceeded(ctx.budgetLease.snapshot()),
-      isCancelPending: () => ctx.cancelPendingCount > 0,
-      waitForPendingCancel: () => waitWhileCancelPending(ctx),
-      policyGate: stepPolicy(ctx, metaToolNames),
+      ...ctx.pendingControl,
+      policyGate: stepPolicy(ctx, metaToolNames, charges(ctx)),
       lockCoordinator: ctx.lockCoordinator,
       slotLimiter: ctx.slotLimiter,
       spillPort,
       abortSignal: ctx.abortController.signal,
       nextSeq: () => ctx.commitChannel.nextSeq(),
-      writerLiveness: sharedJournal ? deps.recoveryOrchestrator.writerGuard(ctx.runId, ctx.writerLiveness) : ctx.writerLiveness,
+      writerLiveness: sharedJournal ? deps.recoveryOrchestrator.writerGuard(ctx.runId, ctx.writerLiveness) : ctx.writerLiveness.withJournal(journal),
       ...(sharedJournal ? {
         ensureDomainLocksReconstructed: (domain: string) => deps.recoveryOrchestrator.ensureDomainLocksReconstructed(domain),
         inspectJob: jobInspector(ctx.commitChannel, id => receipts.markConsumed(ctx.runId, id)),
@@ -711,16 +725,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     const getEffectiveDeadlineAtMs = (): number | undefined =>
       ctx.overrideDeadlineAtMs ?? limits.deadlineAtMs;
 
-    const getEffectiveBudgetRevocationGraceMs = (): number => {
-      if (ctx.deadlineExceeded) return 0;
-      const effectiveDeadline = getEffectiveDeadlineAtMs();
-      if (effectiveDeadline !== undefined) {
-        const remaining = effectiveDeadline - Date.now();
-        if (remaining <= 0) return 0;
-        return Math.min(limits.budgetRevocationGraceMs, remaining);
-      }
-      return limits.budgetRevocationGraceMs;
-    };
+    const { getEffectiveBudgetRevocationGraceMs } = account(ctx);
 
     let deadlineTimer: ReturnType<typeof scheduleDeadline> | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1082,12 +1087,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         const resumeOutcome = await driveResumedCheckpoint({
           usageLimit: limit,
           revocationGrace: getEffectiveBudgetRevocationGraceMs,
+          modelCharges: charges(ctx),
           prepare,
           foreground: deps.foreground,
           ctx,
           resumedFrom,
           isDurableJournal: journal.isDurable,
-          waitForPendingCancel: () => waitWhileCancelPending(ctx),
           spillPort,
           recoveryOrchestrator: deps.recoveryOrchestrator,
           receipts,
@@ -1223,7 +1228,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
         let retryIndex = 0;
         // Reattach to the same settled attempt, not a fresh allowance. Both
         // overflow recovery and transient errors re-enter here before sending.
-        const repeat = async (retry: RetryCheckpoint, alreadyCompacted = false, estimate?: number): Promise<boolean> => {
+        const repeat = async (retry: RetryCheckpoint, alreadyCompacted = false, view?: ProjectedSendView): Promise<boolean> => {
           if (!withinLimits(retry)) return false;
           const at = retry.earliestMs!;
           if (at > Date.now()) {
@@ -1233,11 +1238,12 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           if (isRunAborted(ctx)) return false;
           if (retry.overflow && !alreadyCompacted) {
             if (retry.repaired || !ctx.spec.contextTransform?.onContextOverflow) return false;
-            const estimatedInputTokens = estimate ??
+            const estimatedInputTokens = view?.estimatedInputTokens ??
               projectCurrentStepView((await ctx.inbox.peekStagedInputsForStep()).inputs).estimatedInputTokens;
             const cand = await prepare(() => readWhileActive(ctx.abortController.signal, () =>
               ctx.spec.contextTransform?.onContextOverflow?.({
                 runId: ctx.runId, scopeId: ctx.strategyScopeId, step, branchId: ctx.branchId,
+                abortSignal: ctx.abortController.signal, modelCharges: charges(ctx),
                 basePrefixDigest: sha256Hex(canonicalJsonStringify(ctx.items)),
                 target: ctx.spec.target, items: ctx.items, policyRev,
                 estimatedInputTokens, contextWindow: ctx.spec.target.contextWindow,
@@ -1276,25 +1282,11 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               : undefined;
 
           const budgetRes = await prepare(() => prepareAndReserveAttemptBudget({
+            ...account(ctx),
             contact: { step, used: retryIndex + 1, repaired: stepOverflowRetried },
-            runId: ctx.runId,
-            attemptId,
-            spec: ctx.spec,
-            projected,
-            visibilityPlan,
-            toolChoice,
-            effectiveMaxOutputTokens,
-            modelPort,
-            budgetLease: ctx.budgetLease,
-            localAttempts: journal.isDurable ? undefined : deps.ownedMemoryJournal ?? deps.budgetCoordinator,
-            ...(sharedJournal && (ctx.parentRunId !== undefined || ctx.appliedDetachedTransferId !== undefined) && {
-              resolveBudgetLease: id => durableControlPlane.resolveAttemptLease(ctx, id),
-            }),
-            commitChannel: ctx.commitChannel,
+            attemptId, projected, visibilityPlan, toolChoice, effectiveMaxOutputTokens, modelPort,
             runAbortSignal: ctx.abortController.signal,
             isRunAborted: () => isRunAborted(ctx),
-            getEffectiveBudgetRevocationGraceMs,
-            persistBudgetIntents: sharedJournal,
           }));
           if (budgetRes.kind === "aborted") {
             await sealForAbortOrDeadline();
@@ -1327,14 +1319,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             : !candidate.inputDigest) ? candidate : undefined;
           const { stream: streamResult, steer, drained } = await consumeModelAttemptStream({
             checkControl, step, inputVersion, staged: attemptStagedInputs, inbox: ctx.inbox,
-            admitStart: ctx.admitStart, runSignal: ctx.abortController.signal,
+            start: budgetRes.start, observer: budgetRes.observer, runSignal: ctx.abortController.signal,
             deadlineAtMs: getEffectiveDeadlineAtMs,
             writerEpoch: () => ctx.commitChannel.writerEpoch,
             canStart: () => {
               const deadline = getEffectiveDeadlineAtMs();
               if (deadline !== undefined && Date.now() >= deadline) expire();
-              return isRunAborted(ctx) || ctx.closingTerminalParams ? false :
-                ctx.cancelPendingCount ? waitWhileCancelPending(ctx) : true;
+              return !isRunAborted(ctx) && !ctx.closingTerminalParams;
             },
             runId: ctx.runId,
             attemptId,
@@ -1346,11 +1337,11 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             maxOutputTokens: budgetRes.effectiveMaxOutputTokens,
             temperature: ctx.spec.temperature,
             stopSequences: ctx.spec.stopSequences,
-            continuationToken, preparedInput,
+            continuationToken, preparedInput, admitDirection: budgetRes.admitDirection, enter: budgetRes.reservation.enter,
             inlineToolDeltas: visibilityPlan.inlineToolDeltas,
             modelPort,
             limits,
-            onIdleTimer: trackWait,
+            onIdleTimer: trackWait, watchReceipt: () => contactDeadline(expire, trackWait),
             modelIdleWarnThresholdRatio: ctx.spec.modelIdleWarnThresholdRatio,
             isConvergenceStep,
             exposeRawReasoningProgress: ctx.spec.exposeRawReasoningProgress === true,
@@ -1440,7 +1431,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           const calls = !ended && turn.assistantBlocks.some(b => b.type === "tool_call");
           const [payment, delivery] = await Promise.allSettled([
             settleAttemptBudgetAfterStream({
-              onTimer: trackWait, turn, retry, disposition,
+              onTimer: trackWait, turn, retry, disposition, unconfirmedUsage: streamResult.unconfirmedUsage,
               afterEvidence: async () => {
                 if (!ended) {
                   interrupted = await finishCalls(scheduler, turn);
@@ -1459,7 +1450,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
               runAbortSignal: ctx.abortController.signal,
               pricing: verifiedPricing(ctx.spec),
               budgetLease: budgetRes.boundBudgetLease,
-              reconciler: budgetRes.reconciler,
+              withdraw: budgetRes.withdraw,
               reservation: budgetRes.reservation,
               reservationEpoch: budgetRes.reservationEpoch,
               commitChannel: ctx.commitChannel,
@@ -1483,10 +1474,10 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             }
             const outcome = await finishCalls(scheduler, turn, "dispatch_failed");
             if (outcome.fatalDispatchError instanceof StaleWriterEpochError) throw outcome.fatalDispatchError;
-            const known = new Map(outcome.settlements.map(s => [s.callKey, s]));
-            const failed = turnFailure(ctx.inbox.resolveControl(turn), isRunAborted(ctx) ? undefined : settleErr,
-              key => known.get(key), outcome.unconfirmedEffects);
-            await finishTurn(failed);
+            await finishTurn({
+              turn: ctx.inbox.resolveControl(turn),
+              outcome: { ...outcome, fatalDispatchError: isRunAborted(ctx) ? undefined : settleErr },
+            });
             return;
           }
           const settlementRes = payment.value;
@@ -1501,7 +1492,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           if (interrupted && retry) {
             if (await finishTurn({ outcome: { ...interrupted, hardBudgetExceeded: hardBudgetExceededAfterSettle } }, limit)) return;
             if (retry.preemptedBy !== undefined) break;
-            if (await repeat(retry, false, projected.estimatedInputTokens)) continue;
+            if (await repeat(retry, false, projected)) continue;
             await finishAttempt(retry);
             return;
           }
@@ -1617,7 +1608,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       }, !!ctx.terminal);
       ctx.rearmDeadlineTimer = undefined;
       ctx.retainDeadline = undefined;
-      notifyCancelPendingWaiters(ctx);
       deadlineTimer?.();
       stopExternalControlPoller();
     }

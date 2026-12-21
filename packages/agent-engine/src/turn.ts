@@ -1,14 +1,13 @@
 import {
-  emptyNormalizedUsage, type AssistantTurnItem, type DurableInFlightTurnState, type DurableParkedRunState,
+  type AssistantTurnItem, type DurableInFlightTurnState, type DurableParkedRunState,
   type DurablePendingTerminalAfterTurn, type DurableTurnHeader, type EngineToolSpec, type JournalRecord, type ToolSettlementItem,
-  type ToolCallItem, type UnconfirmedEffectRecord, type UsageLimitCode,
+  isCompleteTurn, type UsageLimitCode,
 } from "./contracts.js";
 import { permitsTurnCalls } from "./attempt-actions.js";
 import type { ActiveRunContext } from "./durable-control-plane.js";
 import { JournalOperationFailure } from "./journal-state-reducer.js";
-import type { CausalToolScheduler, StepScheduleOutcome } from "./scheduler.js";
+import type { CausalToolScheduler, RestoredSlot, StepScheduleOutcome } from "./scheduler.js";
 import { readWhileActive } from "./stream-consumer.js";
-import { prepareToolOutput } from "./tool-output.js";
 
 export interface TurnProgress {
   readonly turn?: DurableTurnHeader;
@@ -20,13 +19,16 @@ export interface TurnProgress {
 }
 
 /** Both producers submit the recorded turn, never a locally inferred success flag. */
-export function finishCalls(
+export async function finishCalls(
   scheduler: CausalToolScheduler,
   turn: DurableTurnHeader | undefined,
   stop?: UsageLimitCode | "dispatch_failed",
+  restored?: readonly RestoredSlot[],
 ): Promise<StepScheduleOutcome> {
   const blocked = stop ?? (turn?.hardBudgetExceededAfterSettle ? "budget_exceeded" : undefined);
-  return scheduler.finalizeStep(!blocked && (!turn || permitsTurnCalls(turn)), blocked);
+  const permitted = !blocked && (!turn || permitsTurnCalls(turn));
+  if (restored) await scheduler.restoreSlots(restored, undefined, permitted);
+  return scheduler.finalizeStep(permitted, blocked);
 }
 
 export function decideTurn(
@@ -54,6 +56,9 @@ export function decideTurn(
   if (turn && turn.stopReason !== "interrupted") {
     if (turn.isConvergenceStep) return { action: "pair", pending: { reason: "convergence_step" } };
     if (!turn.assistantBlocks.some(block => block.type === "tool_call")) {
+      if (!isCompleteTurn(turn.stopReason, turn.assistantBlocks)) return { action: "pair", pending: {
+        reason: "failed_after_turn", errorMessage: "Incomplete model response (" + turn.stopReason + ")",
+      } };
       return { action: "pair", pending: { reason: "natural_end_turn" } };
     }
   }
@@ -141,42 +146,6 @@ export function parkedTurn(turn: DurableTurnHeader, outcome: TurnProgress["outco
   };
 }
 
-/** Reuse durable results exactly. Only a newly synthesized failure needs an inline limit. */
-export function failurePairs(
-  turn: DurableTurnHeader,
-  known: (key: string) => ToolSettlementItem | undefined,
-  missing: (call: ToolCallItem) => ToolSettlementItem,
-): ToolSettlementItem[] {
-  return turn.assistantBlocks.filter((b): b is ToolCallItem => b.type === "tool_call")
-    .sort((a, b) => a.sourceIndex - b.sourceIndex)
-    .map(call => known(call.callKey) ?? prepareToolOutput(missing(call),
-      call.maxOutputBytes ?? turn.stepToolSnapshots?.[call.name]?.maxOutputBytes).snapshot);
-}
-
-export function turnFailure(
-  turn: DurableTurnHeader, failure: unknown,
-  known: (key: string) => ToolSettlementItem | undefined, unconfirmedEffects: readonly UnconfirmedEffectRecord[],
-  dispatched?: (key: string) => boolean,
-): TurnProgress {
-  const { usage } = turn;
-  const settlements = failurePairs(turn, known, call => ({
-    kind: "tool_settlement", seq: 0, callKey: call.callKey, providerCallId: call.providerCallId,
-    toolName: call.name, ...(call.isMetaWrapper ? { isMetaWrapper: true } : {}),
-    status: "cancelled", isError: true,
-    ...(dispatched?.(call.callKey) ? {
-      content: [{ type: "text" as const, text: "No confirmed result was available for the dispatched call." }],
-    } : {
-      notStartedReason: turn.stopReason === "interrupted" ? "truncated_before_turn_end" : "dispatch_failed",
-      content: [{ type: "text" as const, text: "Tool call was not executed because the turn could not proceed." }],
-    }),
-  }));
-  return {
-    turn: { ...turn, usage: usage ?? { ...emptyNormalizedUsage(), authoritative: false } },
-    outcome: { settlements, unconfirmedEffects, terminateAfterCallTriggered: false, terminateCallFailed: false,
-      fatalDispatchError: failure },
-  };
-}
-
 /** Only an uncommitted text-only turn can acquire a repair. Its new tail isn't covered by the provider response. */
 export async function unlockTurn(
   ctx: ActiveRunContext, turn: DurableInFlightTurnState,
@@ -188,7 +157,7 @@ export async function unlockTurn(
   if (turn.assistantBlocks.some(b => b.type === "tool_call")) return { ...turn, mutationsUnlocked: true };
   const text = turn.turnText;
   const transform = ctx.spec.contextTransform;
-  if (!text || !transform?.afterTextOnlyTurn) return turn;
+  if (!text || !transform?.afterTextOnlyTurn || turn.assistantBlocks.some(b => b.type === "text" && b.refusal)) return turn;
   try {
     const repaired = await prepare(() => readWhileActive(ctx.abortController.signal, () => transform.afterTextOnlyTurn?.({
       step: turn.step, text, target: ctx.spec.target, allowedToolNames: new Set(catalog.keys()),
@@ -210,6 +179,9 @@ export async function unlockTurn(
   } catch (error) {
     // Repaired proposals cannot start until finalizeStep. Discard the
     // uncommitted proposals but always finish the underlying model turn.
-    return turnFailure(turn, stopped() ? undefined : error ?? new Error("Text repair failed"), () => undefined, []);
+    return { turn, outcome: {
+      settlements: [], unconfirmedEffects: [], terminateAfterCallTriggered: false, terminateCallFailed: false,
+      fatalDispatchError: stopped() ? undefined : error ?? new Error("Text repair failed"),
+    } };
   }
 }

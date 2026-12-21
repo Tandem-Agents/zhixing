@@ -4,6 +4,7 @@ import {
   type DurableLogCheckpoint,
   type RebuildableDurableProjectionIndex,
 } from "@zhixing-ai/core/authority";
+import { modelAttemptUsageId, type AssignmentEngineAuthority } from "@zhixing-ai/core/contracts";
 import type {
   AssignmentRecord,
   AssignmentResourceLease,
@@ -80,6 +81,7 @@ function strongestReceiptUrgency(
 }
 
 export interface LedgerReceiptRecoveryOptions {
+  readonly engineAuthority?: AssignmentEngineAuthority;
   readonly store: LedgerProjectionHistoryStore;
   readonly log: AuthorityCommitLog;
   readonly executorId: string;
@@ -97,6 +99,7 @@ export interface LedgerReceiptRecoveryOptions {
 }
 
 export class LedgerReceiptRecovery {
+  readonly #engine?: AssignmentEngineAuthority;
   readonly #store: LedgerProjectionHistoryStore;
   readonly #log: AuthorityCommitLog;
   readonly #executorId: string;
@@ -115,6 +118,7 @@ export class LedgerReceiptRecovery {
 
   constructor(options: LedgerReceiptRecoveryOptions) {
     this.#store = options.store;
+    this.#engine = options.engineAuthority;
     this.#log = options.log;
     this.#executorId = options.executorId;
     this.#signer = options.signer;
@@ -706,6 +710,10 @@ export class LedgerReceiptRecovery {
     let deferred = preflight.deferred;
     let retired = 0;
     for (const lease of preflight.due) {
+      const assignment = lease.activation.assignmentId;
+      const binding = this.#engine?.unpaidAttempts &&
+        await this.#store.selectExecutionControl(assignment, facts => facts.started?.engine);
+      const unpaid = binding && (await this.#engine!.unpaidAttempts!(binding)).map(id => modelAttemptUsageId(assignment, id));
       const result = await this.#store.transactReceiptRecovery<
         "retired" | "deferred" | "skip"
       >(
@@ -721,7 +729,7 @@ export class LedgerReceiptRecovery {
             return { kind: "return", value: "skip" };
           }
           const prepared =
-            this.#resources!.prepareLostExecutionRetirement(lease);
+            this.#resources!.prepareLostExecutionRetirement(lease, unpaid);
           if (prepared.records.length > 0) {
             return {
               kind: "append",

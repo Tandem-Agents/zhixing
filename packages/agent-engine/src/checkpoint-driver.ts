@@ -176,7 +176,7 @@ export async function driveResumedCheckpoint(input: {
   readonly resumedFrom: ReconstructedRunState;
   readonly isDurableJournal: boolean;
   readonly sharedJournal: boolean;
-  readonly waitForPendingCancel?: () => Promise<void>;
+  readonly modelCharges: import("./contracts.js").ModelChargeScope;
   readonly spillPort?: ArtifactSpillPort;
   readonly recoveryOrchestrator: DurableRecoveryOrchestrator;
   readonly receipts: CommandReceiptStore;
@@ -226,25 +226,21 @@ export async function driveResumedCheckpoint(input: {
     const matchingBudgetIntent = resumedFrom.budgetIntents.find(
       (b) => b.attemptId === ift.attemptId,
     );
-    const recoverPairs = (failure?: unknown) => {
-      const interrupted = ift.stopReason === "interrupted";
-      // A known interrupted outcome owns its terminal reason. Payment is a
-      // separate obligation and cannot turn dispatch evidence into non-start.
-      return {
-        inFlightTurn: !interrupted && ctx.budgetAuthorityMissing ? { ...ift, hardBudgetExceededAfterSettle: true } : ift,
-        failure: { cause: interrupted && resumedFrom.retry?.failure ? undefined : failure },
-      };
-    };
+    const paymentFailure = (cause?: unknown) => ({
+      inFlightTurn: ctx.budgetAuthorityMissing && ift.stopReason !== "interrupted"
+        ? { ...ift, hardBudgetExceededAfterSettle: true } : ift,
+      failure: { cause: ift.stopReason === "interrupted" && resumedFrom.retry?.failure ? undefined : cause },
+    });
     if (matchingBudgetIntent) {
       const payment = await settleRecordedAttempt({
         lease: ctx.budgetLease, hold: matchingBudgetIntent, source: resumedFrom, turn: ift, usageLimit: input.usageLimit,
         channel: ctx.commitChannel, signal: ctx.abortController.signal, grace: input.revocationGrace,
         pricing: verifiedPricing(ctx.spec), missingPayer: ctx.budgetAuthorityMissing,
       });
-      if (payment.refusal || payment.blocked) return recoverPairs(ctx.abortController.signal.aborted ? undefined : payment.refusal?.failure);
+      if (payment.refusal || payment.blocked) return paymentFailure(ctx.abortController.signal.aborted ? undefined : payment.refusal?.failure);
       ift = payment.turn ?? ift;
     } else if (!ift.budgetSettled && ift.stopReason !== "interrupted") {
-      return recoverPairs(new Error("In-flight response has no original reservation."));
+      return paymentFailure(new Error("In-flight response has no original reservation."));
     }
     const hard = !ctx.budgetAuthorityMissing && !ift.hardBudgetExceededAfterSettle &&
       isHardBudgetExceeded(await paymentSnapshot(ctx.budgetLease, ctx.runId));
@@ -252,8 +248,6 @@ export async function driveResumedCheckpoint(input: {
       ift = { ...ift, ...(hard && { hardBudgetExceededAfterSettle: true }), mutationsUnlocked: false };
       await input.commitJournal(ctx, [{ kind: "in_flight_turn", state: ift }]);
     }
-
-    if (ift.stopReason === "interrupted") return recoverPairs();
 
     if (!ctx.budgetAuthorityMissing && !input.usageLimit && !ift.mutationsUnlocked) {
       const stepCat = new Map([...catalogByName].filter(([name]) => Object.hasOwn(ift.stepToolSnapshots, name)));
@@ -279,9 +273,7 @@ export async function driveResumedCheckpoint(input: {
     getLiveToolSpec: name => ctx.spec.tools?.find(tool => tool.name === name),
     checkpointBindings: ctx.checkpointBindings,
     isDurableJournal: input.isDurableJournal,
-    ...(input.waitForPendingCancel ? {
-      isCancelPending: () => ctx.cancelPendingCount > 0, waitForPendingCancel: input.waitForPendingCancel,
-    } : {}),
+    ...ctx.pendingControl,
     orchestrator: input.recoveryOrchestrator,
     runId: ctx.runId,
     reconstructed: prepared ? { ...resumedFrom, inFlightTurn: prepared.inFlightTurn } : resumedFrom,
@@ -293,7 +285,7 @@ export async function driveResumedCheckpoint(input: {
     catalogByName,
     metaToolNames: resumeMetaToolNames,
     metaBatchWrapperNames: resumeMetaBatchNames,
-    policyGate: stepPolicy(ctx, resumeMetaToolNames),
+    policyGate: stepPolicy(ctx, resumeMetaToolNames, input.modelCharges),
     lockCoordinator: ctx.lockCoordinator,
     writerLivenessGuard: ctx.writerLiveness,
     isCancelAccepted: () => ctx.cancelAccepted,

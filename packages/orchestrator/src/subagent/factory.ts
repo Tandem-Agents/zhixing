@@ -113,6 +113,7 @@ export interface RunChildAgentOptions {
    * 缺省 = 不发思考参数。
    */
   loopThinking?: ThinkingConfig;
+  modelSettings?: import("./child-run.js").ChildModelSettings;
   /**
    * 各角色生效思考控制（真实 per-role 映射）—— 子工具调对应角色时取，
    * 不跟随 primaryRole。缺省 = 不发思考参数。
@@ -453,6 +454,7 @@ async function runChildAgentInner(
           provider: opts.provider,
           model: opts.model,
           loopThinking: opts.loopThinking,
+          modelSettings: opts.modelSettings, metering: childMetering,
           roleThinking: opts.roleThinking,
           llmRoles: opts.llmRoles,
           securityPipeline: opts.securityPipeline,

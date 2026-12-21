@@ -1,23 +1,54 @@
 import type { RunCommitChannel } from "./commit-channel.js";
-import { isCurrentWriter, JournalOperationFailure, recordedParent } from "./journal-state-reducer.js";
-import { DEFAULT_RECONCILE_WINDOW_MS, sharedBudgetExceeded } from "./retry-and-budget.js";
+import { deepFreezeInPlace, isCurrentWriter, JournalOperationFailure, recordedParent } from "./journal-state-reducer.js";
+import { DEFAULT_RECONCILE_WINDOW_MS, budgetBlocksStart, sharedBudgetExceeded } from "./retry-and-budget.js";
 import { waitForPort } from "./run-limits.js";
-import { StaleWriterEpochError, VersionConflictError, ExecutionStartRefusedError, type ExecutionStartRequest, type JournalAddress, type JournalPort, type JournalRunSnapshot, type AdmitStart } from "./contracts.js";
+import { StaleWriterEpochError, VersionConflictError, ExecutionStartRefusedError, type BudgetLease, type ExecutionStartRequest, type JournalAddress, type JournalPort, type JournalRunSnapshot, type AdmitStart } from "./contracts.js";
 
 export function rootBudgetCoordStreamId(rootLeaseId: string): string {
   return `__coord__:root:${rootLeaseId}`;
 }
 
+/** A stop before entry has the same model-visible result whether the local
+ * wakeup or the serialized authority observes the committed control first. */
+const stopText = {
+  cancelled_before_dispatch: "Cancelled before execution.",
+  steer_pending: "The request predates an accepted steer.",
+  permission_revoked: "Tool permission has been revoked.",
+  deadline_exceeded: "The run deadline elapsed before execution.",
+  approval_expired: "The approval expired before execution.",
+  budget_exceeded: "The account no longer covers this request.",
+  context_overflow: "Tool call was not started because this turn exceeded its usage limit.",
+  dispatch_failed: "Tool call was not executed because the turn could not proceed.",
+} as const;
+
+export function startBlock<T extends keyof typeof stopText>(reason: T) {
+  return {
+    blocked: true, notStartedReason: reason, text: stopText[reason],
+    status: reason === "permission_revoked" ? "denied" : "cancelled",
+  } as const;
+}
+
+export function refusal(block: { notStartedReason: string; status: "cancelled" | "denied"; text: string }) {
+  return new ExecutionStartRefusedError(block.notStartedReason, block.status, block.text);
+}
+
+export type DispatchFence = boolean | "steer_pending" | "dispatch_failed";
+export function dispatchStop(control: { isDispatchFenced?: () => DispatchFence }, signal: AbortSignal) {
+  const reason = control.isDispatchFenced?.();
+  if (typeof reason === "string") return startBlock(reason);
+  if (reason || signal.aborted) return startBlock("cancelled_before_dispatch");
+}
+
 export function assertStartDeadline(deadlineAtMs?: number, approvalDeadlineMs?: number): void {
   const now = Date.now();
   if (deadlineAtMs !== undefined && now >= deadlineAtMs)
-    throw new ExecutionStartRefusedError("deadline_exceeded", "cancelled", "The run deadline elapsed before execution.");
+    throw refusal(startBlock("deadline_exceeded"));
   if (approvalDeadlineMs !== undefined && approvalDeadlineMs > 0 && now >= approvalDeadlineMs)
-    throw new ExecutionStartRefusedError("approval_expired", "cancelled", "The approval expired before execution.");
+    throw refusal(startBlock("approval_expired"));
 }
 
 const owner = Symbol("startOwner");
-type StartAuthority = AdmitStart & { readonly [owner]?: RunCommitChannel };
+type StartAuthority = AdmitStart & { readonly [owner]?: { channel: RunCommitChannel; budget: () => BudgetLease } };
 
 /** A slot and a start can both be overtaken by a claim. Only the same live
  * driver can retry a superseded permit. A peer takes over the run instead. */
@@ -30,9 +61,9 @@ async function startFailure(error: unknown, channel?: RunCommitChannel): Promise
   return error;
 }
 
-export function driverAdmission(journal: JournalPort, channel: RunCommitChannel): Pick<JournalPort, "admitStart" | "tryAcquireExecutionSlot"> {
+export function driverAdmission(journal: JournalPort, channel: RunCommitChannel, budget: () => BudgetLease): Pick<JournalPort, "admitStart" | "tryAcquireExecutionSlot"> {
   return {
-    admitStart: journal.admitStart && Object.assign(journal.admitStart.bind(journal), { [owner]: channel }),
+    admitStart: journal.admitStart && Object.assign(journal.admitStart.bind(journal), { [owner]: { channel, budget } }),
     tryAcquireExecutionSlot: journal.tryAcquireExecutionSlot && (async request => {
       try { return await journal.tryAcquireExecutionSlot!(request); }
       catch (error) { throw await startFailure(error, channel); }
@@ -73,12 +104,45 @@ async function confirmFirstPull<T>(
   return reply;
 }
 
+export interface PendingControl {
+  readonly isCancelPending: () => boolean;
+  readonly waitForPendingCancel: () => Promise<void>;
+}
+
+/** A pending control holds the start, but proves neither cancellation nor
+ * denial. Leave the authority synchronously, then wait and recheck only the
+ * unspent entry. Never retry a port's response, even if its error looks alike. */
+export async function beginAtAuthority<T>(
+  admit: StartAuthority | undefined, request: () => ExecutionStartRequest, signal: AbortSignal,
+  begin: (deadlineAtMs?: number) => Promise<T>,
+  pending: (() => boolean) | undefined, resume: () => Promise<void>,
+  payer?: BudgetLease,
+): Promise<T> {
+  for (;;) {
+    let deferred: Error | undefined;
+    try {
+      return await claimStart(admit, request(), signal, deadline => {
+        if (pending?.()) {
+          deferred = new Error("Control admission is pending.");
+          throw deferred;
+        }
+        return begin(deadline);
+      }, payer);
+    } catch (error) {
+      if (!deferred || error !== deferred) throw error;
+      await resume();
+    }
+  }
+}
+
 /** Spend the callback once. A refusal before entry and a lost receipt
  * after entry have different meanings for every port. */
-export function beginAtAuthority<T>(
+function claimStart<T>(
   admit: StartAuthority | undefined, request: ExecutionStartRequest, signal: AbortSignal, begin: (deadlineAtMs?: number) => Promise<T>,
+  payer?: BudgetLease,
 ): Promise<T> {
   if (!admit) return Promise.reject(ExecutionStartRefusedError.unavailable());
+  const driver = admit[owner];
   let receipt: ReturnType<AdmitStart>;
   const started = new Promise<{ reply: Promise<T> }>((resolve, reject) => {
     let open = true;
@@ -88,11 +152,12 @@ export function beginAtAuthority<T>(
       signal.removeEventListener("abort", cancel);
       return true;
     };
-    const cancelled = () => new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancelled before execution.");
+    const cancelled = () => signal.reason instanceof ExecutionStartRefusedError
+      ? signal.reason : refusal(startBlock("cancelled_before_dispatch"));
     const cancel = () => { if (take()) reject(cancelled()); };
     const failed = async (error: unknown) => {
       if (!take()) return;
-      try { error = await startFailure(error, admit[owner]); }
+      try { error = await startFailure(error, driver?.channel); }
       catch (cause) { error = cause; }
       reject(error instanceof ExecutionStartRefusedError || error instanceof StaleWriterEpochError ||
         error instanceof VersionConflictError ? error : new JournalOperationFailure(error));
@@ -103,11 +168,20 @@ export function beginAtAuthority<T>(
     if (signal.aborted) return cancel();
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      receipt = admit(request, (deadline = request.deadlineAtMs) => {
+      receipt = admit(request, (deadline = request.deadlineAtMs, account) => {
         if (signal.aborted) throw cancelled();
         if (!take()) return;
         try {
           assertStartDeadline(deadline, request.approvalDeadlineMs);
+          // A model keeps its reservation's payer across a promotion. A new
+          // effect uses the current owner, including on recovery or re-entry.
+          if (request.kind === "model" || request.effectClass !== "pure_read") {
+            const lease = payer ?? driver?.budget();
+            if (lease && (budgetBlocksStart(lease) ||
+              (account && sharedBudgetExceeded(account, request.runId, "admission",
+                request.kind === "model" ? request.attemptId : undefined, lease))))
+              throw refusal(startBlock("budget_exceeded"));
+          }
           resolve({ reply: begin(deadline) });
         } catch (error) {
           reject(error);
@@ -121,8 +195,8 @@ export function beginAtAuthority<T>(
     if (receipt) void receipt.then(returned, failed);
     else returned();
   });
-  return started.then(({ reply }) => receipt && request.kind === "model" && request.attemptId
-    ? confirmFirstPull(admit[owner], request, receipt, reply, signal) : reply);
+  return started.then(({ reply }) => receipt && request.kind === "model" && request.inputVersion !== undefined
+    ? confirmFirstPull(driver?.channel, request, receipt, reply, signal) : reply);
 }
 
 type StartScope = Pick<JournalRunSnapshot, "writerEpoch" | "closed" | "runDeadlineAtMs" | "cancelAccepted" | "allToolsRevoked" | "coordinationState" |
@@ -137,7 +211,7 @@ export function backgroundPromotion(state: StartScope) {
 
 /** Storage supplies each requested run under the same authority as control commits. Memory never yields to another task. */
 export function* admitExecutionStart(
-  request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void, controlsOnly = false,
+  request: ExecutionStartRequest, begin: Parameters<AdmitStart>[1], controlsOnly = false,
 ): Generator<JournalAddress, JournalRunSnapshot["modelAdmission"],
     StartScope & { readonly version: number } | undefined> {
   let id = request.runId;
@@ -155,14 +229,14 @@ export function* admitExecutionStart(
     deadline = Math.min(deadline, state.runDeadlineAtMs ?? Infinity);
     if (id === request.runId) {
       root = state.persistedSpec?.budgetSpec?.rootLeaseId;
-      if (request.kind === "model" && request.attemptId && state.persistedSpec)
+      if (request.kind === "model" && request.inputVersion !== undefined && request.attemptId && state.persistedSpec)
         modelAdmission = {
           attemptId: request.attemptId, throughVersion: state.version,
           ...(request.appendCommandId !== undefined && { appendCommandId: request.appendCommandId }),
         };
     }
     if (state.cancelAccepted) {
-      throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Cancellation is committed.");
+      throw refusal(startBlock("cancelled_before_dispatch"));
     }
     // A projected request must include every steer. During its stream only
     // proven native absorption can admit a new early read past a steer.
@@ -176,7 +250,7 @@ export function* admitExecutionStart(
         if (request.kind === "tool" && fact.type === "steer_absorbed" && fact.deliveryMode === "native_in_flight")
           (absorbed ??= new Set()).add(fact.commandId);
         if (fact.type === "input_accepted" && fact.kind === "steer" && !absorbed?.has(fact.commandId))
-          throw new ExecutionStartRefusedError("steer_pending", "cancelled", "The request predates an accepted steer.");
+          throw refusal(startBlock("steer_pending"));
       }
     }
     if (id === request.runId && request.kind === "tool" && request.callKey !== undefined && request.dispatchPermit !== undefined) {
@@ -188,17 +262,18 @@ export function* admitExecutionStart(
     // child is its own controller even before the former parent's cascade arrives.
     if (request.kind === "tool" && !controlsOnly) {
       const header = state.persistedSpec;
-      const implicit = id === request.runId && request.strategyTool === true &&
-        header?.autoGrantStrategyMetaTools && !Object.hasOwn(header.toolIdentities ?? {}, request.toolName);
+      // The attempt owns the binding. A later registration with the same
+      // name neither revokes this helper nor inherits its local grant.
+      const implicit = id === request.runId && request.strategyTool && header?.autoGrantStrategyMetaTools;
       if (!implicit && header?.allowedTools && !header.allowedTools.includes(request.toolName))
-        throw new ExecutionStartRefusedError("permission_revoked", "denied", "Outside the current foreground authority.");
+        throw refusal(startBlock("permission_revoked"));
       if (id !== request.runId && (header?.policyAuthorityRequired ||
           header?.approvalRequiredTools?.includes(request.toolName) || header?.terminateAfterTools?.includes(request.toolName)) &&
           request.parentEpochs?.[id] !== state.writerEpoch)
         throw new ExecutionStartRefusedError("parent_authority_unavailable", "denied", "The current parent authority is not bound.");
     }
     if (request.kind === "tool" && (state.allToolsRevoked || state.revokedTools?.includes(request.toolName))) {
-      throw new ExecutionStartRefusedError("permission_revoked", "denied", "Tool permission has been revoked.");
+      throw refusal(startBlock("permission_revoked"));
     }
     const parent = recordedParent(state);
     if (parent === undefined) break;
@@ -212,7 +287,7 @@ export function* admitExecutionStart(
         }
       }
       if (request.kind === "tool" && promotion.allowedTools && !promotion.allowedTools.includes(request.toolName)) {
-        throw new ExecutionStartRefusedError("permission_revoked", "denied", "The background tool ceiling excludes this tool.");
+        throw refusal(startBlock("permission_revoked"));
       }
       break;
     }
@@ -221,15 +296,18 @@ export function* admitExecutionStart(
     visited.add(parent);
     id = parent;
   }
+  let balance: JournalRunSnapshot["coordinationState"];
   if (root !== undefined && !controlsOnly && (request.kind === "model" || request.effectClass !== "pure_read")) {
     const account = yield { coordinationId: rootBudgetCoordStreamId(root) };
-    if (sharedBudgetExceeded(account?.coordinationState, request.runId)) {
-      throw new ExecutionStartRefusedError("budget_exceeded", "cancelled", "The shared hard budget has been exceeded.");
+    balance = account?.coordinationState;
+    if (sharedBudgetExceeded(balance, request.runId, "admission",
+      request.kind === "model" ? request.attemptId : undefined)) {
+      throw refusal(startBlock("budget_exceeded"));
     }
   }
   assertStartDeadline(deadline, request.approvalDeadlineMs);
   // No promise boundary between the final checks and the first physical pull.
   // Record only an entry that actually ran, while the store still excludes commands.
-  begin(deadline);
+  begin(deadline, deepFreezeInPlace(balance));
   return modelAdmission;
 }

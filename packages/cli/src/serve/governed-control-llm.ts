@@ -17,6 +17,7 @@ import {
 } from "@zhixing-ai/core";
 import type { SessionRuntimeTextCallOptions } from "@zhixing-ai/owner-kernel/types";
 import { meteredProviderCall } from "@zhixing-ai/orchestrator/runtime";
+import { ModelResponse } from "@zhixing-ai/core/types";
 
 /** control 类轻推理的治理端口窄面——由锚点 governor 履约（同进程消费，不经派发） */
 export interface ControlLlmGovernor {
@@ -74,16 +75,18 @@ export interface GovernedControlMetering {
 
 interface ControlWorkSession {
   readonly metering: GovernedControlMetering;
+  readonly signal: AbortSignal;
   /** 收束会话：保守 consume 未收束预占 → 结算并释放（同一帧）；hadError 时终结失败不再抛（原错优先） */
   finalize(hadError: boolean): Promise<void>;
 }
 
 /** 开启一次 control 工作会话：acquireRoot 过公平准入并构造该租约的计量序列。 */
 async function openControlWorkSession(
-  options: GovernControlTextCallOptions,
+  options: GovernControlTextCallOptions, abort?: AbortSignal,
 ): Promise<ControlWorkSession> {
   const budget = options.budget ?? DEFAULT_CONTROL_BUDGET;
   const deadlineMs = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) throw new Error("Control work deadline expired");
   const clock = options.clock ?? (() => new Date());
   const workIdFactory = options.workIdFactory ?? (() => randomUUID());
 
@@ -98,30 +101,50 @@ async function openControlWorkSession(
     requestId: `control-llm:${workId}`,
     deadlineAt: new Date(clock().getTime() + deadlineMs).toISOString(),
   };
-  const lease = await options.governor.acquireRoot(
-    workload,
-    budget,
-    options.origin,
-    ctx,
-  );
-  const tracker = createLeaseBudgetTracker(lease.budget);
-  const metering = bindLeaseMeter(
-    lease, lease.reservationId + ":model",
-    (method, usage) => options.governor[method](lease, usage, ctx), tracker,
-  );
-  return {
-    metering,
-    async finalize(hadError: boolean): Promise<void> {
-      try {
-        for (const [usageId, tokens] of tracker.pendingReservations())
-          await metering.meter.consume({ usageId, tokens });
-        await options.governor.settleAndRelease(lease, ctx);
-      } catch (settlementError) {
-        if (!hadError) throw settlementError;
-        // 原始调用错误优先透出；终结失败由过期回收兜底，不吞原错
-      }
-    },
-  };
+  abort?.throwIfAborted();
+  const deadline = new AbortController();
+  const signal = abort ? AbortSignal.any([abort, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(new Error("Control work timed out")), Math.min(deadlineMs, 2_147_483_647));
+  try {
+    const lease = await ModelResponse.charge(signal,
+      () => options.governor.acquireRoot(workload, budget, options.origin, ctx),
+      late => options.governor.settleAndRelease(late, ctx));
+    const tracker = createLeaseBudgetTracker(lease.budget);
+    const { meter, nextCallIndex } = bindLeaseMeter(lease, lease.reservationId + ":model",
+      (method, usage) => options.governor[method](lease, usage, ctx), tracker);
+    // The owner must drain a late grant and its withdrawal before release.
+    // A pending receipt is not permission to resubmit the same bill.
+    const pending = new Set<Promise<unknown>>();
+    const track = <T>(work: Promise<T>) => {
+      pending.add(work);
+      const done = () => pending.delete(work);
+      void work.then(done, done);
+      return work;
+    };
+    return {
+      signal,
+      metering: { nextCallIndex, meter: {
+        budgetSnapshot: meter.budgetSnapshot,
+        reserve: input => track(meter.reserve(input)),
+        consume: input => track(meter.consume(input)),
+      } },
+      async finalize(hadError: boolean): Promise<void> {
+        try {
+          await ModelResponse.charge(signal, async () => {
+            while (pending.size) await Promise.allSettled(pending);
+            for (const [usageId, tokens, modelUsage] of tracker.pendingReservations())
+              await meter.consume({ usageId, tokens, modelUsage });
+            await options.governor.settleAndRelease(lease, ctx);
+          });
+        } catch (settlementError) {
+          if (!hadError) throw settlementError;
+        } finally { clearTimeout(timer); }
+      },
+    };
+  } catch (error) {
+    clearTimeout(timer);
+    throw error;
+  }
 }
 
 /**
@@ -131,12 +154,13 @@ async function openControlWorkSession(
  */
 export async function governControlWork<T>(
   options: GovernControlTextCallOptions,
-  work: (metering: GovernedControlMetering) => Promise<T>,
+  work: (metering: GovernedControlMetering, signal: AbortSignal) => Promise<T>,
+  abort?: AbortSignal,
 ): Promise<T> {
-  const session = await openControlWorkSession(options);
+  const session = await openControlWorkSession(options, abort);
   let hadError = false;
   try {
-    return await work(session.metering);
+    return await work(session.metering, session.signal);
   } catch (error) {
     hadError = true;
     throw error;
@@ -163,9 +187,8 @@ export function governControlTextCall(
   callText: GovernedTextCall,
 ): GovernedTextCall {
   return (prompt, role, opts) =>
-    governControlWork(options, (metering) =>
-      callText(prompt, role, { ...opts, modelCallMetering: metering }),
-    );
+    governControlWork(options, (metering, abortSignal) =>
+      callText(prompt, role, { ...opts, abortSignal, modelCallMetering: metering }), opts?.abortSignal);
 }
 
 /**
@@ -187,13 +210,14 @@ export function governControlProvider(
     models: provider.models,
     chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
       async function* governed(): AsyncGenerator<StreamEvent, void, undefined> {
-        const session = await openControlWorkSession(options);
+        const session = await openControlWorkSession(options, request.abortSignal);
         let hadError = false;
         const effectiveContextWindow =
           options.contextWindow ??
           provider.models.find((item) => item.id === request.model)?.contextWindow;
         try {
           const metered = meteredProviderCall({
+            provider,
             call: (providerRequest) => provider.chat(providerRequest),
             meter: session.metering.meter,
             nextCallIndex: session.metering.nextCallIndex,
@@ -205,7 +229,7 @@ export function governControlProvider(
               ? { contextWindow: effectiveContextWindow }
               : {}),
           });
-          yield* metered(request);
+          yield* metered({ ...request, abortSignal: session.signal });
         } catch (error) {
           hadError = true;
           throw error;

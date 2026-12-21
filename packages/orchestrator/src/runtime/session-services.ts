@@ -26,7 +26,11 @@ import {
   resolveManualThinkingBudgetConstraint,
   toToolSpec,
   extractText,
-  getTotalInputTokens,
+  copyChatRequest,
+  modelConsumption,
+  ModelResponse,
+  assertModelRequest,
+  chatInputUpperBound,
   userMessage,
   type RuntimeExecutionProfile,
   projectSessionEvent,
@@ -92,7 +96,7 @@ import type {
   ModelCallBudgetSnapshot,
   ModelCallResourceMeter,
 } from "@zhixing-ai/core/contracts";
-import { mainProfile, SUB_AGENT_ENABLED_TOOLS } from "../profile/default-profiles.js";
+import { mainProfile, taskChildToolNames } from "../profile/default-profiles.js";
 import type { AgentRoleProfile } from "../profile/agent-role-profile.js";
 import { subscribePostTurnControlAccumulator } from "./post-turn-control-accumulator.js";
 import {
@@ -758,9 +762,8 @@ export async function assembleSession(
   // 字段工具的字段顺序歧义。
   // The signed parent catalog is the delegation ceiling. Child implementations
   // can narrow a granted name, never add one to the frozen catalog.
-  const enabledChildren = new Set<string>(SUB_AGENT_ENABLED_TOOLS);
-  const supplemental = (options.subAgentSupplementalTools ?? []).filter(tool =>
-    enabledChildren.has(tool.name) && baseTools.some(parent => parent.name === tool.name));
+  const childToolNames = taskChildToolNames(new Set(baseTools.map(tool => tool.name)), options.runtimeKind !== "ephemeral");
+  const supplemental = (options.subAgentSupplementalTools ?? []).filter(tool => childToolNames.includes(tool.name));
   const overrides = new Map(supplemental.map(tool => [tool.name, tool]));
   const childToolPool = baseTools.map(tool => overrides.get(tool.name) ?? tool);
   const allKnownTools = [...baseTools, ...supplemental];
@@ -805,11 +808,6 @@ export async function assembleSession(
     ? sessionPrimaryThinking
     : roleThinking[primaryRole];
   const lightThinking = roleThinking.light;
-
-  const childToolNames = childToolPool
-    .filter((tool) => enabledChildren.has(tool.name))
-    .map((tool) => tool.name)
-    .sort();
 
   let tools: ToolDefinition[] = baseTools;
   const taskEnv = profile.enabledTools.includes("Task") && childToolNames.length > 0 ? {
@@ -1228,6 +1226,14 @@ export async function assembleSession(
           loopThinking: primaryThinking,
           roleThinking,
           llmRoles: roles,
+          modelSettings: (name) => {
+            const role = name ? roles[name] : effectivePrimaryRole;
+            return {
+              prepareModelRequest: role.prepare, chat: role.sendPrepared,
+              maxOutputTokens: name ? defaultMaxOutputTokens[name] : effectivePrimaryMaxOutputTokens,
+              contextWindow: name ? resolveRoleBoundWindow(name, role) : modelBudgetInfo.contextWindow,
+            };
+          },
           securityPipeline,
           agentIdentity: options.runtimeEnvironment.agentIdentity,
           securityApproval: securityExecution,
@@ -1340,7 +1346,7 @@ export async function assembleSession(
         },
         callLLM: createSegmentSummarizeFn(
           makeSegmentStreamFactory(localBus, DEFAULT_WATCHDOG_POLICY),
-          roles.light.model,
+          roles.light.model, roles.light.provider,
         ),
         // 手动压缩无对话身份语境（评估入参不带 conversationId）——
         // segmentMeta 不写，两个依赖以 no-op / 恒否兜底
@@ -1472,7 +1478,7 @@ export async function assembleSession(
             capability: primaryModelCapability,
             callLLM: createSegmentSummarizeFn(
               segmentStreamFactory,
-              roles.light.model,
+              roles.light.model, roles.light.provider,
             ),
             persistence: options.segmentDeps.persistence,
             taskListReader: options.segmentDeps.taskListReader,
@@ -1819,7 +1825,7 @@ export async function assembleSession(
           task: taskEnv && bindTask(taskEnv, childToolPool, runContextStorage.getStore()!),
           ...window,
           takeControl: controls.take,
-          ...(envelope.control.engineRun && { prepareModelRequest: effectivePrimaryRole.prepare }),
+          prepareModelRequest: effectivePrimaryRole.prepare,
           // Main attempts settle against their own journal identity. The role ports meter only auxiliary calls.
           provider: {
             ...effectivePrimaryRole.provider,
@@ -1827,11 +1833,9 @@ export async function assembleSession(
               const scope = runContextStorage.getStore()!;
               return runContextStorage.run({
                 ...scope,
-                ...(envelope.control.engineRun ? { modelCallMetering: undefined } : {}),
+                modelCallMetering: undefined,
                 modelProviderPhases: scope.runtimeKind === "sub-agent" ? undefined : envelope.control.modelProviderPhases,
-              }, () => envelope.control.engineRun
-                ? effectivePrimaryRole.sendPrepared(input)
-                : effectivePrimaryRole.provider.chat(input));
+              }, () => effectivePrimaryRole.sendPrepared(input));
             },
           },
           model: effectivePrimaryRole.model,
@@ -1877,7 +1881,7 @@ function wrapResourceAwareRole(
   const windowFor = (request: ChatRequest) => contextWindow ??
     role.provider.models.find(item => item.id === (request.model || role.model))?.contextWindow;
   const prepare = (request: ChatRequest) => {
-    const requestedMaxTokens = request.maxTokens ?? fallback;
+    const requestedMaxTokens = Math.min(request.maxTokens ?? fallback, fallback);
     if (!Number.isSafeInteger(requestedMaxTokens) || requestedMaxTokens <= 0)
       throw new TypeError("Model call output-token limit is invalid");
     const maxTokens = coordinateContextWindowMaxTokens({
@@ -1895,10 +1899,11 @@ function wrapResourceAwareRole(
       const phases = store?.modelProviderPhases;
       const effectiveContextWindow = windowFor(request);
       if (!metering) return (async function* () {
+        assertModelRequest(request, role.provider);
         yield* phasedProviderCall(call, phases)(prepare(request));
       })();
       return meteredProviderCall({
-        call,
+        call, provider: role.provider,
         meter: metering.meter,
         nextCallIndex: metering.nextCallIndex,
         defaultMaxOutputTokens: fallback,
@@ -2082,19 +2087,6 @@ export function coordinateContextWindowMaxTokens(input: {
   return Math.min(requestedMaxTokens, remainingWindow);
 }
 
-function serializeMeteredRequest(providerRequest: ChatRequest): string {
-  return JSON.stringify({
-    model: providerRequest.model,
-    systemPrompt: providerRequest.systemPrompt,
-    messages: providerRequest.messages,
-    tools: providerRequest.tools,
-    maxTokens: providerRequest.maxTokens,
-    temperature: providerRequest.temperature,
-    stopSequences: providerRequest.stopSequences,
-    thinking: providerRequest.thinking,
-  });
-}
-
 function classifyMeteredBudgetRejection(input: {
   readonly error: Error;
   readonly snapshot: ModelCallBudgetSnapshot;
@@ -2128,6 +2120,7 @@ function classifyMeteredBudgetRejection(input: {
 /** 显式参数化的 provider 流式计量包装——调用前依次协调剩余上下文窗口与租约可用额度，并以同一最终请求预占与发送 */
 export function meteredProviderCall(input: {
   readonly call: (request: ChatRequest) => AsyncGenerator<StreamEvent, void, undefined>;
+  readonly provider?: LLMProvider;
   readonly meter: ModelCallResourceMeter;
   readonly nextCallIndex?: () => number;
   readonly defaultMaxOutputTokens: number;
@@ -2137,8 +2130,11 @@ export function meteredProviderCall(input: {
   /** 主循环调用的物理阶段：预留完成后 entered，provider 终结或失败后、consume 之前 settled。 */
   readonly phases?: ModelProviderPhases;
 }): (request: ChatRequest) => AsyncGenerator<StreamEvent, void, undefined> {
-  return async function* (request) {
-    const requestedMaxTokens = request.maxTokens ?? input.defaultMaxOutputTokens;
+  return async function* (source) {
+    const request = copyChatRequest(source);
+    assertModelRequest(request, input.provider);
+    const response = new ModelResponse();
+    const requestedMaxTokens = Math.min(request.maxTokens ?? input.defaultMaxOutputTokens, input.defaultMaxOutputTokens);
     if (!Number.isSafeInteger(requestedMaxTokens) || requestedMaxTokens <= 0) {
       throw new TypeError("Model call output-token limit is invalid");
     }
@@ -2153,25 +2149,13 @@ export function meteredProviderCall(input: {
       contextWindow: input.contextWindow,
       tokenEstimator: input.tokenEstimator,
     });
-    const initialRequest: ChatRequest = {
-      ...request,
-      includeStreamMetadata: true,
-      maxTokens: windowClampedMaxTokens,
-    };
-    const initialInputBytes = Buffer.byteLength(
-      serializeMeteredRequest(initialRequest),
-      "utf8",
-    );
-
+    const initialInputBytes = chatInputUpperBound(request, input.contextWindow);
+    if (initialInputBytes === undefined) throw new TypeError("Cannot verify a token upper bound for media input");
     const snapshot = input.meter.budgetSnapshot?.();
+    const remaining = snapshot?.maxReservableTokens;
     let effectiveMaxTokens = windowClampedMaxTokens;
-    if (
-      snapshot !== undefined &&
-      snapshot.maxReservableTokens > 0 &&
-      initialInputBytes + windowClampedMaxTokens > snapshot.maxReservableTokens
-    ) {
-      const availableForOutput =
-        snapshot.maxReservableTokens - initialInputBytes;
+    if (remaining !== undefined && initialInputBytes + windowClampedMaxTokens > remaining) {
+      const availableForOutput = remaining - initialInputBytes;
       if (availableForOutput >= minOutputForThinking) {
         effectiveMaxTokens = Math.min(
           windowClampedMaxTokens,
@@ -2180,25 +2164,20 @@ export function meteredProviderCall(input: {
       }
     }
 
-    const providerRequest: ChatRequest =
-      effectiveMaxTokens === windowClampedMaxTokens
-        ? initialRequest
-        : { ...initialRequest, maxTokens: effectiveMaxTokens };
-    const finalInputBytes =
-      effectiveMaxTokens === requestedMaxTokens
-        ? initialInputBytes
-        : Buffer.byteLength(serializeMeteredRequest(providerRequest), "utf8");
-    const tokenUpperBound = finalInputBytes + effectiveMaxTokens;
+    const tokenUpperBound = initialInputBytes + effectiveMaxTokens;
     if (!Number.isSafeInteger(tokenUpperBound) || tokenUpperBound <= 0) {
       throw new TypeError("Model call token upper bound is invalid");
     }
 
-    let reservation: { readonly usageId: string };
+    let reservation: Awaited<ReturnType<ModelCallResourceMeter["reserve"]>>;
     try {
-      reservation = await input.meter.reserve({
-        ...(input.nextCallIndex ? { callIndex: input.nextCallIndex() } : { attemptId: "aux:" + randomUUID() }),
+      request.abortSignal?.throwIfAborted();
+      reservation = await ModelResponse.charge(request.abortSignal, signal => input.meter.reserve({
+        attemptId: "aux:" + randomUUID(), ...(input.nextCallIndex && { callIndex: input.nextCallIndex() }),
         tokenUpperBound,
-      });
+        maxOutputTokens: effectiveMaxTokens, minOutputTokens: minOutputForThinking, signal,
+      }), receipt => receipt.close ? receipt.close("undelivered")
+        : input.meter.consume({ usageId: receipt.usageId, tokens: 0 }));
     } catch (reserveError) {
       if (
         snapshot !== undefined &&
@@ -2221,51 +2200,35 @@ export function meteredProviderCall(input: {
       }
       throw reserveError;
     }
-    if (providerRequest.abortSignal?.aborted) {
-      await input.meter.consume({usageId: reservation.usageId, tokens: 0});
-      providerRequest.abortSignal.throwIfAborted();
-    }
-    let consumed = false, received = false;
     const phase = providerPhase(input.phases);
-    // 连接阶段就失败（拒绝连接、域名解析失败等）且还没收到服务端的任何事件：请求没有发出。按 0 token 收束本次预占，
-    // 免得每次重试的预占累积成额度不足、盖住真实的连接失败；其余失败保留预占，由运行终结按上限保守结算。
-    // 适配器在发请求之前就先产出 message_start，它不说明请求已到达服务端，不算“收到”
-    const settleUnsent = async (error: unknown): Promise<void> => {
-      if (received || consumed || !providerRequestNeverSent(error)) return;
-      consumed = true;
-      phase.settle();
-      try {
-        await input.meter.consume({ usageId: reservation.usageId, tokens: 0 });
-      } catch {
-        // 收束失败只是保留预占（与发出后中断同样保守），不盖住原始失败
-      }
-    };
-    phase.enter();
-    try {
-      for await (const event of input.call(providerRequest)) {
-        if (event.type === "error") await settleUnsent(event.error);
-        else if (event.type !== "message_start") received = true;
-        if (event.type === "message_end") {
-          if (consumed) {
-            throw new TypeError("Model provider emitted more than one terminal usage event");
+    const maxTokens = reservation.maxOutputTokens ?? effectiveMaxTokens;
+    let started = false;
+    yield* response.read(abortSignal => {
+      if (!Number.isSafeInteger(maxTokens) || maxTokens < minOutputForThinking || maxTokens > effectiveMaxTokens)
+        throw new TypeError("Reservation is outside the measured output interval");
+      phase.enter();
+      started = true;
+      return input.call({ ...request, includeStreamMetadata: true, maxTokens, abortSignal });
+    }, request.abortSignal, {
+      enter: reservation.enter?.bind(reservation), observer: reservation.observer,
+      async settle(error) {
+        phase.settle();
+        // A local message_start is not delivery proof. Only the transport
+        // can certify non-delivery, and never against content or a reading.
+        const reading = response.reading;
+        const unsent = !started || (!response.received && !reading && providerRequestNeverSent(error));
+        try {
+          if (reservation.close) await reservation.close(unsent ? "undelivered" : reading);
+          else {
+            const charge = unsent ? { tokens: 0 } : modelConsumption(reading, initialInputBytes + maxTokens);
+            if (charge) await input.meter.consume({ usageId: reservation.usageId, ...charge });
           }
-          phase.settle();
-          // A missing bill retains the reservation even when the wire adapter supplied zeros.
-          if (event.usageAuthoritative !== false && event.usage) {
-            const tokens = getTotalInputTokens(event.usage) + event.usage.outputTokens;
-            await input.meter.consume({ usageId: reservation.usageId, tokens });
-          }
-          consumed = true;
+        } catch (paymentError) {
+          if (!error) throw paymentError;
+          // A rejected payment keeps its original hold and transport diagnosis.
         }
-        yield event;
-      }
-    } catch (error) {
-      await settleUnsent(error);
-      throw error;
-    } finally {
-      // provider 失败、被中止或消费方提前结束，都没有 message_end：同样回到本地处理
-      phase.settle();
-    }
+      },
+    });
   };
 }
 
@@ -2279,10 +2242,7 @@ function phasedProviderCall(
     const phase = providerPhase(phases);
     phase.enter();
     try {
-      for await (const event of call(request)) {
-        if (event.type === "message_end") phase.settle();
-        yield event;
-      }
+      yield* call(request);
     } finally {
       phase.settle();
     }

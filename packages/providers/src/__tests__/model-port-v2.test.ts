@@ -1266,3 +1266,63 @@ describe("createProviderModelPort across all 4 controlled protocols", () => {
     }
   });
 });
+
+it("keeps observers outside the measured request even when the output was clamped", async () => {
+  const sent: [number, number, unknown][] = [];
+  const provider = createProviderModelPort({
+    id: "model", protocol: "openai-responses", models: [],
+    async *chat(request) {
+      sent.push([request.maxTokens!, request.messages.length, request.messages[0]?.content[0]]);
+      yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 3, outputTokens: 2 } };
+    },
+  }, {
+    project: request => ({ ...request, maxTokens: 11 }),
+    async beforeSend(request) {
+      request.messages[0]!.content[0] = { type: "text", text: "x".repeat(800) };
+      request.messages.push(request.messages[0]!);
+    },
+  });
+  const result = await runAgent(provider, {
+    input: "test", maxOutputTokens: 37,
+    target: { provider: "model", protocol: "openai-responses", model: "m", endpoint: "local", authDomain: "t" },
+    governance: { budgetLease: new InMemoryBudgetLease({ maxTotalTokens: 500 }) },
+  });
+  expect(result.status).toBe("completed");
+  expect(sent).toEqual([[11, 1, { type: "text", text: "test" }]]);
+});
+
+it("does not price an image by its address and clamps a real prepared request to the affordable output", async () => {
+  const limits: number[] = [];
+  const provider = createProviderModelPort({
+    id: "model", protocol: "openai-responses", models: [],
+    async *chat(request) {
+      limits.push(request.maxTokens!);
+      yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 2 } };
+    },
+  }, { project: request => request });
+  const target = { provider: "model", protocol: "openai-responses", model: "m", endpoint: "local", authDomain: "model",
+    supportedModalities: ["image"] as const };
+  const spec = { target, maxOutputTokens: 1024, governance: { budgetLease: new InMemoryBudgetLease({ maxTotalTokens: 512 }) } };
+  const rejected = await runAgent(provider, { ...spec, input: [{ type: "media", modality: "image", media: {
+    url: "https://fixture.invalid/image", mediaId: "remote", mediaType: "image/*", byteLength: 29, sha256: "0".repeat(64),
+  } }] });
+  expect(rejected.error?.code).toBe("token_upper_bound_unverifiable");
+  expect(limits).toEqual([]);
+  expect((await runAgent(provider, { ...spec, input: "text" })).status).toBe("completed");
+  expect(limits).toHaveLength(1);
+  expect(limits[0]).toBeGreaterThan(0);
+  expect(limits[0]).toBeLessThan(512);
+});
+
+it("binds opaque continuation to the original model account even on an unchanged route", () => {
+  const endpoint = "https://fixture.invalid";
+  const bind = (secretRef: string) => createProviderFromResolved(makeResolved({
+    id: "conn", baseUrl: endpoint, protocol: "openai-responses", secretRef,
+  }));
+  const first = bind("binding-a"), same = bind("binding-a"), changed = bind("binding-b");
+  const target = { provider: "conn", model: "m", protocol: "openai-responses", endpoint,
+    authDomain: first.sourceAuthDomain! };
+  expect(target.authDomain).toBeTruthy();
+  expect(createProviderModelPort(same).canContinue(target, target)).toBe(true);
+  expect(createProviderModelPort(changed).canContinue(target, target)).toBe(false);
+});

@@ -17,17 +17,23 @@ import {
 } from "./contracts.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import { readRecoveryView, applyJournalEntriesToState, attemptsBeforeLocalPromotion, chargesAt, childMembership, createInitialReducedRunState, deepCloneAndFreeze,
-  dictionary, projectRunControls, type RunControlSnapshot, type ReducedRunJournalState } from "./journal-state-reducer.js";
+  dictionary, projectRunControls, recordedParent, type RunControlSnapshot, type ReducedRunJournalState } from "./journal-state-reducer.js";
+import { backgroundPromotion } from "./start-admission.js";
 import { rootBudgetCoordStreamId, type EphemeralRun, type MemoryJournal } from "./memory-journal.js";
 import { journalResources } from "./resource-lock.js";
 import {
   budgetScope,
+  narrowsBudget,
   previewBudgetTransfer,
   accountUsage,
+  attemptDebit,
+  accountEntries,
   submitting,
   activeScopes,
   retainedAmounts,
   sharedBudgetExceeded,
+  sharedHeadroom,
+  scopeCeiling,
   childLeaseName,
   childScopeId,
   detachedScopeId,
@@ -37,13 +43,36 @@ import {
   transferredScope,
   transferLeaseId,
   DEFAULT_RECONCILE_WINDOW_MS,
+  bindOpeningBudget,
+  bindAccount,
   ExternalBudgetLease,
   InMemoryBudgetLease,
+  isLocalMeter,
   unwrapInMemoryBudgetLease,
   wrapWithSharedJournalRootBudget,
 } from "./retry-and-budget.js";
 
 export { rootBudgetCoordStreamId };
+
+/** Follow only cancellation ownership. Accounting can still refer to a former parent. */
+export async function readForegroundAncestors(
+  initial: JournalRunSnapshot,
+  read: (id: string) => JournalRunSnapshot | undefined | Promise<JournalRunSnapshot | undefined>,
+): Promise<RunControlSnapshot[]> {
+  const ancestors: RunControlSnapshot[] = [];
+  let run = initial;
+  const seen = new Set([run.runId]);
+  for (;;) {
+    const id = recordedParent(run);
+    if (id === undefined || backgroundPromotion(run)) return ancestors;
+    if (seen.has(id)) throw new Error("Cyclic foreground lineage.");
+    seen.add(id);
+    const parent = await read(id);
+    if (!parent) throw new Error("Cannot establish the foreground lineage.");
+    ancestors.push(projectRunControls(parent));
+    run = parent;
+  }
+}
 
 export function transferCoordStreamId(transferId: string): string {
   return `__coord__:transfer:${transferId}`;
@@ -81,6 +110,8 @@ export interface CoordRunTopologyRecord {
   readonly runId: string;
   /** This run's attempts are admitted on this authority, including the original paying path. */
   readonly coordinated?: true;
+  /** A client's ceiling tests total account spend but binds only its run and descendants. */
+  readonly clientCap?: PersistedBudgetScopeCap;
   readonly parentRunId?: string;
   readonly lineageScopes: readonly PersistedBudgetScopeCap[];
   readonly childRunIds: readonly string[];
@@ -424,16 +455,17 @@ export class MemoryBudgetOwners {
             scopes.some((s, i) => s !== path[i]) || (entry && (entry.scopeIds.length !== path.length ||
               entry.scopeIds.some((s, i) => s !== path[i])))) return false;
         delete attempts[id];
+        const payment = attemptDebit(intent);
         for (const sid of new Set(scopes)) {
           let group = folded.get(sid);
           if (!group) folded.set(sid, group = new Set());
           group.add(id);
           if (temporary.has(sid) || intent.status === "released") continue;
           if (intent.actualTokens === undefined) return false;
-          paid[sid] = { tokens: (paid[sid]?.tokens ?? 0) + intent.actualTokens,
-            costMicros: (paid[sid]?.costMicros ?? 0) + (intent.actualCostMicros ?? 0),
+          paid[sid] = { tokens: (paid[sid]?.tokens ?? 0) + payment.tokens,
+            costMicros: (paid[sid]?.costMicros ?? 0) + payment.costMicros,
             ...((paid[sid]?.usageUnknown || intent.usageUnknown) && { usageUnknown: true }),
-            ...((paid[sid]?.costUnknown || intent.actualCostMicros === undefined) && { costUnknown: true }) };
+            ...((paid[sid]?.costUnknown || payment.costUnknown) && { costUnknown: true }) };
         }
       }
     }
@@ -518,7 +550,7 @@ export class SharedBudgetLineageCoordinator {
     const { budgetLease, enclosingTransferId: id } = next;
     const previous = state.preDetachBudgetLeaseByTransferId;
     if (id === undefined || (id !== state.appliedDetachedTransferId && !previous?.has(id))) {
-      const lease = budgetLease instanceof InMemoryBudgetLease
+      const lease = isLocalMeter(budgetLease)
         ? wrapWithSharedJournalRootBudget(budgetLease, this.journal, this)
         : budgetLease;
       if (id !== undefined) {
@@ -626,6 +658,7 @@ export class SharedBudgetLineageCoordinator {
 
   bindMemoryLease(lease: InMemoryBudgetLease, restored = false): void {
     if (!this.owners) this.bindAuthority();
+    lease[bindAccount](this.accountingAuthority);
     this.owners?.bind(lease, restored);
   }
 
@@ -634,9 +667,44 @@ export class SharedBudgetLineageCoordinator {
     for (const lease of this.restoredScopeLeases.values()) lease.closeExpiredUnreconciled(now);
   }
 
-  async isHardBudgetExceeded(rootId: string, runId: string) {
+  /** A claim can lower a shared ceiling even if no new reservation follows.
+   * Use the same row as holds, payments and transfers, including for waiting siblings. */
+  async claimBudget(runId: string, terms: readonly PersistedBudgetScopeCap[] | { readonly client: PersistedBudgetScopeCap },
+    binding?: { writerEpoch: number; expectedVersion: number }): Promise<JournalTransactionOperation | undefined> {
+    const root = "client" in terms ? terms.client.scopeId : terms[0]!.scopeId;
+    const id = rootBudgetCoordStreamId(root);
+    const row = await this.ensureCoordStream(id, !binding);
+    const doc = readRootState(row.coordinationState) ?? createEmptyRootCoordDoc(root);
+    if (activeScopes(doc, runId).promotion) return;
+    let next: RootBudgetCoordDoc;
+    if ("client" in terms) {
+      const run = doc.runs[runId] ?? { runId, childRunIds: [], lineageScopes: [] };
+      if (!narrowsBudget(run.clientCap, terms.client)) return;
+      const clientCap = tightenScope(run.clientCap, terms.client);
+      next = { ...doc, runs: { ...doc.runs, [runId]: { ...run, clientCap } } };
+    } else {
+      if (!terms.some(s => narrowsBudget(doc.scopeCaps[s.scopeId], s))) return;
+      const scopeCaps = dictionary(doc.scopeCaps);
+      for (const scope of terms) scopeCaps[scope.scopeId] = tightenScope(scopeCaps[scope.scopeId], scope);
+      next = { ...doc, scopeCaps };
+    }
+    const operation = coordinationWrite(id, row, { ...next });
+    if (!binding) return operation;
+    await this.journal.append(operation.runId, row.version, row.writerEpoch, [
+      { kind: "coordination_state", doc: { ...next }, requireActive: { runId, ...binding } },
+    ]);
+  }
+
+  get accountingAuthority(): object { return this.owners ?? journalResources(this.journal); }
+
+  async headroom(rootId: string, runId: string, lease?: BudgetLease) {
     const row = await this.ensureCoordStream(rootBudgetCoordStreamId(rootId), true);
-    return sharedBudgetExceeded(row.coordinationState, runId, "settlement");
+    return sharedHeadroom(row.coordinationState, runId, "admission", undefined, lease);
+  }
+
+  async isHardBudgetExceeded(rootId: string, runId: string, lease?: BudgetLease) {
+    const row = await this.ensureCoordStream(rootBudgetCoordStreamId(rootId), true);
+    return sharedBudgetExceeded(row.coordinationState, runId, "settlement", undefined, lease);
   }
 
   /** Evicts cached scope/root leases belonging to closed runs beyond `maxRetainedClosedRuns`. */
@@ -761,7 +829,7 @@ export class SharedBudgetLineageCoordinator {
     if (knownSnapshots) {
       for (const [id, snap] of knownSnapshots.entries()) {
         this.bindAuthority(snap.authorityId);
-        out.set(id, snap);
+        out.set(id, projectRunControls(snap));
       }
     }
     const loadSnap = async (
@@ -816,6 +884,7 @@ export class SharedBudgetLineageCoordinator {
     prevDoc: RootBudgetCoordDoc,
     snapsById: ReadonlyMap<string, JournalRunSnapshot>,
     debits?: Map<string, Debit[]>,
+    consulted?: Map<string, JournalRunSnapshot | undefined>,
   ): {
     readonly doc: RootBudgetCoordDoc;
   } {
@@ -886,8 +955,13 @@ export class SharedBudgetLineageCoordinator {
         : bs ? recordedBudgetScopes(bs, snap.parentRunId !== undefined ? snap.runId : undefined, original, transfer)
         : runs[snap.runId]?.lineageScopes ?? [];
       for (const scope of scopes) registerCap(scope);
+      const previous = runs[snap.runId]?.clientCap;
+      const client = bs?.externalRoot;
+      const clientCap = client ? tightenScope(previous, budgetScope(rootId, client.hardBudget,
+        client.maxTotalTokens, client.maxCostMicros)) : previous;
       runs[snap.runId] = {
         runId: snap.runId,
+        ...(clientCap && { clientCap }),
         ...(runs[snap.runId]?.coordinated && { coordinated: true }),
         ...(snap.parentRunId !== undefined ? { parentRunId: snap.parentRunId } : {}),
         lineageScopes: scopes,
@@ -947,7 +1021,7 @@ export class SharedBudgetLineageCoordinator {
       detachedOutByRunId[k] = { tokens: v.tokens, costMicros: v.costMicros };
     }
 
-    const beforeCut = transferOrder(snapsById);
+    const beforeCut = transferOrder(snapsById, consulted);
     if (debits) for (const promotion of Object.values(promotedByRunId)) {
       if (snapsById.has(promotion.parentRunId)) continue;
       for (const scope of promotion.debitScopeIds ?? []) {
@@ -1069,10 +1143,10 @@ export class SharedBudgetLineageCoordinator {
   }
 
   async reserveSharedRootBudget(input: {
+    readonly localLease?: InMemoryBudgetLease;
     readonly reservation?: {
       readonly channel: RunCommitChannel;
       readonly request: BudgetReservationRequest;
-      readonly lease: InMemoryBudgetLease;
       readonly rebind?: () => Promise<InMemoryBudgetLease>;
     };
     readonly rootLeaseId: string;
@@ -1096,7 +1170,7 @@ export class SharedBudgetLineageCoordinator {
     const denied = { granted: false, reason: "budget_exceeded", reservedTokens: 0, reservedCostMicros: 0 } as const;
     const neededTokens = Math.max(0, Math.ceil(input.reservedTokens));
     const neededCost = input.reservedCostMicros === undefined ? undefined : Math.ceil(input.reservedCostMicros);
-    let local = input.reservation?.lease;
+    let local = input.localLease;
     let declared = input.lineageScopes?.length ? input.lineageScopes :
       [budgetScope(input.rootLeaseId, input.hardBudget === true, input.rootMaxTotalTokens, input.rootMaxCostMicros)];
 
@@ -1118,13 +1192,15 @@ export class SharedBudgetLineageCoordinator {
       const existing = doc.attempts[input.attemptId];
       if (guard && existing && (existing.runId !== input.runId || existing.writerEpoch !== input.writerEpoch)) return denied;
       if (input.recheck) {
-        if (existing?.status !== "reserved" || existing.conservativeRetained) return denied;
+        if (existing?.status !== "reserved" || existing.conservativeRetained ||
+            existing.reservedTokens > neededTokens || (existing.reservedCostMicros ?? 0) > (neededCost ?? 0)) return denied;
       } else if (existing) {
         if (input.localDenial || existing.status === "released") return denied;
         const original = active?.budgetIntents?.[input.attemptId];
         if (local && original) local.restorePersistedAttempts([original]);
         return existing.status === "settled"
-          ? { granted: true, reservedTokens: existing.actualTokens ?? 0, reservedCostMicros: existing.actualCostMicros }
+          ? { granted: true, reservedTokens: existing.actualTokens ?? 0,
+              reservedCostMicros: attemptDebit(existing).costUnknown ? undefined : existing.actualCostMicros }
           : { granted: true, reservedTokens: existing.reservedTokens, reservedCostMicros: existing.reservedCostMicros };
       }
 
@@ -1148,11 +1224,16 @@ export class SharedBudgetLineageCoordinator {
         paying.add(s.scopeId);
         caps[s.scopeId] = tightenScope(caps[s.scopeId], s);
       }
-      const authority = this.owners ?? journalResources(this.journal);
+      // The unused slice may have moved while a native direction was
+      // waiting. Never move the original charge to finance a later send.
+      if (input.recheck && existing && (existing.scopeIds.length !== paying.size ||
+          existing.scopeIds.some(id => !paying.has(id)))) return denied;
+      const authority = this.accountingAuthority;
+      accountEntries(authority, rawDoc, paying);
       const { charged } = accountUsage(doc, paying, undefined, input.attemptId);
       let reason = input.localDenial;
       for (const sid of paying) {
-        const cap = caps[sid];
+        const cap = scopeCeiling(doc, sid, input.runId, local, caps[sid]);
         if (!cap || reason || (cap.hardBudget !== true &&
             cap.maxTotalTokens === undefined && cap.maxCostMicros === undefined)) continue;
         const { tokens, cost } = charged(sid, local, authority);
@@ -1170,10 +1251,8 @@ export class SharedBudgetLineageCoordinator {
 
       // A rejected first attempt can still bind a tighter account. Commit just
       // that change under the same version guard, without fabricating a payment.
-      if (reason && [...paying].every(id =>
-        (caps[id]?.hardBudget === true) === (rawDoc.scopeCaps[id]?.hardBudget === true) &&
-        caps[id]?.maxTotalTokens === rawDoc.scopeCaps[id]?.maxTotalTokens &&
-        caps[id]?.maxCostMicros === rawDoc.scopeCaps[id]?.maxCostMicros)) return { ...denied, reason };
+      if (reason && ![...paying].some(id => caps[id] && narrowsBudget(rawDoc.scopeCaps[id], caps[id]!)))
+        return { ...denied, reason };
       const nextDoc: RootBudgetCoordDoc = {
         ...doc,
         scopeCaps: caps,
@@ -1183,6 +1262,7 @@ export class SharedBudgetLineageCoordinator {
             runId: input.runId,
             ...((guard || run?.coordinated) && { coordinated: true }),
             ...(run?.parentRunId !== undefined && { parentRunId: run.parentRunId }),
+            ...(run?.clientCap && { clientCap: run.clientCap }),
             lineageScopes: run?.lineageScopes.length ? run.lineageScopes : declared,
             childRunIds: run?.childRunIds ?? [],
           },
@@ -1253,6 +1333,7 @@ export class SharedBudgetLineageCoordinator {
           await this.journal.append({ coordinationId: streamId }, coordSnap.version, coordSnap.writerEpoch, entries);
         }
         if (reason) return { ...denied, reason };
+        if (!local) accountEntries(authority, nextDoc, paying, { attemptId: input.attemptId, direct: true });
         return {
           granted: true,
           reservedTokens: neededTokens,
@@ -1272,6 +1353,8 @@ export class SharedBudgetLineageCoordinator {
 
   async settleSharedRootBudget(input: {
     readonly outcome?: JournalTransactionOperation;
+    readonly inFlight?: boolean;
+    readonly quotedCostMicros?: number;
     readonly rootLeaseId: string;
     readonly attemptId: string;
     readonly actualTokens?: number;
@@ -1290,13 +1373,11 @@ export class SharedBudgetLineageCoordinator {
       }
       const deadline = existing.reconcileDeadlineMs ?? input.reconcileDeadlineMs ??
         (existing.conservativeRetained ? undefined : Date.now() + DEFAULT_RECONCILE_WINDOW_MS);
-      const nextEntry: CoordBudgetAttemptEntry = input.conservativeRetained
+      const nextEntry: CoordBudgetAttemptEntry = input.inFlight || input.conservativeRetained
         ? {
             ...existing,
-            status: "reserved",
-            conservativeRetained: true,
-            ...retainedAmounts(existing, { tokens: input.actualTokens ?? 0, costMicros: input.actualCostMicros }),
-            ...(deadline !== undefined && { reconcileDeadlineMs: deadline }),
+            ...retainedAmounts(existing, { tokens: input.actualTokens ?? 0, costMicros: input.actualCostMicros }, input.quotedCostMicros),
+            ...(!input.inFlight && { conservativeRetained: true, reconcileDeadlineMs: deadline }),
             updatedAtMs: Date.now(),
           }
         : {
@@ -1318,6 +1399,7 @@ export class SharedBudgetLineageCoordinator {
         const update = coordinationWrite(streamId, coordSnap, { ...nextDoc });
         if (input.outcome) await this.journal.commitMultiRun!([input.outcome, update]);
         else await this.journal.append(update.runId, update.expectedVersion, update.writerEpoch, update.entries);
+        accountEntries(this.accountingAuthority, nextDoc, nextEntry.scopeIds, input);
         return;
       } catch (err) {
         if (input.outcome && err instanceof VersionConflictError && err.runId === input.outcome.runId) throw err;
@@ -1371,6 +1453,7 @@ export class SharedBudgetLineageCoordinator {
             doc: nextDoc as unknown as Readonly<Record<string, unknown>>,
           },
         ]);
+        if (existing) accountEntries(this.accountingAuthority, nextDoc, existing.scopeIds, input);
         return;
       } catch (err) {
         if (err instanceof VersionConflictError && cas + 1 < MAX_COORD_CAS_ATTEMPTS) {
@@ -1484,6 +1567,8 @@ export class SharedBudgetLineageCoordinator {
     const owners = this.owners;
     return {
       scopeCaps: doc.scopeCaps,
+      clientCap: knownRunId !== undefined && doc.runs[knownRunId]?.clientCap
+        ? scopeCeiling(doc, rootLeaseId, knownRunId) : undefined,
       transferred: new Set(Object.values(doc.promotedByRunId).map(p => p.ownScopeId)),
       path: knownRunId !== undefined && doc.runs[knownRunId]
         ? activeScopes(doc, knownRunId).scopes.map(scopeId => doc.scopeCaps[scopeId] ?? budgetScope(scopeId, false))
@@ -1631,15 +1716,10 @@ export class SharedBudgetLineageCoordinator {
     const preDetachTransferIds = new Set<string>();
     const consulted = new Map<string,JournalRunSnapshot | undefined>();
     // The same version guards protect the transfer of authority and of funds.
-    const foregroundAncestors: JournalRunSnapshot[] = [];
-    for (let node = parentSnap; node; ) {
-      if (consulted.has(node.runId)) throw new Error("Cyclic foreground lineage.");
-      foregroundAncestors.push(node);
-      consulted.set(node.runId, node);
-      if (node.parentRunId === undefined || node.facts.some(f => f.type === "subrun_promoted_to_background")) break;
-      node = snaps.get(node.parentRunId);
-      if (!node) throw new Error("Cannot establish the foreground lineage.");
-    }
+    const foregroundAncestors = parentSnap
+      ? [parentSnap, ...await readForegroundAncestors(parentSnap, id => snaps.get(id))]
+      : [];
+    for (const node of foregroundAncestors) consulted.set(node.runId, node);
     const completedReadSet = () => {
       const alreadyGuarded = new Set([input.parentRunId,input.childRunId,...foregroundDescendantReadGuards.map(g=>g.runId)]);
       const extra = [...consulted].filter(([id])=>!alreadyGuarded.has(id)).map(([runId,snapshot])=>({
@@ -1680,18 +1760,19 @@ export class SharedBudgetLineageCoordinator {
       };
     }
 
-    const { doc } = this.mergeLineageSnapshotsIntoCoordDoc(rawDoc, snaps);
+    const debits = new Map<string, Debit[]>();
+    const { doc } = this.mergeLineageSnapshotsIntoCoordDoc(rawDoc, snaps, debits, consulted);
     const { promotion, scopes } = activeScopes(doc, input.parentRunId);
     const parentScopeIds = new Set(scopes);
     // Promoted branches have already been debited from the original root.
     if (promotion && promotion.ownScopeId !== effectiveRootId) parentScopeIds.delete(effectiveRootId);
 
-    const authority = this.owners ?? journalResources(this.journal);
+    const authority = this.accountingAuthority;
     const { charged, extraPreDetachIds } = accountUsage(doc, parentScopeIds, subtreeRunIds);
     let remainingTokens: number | undefined;
     let remainingCostMicros: number | undefined;
     for (const sid of parentScopeIds) {
-      const cap = doc.scopeCaps[sid];
+      const cap = scopeCeiling(doc, sid, input.parentRunId, input.parentLease);
       if (!cap) continue;
       const used = charged(sid, input.parentLease, authority);
       if (cap.maxTotalTokens !== undefined) {
@@ -1707,21 +1788,9 @@ export class SharedBudgetLineageCoordinator {
     const childSid = input.childRunId === undefined ? undefined : (doc.runs[input.childRunId]
       ? activeScopes(doc, input.childRunId).scopes.at(-1)
       : childScopeId(effectiveRootId, [...parentScopeIds].at(-1)!, runLeaseId(input.childRunId)));
-    let localChildAcc = { tokens: 0, costMicros: 0 };
-    if (childSnap) {
-      try {
-        localChildAcc = computeSubtreeAccountedFromMap(snaps, childSnap, undefined, preDetachTransferIds,consulted);
-      } catch (error) {
-        // A persisted shared scope is an independent exact accounting source for legacy cuts.
-        if (!(error instanceof HistoricalTransferOrderError) || !childSid ||
-            !rawDoc.runs[childSnap.runId]?.lineageScopes.some(s=>s.scopeId===childSid) ||
-            !rawDoc.recordedTransferIds.includes(error.debit) || !rawDoc.recordedTransferIds.includes(error.promotion)) throw error;
-        const used = charged(childSid);
-        localChildAcc = { tokens: used.tokens, costMicros: used.cost };
-        // Prior transfer identity is only used for later chronological queries inside this subtree.
-        // The shared coordination stream contains the committed transfer cut at this version.
-        for (const id of rawDoc.recordedTransferIds) preDetachTransferIds.add(id);
-      }
+    // The same merged account supplies both the charge and the historical transfer cut.
+    if (childSid) for (const debit of debits.get(childSid) ?? []) {
+      if (debit.transferredTokens || debit.transferredCostMicros) preDetachTransferIds.add(debit.transferId);
     }
     for (const rid of subtreeRunIds) {
       for (const attId of Object.keys(snaps.get(rid)?.budgetIntents ?? {})) {
@@ -1729,15 +1798,13 @@ export class SharedBudgetLineageCoordinator {
       }
     }
     if (childSid) {
-      const childCap = doc.scopeCaps[childSid];
+      const childCap = scopeCeiling(doc, childSid, input.childRunId!, input.childLease);
       const childUsed = charged(childSid, input.childLease, authority);
-      const effectiveChildUsedTok = Math.max(childUsed.tokens, localChildAcc.tokens);
-      const effectiveChildUsedCost = Math.max(childUsed.cost, localChildAcc.costMicros);
       if (childCap?.maxTotalTokens !== undefined) {
-        childRemainingTokens = Math.max(0, childCap.maxTotalTokens - effectiveChildUsedTok);
+        childRemainingTokens = Math.max(0, childCap.maxTotalTokens - childUsed.tokens);
       }
       if (childCap?.maxCostMicros !== undefined) {
-        childRemainingCostMicros = Math.max(0, childCap.maxCostMicros - effectiveChildUsedCost);
+        childRemainingCostMicros = Math.max(0, childCap.maxCostMicros - childUsed.cost);
       }
     }
 
@@ -1815,29 +1882,14 @@ export class SharedBudgetLineageCoordinator {
     };
   }
 
-  /**
-   * Single authoritative budget-lineage hydration for `resume()`, external snapshot sync, and
-   * `resolveLiveAttemptBudgetLease` (eliminating `[BUG-3]` double-deduction on detached runs and
-   * missing `detachedOutByScopeId` on cold ancestor resume!).
-   */
   /** Validate the attachment and its foreground ancestors at one cut before using another run's controls or budget. */
   async readCommittedLineage(initial: JournalRunSnapshot): Promise<{ snap: RunControlSnapshot; ancestors: RunControlSnapshot[] }> {
     this.bindAuthority(initial.authorityId);
     let snap = projectRunControls(initial);
     for (let attempt = 0; ; attempt++) {
-      const ancestors: RunControlSnapshot[] = [];
-      if (snap.closed || snap.parentRunId === undefined) return { snap, ancestors };
-      const seen = new Set([snap.runId]);
-      let next = snap;
-      while (next.parentRunId !== undefined && !seen.has(next.parentRunId) &&
-             !next.facts.some(f => f.type === "subrun_promoted_to_background")) {
-        seen.add(next.parentRunId);
-        const parent = await this.readLineageSnapshot(next.parentRunId, true);
-        if (!parent) break;
-        ancestors.push(parent);
-        next = parent;
-      }
-      if (seen.size === 1) return { snap, ancestors };
+      if (snap.closed || snap.parentRunId === undefined) return { snap, ancestors: [] };
+      const ancestors = await readForegroundAncestors(snap, id => this.readLineageSnapshot(id, true));
+      if (!ancestors.length) return { snap, ancestors };
       const current = await this.readLineageSnapshot(snap.runId, true);
       if (!current) throw new VersionConflictError(snap.runId, snap.version, -1);
       let conflict = current.version !== snap.version || current.writerEpoch !== snap.writerEpoch
@@ -1918,7 +1970,7 @@ export class SharedBudgetLineageCoordinator {
       (promotion && transferLeaseId(promotion.runId));
     if (rootId !== undefined) {
       const detachedId = owner && promotedScopeId(rootId, owner);
-      const { records, restore, scopeCaps, path, transferred } = await this.readRootBudget(rootId, runId);
+      const { records, restore, scopeCaps, path, transferred, clientCap } = await this.readRootBudget(rootId, runId);
       // A transferred amount was paid up front. Keep the original account for
       // coordination but start the local charging chain at the committed cut.
       const first = detachedId ?? rootId;
@@ -1926,22 +1978,36 @@ export class SharedBudgetLineageCoordinator {
       if (!path || start < 0) throw new Error("Cannot restore the accepted budget path.");
       const declared = scopeCaps[first] ?? path[start]!;
       const cacheKey = (id: string) => JSON.stringify([rootId, first, id]);
-      let node = this.restoredScopeLeases.get(cacheKey(first));
+      const account = payer && bindOpeningBudget(payer);
+      const client = promotion ? undefined : input.defaultSharedRoot ??
+        (account instanceof ExternalBudgetLease ? unwrapInMemoryBudgetLease(account.meter) : undefined);
+      const names = path.map(scope => scope.scopeId);
+      const attached = (index: number) => {
+        const cached = this.restoredScopeLeases.get(cacheKey(names[index]!));
+        if (!client) return cached;
+        const match = client.findMatchingAncestorForScopes(names.slice(0, index + 1));
+        if (match?.isExactScope) return match.node;
+        // An old child's parent pointers would send new debits to the previous client.
+        const lineage = client.getLineageScopes().map(s => s.scopeId);
+        return cached?.findMatchingAncestorForScopes(lineage)?.node === client ? cached : undefined;
+      };
+      let node = attached(start);
       if (!node) {
         if (promotion) {
           node = InMemoryBudgetLease.fromTransfer(promotion.runId, promotion,
             detachedId === rootId ? undefined : scopeCaps[rootId] ?? path[0], persistedBudgetSpec?.reconcileWindowMs);
         } else {
-          node = input.defaultSharedRoot ?? new InMemoryBudgetLease({
+          node = new InMemoryBudgetLease({
             leaseId: first, hardBudget: declared.hardBudget, maxTotalTokens: declared.maxTotalTokens,
             maxCostMicros: declared.maxCostMicros,
             defaultReconcileWindowMs: persistedBudgetSpec?.reconcileWindowMs,
           });
-          this.bindMemoryLease(node, !input.defaultSharedRoot);
+          this.bindMemoryLease(node, true);
         }
-        this.restoredScopeLeases.set(cacheKey(first), node);
       }
-      let external = payer && new ExternalBudgetLease(payer, payer, node, terms);
+      this.restoredScopeLeases.set(cacheKey(first), node);
+      let external = payer && new ExternalBudgetLease(payer, payer, node,
+        clientCap?.hardBudget ? { ...clientCap, hardBudget: true } : terms);
       for (let idx = start; idx < path.length; idx++) {
         const scopeId = path[idx]!.scopeId;
         const cap = scopeCaps[scopeId] ?? path[idx]!;
@@ -1962,7 +2028,7 @@ export class SharedBudgetLineageCoordinator {
               maxTotalTokens: cap.maxTotalTokens, maxCostMicros: cap.maxCostMicros }));
             node = unwrapInMemoryBudgetLease(external.meter)!;
           } else {
-            node = this.restoredScopeLeases.get(key) ?? node.restoreChildLease(cap);
+            node = attached(idx) ?? node.restoreChildLease(cap);
             this.restoredScopeLeases.set(key, node);
           }
         }
@@ -2134,16 +2200,9 @@ function computeSubtreeAccountedFromMap(
       if (filterFn && !filterFn(rec)) continue;
       chargedAttempts?.add(rec.attemptId);
       if (rec.status === "released") continue;
-      if (rec.status === "settled") {
-        tokens += Math.max(0, Math.ceil(rec.actualTokens ?? 0));
-        costMicros += Math.max(0, Math.ceil(rec.actualCostMicros ?? 0));
-      } else {
-        tokens += Math.max(
-          0,
-          Math.ceil(rec.reservedTokens ?? rec.estimatedInputTokens + rec.effectiveMaxOutputTokens),
-        );
-        costMicros += Math.max(0, Math.ceil(rec.reservedCostMicros ?? 0));
-      }
+      const debit = attemptDebit(rec, "admission");
+      tokens += Math.max(0, Math.ceil(debit.tokens ?? rec.estimatedInputTokens + rec.effectiveMaxOutputTokens));
+      costMicros += Math.max(0, Math.ceil(debit.costMicros));
     }
   };
 

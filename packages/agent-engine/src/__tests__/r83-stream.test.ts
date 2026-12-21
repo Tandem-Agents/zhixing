@@ -198,3 +198,46 @@ it.each(["open-first", "open-last", "same-sequence", "second-terminal"])(
       mode === "open-first" ? ["id1"] : mode === "open-last" ? ["id0"] : ["id0", "id1"]);
     expect(terminal.settlements.every(s => s.status === "cancelled")).toBe(true);
   });
+
+it.each(["end_turn", "stop_sequence", "incomplete", "content_filter", "max_tokens", "tool_use"] as const)(
+  "does not commit an incomplete text-only %s as the final answer", async stopReason => {
+    const engine = createAgentEngine({ modelPort: {
+      canContinue: () => false,
+      async *stream() {
+        yield { type: "text_delta", text: "untrusted candidate", frameSeq: 0 };
+        yield { type: "turn_end", stopReason, frameSeq: 1 };
+      },
+    } });
+    const result = await engine.run({ target, input: "go" });
+    expect(result.status).toBe(stopReason === "end_turn" || stopReason === "stop_sequence" ? "completed" : "failed");
+  });
+
+it.each(["same", "signature", "new index", "slot collision"])(
+  "does not start an early read from contradictory block replay or a displaced call end (%s)", async mode => {
+    const execute = vi.fn(async () => "evidence");
+    let attempts = 0;
+    const engine = createAgentEngine({ modelPort: {
+      canContinue: () => false,
+      async *stream(): AsyncGenerator<ModelStreamFrame> {
+        if (++attempts > 1) { yield { type: "turn_end", stopReason: "end_turn" }; return; }
+        const block = { type: "reasoning" as const, origin: target, signature: "first" };
+        const reasoning = { type: "reasoning_end", block, outputIndex: 0, frameSeq: 0 } as const;
+        yield reasoning;
+        if (mode === "signature") block.signature = "other";
+        yield reasoning;
+        yield { type: "tool_call_start", ...key, name: "read", outputIndex: mode === "slot collision" ? 0 : 1 };
+        yield { type: "tool_call_delta", ...key, argsFragment: "{}", outputIndex: 1 };
+        yield { type: "tool_call_end", ...key, outputIndex: mode === "new index" ? 2 : 1 };
+        await new Promise<void>(resolve => setImmediate(resolve));
+        yield { type: "turn_end", stopReason: "tool_use" };
+      },
+    } });
+    const result = await engine.run({ input: "go", target,
+      tools: [{ name: "read", effectClass: "pure_read", schema: { type: "object" }, execute }] });
+    expect(execute).toHaveBeenCalledTimes(mode === "same" ? 1 : 0);
+    if (mode === "same") expect(result.status).toBe("completed");
+    else {
+      expect(result.settlements.every(s => !s.executionStarted)).toBe(true);
+      if (mode === "new index") expect(result.settlements).toMatchObject([{ providerCallId: "pending", status: "cancelled" }]);
+    }
+  });

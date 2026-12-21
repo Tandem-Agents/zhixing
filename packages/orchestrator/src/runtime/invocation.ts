@@ -46,7 +46,8 @@ export interface RuntimeInvocation {
     input: import("@zhixing-ai/core/types").ChatRequest,
     summary?: string,
   ) => import("@zhixing-ai/core/types").ChatRequest;
-  readonly onUsage?: (usage: TokenUsage) => void;
+  /** The sent prefix was seen even if the provider omitted its meter reading. */
+  readonly onResponse?: (usage?: TokenUsage) => void;
   readonly onInput?: (messages: readonly Message[]) => void;
 }
 

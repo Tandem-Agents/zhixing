@@ -58,6 +58,14 @@ export const SUB_AGENT_ENABLED_TOOLS = [
   "skill_read",
 ] as const;
 
+/** Task may only delegate tools present in its parent's actual grant.
+ * Log queries require a conversation and the paired, scoped log reader. */
+export function taskChildToolNames(granted: ReadonlySet<string>, conversation: boolean): string[] {
+  const logs = conversation && granted.has("log_search") && granted.has("log_read");
+  return SUB_AGENT_ENABLED_TOOLS.filter(name =>
+    granted.has(name) && (logs || (name !== "log_search" && name !== "log_read"))).sort();
+}
+
 /**
  * 主 agent profile。name 来自本实例的已解析身份投影。
  */

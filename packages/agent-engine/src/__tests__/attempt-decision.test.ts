@@ -3,7 +3,7 @@ import { createTempDir } from "@zhixing-ai/test-utils";
 import { createAgentEngine, FileTransactionalJournal, MemoryJournal, type BudgetLease,
   type FactEvent, type JournalPort, type ModelPort } from "../durable.js";
 import { emptyNormalizedUsage, type PersistedBudgetIntentRecord } from "../contracts.js";
-import { decideAttempt, paymentAction, projectAttempts } from "../attempt-state.js";
+import { decideAttempt, paymentAction, paymentReceipt, projectAttempts } from "../attempt-state.js";
 
 const hold: PersistedBudgetIntentRecord = {
   attemptId: "id", writerEpoch: 1, estimatedInputTokens: 1, effectiveMaxOutputTokens: 3, reservedTokens: 4,
@@ -28,6 +28,15 @@ it("separates attempt outcome, held amount and payer acknowledgement", () => {
   expect(paymentAction({ ...hold, status: "settled" })).toBe("none");
   expect(paymentAction({ ...hold, status: "settled", paymentPending: true })).toBe("pay");
   expect(paymentAction({ ...hold, conservativeSettled: true, paymentPending: true })).toBe("pay");
+  const paid = { ...hold, status: "settled" as const, actualTokens: 3, actualCostMicros: 5 };
+  const pending = { ...paid, paymentPending: true as const };
+  const receipt = { ...paid, kind: "budget_intent" as const };
+  expect(paymentReceipt(pending, receipt)).toBe("outstanding");
+  expect(paymentReceipt(paid, receipt)).toBe("confirmed");
+  for (const other of [{ writerEpoch: 2 }, { attemptId: "other" }, { actualTokens: 2 }, { actualCostMicros: 3 },
+    { status: "released" as const }, { paymentPending: true as const }]) {
+    expect(paymentReceipt(pending, { ...receipt, ...other })).toBeUndefined();
+  }
 });
 
 it("records one retry decision, respecting intervening tools, steering and the original deadline", () => {

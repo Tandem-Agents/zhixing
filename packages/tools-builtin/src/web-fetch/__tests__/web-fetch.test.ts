@@ -193,7 +193,7 @@ describe("graceful degrade", () => {
 describe("distill 主路径", () => {
   it("ctx.llm + prompt → 调用 light.chat 并返回 distill 结果", async () => {
     safeFetchMock.mockResolvedValue(makeFetchResult("<p>Big content here</p>"));
-    const roles = makeRoles([{ type: "text_delta", text: "Distilled answer" }]);
+    const roles = makeRoles([{ type: "text_delta", text: "Distilled answer" }, { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } }]);
     const r = await tool.call(
       { url: "https://x.com/", prompt: "what is this?" },
       makeContext({ llm: roles }),
@@ -205,7 +205,7 @@ describe("distill 主路径", () => {
 
   it("传入 abortSignal 透传到 light.chat", async () => {
     safeFetchMock.mockResolvedValue(makeFetchResult("<p>X</p>"));
-    const chatSpy = vi.fn(async function* (): AsyncGenerator<StreamEvent, void, undefined> {
+    const chatSpy = vi.fn(async function* (_request: Parameters<LLMRoles["light"]["chat"]>[0]): AsyncGenerator<StreamEvent, void, undefined> {
       yield { type: "text_delta", text: "ok" };
     });
     const roles = makeRoles([]);
@@ -215,8 +215,11 @@ describe("distill 主路径", () => {
       { url: "https://x.com/", prompt: "x" },
       makeContext({ llm: roles, abortSignal: ac.signal }),
     );
-    const callArg = chatSpy.mock.calls[0]?.[0] as { abortSignal?: AbortSignal };
-    expect(callArg?.abortSignal).toBe(ac.signal);
+    const sent = chatSpy.mock.calls[0]?.[0];
+    expect(sent?.includeStreamMetadata).toBe(true);
+    expect(sent?.abortSignal?.aborted).toBe(false);
+    ac.abort(Error("cancelled"));
+    expect(sent?.abortSignal?.reason).toBe(ac.signal.reason);
   });
 
   it("light 抛错 → graceful degrade 到 raw + 提示", async () => {
@@ -236,9 +239,18 @@ describe("distill 主路径", () => {
     expect(r.content).toContain("Raw content");
   });
 
+  it("未闭合提炼不交付片段，明确降级为原文", async () => {
+    safeFetchMock.mockResolvedValue(makeFetchResult("<p>Original text</p>"));
+    const llm = makeRoles([{ type: "text_delta", text: "unconfirmed summary" }]);
+    const r = await tool.call({ url: "https://x.com/", prompt: "x" }, makeContext({ llm }));
+    expect(r.content).toContain("distill failed");
+    expect(r.content).toContain("Original text");
+    expect(r.content).not.toContain("unconfirmed summary");
+  });
+
   it("light 返回空 → 退到 raw + 提示", async () => {
     safeFetchMock.mockResolvedValue(makeFetchResult("<p>Raw</p>"));
-    const roles = makeRoles([{ type: "text_delta", text: "   " }]);
+    const roles = makeRoles([{ type: "text_delta", text: "   " }, { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } }]);
     const r = await tool.call(
       { url: "https://x.com/", prompt: "x" },
       makeContext({ llm: roles }),

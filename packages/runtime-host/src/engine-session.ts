@@ -10,13 +10,13 @@ import type {
   ToolActivity,
 } from "@zhixing-ai/agent-engine";
 import { ADVANCEMENT_PROPOSAL_TOOL } from "@zhixing-ai/core/advancement/proposal-identity";
-import { asUsage, runMessages, inputIds } from "./engine-transcript.js";
+import { runMessages, inputIds } from "./engine-transcript.js";
 import { getAbortReason } from "@zhixing-ai/core/interrupt";
-import { modelAttemptUsageId } from "@zhixing-ai/core/contracts";
+import { modelAttemptUsageId, type ModelCallResourceMeter } from "@zhixing-ai/core/contracts";
 import type { RunResult } from "@zhixing-ai/core/types";
-import { AgentError, buildRunRecord, type AgentErrorType, type AgentResult, type Message } from "@zhixing-ai/core/types";
-import { classifyProviderError, getRecoveryStrategy, sanitizeProviderErrorMessage } from "@zhixing-ai/core/resilience";
-import type { RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
+import { modelConsumption, toTokenUsage, AgentError, buildRunRecord, type AgentErrorType, type AgentResult, type Message } from "@zhixing-ai/core/types";
+import { classifyProviderError, getRecoveryStrategy, isResourceBudgetExceeded, sanitizeProviderErrorMessage } from "@zhixing-ai/core/resilience";
+import { runContextStorage, type RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
 import type { RunTurnOptions } from "@zhixing-ai/owner-kernel/types";
 
 export type ControlTests = ReadonlyMap<string, (args: Record<string, unknown>) => string | undefined>;
@@ -65,18 +65,14 @@ export function conversationModelPort(
     steerInFlight: port.steerInFlight?.bind(port),
     formatToolCallId: port.formatToolCallId?.bind(port),
     countInputTokensUpperBound: port.countInputTokensUpperBound?.bind(port),
+    ...((port.beforeStream || options.engineRun?.authorize) && {
+      async beforeStream(request: Parameters<ModelPort["stream"]>[0]) {
+        const ready = await port.beforeStream?.(request);
+        const check = await options.engineRun?.authorize?.();
+        return () => { ready?.(); check?.(); };
+      },
+    }),
     async *stream(request) {
-      try {
-        await options.engineRun?.authorize?.();
-      } catch (error) {
-        yield {
-          type: "stream_error",
-          undelivered: true,
-          retryable: false,
-          error: error instanceof Error ? error : Error("无法核实执行权"),
-        };
-        return;
-      }
       const hold = window.eligible(request.runId, request.priorToolActivity);
       for await (const frame of port.stream(request)) {
         yield hold && frame.type === "tool_call_end" ? { ...frame, release: "after_turn" } : frame;
@@ -125,11 +121,62 @@ export function conversationPolicy(
   };
 }
 
+/** Only live handles belong here. Amounts, attempt identity, deadline and payer stay in the engine. */
+export function scopedMeter(
+  scope: NonNullable<PolicyAuthorizationContext["modelCharges"]>,
+  authorize?: NonNullable<RunTurnOptions["engineRun"]>["authorize"],
+): ModelCallResourceMeter {
+  type Receipt = Awaited<ReturnType<ModelCallResourceMeter["reserve"]>>;
+  const pending = new Map<string, NonNullable<Receipt["close"]>>();
+  return {
+    async reserve({ tokenUpperBound, maxOutputTokens = 0, minOutputTokens, signal }) {
+      const call = await scope.reserve({
+        estimatedInputTokens: tokenUpperBound - maxOutputTokens, effectiveMaxOutputTokens: maxOutputTokens, minOutputTokens, abortSignal: signal,
+      });
+      const close: NonNullable<Receipt["close"]> = async usage => {
+        pending.delete(call.attemptId);
+        await call.finish(usage);
+      };
+      pending.set(call.attemptId, close);
+      return {
+        usageId: call.attemptId, close, observer: call.observer, maxOutputTokens: call.effectiveMaxOutputTokens,
+        async enter(begin) {
+          const check = await authorize?.();
+          return call.enter(begin, check ?? undefined);
+        },
+      };
+    },
+    async consume({ usageId, tokens }) {
+      const close = pending.get(usageId);
+      if (!close) throw new Error("Missing reserved model call");
+      await close({ totalInputTokens: tokens, uncachedInputTokens: tokens, outputTokens: 0,
+        cacheReadTokens: 0, cacheWriteTokens: 0, authoritative: true });
+    },
+  };
+}
+
 export function assignmentBudget(options: RunTurnOptions): BudgetLease {
   const meter = options.modelCallResourceMeter!;
-  const assignmentId = options.assignmentId!;
-  const charge = (attemptId: string, tokens: number) =>
-    meter.consume({ usageId: modelAttemptUsageId(assignmentId, attemptId), tokens });
+  const assignmentId = options.assignmentId;
+  // Only non-recoverable delegated runs need live handles. Assignment
+  // receipts are always addressed by the original run and attempt.
+  type Reservation = Awaited<ReturnType<ModelCallResourceMeter["reserve"]>>;
+  const local = assignmentId ? undefined : new Map<string, Reservation>();
+  const metering = runContextStorage.getStore()?.modelCallMetering;
+  const next = metering?.meter === meter ? metering.nextCallIndex : undefined;
+  const finish = async (id: string, reading: Parameters<NonNullable<Reservation["close"]>>[0], quote: number) => {
+    const receipt = local?.get(id);
+    if (receipt?.close) await receipt.close(reading);
+    else {
+      const charge = reading === "undelivered" ? { tokens: 0 } : modelConsumption(reading, quote);
+      if (charge) {
+        const usageId = assignmentId ? modelAttemptUsageId(assignmentId, id) : receipt?.usageId;
+        if (!usageId) throw new Error("Missing model reservation identity");
+        await meter.consume({ usageId, ...charge });
+      }
+    }
+    local?.delete(id);
+  };
   return {
     authorityId: assignmentId,
     snapshot() {
@@ -137,23 +184,32 @@ export function assignmentBudget(options: RunTurnOptions): BudgetLease {
       return {
         hardBudget: budget !== undefined,
         maxTotalTokens: budget?.leaseMaxTokens,
-        consumedTokens: budget?.committedTokens ?? 0,
-        reservedPendingTokens: 0,
+        consumedTokens: (budget?.committedTokens ?? 0) - (budget?.pendingTokens ?? 0),
+        reservedPendingTokens: budget?.pendingTokens ?? 0,
         consumedCostMicros: 0,
         reservedPendingCostMicros: 0,
       };
     },
     async reserve(request) {
       const tokens = request.estimatedInputTokens + request.effectiveMaxOutputTokens;
-      await meter.reserve({ attemptId: request.attemptId, tokenUpperBound: tokens });
-      return { granted: true, reservedTokens: tokens };
+      const key = { attemptId: request.attemptId, ...(!assignmentId && next && { callIndex: next() }) };
+      try {
+        const receipt = await meter.reserve({ ...key, tokenUpperBound: tokens, signal: request.abortSignal,
+          maxOutputTokens: request.effectiveMaxOutputTokens, minOutputTokens: request.effectiveMaxOutputTokens });
+        local?.set(request.attemptId, receipt);
+        return { granted: true, reservedTokens: tokens, enter: receipt.enter, observer: receipt.observer };
+      } catch (error) {
+        // A protocol refusal certifies that this identity has no hold.
+        // Unknown transport outcomes still require withdrawal by the original key.
+        if (!isResourceBudgetExceeded(error)) throw error;
+        return { granted: false, reason: "budget_exceeded", reservedTokens: 0 };
+      }
     },
-    async settle({ attemptId, usage, terminalUsageMissing }) {
-      // A contacted attempt without a final bill keeps its reservation. Only proven non-delivery releases it.
-      if (terminalUsageMissing || !usage?.authoritative) return;
-      await charge(attemptId, usage.totalInputTokens + usage.outputTokens);
+    settle({ attemptId, usage, terminalUsageMissing, reservedTokens }) {
+      const reading = terminalUsageMissing && usage ? { ...usage, authoritative: false } : usage;
+      return finish(attemptId, reading, reservedTokens ?? (terminalUsageMissing ? Infinity : 0));
     },
-    releaseUndelivered: (attemptId) => charge(attemptId, 0),
+    releaseUndelivered: (attemptId) => finish(attemptId, "undelivered", 0),
   };
 }
 
@@ -228,7 +284,7 @@ export function projectTerminal(
     options.turnContext?.turnOrigin?.enabledControls,
   );
   const last = newMessages.findLast((message) => message.role === "assistant");
-  const usage = asUsage(terminal.usage);
+  const usage = toTokenUsage(terminal.usage);
   const proposal =
     terminal.status === "completed" &&
     terminal.settlements.some(

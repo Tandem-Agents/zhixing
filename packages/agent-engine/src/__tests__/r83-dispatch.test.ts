@@ -82,6 +82,15 @@ it.each(["snapshot", "lookup", "unstarted"])("checks the last termination bindin
   } });
 });
 
+async function waitForPark(engine: ReturnType<typeof createAgentEngine>, id: string, cursor = 0) {
+  for await (const row of engine.observe("r", cursor)) {
+    if (row.event.type !== "run_parked") continue;
+    expect(row.event.requestIdOrJobId).toBe(id);
+    return row.cursor;
+  }
+  throw Error("Run ended before parking for " + id);
+}
+
 it.each(["hot", "resumed"])("permits only a disjoint observation after an unknown write (%s)", async stage => {
   const journal = new FileTransactionalJournal({ rootDir: await createTempDir("r83-effects") });
   const ran: string[] = [];
@@ -100,7 +109,7 @@ it.each(["hot", "resumed"])("permits only a disjoint observation after an unknow
   const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
   let run = await engine.open("r", { target, input: "go", ...spec }, "i");
   if (stage === "resumed") {
-    await expect.poll(async () => (await journal.snapshot("r"))?.parked).toBe(true);
+    await waitForPark(engine, approve.requestId);
     await engine.submit("r", "yes", approve);
     run = await engine.resume("r", spec);
   }
@@ -169,11 +178,12 @@ it("does not renew a job lease when a queued note wakes it", async () => {
   }];
   const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
   await engine.open("r", { target, input: "go", tools }, "i");
-  await expect.poll(async () => (await journal.snapshot("r"))?.parked).toBe(true);
+  const cursor = await waitForPark(engine, "j");
   const original = (await journal.getParkedState("r"))!.pendingExternalJobs[0]!;
   await engine.submit("r", "note", { type: "append_input", parts: [{ type: "text", text: "note" }] });
   await engine.resume("r", { tools });
-  await expect.poll(async () => checks && (await journal.snapshot("r"))?.parked).toBe(true);
+  await waitForPark(engine, "j", cursor);
+  expect(checks).toBeGreaterThan(0);
   expect((await journal.getParkedState("r"))!.pendingExternalJobs).toEqual([original]);
   await engine.submit("r", "result", { type: "external_job_result", jobId: "j", callKey: original.callKey,
     outcome: { kind: "completed", content: "done" }, writerStopped: true });

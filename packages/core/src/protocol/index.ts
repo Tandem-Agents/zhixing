@@ -134,6 +134,7 @@ export {
   assertPrefixedUlid,
   isPrefixedUlid,
   isProtocolIdentifier,
+  isTokenUsageShape,
   MAX_PROTOCOL_IDENTIFIER_LENGTH,
   validateProtocolVersion,
 } from "./validation.js";

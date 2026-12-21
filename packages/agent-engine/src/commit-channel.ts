@@ -1,7 +1,7 @@
-import { UnconfirmedJournalAppend, appendCommandBatch, definitiveAppendError, inspectOutcome, JournalOperationFailure, readJournalCommandReceipt, readDecisionSnapshot, type JournalAppendAttempt } from "./journal-state-reducer.js";
+import { setImmediate as yieldTurn, setTimeout as wait } from "node:timers/promises";
+import { UnconfirmedJournalAppend, appendCommandBatch, checkCommandAdmission, definitiveAppendError, inspectOutcome, JournalOperationFailure, nextControlSeq, readDecisionSnapshot, type JournalAppendAttempt } from "./journal-state-reducer.js";
+import { journalResources } from "./resource-lock.js";
 import {
-  CommandAlreadyAdmittedExternallyError,
-  IdempotencyConflictError,
   VersionConflictError,
   StaleWriterEpochError,
   type CanonicalItem,
@@ -13,7 +13,7 @@ import {
   type ToolSettlementItem,
 } from "./contracts.js";
 import type { DualSpeedEventHub } from "./memory-journal.js";
-import { paymentAction } from "./attempt-state.js";
+import { paymentReceipt } from "./attempt-state.js";
 
 export { CommandAlreadyAdmittedExternallyError } from "./contracts.js";
 
@@ -39,6 +39,100 @@ export interface PendingOutcomeCommit {
 }
 
 type QueuedOutcome = PendingOutcomeCommit & { attempted?: JournalAppendAttempt };
+
+const COMMIT_WAIT_MS = 3_000;
+
+/** The caller owns a command until confirmation. A driver can also retry
+ * a known outcome at its original position before relinquishing it. */
+export async function commitResult<T>(owner: "driver" | "caller", send: () => Promise<T>): Promise<T> {
+  const until = performance.now() + COMMIT_WAIT_MS;
+  let version = -1, pause = 2;
+  for (;;) {
+    try { return await send(); }
+    catch (error) {
+      if (performance.now() >= until) throw error;
+      if (error instanceof VersionConflictError) {
+        // The original stream is gone. A late payer must not retry its
+        // recorded position against a future run with the same name.
+        if (error.actualVersion === -1 && error.expectedVersion >= 0) throw error;
+        if (error.actualVersion > version) {
+          version = error.actualVersion;
+          continue;
+        }
+      } else if (owner === "caller" || definitiveAppendError(error)) throw error;
+      await wait(pause);
+      pause = Math.min(100, pause * 2);
+    }
+  }
+}
+
+/** Derive only missing facts. A retry (including a lost acknowledgement)
+ * always reads the committed projection before making another proposal.
+ * Undefined means the dispatch is ineligible, [] means it is already recorded. */
+type Receipt = (head: JournalRunSnapshot) => readonly JournalRecord["entry"][] | undefined;
+type ReceiptResult = "recorded" | "inapplicable";
+type PendingReceipts = Map<Receipt, (result: ReceiptResult) => void>;
+const undelivered = new WeakMap<object, Map<string, PendingReceipts>>();
+
+async function submitReceipt(journal: JournalPort, runId: string, prepare: Receipt) {
+  const head = await readDecisionSnapshot(journal, runId, undefined, true);
+  const entries = head && prepare(head);
+  if (!head || !entries) return "inapplicable" as const;
+  if (entries.length) {
+    const { version, writerEpoch: epoch } = head;
+    try { await journal.append(runId, version, epoch, entries); }
+    catch (error) {
+      if (definitiveAppendError(error) ||
+          await inspectOutcome(journal, runId, { version, epoch, entries }) !== "committed") throw error;
+    }
+  }
+  return "recorded" as const;
+}
+
+export function waitForReceipt<T>(work: Promise<T>) {
+  const cancel = new AbortController();
+  const deadline = wait(COMMIT_WAIT_MS, undefined, { signal: cancel.signal }).catch(() => undefined);
+  return Promise.race([work, deadline]).finally(() => cancel.abort());
+}
+
+/** A caller can stop waiting without retiring the evidence. Only its origin
+ * retries. A new port can help immediately, even during a stalled original
+ * read. Each proposal rechecks the ledger, never repeats the business action. */
+export function deliverReceipts(journal: JournalPort, runId: string, add?: Receipt,
+  onSettled?: (result: ReceiptResult) => void | Promise<void>) {
+  const authority = journalResources(journal);
+  let runs = undelivered.get(authority);
+  let pending = runs?.get(runId);
+  if (!pending && !add) return;
+  if (!runs) undelivered.set(authority, runs = new Map());
+  if (!pending) runs.set(runId, pending = new Map());
+  const deliver = async (receipt: Receipt) => {
+    let pause = 2, version = -1;
+    while (pending.has(receipt)) {
+      try {
+        const result = await submitReceipt(journal, runId, receipt);
+        const finish = pending.get(receipt);
+        if (pending.delete(receipt) && !pending.size) runs.delete(runId);
+        return finish?.(result);
+      } catch (error) {
+        if (!add || !pending.has(receipt)) return;
+        if (error instanceof VersionConflictError && error.actualVersion > version) {
+          version = error.actualVersion;
+          await yieldTurn();
+        } else {
+          await wait(pause, undefined, { ref: false });
+          pause = Math.min(1_000, pause * 2);
+        }
+      }
+    }
+  };
+  if (!add) return waitForReceipt(Promise.all(Array.from(pending.keys(), deliver)));
+  const work = new Promise<ReceiptResult>(resolve => {
+    pending.set(add, resolve);
+    void deliver(add);
+  });
+  return waitForReceipt(onSettled ? work.then(async result => { await onSettled(result); return result; }) : work);
+}
 
 /**
  * Single authoritative per-run serialized journal commit channel.
@@ -138,15 +232,22 @@ export class RunCommitChannel {
     return this.journal.snapshot(this.runId);
   }
 
-  jobSnapshot(withDispatch = false) {
+  decisionSnapshot(withDispatch = false) {
     return readDecisionSnapshot(this.journal, this.runId, undefined, withDispatch);
   }
 
-  /** The outcome stays queued on failure. A newer owner may already hold the
-   * journal, in which case the caller must forward any verified stop separately. */
-  async commitWriterOutcome(entries: readonly JournalRecord["entry"][]): Promise<void | false> {
-    try { await this.commitKnownOutcome(entries); }
-    catch { return false; }
+  /** An execution guard can still send proof when its driver loses the run. */
+  commitWriterOutcome(entries: readonly JournalRecord["entry"][], onCommitted?: () => void): Promise<void | false> {
+    return this.commitConfirmedOutcome(entries, onCommitted).catch(() => false as const);
+  }
+
+  /** Retry the original queued position. A transient failure does not turn
+   * a normal completion into a second, late result. */
+  async commitConfirmedOutcome(entries: readonly JournalRecord["entry"][], onCommitted?: () => void): Promise<void> {
+    const batch = { entries, onCommitted };
+    this._pendingOutcomes.push(batch);
+    try { await commitResult("driver", () => this.flushPendingOutcomes()); }
+    catch (error) { if (this._pendingOutcomes.includes(batch)) throw error; }
   }
 
   /**
@@ -275,34 +376,18 @@ export class RunCommitChannel {
     });
   }
 
-  /**
-   * Append a fact and its optional evidence under the per-run control lock without propagating unhandled
-   * rejections during post-terminal budget reconciliation.
-   */
-  async appendFactLocked(buildFact: (seq: number) => FactEvent, evidence?: JournalRecord["entry"]): Promise<void> {
+  deliver(receipt: Receipt) {
+    return deliverReceipts(this.journal, this.runId, receipt);
+  }
+
+  async appendFactLocked(buildFact: (seq: number) => FactEvent): Promise<void> {
+    const event = buildFact(this.nextSeq());
     try {
-      await this.withControlLock(async () => {
-        const fact = buildFact(this.nextSeq());
-        await this.commitEntries([{ kind: "fact", event: fact }, ...(evidence ? [evidence] : [])]);
-      });
+      await this.withControlLock(() => this.commitEntries([{ kind: "fact", event }]));
     } catch {
-      if (evidence?.kind !== "budget_intent") return;
-      // Releasing an anonymous handle or a later writer can advance the sealed version.
-      // Only append a missing receipt for the original hold. Never recreate an evicted run.
-      for (let retry = 0; retry < 3; retry++) {
-        try {
-          const snap = await this.journal.snapshot(this.runId);
-          const hold = snap?.budgetIntents?.[evidence.attemptId];
-          if (!snap?.closed || !hold || hold.writerEpoch !== evidence.writerEpoch ||
-              paymentAction(hold) === "none") return;
-          const seq = Math.max(this._nextSeq, snap.facts.at(-1)?.seq ?? 0) + 1;
-          const event = { ...buildFact(seq), version: snap.version + 1 };
-          await this.journal.append(this.runId, snap.version, snap.writerEpoch, [{ kind: "fact", event }, evidence]);
-          return;
-        } catch {
-          // A dropped acknowledgement is checked against the same attempt before retrying.
-        }
-      }
+      await this.deliver(head => head.facts.some(f => f.type === event.type &&
+        "attemptId" in f && "attemptId" in event && f.attemptId === event.attemptId) ? [] :
+        [{ kind: "fact", event: { ...event, seq: nextControlSeq(head), version: head.version + 1 } }]);
     }
   }
 
@@ -470,10 +555,12 @@ export class RunCommitChannel {
         }
         // Same-authority cross-engine governance/control-plane commits (even if `compactRun` pruned
         // raw `doc.records`!) legitimately advance `version` under the SAME writerEpoch without fencing.
-        const [snap, rawDelta] = await Promise.all([
+        const [head, rawDelta] = await Promise.all([
           this.journal.snapshot(this.runId),
           this.journal.read(this.runId, baseVersion),
         ]);
+        const snap = head && !head.budgetIntents && rawDelta.some(r => r.entry.kind === "budget_intent")
+          ? await readDecisionSnapshot(this.journal, this.runId, head, true) : head;
         const delta = snap
           ? rawDelta.filter((rec) => rec.version > baseVersion && rec.version <= snap.version)
           : [];
@@ -484,7 +571,7 @@ export class RunCommitChannel {
           snap.version <= baseVersion ||
           (entries.some((e) => e.kind === "fact" && e.event.type === "run_opened") &&
             snap.facts.some((f) => f.type === "run_opened")) ||
-          !delta.every((rec) => isSafeSameEpochExternalRecord(rec.entry))
+          !delta.every((rec) => isSafeSameEpochExternalRecord(rec.entry, snap))
         ) {
           throw err;
         }
@@ -492,34 +579,7 @@ export class RunCommitChannel {
         this._onExternalRecords?.(delta, snap, baseVersion);
         this.syncExternalSnapshot(snap, delta);
 
-        // If this batch is an initial command admission (has `command_receipt`, no `canonical` or
-        // `notification_consumed`), re-check authoritative command ownership on disk BEFORE retrying
-        // so concurrent same-ID submits NEVER double-admit or mask digest conflicts!
-        const isPostConsumptionUpdate = entries.some(
-          (entry) => entry.kind === "canonical" || entry.kind === "notification_consumed",
-        );
-        if (!isPostConsumptionUpdate) {
-          const cmdReceiptEntry = entries.find(
-            (entry): entry is Extract<JournalRecord["entry"], { kind: "command_receipt" }> =>
-              entry.kind === "command_receipt",
-          );
-          if (cmdReceiptEntry) {
-            const persistedCmd = await readJournalCommandReceipt(
-              this.journal,
-              this.runId,
-              cmdReceiptEntry.commandId,
-            );
-            if (persistedCmd) {
-              if (persistedCmd.digest !== cmdReceiptEntry.digest) {
-                throw new IdempotencyConflictError(cmdReceiptEntry.commandId);
-              }
-              throw new CommandAlreadyAdmittedExternallyError(
-                cmdReceiptEntry.commandId,
-                persistedCmd.receipt,
-              );
-            }
-          }
-        }
+        await checkCommandAdmission(this.journal, this.runId, entries);
 
         // If this batch was attempting to seal `run_terminal` and external same-epoch state (in
         // `delta` OR surviving in `snap` after `compactRun`!) invalidated the draft, NEVER commit!
@@ -573,10 +633,11 @@ function collectOrderedExternalFactsInWindow(
   return [...byKey.values()].sort((a, b) => a.version - b.version || a.seq - b.seq);
 }
 
-function isSafeSameEpochExternalRecord(entry: JournalRecord["entry"]): boolean {
+function isSafeSameEpochExternalRecord(entry: JournalRecord["entry"], snap: JournalRunSnapshot): boolean {
   if (
     entry.kind === "compacted_outcome" ||
-    (entry.kind === "budget_intent" && entry.status === "pending" && entry.undelivered === true) ||
+    (entry.kind === "budget_intent" && ((entry.status === "pending" && entry.undelivered === true) ||
+      paymentReceipt(snap.budgetIntents?.[entry.attemptId], entry) === "confirmed")) ||
     entry.kind === "buffered_notification" ||
     (entry.kind === "notification_consumed" && entry.slot?.kind === "approval" &&
       entry.slot.requestId === entry.requestId && entry.commandId !== undefined) ||
@@ -587,6 +648,9 @@ function isSafeSameEpochExternalRecord(entry: JournalRecord["entry"]): boolean {
   }
   if (entry.kind === "fact") {
     return (
+      (entry.event.type === "budget_updated" && !entry.event.attemptId && !entry.event.usageDelta && !entry.event.retry) ||
+      entry.event.type === "budget_revocation_failed" ||
+      entry.event.type === "budget_revocation_pending" ||
       entry.event.type === "subrun_detached_from_parent" ||
       entry.event.type === "subrun_promoted_to_background" ||
       entry.event.type === "cancel_accepted" ||

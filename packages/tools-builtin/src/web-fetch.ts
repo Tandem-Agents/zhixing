@@ -207,15 +207,18 @@ async function distill(
   }
 
   try {
+    const { light } = context.llm;
+    const prompt = parsed.prompt;
     const summary = await collectStream(
-      context.llm.light.chat({
+      abortSignal => light.chat({
+        includeStreamMetadata: true,
         systemPrompt: DISTILL_SYSTEM_PROMPT,
-        messages: [userMessage(buildDistillPrompt(parsed.url, content, parsed.prompt))],
+        messages: [userMessage(buildDistillPrompt(parsed.url, content, prompt))],
         tools: [],
         // 蒸馏是 light 角色的 I/O 边界调用 → 遵循用户对 light 的思考配置
         // （装配期已校验兜底）。缺省 = 不发思考参数，服务端默认。
         thinking: context.roleThinking?.light,
-        ...(context.abortSignal !== undefined && { abortSignal: context.abortSignal }),
+        abortSignal,
       }),
       MAX_RAW_CHARS, context.abortSignal,
     );

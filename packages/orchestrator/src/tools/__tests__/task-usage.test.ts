@@ -87,7 +87,7 @@ describe("parseTaskUsageFromMessages", () => {
       "research",
       makeChildResult({
         status: "aborted",
-        abortReason: { kind: "parent-abort" },
+        abortReason: { kind: "parent-abort", parentReason: null },
       }),
     );
 
@@ -161,3 +161,18 @@ function makeContractMessages(
     taskResultMsg("task-1", toolResult.content, toolResult.isError),
   ];
 }
+
+it("keeps each Task's own usage after a provider reuses the previous id", () => {
+  const rows = parseTaskUsageFromMessages([
+    taskUseMsg("p", "lost"),
+    taskUseMsg("p", "first"), taskResultMsg("p", makeUsageTag(7)),
+    taskUseMsg("p", "second"), taskResultMsg("p", makeUsageTag(13)),
+  ]);
+  expect(rows.map(({ index, description, tokens }) => [index, description, tokens]))
+    .toEqual([[2, "first", 7], [3, "second", 13]]);
+});
+
+it("includes unattributed usage in the Task receipt without moving it into input", () => {
+  const result = makeChildResult({ usage: { inputTokens: 0, outputTokens: 2, unattributedTokens: 8998 } });
+  expect(parseTaskUsageFromMessages(makeContractMessages("run", result))[0]?.tokens).toBe(9000);
+});

@@ -211,7 +211,7 @@ describe("whole-module job capability probe", () => {
       });
       expect(asked).toEqual([{ environment: {}, tools: ["web_fetch"] }]);
       expect(prepared.environment).not.toHaveProperty("workspace");
-      const frozen = prepared.policy.permissionSnapshot.rules;
+      const frozen = prepared.policy.permissionSnapshot.rules.map(rule => ({ ...rule, lastMatchedAt: 0, matchCount: 0 }));
 
       // 执行端只用已验冻结快照匹配（不并入本地规则）
       const source = executor.runtime.bind({}).create(runtimeRequest).permissionRuleSource;
@@ -250,6 +250,11 @@ describe("whole-module job capability probe", () => {
       );
       for (const name of ["read","bash","task_list"])
         await expect(f.prepare([name])).rejects.toThrow("no compatible executor");
+      await expect(f.prepare(["Task"])).rejects.toThrow("no compatible executor");
+      await expect(f.prepare(["Task", "mcp__alpha__lookup"])).rejects.toThrow("no compatible executor");
+      const task = (await f.prepare(["Task", "web_fetch"])).policy.manifestCapabilities;
+      expect(task.tools).toEqual(["Task", "web_fetch"]);
+      expect((await f.issueRuntime(task)).tools.sort()).toEqual(task.tools);
       expect((await f.prepare(["web_fetch"])).policy.manifestCapabilities.tools).toEqual(["web_fetch"]);
       expect((await f.prepare([])).policy.manifestCapabilities.tools).toEqual([]);
     } finally {

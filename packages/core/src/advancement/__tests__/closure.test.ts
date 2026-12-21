@@ -159,6 +159,13 @@ describe("buildClosureFacts", () => {
     ]);
   });
 
+  it("合并不同尝试的未分项用量，保留已知输入输出", () => {
+    const usage = { inputTokens: 1, outputTokens: 2, unattributedTokens: 7 };
+    const totals = sumAdvancementUsage([review({ id: "r", runIndex: 0, usage: { judge: usage, run: usage } })]);
+    expect(totals.totalTokens).toBe(20);
+    expect(totals.run).toMatchObject(usage);
+  });
+
   it("usage 合计沿 review 序列累加两半快照", () => {
     const runs = [
       review({

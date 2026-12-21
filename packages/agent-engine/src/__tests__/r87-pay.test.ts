@@ -26,6 +26,65 @@ function external(account: InMemoryBudgetLease): BudgetLease {
 const model: ModelPort = { canContinue: () => false, countInputTokensUpperBound: () => 3,
   async *stream() { yield { type: "turn_end", stopReason: "end_turn", usage }; } };
 
+it.each([
+  ["private", 5], ["private", 8], ["alias", 5], ["alias", 8],
+] as const)("rechecks the paying account after reservation on %s with a first charge of %i", async (mode, amount) => {
+  const account = lease(10), ready = gate(), settle = gate(), waiting = gate(), go = gate();
+  const sent: string[] = [];
+  const open = (id: string) => createAgentEngine({
+    journal: mode === "private" ? undefined : new MemoryJournal(),
+    modelPort: {
+      ...model,
+      async beforeStream() { if (id === "b") { waiting.open(); await go.wait; } },
+      async *stream() {
+        sent.push(id);
+        if (id === "a") { ready.open(); await settle.wait; }
+        yield { type: "turn_end", stopReason: "end_turn", usage: id === "b" ? usage :
+          { ...usage, totalInputTokens: amount - 2, cacheReadTokens: amount - 5 } };
+      },
+    },
+  }).open(id, { ...spec, governance: { budgetLease: mode === "private" ? account : external(account) } }, id);
+
+  const a = await open("a");
+  await ready.wait;
+  const b = await open("b");
+  try {
+    await waiting.wait;
+    expect(account.snapshot().reservedPendingTokens).toBe(10);
+    settle.open();
+    await a.waitForTerminal();
+    expect(account.snapshot()).toMatchObject({ consumedTokens: amount, reservedPendingTokens: 5 });
+  } finally { settle.open(); go.open(); }
+  expect((await b.waitForTerminal()).status).toBe(amount === 5 ? "completed" : "limit_exceeded");
+  expect(sent).toEqual(amount === 5 ? ["a", "b"] : ["a"]);
+  expect(account.snapshot()).toMatchObject({ consumedTokens: amount === 5 ? 10 : 8, reservedPendingTokens: 0 });
+});
+
+it.each([2, 3])("counts a shared hold once when another journal spends %i before entry", async outside => {
+  const account = lease(10), journal = new MemoryJournal(), ready = gate(), release = gate();
+  const sent: string[] = [];
+  const open = (id: string, store: MemoryJournal, budgetLease: BudgetLease, tokens: number) =>
+    createAgentEngine({ journal: store, modelPort: {
+      ...model, countInputTokensUpperBound: () => tokens - 2,
+      async beforeStream() { if (id === "queued") { ready.open(); await release.wait; } },
+      async *stream() {
+        sent.push(id);
+        yield { type: "turn_end", stopReason: "end_turn",
+          usage: { ...usage, totalInputTokens: tokens - 2, uncachedInputTokens: tokens - 2 } };
+      },
+    } }).open(id, { ...spec, governance: { budgetLease } }, id);
+  const queued = await open("queued", journal, account, 5);
+  try {
+    await ready.wait;
+    expect((await (await open("shared", journal, lease(10), 3)).waitForTerminal()).status).toBe("completed");
+    expect((await (await open("other", new MemoryJournal(), account, outside)).waitForTerminal()).status).toBe("completed");
+    expect(account.snapshot()).toMatchObject({ consumedTokens: outside, reservedPendingTokens: 5 });
+  } finally { release.open(); }
+  expect((await queued.waitForTerminal()).status).toBe(outside === 2 ? "completed" : "limit_exceeded");
+  expect(sent).toEqual(outside === 2 ? ["shared", "other", "queued"] : ["shared", "other"]);
+  expect(account.snapshot().reservedPendingTokens).toBe(0);
+});
+
 it.each([3, 5, 8])("charges the known %i tokens while the external acknowledgement is delayed", async amount => {
   const journal = new MemoryJournal();
   const entered = gate(), resume = gate();
@@ -67,11 +126,12 @@ it.each([3, 5, 8])("charges the known %i tokens while the external acknowledgeme
   expect(account.snapshot().consumedTokens).toBe(amount === 3 ? 10 : amount);
 });
 
-it.each(["retry", "forbid", "release"])("records response before waiting for %s", async mode => {
+it.each(["retry", "forbid", "release", "repeated release"])("records response before waiting for %s", async mode => {
   const journal = new MemoryJournal(), entered = gate(), leave = gate(), account = lease(100);
   const bills: Array<[string, number | undefined]> = [];
-  const waiting = mode === "release";
-  let releases = 0;
+  const waiting = mode.endsWith("release");
+  const repeat = gate(), finish = gate();
+  const releases: string[] = [];
   const payer: BudgetLease = {
     ...external(account),
     async settle(input) {
@@ -80,7 +140,9 @@ it.each(["retry", "forbid", "release"])("records response before waiting for %s"
       account.settle(input);
     },
     async releaseUndelivered(id) {
-      if (++releases === 1 && waiting) { entered.open(); await leave.wait; }
+      const contact = releases.push(id);
+      if (contact === 1 && waiting) { entered.open(); await leave.wait; }
+      if (contact === 2 && mode === "repeated release") { repeat.open(); await finish.wait; }
       account.releaseUndelivered(id);
     },
   };
@@ -103,16 +165,21 @@ it.each(["retry", "forbid", "release"])("records response before waiting for %s"
     const modelResult = (await journal.snapshot("r"))!.facts.find(f => f.type === "budget_updated" && f.retry);
     expect(modelResult).toBeDefined();
     const replacement = await create().resume("r", { governance });
+    if (mode === "repeated release") await repeat.wait;
     leave.open();
     const t = await replacement.waitForTerminal();
     expect(t.status).toBe(mode === "forbid" ? "failed" : "completed");
     expect(calls).toHaveLength(mode === "forbid" ? 1 : 2);
     if (calls[1]) expect(calls[1] - calls[0]!).toBeGreaterThanOrEqual(280);
     expect(t.usage.totalInputTokens).toBe(mode === "retry" ? 6 : 3);
+    if (mode === "repeated release") {
+      expect(releases).toEqual([releases[0], releases[0]]);
+      expect((await journal.snapshot("r"))!.budgetIntents![releases[0]!]!.status).toBe("released");
+    }
     if (waiting) expect(bills).toHaveLength(1);
     else expect(bills.filter(([id]) => id === bills[0]![0]).every(([, n]) => n === 3)).toBe(true);
     await original.waitForTerminal();
-  } finally { leave.open(); }
+  } finally { leave.open(); finish.open(); }
 }, 10_000);
 
 it.each(["before", "held", "lost", "sent"])("cold takeover at the joint reservation cut (%s)", async point => {
@@ -179,13 +246,15 @@ it.each(["before", "held", "lost", "sent"])("cold takeover at the joint reservat
   }
 }, 15000);
 
-it.each(["cancel", "deadline", "failure"])("keeps the closed turn and higher charge during external payment (%s)", async mode => {
+it.each(["cancel", "deadline", "failure", "contended", "reattached"])("keeps the closed turn and higher charge during external payment (%s)", async mode => {
   const journal = new MemoryJournal(), account = lease(100);
-  const entered = gate(), release = gate();
+  const entered = gate(), release = gate(), contacted = gate(), finish = gate();
+  const ids: string[] = [];
   let paid = 0, revoked = 0;
   const payer: BudgetLease = {
     ...external(account),
     async settle(payment) {
+      if (ids.push(payment.attemptId) === 2) { contacted.open(); await finish.wait; return; }
       entered.open();
       if (mode === "failure") throw new Error("payment unavailable");
       await release.wait;
@@ -202,24 +271,52 @@ it.each(["cancel", "deadline", "failure"])("keeps the closed turn and higher cha
     ...(mode === "deadline" && { limits: { deadlineMs: 250 } }) }, "input");
   try {
     await entered.wait;
-    if (mode === "cancel") await engine.submit("r", "stop", { type: "cancel" });
+    const cancel = mode === "cancel" || mode === "contended" || mode === "reattached";
+    if (cancel) await engine.submit("r", "stop", { type: "cancel" });
     const terminal = await handle.waitForTerminal();
-    expect(terminal.status).toBe(mode === "deadline" ? "limit_exceeded" : mode === "cancel" ? "cancelled" : "failed");
+    expect(terminal.status).toBe(mode === "deadline" ? "limit_exceeded" : cancel ? "cancelled" : "failed");
     expect(terminal.finalOutputText).toBe("answer");
     await vi.waitFor(() => expect(engine.getActiveDriverCount?.()).toBe(0));
     const charge = async () => Object.values((await journal.snapshot("r"))!.budgetIntents!)[0]!;
     const pending = await charge();
     expect(pending).toMatchObject({ status: "reserved", paymentPending: true, reservedTokens: 23, reservedCostMicros: 23 });
     expect(pending.reconcileDeadlineMs).toBeGreaterThan(Date.now());
+    let advanced = 0;
+    if (mode === "contended") {
+      const peer = createAgentEngine({ journal, modelPort: model }), append = journal.append.bind(journal);
+      journal.append = async (...args) => {
+        if (advanced < 6 && args[3].some(e => e.kind === "budget_intent" && e.status === "settled")) {
+          const closed = await peer.submit("r", "note-" + ++advanced, { type: "append_input", parts: [{ type: "text", text: "note" }] });
+          expect(closed.status).toBe("run_closed");
+        }
+        return append(...args);
+      };
+    }
+    const attached = mode === "reattached" && createAgentEngine({ journal, modelPort: model }).resume("r", {
+      governance: { budgetLease: payer },
+    });
+    if (attached) await contacted.wait;
     release.open();
+    if (attached) {
+      expect(await (await attached).waitForTerminal()).toEqual(terminal);
+      expect(ids).toEqual([pending.attemptId, pending.attemptId]);
+    }
     if (mode !== "failure") {
       await vi.waitFor(async () => expect(await charge()).toMatchObject({ status: "settled", actualTokens: 23 }));
+      if (mode === "contended") {
+        expect(advanced).toBe(6);
+        expect((await charge()).paymentPending).toBeUndefined();
+        journal.pruneClosedRuns(0);
+        const next = createAgentEngine({ journal, modelPort: model });
+        expect(await (await next.resume("r", { governance: { budgetLease: payer } })).waitForTerminal()).toEqual(terminal);
+        expect(Object.values((await journal.snapshot("r"))!.budgetIntents!).filter(hold => hold.paymentPending)).toEqual([]);
+      }
       expect(paid).toBe(1);
       expect(account.snapshot().consumedTokens).toBe(23);
     }
     expect(revoked).toBe(0);
     expect((await journal.snapshot("r"))?.terminal).toEqual(terminal);
-  } finally { release.open(); }
+  } finally { release.open(); finish.open(); }
 });
 
 it.each(["unavailable", "lost", "expired", "explicit", "default", "pruned"])("reconciles a sealed external charge once after %s", async mode => {

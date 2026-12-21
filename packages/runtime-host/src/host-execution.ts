@@ -11,10 +11,13 @@ import {
   type FileTransactionalJournal,
   type ModelPort,
   computeFrozenRequestUpperBoundTokens,
+  requestContainsMediaParts,
 } from "@zhixing-ai/agent-engine/durable";
 import {
   buildRunRecord,
   copyProviderMetadata,
+  ModelResponse,
+  toTokenUsage,
   extractText,
   type LLMProvider,
   type RunResult,
@@ -32,17 +35,20 @@ import {
 import type { RunTurnOptions } from "@zhixing-ai/owner-kernel/types";
 import { buildCompactSummaryPair } from "@zhixing-ai/core/context";
 import { bindDelivery, type Delivery } from "./delivery.js";
+import { scopedMeter } from "./engine-session.js";
 import { bindTools, type ToolAdapter } from "./host-tools.js";
 import { observeTask, taskName } from "./foreground.js";
 import { executeBoundRun, executionAuthority, deliverTerminal } from "./engine-driver.js";
-import { openingMessages, modelTarget, runMessages } from "./engine-transcript.js";
+import { digest, openingMessages, modelTarget, runMessages } from "./engine-transcript.js";
 
 export interface ExecutionPorts {
   readonly model: (
     provider: LLMProvider,
-    options: { thinking?: ThinkingConfig; project?: RuntimeInvocation["project"] },
+    options: { thinking?: ThinkingConfig; project?: RuntimeInvocation["project"];
+      beforeSend?: (request: import("@zhixing-ai/core/types").ChatRequest) => Promise<void> },
   ) => ModelPort;
   readonly tools: ToolAdapter;
+  readonly readEffectReceipt?: CreateAgentEngineOptions["readEffectReceipt"];
   readonly journal?: FileTransactionalJournal;
   readonly spillPort?: CreateAgentEngineOptions["spillPort"];
   readonly locks?: CreateAgentEngineOptions["lockCoordinator"];
@@ -53,7 +59,7 @@ export function createRuntimeExecution(ports: ExecutionPorts): RuntimeExecution 
   const { journal } = ports;
   return {
     ...(journal && {
-      authority: executionAuthority(journal, ports.spillPort),
+      authority: executionAuthority(journal, ports.spillPort, ports.readEffectReceipt),
       async deliver(envelope: RuntimeInvocation["envelope"]) {
         const input = envelope.modelInput.messages.at(-1);
         if (!input || input.role !== "user") throw Error("缺少已封存委托的输入");
@@ -68,50 +74,89 @@ function runOptions(envelope: RuntimeInvocation["envelope"]): RunTurnOptions {
   return { ...envelope.identity, ...envelope.control, ...envelope.correctness };
 }
 
+function beforeSend(request: RuntimeInvocation, child = false) {
+  return async (current: import("@zhixing-ai/core/types").ChatRequest) => {
+    const bus = child ? runContextStorage.getStore()?.bus : request.eventBus;
+    await bus?.emit("llm:request_start", {
+      model: current.model,
+      messageCount: current.messages.length,
+      messages: current.messages,
+      systemPrompt: current.systemPrompt,
+      hasTools: !!current.tools?.length,
+      tools: current.tools ?? [],
+    });
+  };
+}
+
 function observingProvider(request: RuntimeInvocation, child = false): LLMProvider {
   const { provider } = request;
   return {
     id: provider.id,
     models: provider.models,
     ...copyProviderMetadata(provider),
-    async *chat(input) {
-      const current = input;
+    // The resolved role may override a catalogue default. Preserve any
+    // explicit connection constraint along with the run-level image gate.
+    ...(request.inputCapabilities && { modelInputCapabilities: {
+      [request.model]: request.inputCapabilities, ...provider.modelInputCapabilities,
+    } }),
+    async *chat(input, observeUsage) {
+      const { abortSignal, model } = input;
       const bus = child ? runContextStorage.getStore()?.bus : request.eventBus;
       const started = Date.now();
-      await bus?.emit("llm:request_start", {
-        model: current.model,
-        messageCount: current.messages.length,
-        messages: current.messages,
-        systemPrompt: current.systemPrompt,
-        hasTools: !!current.tools?.length,
-        tools: current.tools ?? [],
-      });
-      let reported = false;
+      const response = new ModelResponse();
+      let failure: Extract<import("@zhixing-ai/core/types").StreamEvent, { type: "error" }> | undefined;
+      let closed = false;
+      const stop = () => { void finish().catch(() => {}); };
+      const finish = async () => {
+        if (closed) return;
+        closed = true;
+        abortSignal?.removeEventListener("abort", stop);
+        const { end, reading } = response;
+        const usageReported = reading?.authoritative === true;
+        const usage = reading ? toTokenUsage(reading) : { inputTokens: 0, outputTokens: 0 };
+        const record = async () => {
+          if (end && !child) request.onResponse?.(usageReported ? { ...usage } : undefined);
+        };
+        // Start every observation before waiting. A failed or pending
+        // protocol sink still fences writes at the engine boundary.
+        await Promise.all([
+          record(),
+          failure ? bus?.emit("llm:stream_event", {
+            ...failure, error: Object.assign(new Error(failure.error.message), { name: failure.error.name }),
+            ...(failure.attemptUsage && { attemptUsage: { ...failure.attemptUsage } }),
+          }) : end && !response.error && bus?.emit("llm:stream_event", structuredClone(end)),
+          bus?.emit("llm:request_end", {
+            model, duration: Date.now() - started, usage, usageReported, stopReason: end?.stopReason ?? "end_turn",
+          }),
+        ]);
+      };
+      abortSignal?.addEventListener("abort", stop, { once: true });
       try {
-        for await (const event of provider.chat(current)) {
-          await bus?.emit("llm:stream_event", event);
-          if (event.type === "message_end") {
-            if (!child && event.usageAuthoritative !== false) request.onUsage?.(event.usage);
-            reported = true;
-            await bus?.emit("llm:request_end", {
-              model: current.model,
-              duration: Date.now() - started,
-              usage: event.usage,
-              usageReported: event.usageAuthoritative !== false,
-              stopReason: event.stopReason,
-            });
+        if (abortSignal?.aborted) return;
+        for await (const event of provider.chat(input)) {
+          if (abortSignal?.aborted) return;
+          const before = response.reading;
+          let visible: boolean;
+          try { visible = response.accept(event); }
+          finally {
+            // A reading survives even a local projection or size failure.
+            const received = response.reading;
+            if (received && received !== before) observeUsage?.(received);
           }
+          if (event.type === "error" && visible && !closed) {
+            // The transport owns the cause, which can be a live connection.
+            // Publish its diagnostic only once the engine has the original.
+            failure = event;
+          } else if (event.type !== "message_end" && event.type !== "usage" && visible && !closed) {
+            await bus?.emit("llm:stream_event", structuredClone(event));
+            if (abortSignal?.aborted) return;
+          }
+          // Never run a terminal observer ahead of the engine's receipt.
+          // A later trailer may still dispute this first bill.
           yield event;
         }
       } finally {
-        if (!reported)
-          await bus?.emit("llm:request_end", {
-            model: current.model,
-            duration: Date.now() - started,
-            usage: { inputTokens: 0, outputTokens: 0 },
-            usageReported: false,
-            stopReason: "end_turn",
-          });
+        await finish();
       }
     },
   };
@@ -123,7 +168,9 @@ function windowStrategy(
   openingIndex: number,
 ): ContextTransformPort | undefined {
   if (!request.prepareWindow) return;
+  let activate: (() => Promise<void>) | undefined;
   const prepare = async (ctx: ContextTransformContext) => {
+    activate = undefined;
     const active = sliceFromLatestAdoptedCompaction(ctx.items, openingIndex);
     const checkpoint = active[0]?.kind === "compaction_checkpoint" ? active[0] : undefined;
     const prior = checkpoint && delivery.acceptedWindow(checkpoint);
@@ -142,13 +189,18 @@ function windowStrategy(
     }
     const messages = runMessages(items);
     if (prior) messages.unshift(...buildCompactSummaryPair(prior.summary));
-    const result = await request.prepareWindow!(messages, ctx.step - 1, prior);
+    const prepare = () => request.prepareWindow!(messages, ctx.step - 1, prior, ctx.abortSignal);
+    const scope = runContextStorage.getStore();
+    const result = await (scope && ctx.modelCharges ? runContextStorage.run({
+      ...scope, modelCallMetering: { meter: scopedMeter(ctx.modelCharges, request.envelope.control.engineRun?.authorize) },
+    }, prepare) : prepare());
     if (!result) return;
     const end = ends[result.lastRemoved - (prior ? 2 : 0)];
     if (end === undefined || (checkpoint && end < checkpoint.cutBeforeSeq)) return;
     const cutBeforeSeq = end + 1;
     const basePrefixDigest = computeCompactionBasePrefixDigest(ctx.items, cutBeforeSeq);
     await delivery.window(basePrefixDigest, result.compact, checkpoint);
+    activate = result.activate;
     return {
       cutBeforeSeq,
       summaryText: result.compact.summary,
@@ -165,6 +217,7 @@ function windowStrategy(
       return { compactionCandidate };
     },
     onContextOverflow: prepare,
+    onCompactionAdopted: () => activate?.(),
   };
 }
 
@@ -247,6 +300,7 @@ async function invoke(request: RuntimeInvocation, ports: ExecutionPorts): Promis
     journal,
   );
   const primary = ports.model(observingProvider(request), {
+    ...(bus && { beforeSend: beforeSend(request) }),
     thinking: request.thinking,
     project: request.prepareModelRequest
       ? (input, summary) => request.prepareModelRequest!(request.project?.(input, summary) ?? input)
@@ -254,6 +308,7 @@ async function invoke(request: RuntimeInvocation, ports: ExecutionPorts): Promis
   });
   const task = request.task;
   const delegated = task && ports.model(observingProvider(request, true), {
+    beforeSend: beforeSend(request, true),
     thinking: request.thinking,
     project: (input) => {
       const view = { ...input, systemPrompt: task.promptFor(input.tools ?? []) };
@@ -264,9 +319,15 @@ async function invoke(request: RuntimeInvocation, ports: ExecutionPorts): Promis
     ? primary
     : {
         ...primary,
+        async beforeStream(input) {
+          if (input.runId === root) return primary.beforeStream?.(input);
+          const child = task.enter(input.runId, input.tools.map(t => t.name));
+          return runContextStorage.run(child, () => delegated!.beforeStream?.(input));
+        },
         countInputTokensUpperBound(input) {
           const port = input.runId === root ? primary : delegated!;
           if (port.countInputTokensUpperBound) return port.countInputTokensUpperBound(input);
+          if (requestContainsMediaParts(input.messages)) return;
           return computeFrozenRequestUpperBoundTokens({
             ...input, fullProjectedMessages: input.messages,
             systemPrompt: input.runId === root ? input.systemPrompt : task.promptFor(input.tools),
@@ -304,11 +365,11 @@ async function invoke(request: RuntimeInvocation, ports: ExecutionPorts): Promis
       if (event.type !== "tool_settled" || event.settlement.nested) return;
       const item = event.settlement;
       if (task && item.toolName === taskName) {
-        await observeTask(task, event, handle, actions.presentation(item.callKey, item.providerCallId)?.presentation);
+        await observeTask(task, event, handle, actions.presentation(item.callKey)?.presentation);
       }
       const text = item.content.map((p) => (p.type === "text" ? p.text : "")).join("");
       await bus?.emit("tool:execution_observed", {
-        id: item.providerCallId,
+        id: digest(item.callKey),
         name: item.toolName,
         duration,
         resultSize: text.length,

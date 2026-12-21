@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ChatRequest, StreamEvent } from "@zhixing-ai/core/types";
+import { collectModelCompletion, type ChatRequest, type StreamEvent } from "@zhixing-ai/core/types";
 import type { ModelCallResourceMeter } from "@zhixing-ai/core/contracts";
 import { markRequestUndelivered } from "@zhixing-ai/core/resilience";
 import { meteredProviderCall } from "../session-services.js";
@@ -114,6 +114,46 @@ describe("meteredProviderCall · 失败尝试的预占收束", () => {
     expect(consumed).toEqual([{usageId:reserved[1]!.attemptId,tokens:5}]);
   });
 
+  it("sends the request metered before an asynchronous reservation, with the original live signal", async () => {
+    const source = structuredClone(REQUEST);
+    const controller = new AbortController();
+    const sent: ChatRequest[] = [];
+    const run = meteredProviderCall({
+      async *call(request) {
+        sent.push(request);
+        yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 3, outputTokens: 2 } };
+      },
+      defaultMaxOutputTokens: 37,
+      meter: {
+        async reserve() {
+          source.messages[0]!.content[0] = { type: "text", text: "more".repeat(200) };
+          source.messages.push(source.messages[0]!);
+          return { usageId: "paid", maxOutputTokens: 11 };
+        },
+        async consume() {},
+      },
+    });
+    for await (const frame of run({ ...source, abortSignal: controller.signal })) expect(frame.type).toBe("message_end");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.messages).toEqual(REQUEST.messages);
+    expect(sent[0]!.maxTokens).toBe(11);
+    expect(sent[0]!.abortSignal?.aborted).toBe(false);
+    controller.abort(Error("cancelled"));
+    expect(sent[0]!.abortSignal?.reason).toBe(controller.signal.reason);
+  });
+
+  it.each([12, 545])("keeps the higher commitment on an error reading of %i tokens", async amount => {
+    const { consumed, run } = fixture(async function* () {
+      yield { type: "error", error: connectionError("ECONNREFUSED"), attemptUsage: {
+        totalInputTokens: amount, uncachedInputTokens: amount - 5, cacheReadTokens: 5,
+        cacheWriteTokens: 0, outputTokens: 0, authoritative: true,
+      } };
+    });
+    const { events } = await run();
+    expect(events[0]?.type).toBe("error");
+    expect(consumed.map(bill => bill.tokens)).toEqual(amount === 12 ? [] : [545]);
+  });
+
   it("成功调用照旧按实际用量收束一次", async () => {
     const { consumed, run } = fixture(async function* () {
       yield { type: "message_start" };
@@ -122,4 +162,101 @@ describe("meteredProviderCall · 失败尝试的预占收束", () => {
     await run();
     expect(consumed).toEqual([{ usageId: "usage:1", tokens: 7 }]);
   });
+});
+
+it.each(["replay", "aligned", "decrease", "dispute", "conflict"])(
+  "uses the same evidence for the auxiliary answer and its payment on %s", async mode => {
+    const usage = { totalInputTokens: 3, uncachedInputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 1, reasoningTokens: 1, authoritative: false };
+    const first = { type: "usage", frameSeq: 1, usage: { ...usage, outputTokens: 0, reasoningTokens: 0 } } as const;
+    const known = mode === "replay" || mode === "aligned";
+    const consumed: number[] = [];
+    const call = meteredProviderCall({
+      defaultMaxOutputTokens: 8, meter: {
+        async reserve() { return { usageId: "u" }; },
+        async consume({ tokens }) { consumed.push(tokens); },
+      },
+      async *call() {
+        yield first;
+        yield { type: "usage", frameSeq: 2, usage };
+        if (mode === "dispute") yield first;
+        if (mode === "decrease") yield { ...first, frameSeq: 3 };
+        yield { type: "text_delta", frameSeq: 4, text: "ok" };
+        yield { type: "message_end", frameSeq: 5, stopReason: "end_turn", usage: {
+          inputTokens: 3, outputTokens: 1, reasoningTokens: known ? 1 : 0,
+        } };
+        if (mode === "replay") yield structuredClone(first);
+        if (mode === "conflict") yield { ...first, usage: { ...usage, outputTokens: 9000 } };
+      },
+    });
+    const answer = collectModelCompletion(call(REQUEST));
+    if (mode === "conflict") await expect(answer).rejects.toThrow();
+    else {
+      const result = await answer;
+      expect(result.text).toBe("ok");
+      expect(result.usage).toEqual(known ? { inputTokens: 3, outputTokens: 1, reasoningTokens: 1 } : undefined);
+    }
+    expect(consumed).toEqual(mode === "conflict" ? [9003] : known ? [4] : []);
+  });
+
+it.each(["reserve", "enter", "entered", "first", "trailer", "consume"])(
+  "settles the original request once on cancellation during %s", async cut => {
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(open => { resolve = open; });
+      return { resolve, promise };
+    };
+    const stop = new AbortController(), reached = gate(), release = gate();
+    const charges: [string, number][] = [];
+    let calls = 0;
+    const wait = async () => { reached.resolve(); await release.promise; };
+    const request = meteredProviderCall({
+      defaultMaxOutputTokens: 5,
+      meter: {
+        async reserve() {
+          if (cut === "reserve") await wait();
+          return { usageId: "bill", async enter(begin) {
+            if (cut === "enter") await wait();
+            const result = await begin();
+            if (cut === "entered") await wait();
+            return result;
+          }, observer: { async observe() {
+            if (cut === "first" || cut === "trailer") await wait();
+          } } };
+        },
+        async consume(bill) { charges.push([bill.usageId, bill.tokens]); if (cut === "consume") await wait(); },
+      },
+      async *call() {
+        calls++;
+        if (cut === "trailer") yield { type: "text_delta", text: "visible" };
+        yield { type: "message_end", stopReason: "end_turn",
+          usage: { inputTokens: 600, cacheReadTokens: 100, outputTokens: 4 } };
+      },
+    });
+    const done = (async () => {
+      for await (const _event of request({ ...REQUEST, abortSignal: stop.signal })) { /* drain */ }
+    })();
+    try {
+      await Promise.race([reached.promise, done.then(() => { throw Error("missed receipt"); })]);
+      stop.abort();
+      await expect(done).rejects.toBe(stop.signal.reason);
+      const sent = cut !== "reserve" && cut !== "enter";
+      release.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(calls).toBe(Number(sent));
+      expect(charges).toEqual([["bill", sent ? 604 : 0]]);
+    } finally { release.resolve(); }
+  });
+
+it("retains the numbered transport error and its usage even with a live cause", async () => {
+  const error = new Error("interrupted", { cause: { close() {} } });
+  const { run, consumed } = fixture(async function* () {
+    yield { type: "error", frameSeq: 9, error, attemptUsage: {
+      totalInputTokens: 3, uncachedInputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 9000, authoritative: false,
+    } };
+  });
+  const { events } = await run();
+  expect(events).toMatchObject([{ type: "error", error }]);
+  expect(consumed.map(bill => bill.tokens)).toEqual([9003]);
 });

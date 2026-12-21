@@ -1,4 +1,5 @@
 import {
+  assertModelRequest,
   collectModelCompletion,
   type TextCallLLMFn,
   type TextCallLLMWithUsageFn,
@@ -11,9 +12,11 @@ function callLLMTextWithUsage(
   role: LLMRole,
   thinking?: ThinkingConfig,
 ): TextCallLLMWithUsageFn {
-  return (messages, opts) => collectModelCompletion(role.chat({
-    messages, tools: [], thinking, includeStreamMetadata: true, abortSignal: opts?.abortSignal,
-  }), opts?.abortSignal);
+  return async (messages, opts) => {
+    const request = { messages, tools: [], thinking, includeStreamMetadata: true, abortSignal: opts?.abortSignal };
+    assertModelRequest({ ...request, model: role.model }, role.provider);
+    return collectModelCompletion(abortSignal => role.chat({ ...request, abortSignal }), opts?.abortSignal);
+  };
 }
 
 function callLLMText(

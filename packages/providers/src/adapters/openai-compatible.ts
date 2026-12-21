@@ -25,7 +25,6 @@ import type {
   StopReason,
   StreamEvent,
   StreamMessageEnd,
-  TokenUsage,
 } from "@zhixing-ai/core";
 import {
   coalesceUserMaterialTextBlocks,
@@ -145,13 +144,14 @@ export function createOpenAICompatibleProvider(input: ResolvedProvider): LLMProv
       await connectionTransport?.close();
     },
     models: provider.declaredModels,
+    ...(provider.modelInputCapabilities && { modelInputCapabilities: provider.modelInputCapabilities }),
 
     async prepare(): Promise<void> {
       await connect();
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
-      const meter = new AttemptMeter();
+      const meter = new AttemptMeter(request.includeStreamMetadata === true);
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const openaiMessages = convertMessages(
@@ -232,7 +232,13 @@ export function createOpenAICompatibleProvider(input: ResolvedProvider): LLMProv
         for await (const chunk of iterateWithAbort(stream, request.abortSignal)) {
           if (chunk.usage && Object.keys(chunk.usage).length) {
             const usage = parseOpenAICompatibleUsage(chunk.usage, provider.quirks.usageDialect);
-            meter.observe(usage, isAuthoritativeOpenAICompatibleUsage(chunk.usage, usage));
+            const raw = chunk.usage as typeof chunk.usage & { prompt_cache_hit_tokens?: number; prompt_cache_miss_tokens?: number };
+            meter.observeInclusive(usage, {
+              input: [raw.prompt_tokens], output: [raw.completion_tokens], total: raw.total_tokens,
+              cache: [raw.prompt_tokens_details?.cached_tokens, raw.prompt_cache_hit_tokens], miss: raw.prompt_cache_miss_tokens,
+              reasoning: raw.completion_tokens_details?.reasoning_tokens,
+            }, !receivedFinishReason && !chunk.choices?.[0]?.finish_reason);
+            yield* meter.progress(nextSeq);
           }
           if (typeof chunk.id === "string" && chunk.id.length > 0) {
             if (responseId && responseId !== chunk.id) throw new Error("Conflicting chat response identity.");
@@ -261,27 +267,23 @@ export function createOpenAICompatibleProvider(input: ResolvedProvider): LLMProv
             yield { type: "thinking_delta", thinking: reasoningDelta, frameSeq: nextSeq() };
           }
 
-          if (delta?.content) {
-            if (inThinking) {
-              yield {
-                type: "thinking_block_end",
-                protocolState: buildThinkingProtocolState(provenance, request.model),
-                frameSeq: nextSeq(),
-              };
-              inThinking = false;
-            }
-            yield { type: "text_delta", text: delta.content, frameSeq: nextSeq() };
+          const { content, refusal } = delta ?? {};
+          if ((content != null && typeof content !== "string") || (refusal != null && typeof refusal !== "string"))
+            throw new Error("Invalid chat message text.");
+          if (inThinking && (content || refusal || delta?.tool_calls || choice.finish_reason)) {
+            yield {
+              type: "thinking_block_end",
+              protocolState: buildThinkingProtocolState(provenance, request.model),
+              frameSeq: nextSeq(),
+            };
+            inThinking = false;
           }
+          if (content || refusal) yield {
+            type: "text_delta", text: (content ?? "") + (refusal ?? ""), frameSeq: nextSeq(),
+            ...(refusal && { refusal: true as const }),
+          };
 
           if (delta?.tool_calls) {
-            if (inThinking) {
-              yield {
-                type: "thinking_block_end",
-                protocolState: buildThinkingProtocolState(provenance, request.model),
-                frameSeq: nextSeq(),
-              };
-              inThinking = false;
-            }
             for (const tc of delta.tool_calls) {
               const sourceIndex = tc.index;
               if (!isTokenCount(sourceIndex)) {
@@ -319,14 +321,6 @@ export function createOpenAICompatibleProvider(input: ResolvedProvider): LLMProv
 
           if (choice.finish_reason) {
             receivedFinishReason = true;
-            if (inThinking) {
-              yield {
-                type: "thinking_block_end",
-                protocolState: buildThinkingProtocolState(provenance, request.model),
-                frameSeq: nextSeq(),
-              };
-              inThinking = false;
-            }
             for (const [sourceIndex, active] of [...activeToolCalls].sort(([a], [b]) => a - b)) {
               if (!active.started || !active.hasArguments) {
                 incompleteCall = true;
@@ -596,22 +590,6 @@ function mapRawFinishReason(
     default:
       return "incomplete";
   }
-}
-
-function isAuthoritativeOpenAICompatibleUsage(raw: unknown, usage: TokenUsage): boolean {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return false;
-  }
-  const u = raw as Record<string, unknown>;
-  const hasOutput = isTokenCount(u["completion_tokens"]);
-  const hasInput =
-    isTokenCount(u["prompt_tokens"]) ||
-    (isTokenCount(u["prompt_cache_hit_tokens"]) &&
-      isTokenCount(u["prompt_cache_miss_tokens"]));
-  return hasInput && hasOutput &&
-    (u.total_tokens === undefined || u.total_tokens === usage.inputTokens + usage.outputTokens) &&
-    !(isTokenCount(u.prompt_cache_hit_tokens) && isTokenCount(u.prompt_cache_miss_tokens) &&
-      u.prompt_cache_hit_tokens + u.prompt_cache_miss_tokens !== usage.inputTokens);
 }
 
 function buildMaxTokensParam(

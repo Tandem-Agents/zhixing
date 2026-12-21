@@ -1,11 +1,12 @@
 import type { ChannelStatus } from "@zhixing-ai/core/channels";
-import type { LLMProvider, Message } from "@zhixing-ai/core";
+import { ModelResponse, type LLMProvider, type Message } from "@zhixing-ai/core";
 import type { SecretRef } from "@zhixing-ai/core/contracts";
 import { canonicalize, protocolDigest } from "@zhixing-ai/core/protocol";
 import type { McpRuntimeServerStatus } from "../runtime/mcp-runtime-ports.js";
 import {
   createProvider,
   isLLMConfigV2,
+  isLegacyLLMConfigV1,
   resolveConnection,
   resolveProvider,
   type ProviderCredentialProjection,
@@ -197,7 +198,6 @@ function readinessFor(
       return {
         verify: async () => {
           const providerCreds: ProviderCredentialProjection = {
-            ...(options.credentials.version !== undefined ? { version: options.credentials.version } : {}),
             ...(options.credentials.providers ? { providers: options.credentials.providers } : {}),
             ...(options.credentials.modelSecrets ? { modelSecrets: options.credentials.modelSecrets } : {}),
             ...(options.credentials.revokedModelSecretRefs
@@ -270,7 +270,7 @@ function providerModel(
   configuration: RuntimeCredentialRotationConfigurationProjection,
   providerOrSecretId: string,
 ): string | undefined {
-  const llm = configuration.llm;
+  const llm: unknown = configuration.llm;
   if (!llm) return undefined;
   if (isLLMConfigV2(llm)) {
     const matchingConnections = new Set(
@@ -288,6 +288,7 @@ function providerModel(
     }
     return undefined;
   }
+  if (!isLegacyLLMConfigV1(llm)) return undefined;
   for (const role of [llm.main, llm.light, llm.power]) {
     if (role?.provider === providerOrSecretId) return role.model;
   }
@@ -317,7 +318,7 @@ async function probeProviderCredential(input: {
       targetId,
       match[1],
       input.credentials,
-      input.configuration.network,
+      { networkProxy: input.configuration.network?.proxy },
     );
     resolvedEndpoint = resolved.baseUrl;
   } else {
@@ -332,26 +333,30 @@ async function probeProviderCredential(input: {
     () => abort.abort(new Error("Credential provider verification timed out")),
     15_000,
   );
-  let completed = false;
   try {
     const messages: Message[] = [{
       role: "user",
       content: [{ type: "text", text: "Reply with OK." }],
     }];
-    for await (const event of provider.chat({
+    const response = new ModelResponse();
+    for await (const event of response.read(abortSignal => provider.chat({
       model: input.model,
       messages,
       maxTokens: 1,
       temperature: 0,
-      abortSignal: abort.signal,
-    })) {
+      includeStreamMetadata: true,
+      abortSignal,
+    }), abort.signal)) {
       if (event.type === "error") throw event.error;
-      if (event.type === "message_end") completed = true;
     }
+    // This one-token probe establishes a service response only. It never
+    // adopts generated content as a decision, even when the reply hits the cap.
+    abort.signal.throwIfAborted();
+    if (!response.completeText && response.stopReason !== "max_tokens")
+      throw new Error("Credential provider verification did not complete");
   } finally {
     clearTimeout(timer);
     await provider.close?.().catch(() => {});
   }
-  if (!completed) throw new Error("Credential provider verification did not complete");
   return `provider:${targetId}:${resolvedEndpoint}`;
 }

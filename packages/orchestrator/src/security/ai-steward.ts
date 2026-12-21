@@ -66,10 +66,10 @@ export class AISecuritySteward {
   async review(input: StewardInput, signal?: AbortSignal): Promise<StewardVerdict> {
     try {
       signal?.throwIfAborted();
-      const { text } = await collectModelCompletion(this.llm.chat({
+      const { text } = await collectModelCompletion(abortSignal => this.llm.chat({
         systemPrompt: SYSTEM_PROMPT,
         messages: [userMessage(buildPrompt(input))],
-        temperature: 0, includeStreamMetadata: true, abortSignal: signal,
+        temperature: 0, includeStreamMetadata: true, abortSignal,
       }), signal);
       return parseVerdict(text);
     } catch {

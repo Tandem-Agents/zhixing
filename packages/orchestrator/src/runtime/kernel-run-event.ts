@@ -14,6 +14,7 @@ import {
  * event into a fresh, frozen value before notifying a product binding.
  */
 export type KernelRunEvent =
+  | { readonly type: "progress_gap" }
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "thinking_block_start" }
   | { readonly type: "thinking_delta"; readonly thinking: string }
@@ -66,6 +67,7 @@ function assertAgentYield(value: unknown): asserts value is AgentYield {
     case "text_delta":
       valid = hasExactKeys(value, ["type", "text"]) && typeof value.text === "string";
       break;
+    case "progress_gap":
     case "thinking_block_start":
     case "thinking_block_end":
       valid = hasExactKeys(value, ["type"]);

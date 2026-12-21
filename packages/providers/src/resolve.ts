@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * Provider / 连接配置解析器（v2 连接权威 + 窄目录读口，兼容直接测试入口）。
  *
@@ -47,6 +48,12 @@ export class ProviderConfigError extends Error {
     super(message);
     this.name = "ProviderConfigError";
   }
+}
+
+/** Stable, non-secret account binding. Refreshing the same binding does not invalidate replay. */
+export function modelAuthDomain(provider: Pick<ResolvedProvider, "secretRef" | "authMode">) {
+  if (!provider.secretRef || provider.authMode === "none") return undefined;
+  return createHash("sha256").update(JSON.stringify([provider.authMode, provider.secretRef])).digest("hex");
 }
 
 /** 计算非秘密来源指纹（origin + 规范化 basePath），供跨连接/同连接改址历史投影隔离。 */

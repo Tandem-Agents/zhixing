@@ -15,6 +15,7 @@ import {
   journalAddressId,
   journalAddressKey,
   type JournalPort,
+  type AdmitStart,
   type ExecutionStartRequest,
   type JournalRecord,
   type JournalTransactionOperation,
@@ -318,7 +319,7 @@ export class MemoryJournal implements JournalPort {
     };
   }
 
-  admitStart(request: ExecutionStartRequest, begin: (deadlineAtMs?: number) => void): void {
+  admitStart(request: ExecutionStartRequest, begin: Parameters<AdmitStart>[1]): void {
     const admission = admitExecutionStart(request, begin);
     let hop = admission.next();
     while (!hop.done) hop = admission.next(this.stateAt(hop.value));

@@ -1,7 +1,7 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { expect, it, vi } from "vitest";
 import {
-  createAgentEngine, FileTransactionalJournal, InMemoryBudgetLease, MemoryJournal, rootBudgetCoordStreamId,
+  createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, InMemoryBudgetLease, MemoryJournal, rootBudgetCoordStreamId,
   SharedBudgetLineageCoordinator, type EngineToolSpec, type ModelPort,
 } from "../durable.js";
 
@@ -90,6 +90,51 @@ it("rechecks an already queued write when a different engine pays above its rese
   expect(writes).toBe(0);
   expect(result.status).toBe("limit_exceeded");
   expect(result.settlements[0]).toMatchObject({ notStartedReason: "budget_exceeded" });
+});
+
+it.each([4, 5, 10])("binds the narrower account at approval takeover before any spend (cap=%i)", async cap => {
+  const journal = new FileTransactionalJournal({ rootDir: await createTempDir("budget-claim") });
+  const policyGate = new DefaultPolicyGate({ allowedTools: ["save"], approvalRequiredTools: ["save"] });
+  const execute = vi.fn(async () => "ok");
+  const tools: EngineToolSpec[] = [{ name: "save", effectClass: "stateful_local", schema: { type: "object" }, execute }];
+  const sent: string[] = [];
+  const modelPort: ModelPort = {
+    canContinue: () => false, countInputTokensUpperBound: () => 3,
+    async *stream({ runId }) {
+      if (sent.push(runId) === 1) {
+        const call = { sourceIndex: 0, providerCallId: "save" };
+        yield { type: "tool_call_start", ...call, name: "save" };
+        yield { type: "tool_call_delta", ...call, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...call };
+        yield { type: "turn_end", stopReason: "tool_use", usage };
+      } else yield { type: "turn_end", stopReason: "end_turn", usage };
+    },
+  };
+  const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  const lease = (maxTotalTokens: number) => new InMemoryBudgetLease({ leaseId: "pool", maxTotalTokens });
+  const run = await engine.open("r", { ...spec, tools, governance: { policyGate, budgetLease: lease(20) } }, "i");
+  const parked = (epoch: number) => vi.waitFor(async () => {
+    const state = await journal.snapshot("r");
+    expect(state?.facts.filter(f => f.type === "run_parked")).toHaveLength(epoch);
+    expect(engine.getActiveDriverCount?.()).toBe(0);
+    return state!.pendingApprovals![0]!.ticket.requestId;
+  }, { timeout: 3000, interval: 10 });
+  await parked(1);
+  await engine.resume("r", { tools, governance: { policyGate, budgetLease: lease(15) } });
+  const requestId = await parked(2);
+  await journal.compactRun("r");
+  await engine.submit(run, "approve", { type: "approval_decision", requestId, approved: true });
+  const budgetLease = lease(cap);
+  const resumed = await engine.resume("r", { tools, governance: { policyGate, budgetLease } });
+  const terminal = await resumed.waitForTerminal();
+  expect(terminal.status).toBe(cap === 10 ? "completed" : "limit_exceeded");
+  expect(execute).toHaveBeenCalledTimes(cap < 5 ? 0 : 1);
+  expect(budgetLease.snapshot().consumedTokens).toBe(cap === 10 ? 10 : 5);
+  expect((await journal.snapshot(address))?.coordinationState?.scopeCaps).toMatchObject({ pool: { maxTotalTokens: cap } });
+  const peer = createAgentEngine({ journal, modelPort });
+  const next = await peer.open("next", { ...spec, governance: { budgetLease: lease(20) } }, "next");
+  expect((await next.waitForTerminal()).status).toBe("limit_exceeded");
+  expect(sent).toEqual(cap === 10 ? ["r", "r"] : ["r"]);
 });
 
 it("keeps a soft reference off the ancestor's hard ceiling and binds the transfer edge in the opening", async () => {

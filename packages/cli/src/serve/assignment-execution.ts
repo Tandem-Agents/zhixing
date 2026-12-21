@@ -93,7 +93,8 @@ export function assignmentModelMeter(
 ): ModelCallResourceMeter {
   const lease = envelope.resourceLease;
   return bindLeaseMeter(lease, envelope.assignmentId + ":model", (method, usage) => {
-    const work = () => retryResourceUsage(() => resources()[method](lease, usage, context(usage.usageId)), signal);
+    const work = () => retryResourceUsage(() =>
+      resources()[method](lease, usage, context(usage.usageId)), method === "reserveUsage" ? signal : undefined);
     return observe ? observe(method, work) : work();
   }).meter;
 }

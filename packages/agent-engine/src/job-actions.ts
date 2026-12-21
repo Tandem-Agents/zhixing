@@ -1,10 +1,10 @@
 import {
-  getNotificationSlotRawId, StaleWriterEpochError, type JournalRunSnapshot, type ToolCompletedOutcome,
+  getNotificationSlotRawId, VersionConflictError, StaleWriterEpochError, type JournalRunSnapshot, type ToolCompletedOutcome,
   type ToolAcceptedOutcome, type DurableParkedExternalJobRecord,
 } from "./contracts.js";
 import type { WriterUpdate } from "./writer-liveness.js";
 import type { RunCommitChannel } from "./commit-channel.js";
-import { matchingParkedDecision, projectRunControls } from "./journal-state-reducer.js";
+import { jobReceipt, jobStopReported, projectRunControls } from "./journal-state-reducer.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { scheduleDeadline } from "./run-limits.js";
 
@@ -45,15 +45,6 @@ export function unconfirmedJob(call: Pick<JobCall, "callKey" | "toolName" | "eff
   };
 }
 
-export function jobReceipt(
-  callKey: string, jobId: string, lookup: Parameters<typeof matchingParkedDecision>[1],
-  owners: Iterable<string> | undefined,
-) {
-  const known = owners && [...owners];
-  return matchingParkedDecision({ kind: "extjob_keyed", callKey, jobId }, lookup,
-    known?.length === 1 && known[0] === callKey);
-}
-
 interface LocalControl extends JobAddress {
   readonly dispatchPermit: string;
   /** A regular acceptance is already supervised by the driver until it leaves. */
@@ -63,7 +54,7 @@ interface LocalControl extends JobAddress {
 export function decideJob(
   head: JournalRunSnapshot | undefined, callKey: string, jobId: string, readerEpoch: number, local?: LocalControl,
 ) {
-  const sent = local && head?.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
+  const sent = head?.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey);
   if (local) {
     const current = head?.recoveredWriters?.[callKey];
     if (!head || sent?.type !== "tool_dispatched" ||
@@ -78,11 +69,17 @@ export function decideJob(
     const known = head.facts.findLast(f => f.type === "tool_settled" && f.settlement.callKey === callKey);
     if (known?.type === "tool_settled" && known.settlement.status !== "uncertain") return { kind: "leave" } as const;
   }
-  const match = jobReceipt(callKey, jobId, key => head?.bufferedNotifications?.[key], head?.historicalJobCallKeys?.[jobId]);
+  const issued = head?.checkpoint?.intentStates[callKey] ?? (sent?.type === "tool_dispatched" ? sent : { callKey });
+  const match = jobReceipt(issued, jobId, key => head?.bufferedNotifications?.[key]);
+  // Only the physical controller acts on a pure stop proof. The settlement
+  // driver still needs a completion to confirm an effect.
+  if (local && head && jobStopReported(head.facts, {
+    callKey, jobId, dispatchPermit: local.dispatchPermit, recoveryAttemptCount: head.recoveredWriters?.[callKey]?.recoveryAttemptCount ?? 0,
+  }, match)) return { kind: "stopped" } as const;
   if (match) return { kind: "receipt" as const, ...match };
   // Only a displaced reader waits for a possible takeover. The current
   // reader, still holding the verified original handle, can stop it now.
-  if (head && sent?.type === "tool_dispatched" && !head.closed && (local?.attached || head.writerEpoch > readerEpoch)) {
+  if (local && head && sent?.type === "tool_dispatched" && !head.closed && (local.attached || head.writerEpoch > readerEpoch)) {
     const controls = projectRunControls(head);
     const interrupted = head.cancelAccepted || controls.allToolsRevoked || controls.revokedTools.includes(sent.toolName);
     return { kind: "follow", interrupted, runDeadline: head.runDeadlineAtMs } as const;
@@ -94,7 +91,7 @@ export function decideJob(
 async function observeJob(
   channel: RunCommitChannel, callKey: string, jobId: string, local?: LocalControl, initialHead?: JournalRunSnapshot,
 ) {
-  const read = () => channel.jobSnapshot();
+  const read = () => channel.decisionSnapshot();
   const head = initialHead ?? await read();
   if (!local && head && head.writerEpoch > channel.writerEpoch) {
     throw new StaleWriterEpochError(channel.runId, channel.writerEpoch, head.writerEpoch);
@@ -132,15 +129,15 @@ async function observeJob(
 }
 
 export function jobInspector(channel: RunCommitChannel, consumed?: (id: string) => void) {
-  return async (callKey: string, jobId: string, control?: LocalControl,
-    withDispatch = false) => {
-    const head = withDispatch ? await channel.jobSnapshot(true) : undefined;
+  const inspect = async (callKey: string, jobId: string, control?: LocalControl,
+    withDispatch = false, initial?: JournalRunSnapshot) => {
+    const head = initial ?? (withDispatch ? await channel.decisionSnapshot(true) : undefined);
     const decision = await observeJob(channel, callKey, jobId, control, head);
-    if (decision.kind === "leave" || decision.kind === "follow") return decision;
     if (decision.kind === "stop") {
       const dispatch = head?.checkpoint?.intentStates[callKey];
       return { kind: "stop" as const, dispatch: dispatch?.jobId === jobId ? dispatch : undefined };
     }
+    if (decision.kind !== "receipt") return decision;
     const match = decision;
     const writerStopped = match.entry.payload.writerStopped === true;
     const outcome = match.entry.payload.outcome as ToolCompletedOutcome;
@@ -150,14 +147,38 @@ export function jobInspector(channel: RunCommitChannel, consumed?: (id: string) 
     };
     return {
       kind: "receipt" as const, outcome, writerStopped, notification,
-      commit: async (update: WriterUpdate) => {
-        await channel.commitKnownOutcome([
-          { kind: "writer_state_update", ...update },
-          notification,
-        ], { onCommitted: () => { if (commandId !== undefined) consumed?.(commandId); } });
-      },
+      commit: (update: WriterUpdate) => channel.commitWriterOutcome([
+        { kind: "writer_state_update", ...update },
+        notification,
+      ], () => { if (commandId !== undefined) consumed?.(commandId); }),
     };
   };
+
+  // A missing result is a versioned decision, never a known outcome that can
+  // be carried across a concurrent notification. A stale plan performs no I/O.
+  async function commitMissing(update: WriterUpdate & { jobId: string }) {
+    for (let retry = 0; ; retry++) {
+      const head = await channel.decisionSnapshot();
+      if (!head || head.closed || head.writerEpoch !== channel.writerEpoch)
+        throw new StaleWriterEpochError(channel.runId, channel.writerEpoch, head?.writerEpoch ?? -1);
+      const latest = await inspect(update.callKey, update.jobId, undefined, false, head);
+      if (latest.kind === "receipt") return latest;
+      try {
+        await channel.commitEntries([{ kind: "writer_state_update", ...update, confirmOutcome: true }], {
+          validateAdmission() {
+            if (channel.writerEpoch !== head.writerEpoch)
+              throw new StaleWriterEpochError(channel.runId, head.writerEpoch, channel.writerEpoch);
+            if (channel.version > head.version)
+              throw new VersionConflictError(channel.runId, head.version, channel.version);
+          },
+        });
+        return;
+      } catch (error) {
+        if (!(error instanceof VersionConflictError) || retry >= 8) throw error;
+      }
+    }
+  }
+  return Object.assign(inspect, { commitMissing });
 }
 
 export type JobInspector = ReturnType<typeof jobInspector>;

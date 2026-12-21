@@ -29,13 +29,23 @@ export function wrapStreamWithAbortRace<T>(
   return {
     async *[Symbol.asyncIterator](): AsyncGenerator<T, void, undefined> {
       const iterator = stream[Symbol.asyncIterator]();
-      while (true) {
-        const result = await waitForRead(controller.signal, () => iterator.next()).catch(error => {
-          if (controller.signal.aborted) return { done: true } as const;
-          throw error;
-        });
-        if (result.done) return;
-        yield result.value;
+      let done = false;
+      try {
+        while (true) {
+          const result = await waitForRead(controller.signal, () => iterator.next()).catch(error => {
+            if (controller.signal.aborted) return;
+            throw error;
+          });
+          if (!result) return;
+          if (result.done) { done = true; return; }
+          yield result.value;
+        }
+      } finally {
+        // A stalled next must not hold the cancellation path open.
+        if (!done) {
+          try { void iterator.return?.().catch(() => undefined); }
+          catch { /* The original outcome takes precedence. */ }
+        }
       }
     },
   };

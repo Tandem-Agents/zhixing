@@ -27,7 +27,7 @@ import { RunCommitChannel } from "../commit-channel.js";
 import { ExecutionSlotLimiter, ResourceLockCoordinator } from "../resource-lock.js";
 import { childMembership, inspectOutcome, openingInputIndex, readJournalCommandReceipt } from "../journal-state-reducer.js";
 import { countUnconsumedAcceptedInputsInSnapshot } from "../durable-control-plane.js";
-import { computeArgsDigest, runBoundedToolExecution } from "../tool-invocation-pipeline.js";
+import { computeArgsDigest, toolAdmission } from "../tool-invocation-pipeline.js";
 import { DurableRecoveryOrchestrator, serializeRunSpecHeader } from "../recovery-orchestrator.js";
 import { WriterLivenessTracker } from "../writer-liveness.js";
 import { InMemoryBudgetLease } from "../retry-and-budget.js";
@@ -393,24 +393,26 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
   it("ends an ordinary delegated child scope when its parent returns normally", async () => {
     let parentSignal: AbortSignal | undefined;
     let delegatedSignal: AbortSignal | undefined;
-    const outcome = await runBoundedToolExecution({
-      admitStart: (_request, begin) => begin(), runId: "r", writerEpoch: 1, callKey: "r:parent",
-      dispatchPermit: "permit", effectIdempotencyKey: "effect", args: {},
-      parentAbortSignal: new AbortController().signal,
-      spec: {
-        name: "parent", schema: { type: "object" }, effectClass: "pure_read",
-        async execute(_args, ctx) {
-          parentSignal = ctx.abortSignal;
-          await ctx.invokeNestedTool!("leaf", {});
-          return "finished";
-        },
+    const admission = toolAdmission({
+      admitStart: (_request, begin) => begin(), isDurableJournal: false,
+      policyGate: { authorize: async () => ({ decision: "allow", policyRev: "1" }) },
+    }, {
+      name: "parent", schema: { type: "object" }, effectClass: "pure_read",
+      async execute(_args, ctx) {
+        parentSignal = ctx.abortSignal;
+        await ctx.invokeNestedTool!("leaf", {});
+        return "finished";
       },
+    }, new AbortController().signal);
+    const outcome = await admission.start({
+      runId: "r", writerEpoch: 1, callKey: "r:parent",
+      dispatchPermit: "permit", effectIdempotencyKey: "effect", args: {},
       invokeNestedTool: async (name, _args, signal) => {
         delegatedSignal = signal;
         return {kind: "tool_settlement", seq: 1, callKey: "leaf", providerCallId: "leaf",
           toolName: name, status: "ok", isError: false, content: []};
       },
-    });
+    }, { argsDigest: computeArgsDigest({}), targetResources: [], conflictDomain: "*" });
     expect(outcome.kind).toBe("completed");
     expect(parentSignal?.aborted).toBe(false);
     expect(delegatedSignal?.aborted).toBe(true);
@@ -970,7 +972,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     }
   });
 
-  it("starts an eager model and its first iterator pull together, with cancellation during budget reservation", async () => {
+  it.each(["narrow", "joint"])("starts an eager model and its first iterator pull together, with cancellation during budget reservation (%s)", async mode => {
     for (const shouldCancel of [false, true]) {
       const backing = new MemoryJournal();
       let ready!: () => void, release!: () => void;
@@ -987,6 +989,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       let inside = false, requests = 0, initialPulls = 0;
       const journal: JournalPort = { isDurable:false, openRun:backing.openRun.bind(backing),
         append:backing.append.bind(backing), read:backing.read.bind(backing), snapshot:backing.snapshot.bind(backing),
+        ...(mode === "joint" && { commitMultiRun: backing.commitMultiRun.bind(backing) }),
         admitStart(request,begin) {
           backing.admitStart(request, () => { inside = true; try { begin(); } finally { inside = false; } });
         },
@@ -1006,13 +1009,14 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       const owner=createAgentEngine({modelPort:port,journal});
       const peer=createAgentEngine({modelPort:port,journal:backing});
       const h=await owner.open("model", {target:TEST_TARGET,input:"hold",maxOutputTokens:10,governance:{budgetLease}}, "input");
-      await reserved;
+      await Promise.race([reserved, h.waitForTerminal().then(() => { throw Error("Skipped the payer's reservation"); })]);
       try { if (shouldCancel) await peer.submit("model","cancel",{type:"cancel"}); } finally { release(); }
       const term=await h.waitForTerminal();
       expect(requests).toBe(shouldCancel ? 0 : 1);
       expect(initialPulls).toBe(requests);
       expect(term.status).toBe(shouldCancel ? "cancelled" : "completed");
       expect(lease.snapshot().reservedPendingTokens).toBe(0);
+      expect(lease.snapshot().consumedTokens).toBe(shouldCancel ? 0 : 15);
       if (!shouldCancel) { expect(term.finalOutputText).toBe("first-result"); expect(term.usage.outputTokens).toBe(5); }
     }
   });
@@ -1041,7 +1045,7 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     } finally { finish(); }
   });
 
-  it("rechecks committed job evidence when a direct memory holder binds, without a new write", async () => {
+  it.each(["job", "permit", "call"])("rechecks committed job evidence before the holder's binding is saved (%s)", async via => {
     const journal = new MemoryJournal();
     const checked = vi.spyOn(journal, "isWriterVerifiedTerminated");
     const locks = new ResourceLockCoordinator();
@@ -1051,12 +1055,19 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
     let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const key = "test:early-proof";
+    let permit = "";
+    const cancel = vi.fn(async () => undefined);
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const binding = new Promise<void>(resolve => { entered = resolve; });
     const tool: EngineToolSpec = {
       name: "writer", schema: { type: "object" }, effectClass: "external", timeoutMs: 10,
       resolveResources: () => [key],
-      async execute() {
+      async execute(_, ctx) {
+        permit = ctx.dispatchPermit;
         await pending;
-        return { kind: "accepted", jobId: "actual", targetResources: [key], ownerEpoch: 1, deadlineMs: Date.now() + 60_000 };
+        return { kind: "accepted", jobId: "actual", targetResources: [key], ownerEpoch: 1,
+          deadlineMs: Date.now() + 60_000, controlHandle: { cancel } };
       },
     };
     try {
@@ -1066,21 +1077,44 @@ describe("Unit 2 Gate C Architectural & Correctness Regressions ([ARCH-3], [BUG-
       const callKey = terminal.unconfirmedEffects[0]!.callKey;
       let acquired = false;
       const waiting = locks.acquire([key], "write").then(lease => { acquired = true; lease.release(); });
-      // The matching proof is committed first; a more recent unrelated proof must not hide it.
-      await peer.submit(handle.runId, "matches-after-bind", { type: "writer_termination_proof", callKey, jobId: "actual", evidence: "stopped" });
+      expect(permit).not.toBe("");
+      await peer.submit(handle.runId, "other-permit", { type: "writer_termination_proof", callKey,
+        dispatchPermit: "wrong", evidence: "different dispatch stopped" });
+      expect(await journal.isWriterVerifiedTerminated(handle.runId, callKey)).toBe(false);
+      // Later unrelated evidence cannot hide the matching proof.
+      await peer.submit(handle.runId, "matches-after-bind", { type: "writer_termination_proof", callKey, evidence: "stopped",
+        ...(via === "job" ? { jobId: "actual" } : via === "permit" ? { dispatchPermit: permit } : {}),
+      });
       await peer.submit(handle.runId, "another-job", { type: "late_reconciliation_receipt", callKey, jobId: "other", writerStopped: true, outcomeSummary: "another job stopped" });
       checked.mockClear();
       await peer.submit(handle.runId, "third-job", { type: "writer_termination_proof", callKey, jobId: "third", evidence: "another writer stopped" });
-      await vi.waitFor(() => expect(checked).toHaveBeenCalledWith(handle.runId, callKey, undefined));
-      expect(acquired).toBe(false);
-      expect(await journal.isWriterVerifiedTerminated(handle.runId, callKey)).toBe(false);
+      if (via === "job") await vi.waitFor(() => expect(checked).toHaveBeenCalledWith(handle.runId, callKey, undefined));
+      else await vi.waitFor(() => expect(acquired).toBe(true));
+      expect(acquired).toBe(via !== "job");
+      expect(await journal.isWriterVerifiedTerminated(handle.runId, callKey)).toBe(via !== "job");
       const version = (await journal.snapshot(handle.runId))!.version;
+      const append = journal.append.bind(journal);
+      journal.append = async (...args) => {
+        if (args[3].some(e => e.kind === "writer_state_update" && e.jobId === "actual")) {
+          entered();
+          await held;
+        }
+        return append(...args);
+      };
       finish();
+      await binding;
       await vi.waitFor(() => expect(acquired).toBe(true));
       await waiting;
       expect((await journal.snapshot(handle.runId))!.version).toBe(version);
       expect(locks.activeHoldCount).toBe(0);
+      release();
+      await vi.waitFor(async () => expect((await journal.read(handle.runId, version)).map(r => r.entry))
+        .toEqual([{ kind: "writer_state_update", callKey, jobId: "actual" }]));
+      expect(await journal.isWriterVerifiedTerminated(handle.runId, callKey)).toBe(true);
+      expect((await journal.snapshot(handle.runId))!.terminal).toEqual(terminal);
+      expect(cancel).not.toHaveBeenCalled();
     } finally {
+      release();
       finish();
     }
   });

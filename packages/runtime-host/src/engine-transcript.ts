@@ -7,7 +7,6 @@ import {
   type InputPart,
   type ModelOrigin,
   type ModelTargetDescriptor,
-  type NormalizedTokenUsage,
   type ToolCallItem,
   type ToolSettlementItem,
 } from "@zhixing-ai/agent-engine";
@@ -17,9 +16,8 @@ import {
   type Message,
   type TextProtocolState,
   type ThinkingProtocolState,
-  type TokenUsage,
   type ToolResultBlock,
-  projectMessagesForSendView,
+  projectMessagesForSendView, coalesceUserMaterialTextBlocks,
 } from "@zhixing-ai/core/types";
 
 export function digest(value: string | Uint8Array): string {
@@ -35,7 +33,7 @@ export function modelTarget(
   const connection = provider.sourceConnectionId ?? provider.id;
   const key = provider.sourceOriginKey;
   const endpoint = key?.startsWith(protocol + "@") ? key.slice(protocol.length + 1) : "local";
-  return { provider: connection, endpoint, protocol, authDomain: connection, model, contextWindow };
+  return { provider: connection, endpoint, protocol, authDomain: provider.sourceAuthDomain ?? connection, model, contextWindow };
 }
 
 function originOf(state: ThinkingProtocolState | TextProtocolState): ModelOrigin {
@@ -44,20 +42,7 @@ function originOf(state: ThinkingProtocolState | TextProtocolState): ModelOrigin
     model: state.sourceModel,
     provider: state.sourceConnectionId,
     endpoint: state.sourceOriginKey.slice(state.protocol.length + 1),
-    authDomain: state.sourceConnectionId,
-  };
-}
-
-export function asUsage(usage: NormalizedTokenUsage): TokenUsage {
-  return {
-    inputTokens: usage.uncachedInputTokens,
-    outputTokens: usage.outputTokens,
-    ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
-    ...(usage.totalInputTokens !== usage.uncachedInputTokens
-      ? { totalInputTokens: usage.totalInputTokens }
-      : {}),
-    ...(usage.cacheReadTokens ? { cacheReadTokens: usage.cacheReadTokens } : {}),
-    ...(usage.cacheWriteTokens ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+    authDomain: state.sourceAuthDomain ?? state.sourceConnectionId,
   };
 }
 
@@ -74,7 +59,7 @@ export function inputIds(item: AddressedInput): string[] {
 }
 
 export function inputParts(message: Message): InputPart[] {
-  return message.content.map((block) => {
+  return coalesceUserMaterialTextBlocks(message.content).map((block) => {
     if (block.type === "text") return { type: "text", text: block.text };
     if (block.type !== "image") throw new Error("模型输入包含不受支持的内容");
     const source = block.source;
@@ -211,6 +196,7 @@ export function openingMessages(
 function provenance(origin: ModelOrigin) {
   return {
     sourceConnectionId: origin.provider,
+    ...(origin.authDomain !== origin.provider && { sourceAuthDomain: origin.authDomain }),
     sourceOriginKey: origin.protocol + "@" + origin.endpoint,
     sourceModel: origin.model,
   };

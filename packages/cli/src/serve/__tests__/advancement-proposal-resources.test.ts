@@ -77,8 +77,9 @@ async function assemble(h: ProposalOwnerHarness) {
     });
     yield { type: "message_end" as const, stopReason: "end_turn" as const, usage: { inputTokens: 0, outputTokens: 0 } };
   });
-  const role = { model: "resources-test", provider: { id: "resources-test", models: [], chat }, chat } satisfies LLMRole;
-  const completion = createControlCompletionPort({ roles: { main: role, light: role }, meter: observed as never, defaultMaxOutputTokens: 1024 });
+  const role = { model: "resources-test", provider: { id: "resources-test", models: [],
+    modelInputCapabilities: { "resources-test": { images: true } }, chat }, chat } satisfies LLMRole;
+  const completion = createControlCompletionPort({ roles: { main: role, light: role }, meter: observed as never, defaultMaxOutputTokens: 1024, contextWindows: 64_000 });
   const events: ReturnType<typeof advancementProposalEvent>[] = [];
   const applications = await createServeAdvancementApplications({
     modelProvider: { create: () => createAdvancementModelProviderBinding({ completion, reviewer: { review: vi.fn() } }) },
@@ -159,7 +160,7 @@ describe("草案尝试的停服与资源收尾（真实治理器）", () => {
           persistConversationLifecycleCancellation: (request) => wired.applications.reviews.cancelSession(request),
           removeConversationData: async () => undefined,
           listConversationDataCandidates: async () => [],
-          removeConversationDataCandidate: async () => false,
+          removeConversationDataCandidate: async () => undefined,
         },
         conversationAlive: { isConversationDataAlive: async () => true },
         proposals: wired.applications.proposals,

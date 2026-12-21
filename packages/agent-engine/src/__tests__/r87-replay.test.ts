@@ -79,6 +79,81 @@ it.each(["empty", "recorded", "lost acknowledgement", "late stop"])("claims one 
   expect(starts).toHaveLength(1);
 });
 
+it("keeps a standalone replay's result across a failed read and a lost, compacted reply", async () => {
+  const rootDir = await createTempDir("replay-receipt");
+  const journal = new FileTransactionalJournal({ rootDir }), intent = original();
+  const { version } = await journal.openRun(opening);
+  await journal.append("r", version, 1, [entry(intent)]);
+  const append = journal.append.bind(journal), snapshot = journal.snapshot.bind(journal);
+  let starts = 0, failures = 0, saved = 0, dispatchPermit = "";
+  const toolSpec = tool("a", async (_, ctx) => {
+    starts++;
+    dispatchPermit = ctx.dispatchPermit;
+    journal.snapshot = async (...args) => {
+      if (!failures) { failures++; throw Error("one unreadable cut"); }
+      return snapshot(...args);
+    };
+    return { kind: "completed", content: "receipt", writeReceipt: { committed: true, target: "doc:a" } };
+  });
+  journal.append = async (...args) => {
+    const result = await append(...args);
+    if (args[3].some(e => e.kind === "writer_state_update" && e.settledSnapshot)) {
+      saved++;
+      await journal.compactRun("r");
+      throw Error("result acknowledgement lost");
+    }
+    return result;
+  };
+  const owner = new DurableRecoveryOrchestrator(journal, new ResourceLockCoordinator(), new WriterLivenessTracker());
+  const result = await owner.reconcileUnsettledIntent({ ...request, intent, toolSpec });
+  const fresh = new FileTransactionalJournal({ rootDir });
+  const view = (await fresh.snapshot("r", { checkpoint: true }))!;
+  expect([starts, failures, saved]).toEqual([1, 1, 1]);
+  expect(view.checkpoint!.intentStates.a).toMatchObject({
+    dispatchPermit, effectOutcome: "committed", writerLiveness: "terminated_verified", settledSnapshot: result.settlement,
+  });
+  expect(view.facts.filter(f => f.type === "late_effect_reconciled")).toEqual([]);
+  expect(await fresh.listUnverifiedWritersInDomain("doc")).toEqual([]);
+});
+
+it.each([false, true])("returns a standalone replay while its original result remains due, transferred=%s", async transferred => {
+  const journal = new MemoryJournal(), intent = original(), entered = latch(), reply = latch();
+  const { version } = await journal.openRun(opening);
+  await journal.append("r", version, 1, [entry(intent)]);
+  const append = journal.append.bind(journal);
+  let starts = 0, offers = 0, permit = "";
+  journal.append = async (...args) => {
+    if (args[3].some(e => e.kind === "writer_state_update" && e.settledSnapshot) && ++offers === 1) {
+      entered.release();
+      await reply.done;
+    }
+    return append(...args);
+  };
+  const owner = new DurableRecoveryOrchestrator(journal, new ResourceLockCoordinator(), new WriterLivenessTracker());
+  const result = owner.reconcileUnsettledIntent({ ...request, intent, toolSpec: tool("a", async (_, ctx) => {
+    starts++;
+    permit = ctx.dispatchPermit;
+    return { kind: "completed", content: "done", writeReceipt: { committed: true, target: "doc:a" } };
+  }) });
+  try {
+    await entered.done;
+    if (transferred) await journal.claimRun("r", 2);
+    else await append("r", (await journal.snapshot("r"))!.version, 1, [
+      { kind: "writer_state_update", callKey: "a", noExternalJob: true },
+    ]);
+    const returned = await result;
+    expect(returned.settlement?.status).toBe("ok");
+    expect((await journal.snapshot("r", { checkpoint: true }))!.checkpoint!.intentStates.a!.settledSnapshot).toBeUndefined();
+    reply.release();
+    await vi.waitFor(async () => expect(await journal.listUnverifiedWritersInDomain("doc")).toEqual([]));
+    const final = (await journal.snapshot("r", { checkpoint: true }))!;
+    expect([starts, offers]).toEqual([1, transferred ? 1 : 2]);
+    expect(final.checkpoint!.intentStates.a!.settledSnapshot).toEqual(transferred ? undefined : returned.settlement);
+    expect(final.facts.filter(f => f.type === "late_effect_reconciled")).toMatchObject(
+      transferred ? [{ callKey: "a", dispatchPermit: permit, outcomeSummary: "done" }] : []);
+  } finally { reply.release(); }
+}, 5500);
+
 it("sends peer termination to an in-flight replay and pairs its actual result", async () => {
   const journal = new MemoryJournal(), lockCoordinator = new ResourceLockCoordinator(), writers = new WriterLivenessTracker();
   const { version } = await journal.openRun(opening);

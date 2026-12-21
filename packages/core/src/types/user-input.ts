@@ -40,6 +40,10 @@ export interface ResolveModelInputCapabilitiesInput {
   readonly model: string;
   readonly providerModels?: readonly Pick<ModelInfo, "id" | "supportsImages">[];
   readonly overrides?: Record<string, ModelInputCapabilityOverride>;
+  /** The specific request can narrow an existing grant or attest an unlisted model. */
+  readonly admittedImages?: boolean;
+  readonly protocol?: string;
+  readonly hasImageUrl?: boolean;
 }
 
 export function resolveModelInputCapabilities(
@@ -49,7 +53,8 @@ export function resolveModelInputCapabilities(
   const declared = providerModels.find((model) => model.id === input.model);
   const override = input.overrides?.[input.model];
   return {
-    images: override?.images ?? (declared?.supportsImages === true),
+    images: input.admittedImages !== false && (override?.images ?? declared?.supportsImages ?? input.admittedImages) === true &&
+      !(input.hasImageUrl && input.protocol === "anthropic-messages"),
   };
 }
 

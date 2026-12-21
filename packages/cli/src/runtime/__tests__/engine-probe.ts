@@ -29,6 +29,12 @@ import { projectAgentResultToKernelTerminal, type AgentRuntime } from "@zhixing-
 import { createOwnerRuntimeAdapter } from "@zhixing-ai/runtime-host/session-adapter";
 import { bindHostExecution } from "../engine-adapters.js";
 
+export function gate<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(ready => { resolve = ready; });
+  return { promise, resolve };
+}
+
 export interface Probe {
   report?: (run: import("@zhixing-ai/core/types").RunResult) => void;
   provider: LLMProvider;
@@ -42,6 +48,8 @@ export interface Probe {
   maxTurns?: number;
   maxRetries?: number;
   maxTokens?: number;
+  contextWindow?: number;
+  deadlineMs?: number;
   thinking?: ThinkingConfig;
   inputCapabilities?: ModelInputCapabilities;
   inputPort?: RunInputPort;
@@ -142,6 +150,7 @@ export async function* openSession(params: Probe): AsyncGenerator<AgentYield, Ag
         maxTurns: params.maxTurns,
         maxRetries: params.maxRetries ?? 0,
         maxOutputTokens: params.maxTokens,
+        contextWindow: params.contextWindow, deadlineMs: params.deadlineMs,
         toolContext: {
           workingDirectory: params.workingDirectory ?? process.cwd(),
           llm: params.llmRoles,

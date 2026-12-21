@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   acquireCrossProcessFileLock,
   createAgentEngine,
+  outstandingModelCharges,
   RunTreeCoordinator,
   type CreateAgentEngineOptions,
   type EngineControlSurface,
@@ -18,7 +19,7 @@ import {
 } from "@zhixing-ai/agent-engine/durable";
 import type { AssignmentEngineAuthority, AssignmentEngineBinding } from "@zhixing-ai/core/contracts";
 import type { RunTurnOptions } from "@zhixing-ai/owner-kernel/types";
-import { isToolOutputRef, type AgentYield, type Message, type RunResult, type ToolResult } from "@zhixing-ai/core/types";
+import { isToolOutputRef, modelConsumption, toTokenUsage, type AgentYield, type Message, type RunResult, type ToolResult } from "@zhixing-ai/core/types";
 import {
   assignmentBudget,
   conversationModelPort,
@@ -28,7 +29,6 @@ import {
   projectTerminal,
 } from "./engine-session.js";
 import {
-  asUsage,
   assistantMessage,
   digest,
   exclusiveSelection,
@@ -43,6 +43,7 @@ type Approve = (
   runId: string,
   ticket: ApprovalTicketSpec,
   record?: DurableParkedApprovalRecord,
+  signal?: AbortSignal,
 ) => Promise<void>;
 
 export interface BoundExecution {
@@ -64,7 +65,6 @@ export interface BoundExecution {
   readonly observeInput?: (messages: readonly Message[]) => void | Promise<void>;
   readonly presentation?: (
     key: string,
-    id: string,
   ) => Pick<ToolResult, "presentation" | "committedToUser"> | undefined;
 }
 
@@ -87,23 +87,48 @@ async function acquireAssignment(journal: FileTransactionalJournal, binding: Ass
 }
 
 const activeRuns = new WeakMap<FileTransactionalJournal, Set<string>>();
-export function executionAuthority(journal: FileTransactionalJournal, spill?: BoundExecution["spillPort"]): AssignmentEngineAuthority {
+function controlEngine(journal: FileTransactionalJournal, readEffectReceipt?: CreateAgentEngineOptions["readEffectReceipt"]) {
+  return createAgentEngine({
+    journal, readEffectReceipt, autoResumeParked: false,
+    modelPort: {
+      canContinue: () => false,
+      stream() { throw Error("控制操作不会启动模型"); },
+    },
+  });
+}
+
+async function settleCharges(
+  journal: FileTransactionalJournal, state: JournalRunSnapshot, engine: () => EngineControlSurface,
+  payer?: () => Pick<RunTurnOptions, "assignmentId" | "modelCallResourceMeter"> |
+    Promise<Pick<RunTurnOptions, "assignmentId" | "modelCallResourceMeter">>,
+) {
+  if (!state.terminal) throw new Error("Cannot finalize usage on a live assignment");
+  if ((await outstandingModelCharges(journal, state).next()).done) return;
+  const options = await payer?.();
+  if (!options?.assignmentId || !options.modelCallResourceMeter) throw new Error("Unresolved assignment payment");
+  await engine().resume(state.runId, { governance: { budgetLease: assignmentBudget(options) } });
+}
+
+export function executionAuthority(journal: FileTransactionalJournal, spill?: BoundExecution["spillPort"],
+  readEffectReceipt?: CreateAgentEngineOptions["readEffectReceipt"]): AssignmentEngineAuthority {
   let controller: EngineControlSurface | undefined;
-  // Control-only handle, usable even when the original session no longer exists.
-  const controls = () =>
-    (controller ??= createAgentEngine({
-      journal,
-      autoResumeParked: false,
-      modelPort: {
-        canContinue: () => false,
-        stream() {
-          throw Error("控制操作不会启动模型");
-        },
-      },
-    }));
+  const controls = () => controller ??= controlEngine(journal, readEffectReceipt);
   return {
     id: digest(journal.authorityId),
-    async cancelAndCheck(binding) {
+    async unpaidAttempts(binding) {
+      const snapshot = await snapshotOf(journal, binding);
+      if (!snapshot) return [];
+      const ids: string[] = [];
+      for await (const { pending } of outstandingModelCharges(journal, snapshot)) {
+        for (const hold of pending) {
+          const bill = hold.paymentBasis;
+          if (hold.undelivered || modelConsumption(bill?.usage, bill?.reservedTokens ?? hold.reservedTokens))
+            ids.push(hold.attemptId);
+        }
+      }
+      return ids;
+    },
+    async cancelAndCheck(binding, payer) {
       let snapshot = await snapshotOf(journal, binding);
       if (!snapshot) return false;
       if (!snapshot.terminal && !snapshot.cancelAccepted) {
@@ -135,6 +160,7 @@ export function executionAuthority(journal: FileTransactionalJournal, spill?: Bo
           })]);
         } finally { clearTimeout(timer); }
       }
+      if (snapshot?.terminal) await settleCharges(journal, snapshot, controls, payer);
       return !!snapshot?.terminal && snapshot.terminal.status !== "uncertain";
     },
     async readToolOutput(binding, { ref, offset, limit }) {
@@ -212,6 +238,7 @@ export async function deliverTerminal(
     throw Error("缺少已封存指派的身份");
   const prior = await snapshotOf(journal, assignment.binding);
   if (!prior?.terminal) throw Error("已封存指派缺少原运行终态");
+  await settleCharges(journal, prior, () => controlEngine(journal), () => options);
   const delivery = await bindDelivery(journal, assignment);
   await closeInput(options.inputPort, prior);
   return delivery.finish(prior, projectTerminal(prior, input, options));
@@ -255,13 +282,17 @@ type Settlement = Extract<FactEvent, { type: "tool_settled" }>["settlement"];
 
 function endEvent(run: BoundExecution, settlement: Settlement, duration: number, selected?: string): AgentYield {
   const { content, isError, disposition } = settlementBlock(settlement, selected);
+  const id = digest(settlement.callKey);
+  const view = run.presentation?.(settlement.callKey);
+  const presentation = view?.presentation;
   return {
-    type: "tool_end", id: settlement.providerCallId, name: settlement.toolName, duration,
+    type: "tool_end", id, name: settlement.toolName, duration,
     result: {
       content,
       ...(isError ? { isError } : {}),
-      ...run.presentation?.(settlement.callKey, settlement.providerCallId),
-      ...(disposition && { presentation: { ...disposition, toolCallId: settlement.providerCallId } }),
+      ...view,
+      ...(presentation && "toolCallId" in presentation && { presentation: { ...presentation, toolCallId: id } }),
+      ...(disposition && { presentation: { ...disposition, toolCallId: id } }),
     },
   };
 }
@@ -288,7 +319,7 @@ function* committedEvents(
         if (block.type === "tool_call" && !cursor.progress.has(block.callKey)) {
           yield {
             type: "tool_start",
-            id: block.providerCallId,
+            id: digest(block.callKey),
             name: block.name,
             input: { ...block.args },
           };
@@ -309,7 +340,7 @@ function* committedEvents(
         yield {
           type: "turn_complete",
           turnCount: ++cursor.turns,
-          usage: item.usage ? asUsage(item.usage) : { inputTokens: 0, outputTokens: 0 },
+          usage: item.usage ? toTokenUsage(item.usage) : { inputTokens: 0, outputTokens: 0 },
         };
       if (item.attemptId === throughAttempt) {
         cursor.index++;
@@ -336,7 +367,7 @@ async function* drive(
       journal ? digest(journal.authorityId) : runId,
       window,
     ),
-    ...(options.engineRun && options.modelCallResourceMeter && options.assignmentId
+    ...(options.modelCallResourceMeter
       ? { budgetLease: assignmentBudget(options) }
       : {}),
   };
@@ -373,15 +404,16 @@ async function* drive(
       toolVisibilityStrategy: spec.toolVisibilityStrategy,
       contextTransform,
     });
-  const approve = async (state: JournalRunSnapshot) => {
-    for (const record of state.pendingApprovals ?? []) {
-      if (!signal?.aborted) await run.approve(engine, runId, record.ticket, record);
-    }
-  };
   signal?.addEventListener("abort", cancel, { once: true });
   let complete = false;
+  let prompts: Map<string, Promise<void>> | undefined;
+  let promptScope: AbortController | undefined;
+  const closePrompts = async () => {
+    if (!prompts?.size) return;
+    promptScope?.abort();
+    await Promise.all(prompts.values());
+  };
   try {
-    if (prior?.parked && !prior.cancelAccepted) await approve(prior);
     if (prior && signal?.aborted) await engine.submit(runId, "owner-cancel", { type: "cancel" });
     handle = prior
       ? await resume()
@@ -404,7 +436,13 @@ async function* drive(
     const cursor = { index: prior?.items.length ?? 0, turns: 0, progress };
     const retries = retryFeedback(run.eventBus, prior?.facts);
     let thinking = false;
-    for await (const { event } of engine.observe(handle, prior?.facts.length)) {
+    const events = engine.observe(handle, prior?.facts.length)[Symbol.asyncIterator]();
+    // A pending prompt must not delay a sibling's completed event. The broker owns presentation order.
+    let interrupted: { error: unknown } | undefined;
+    const checkInteraction = () => { if (interrupted) throw interrupted.error; };
+    for await (const { event } of { [Symbol.asyncIterator]: () => events }) {
+      checkInteraction();
+      if (event.channel === "progress" && event.progressGap) yield { type: "progress_gap" };
       if (event.type === "reasoning_delta" && !event.redacted) {
         if (!thinking) yield { type: "thinking_block_start" };
         thinking = true;
@@ -414,6 +452,7 @@ async function* drive(
       if (
         thinking &&
         (event.type === "text_delta" ||
+          event.type === "turn_committed" ||
           event.type === "run_terminal" ||
           event.type === "tool_dispatched" ||
           event.type === "tool_settled")
@@ -431,10 +470,10 @@ async function* drive(
       }
       if (event.type === "budget_updated") await retries?.(event);
       if (event.type === "subrun_spawned") await run.observe?.(event, handle, 0);
-      if (event.type === "tool_dispatched" && !event.nested && event.providerCallId && event.args
+      if (event.type === "tool_dispatched" && !event.nested && event.args
         && !progress.has(event.callKey)) {
         progress.set(event.callKey, event.atMs ?? 0);
-        yield { type: "tool_start", id: event.providerCallId, name: event.toolName, input: { ...event.args } };
+        yield { type: "tool_start", id: digest(event.callKey), name: event.toolName, input: { ...event.args } };
       }
       if (event.type === "tool_settled" && !event.settlement.nested) {
         const item = event.settlement;
@@ -455,20 +494,40 @@ async function* drive(
         await run.approve(engine, runId, event.ticket, event.record);
       if (journal && event.type === "run_parked" && event.reason === "awaiting_approval") {
         const state = await handle.getSnapshot();
-        if (state?.parked && state.pendingApprovals?.length) {
-          if (!state.cancelAccepted) await approve(state);
-          await resume();
+        const record = state?.pendingApprovals?.find(item => item.ticket.requestId === event.requestIdOrJobId);
+        if (!state?.parked || !record || prompts?.has(record.ticket.requestId)) continue;
+        const respond = async (promptSignal = signal) => {
+          if (!state.cancelAccepted && !signal?.aborted)
+            await run.approve(engine, runId, record.ticket, record, promptSignal);
+          if (!interrupted && !promptScope?.signal.aborted) await resume();
+        };
+        if (state.pendingApprovals?.length === 1 && !prompts?.size) {
+          await respond();
+        } else {
+          prompts ??= new Map();
+          promptScope ??= new AbortController();
+          const active = signal ? AbortSignal.any([signal, promptScope.signal]) : promptScope.signal;
+          const id = record.ticket.requestId;
+          prompts.set(id, respond(active).catch(error => {
+            if (active.aborted) return;
+            interrupted ??= { error };
+            void events.return?.().catch(() => undefined);
+          }).finally(() => { prompts!.delete(id); }));
         }
       }
     }
+    await closePrompts();
+    checkInteraction();
     const state = await handle.getSnapshot();
     if (!state?.terminal) throw new Error("Engine completion is not yet available");
+    if (journal) await settleCharges(journal, state, () => engine, () => options);
     await finishInput?.(state);
     complete = true;
     yield* committedEvents(state, cursor, run);
     const result = projectTerminal(state, run.input, options, spec.limits?.maxSteps, start);
     return run.delivery.finish(state, result);
   } finally {
+    await closePrompts();
     signal?.removeEventListener("abort", cancel);
     if (handle && !complete && !journal) cancel();
     if (!journal && !complete) await options.inputPort?.close();

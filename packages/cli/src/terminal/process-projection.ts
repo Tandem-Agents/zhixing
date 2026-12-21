@@ -143,6 +143,7 @@ export class TerminalProcessProjection {
   #yield(delta: AgentYield, source: SessionProcessSource, artifactInput?: unknown): void {
     if (!this.#main(source.lineage)) return;
     switch (delta.type) {
+      case 'progress_gap': this.pause('运行进度有缺段，请刷新正文。'); break;
       case 'thinking_block_start': this.#flushBatch(); this.#sealThinking(); this.#thinking = ''; this.#thinkingOffset = 0; this.#thinkingId = undefined; this.#thinkingSealed = false; this.#thinkingActive = true; this.#phase = '正在思考'; break;
       case 'thinking_delta': {
         if (this.#thinkingSealed) { this.#thinking = ''; this.#thinkingOffset = 0; this.#thinkingId = undefined; }

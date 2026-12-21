@@ -1,4 +1,20 @@
-import type { ContextTransformPort, PersistedRunSpecHeader, PolicyGate, ToolVisibilityStrategy } from "./contracts.js";
+import type {
+  ContextTransformPort, EngineToolSpec, PersistedRunSpecHeader, PolicyGate, ProjectedToolDeclaration, ToolVisibilityStrategy,
+} from "./contracts.js";
+
+export function toProjectedDeclaration(tool: EngineToolSpec, deferLoading = tool.deferLoading): ProjectedToolDeclaration {
+  return {
+    name: tool.name,
+    ...(tool.description !== undefined && { description: tool.description }),
+    schema: tool.schema,
+    ...(deferLoading && { deferLoading: true }),
+  };
+}
+
+export function directVisibility(catalog: readonly EngineToolSpec[], catalogRev: string) {
+  const sorted = [...catalog].sort((a, b) => a.name.localeCompare(b.name, "en-US"));
+  return { catalogRev, visibleTools: sorted.map(tool => toProjectedDeclaration(tool)) };
+}
 
 const textModes = new WeakMap<ContextTransformPort, string>();
 

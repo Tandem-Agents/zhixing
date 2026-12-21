@@ -1,8 +1,8 @@
-import { isEffectWriter, recordedParent, isCurrentWriter, childMembership, JournalOperationFailure } from "./journal-state-reducer.js";
+import { isEffectWriter, projectRunControls, recordedParent, isCurrentWriter, childMembership, JournalOperationFailure } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
-import { effectKey, subrunCallKey } from "./call-identity.js";
-import { releaseForeground, type ForegroundOwner } from "./foreground.js";
-import { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
+import { subrunCallKey } from "./call-identity.js";
+import { delegateIds, foregroundMarker, releaseForeground, type ForegroundOwner } from "./foreground.js";
+import { readForegroundAncestors, SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import {
   CrossAuthorityMigrationError,
   DurabilityRequiredError,
@@ -37,7 +37,7 @@ import {
   unwrapInMemoryBudgetLease,
 } from "./retry-and-budget.js";
 import { canonicalJsonStringify } from "./schema-validator.js";
-import { IntersectedSubRunPolicyGate } from "./policy.js";
+import { childApprovalPolicy, IntersectedSubRunPolicyGate } from "./policy.js";
 import { intersectTerms } from "./policy-terms.js";
 import { ForegroundPolicy, policyDeclaration } from "./run-spec.js";
 
@@ -72,12 +72,7 @@ export interface RunTreeParentAccessor {
   readonly budgetLease: BudgetLease;
   readonly isToolRevoked: (toolName: string) => boolean;
   readonly getCommittedItemsSnapshot: () => readonly CanonicalItem[];
-  readonly getVersionAndEpoch: () => {
-    readonly version: number;
-    readonly writerEpoch: number;
-    readonly closed: boolean;
-    readonly cancelAccepted: boolean;
-  };
+  readonly getVersionAndEpoch: () => Pick<JournalRunSnapshot, "version" | "writerEpoch">;
   readonly nextSeq: () => number;
   readonly syncCommittedVersion: (newVersion: number, fact: FactEvent) => void;
   readonly reconcileExternalSnapshot?: (snap: JournalRunSnapshot) => Promise<void>;
@@ -85,11 +80,7 @@ export interface RunTreeParentAccessor {
 
 export interface RunTreeChildAccessor {
   readonly runId: string;
-  readonly getVersionAndEpoch: () => {
-    readonly version: number;
-    readonly writerEpoch: number;
-    readonly closed: boolean;
-  };
+  readonly getVersionAndEpoch: () => Pick<JournalRunSnapshot, "version" | "writerEpoch">;
   readonly nextSeq: () => number;
   readonly syncCommittedVersion: (newVersion: number, fact: FactEvent, committed?: JournalRunSnapshot) => void;
   readonly reconcileExternalSnapshot?: (snap: JournalRunSnapshot) => Promise<void>;
@@ -111,6 +102,11 @@ interface PendingSpawnEntry {
   readonly markSettled: () => void;
 }
 
+function stoppedParent(state: JournalRunSnapshot, now: number) {
+  if (state.cancelAccepted) return "parent_cancelled";
+  if (state.closed || (state.runDeadlineAtMs !== undefined && state.runDeadlineAtMs <= now)) return "parent_closed";
+}
+
 type CancelChild = (childRunId: string) => Promise<RunTerminal | "detached" | "cancelled">;
 
 export class RunTreeCoordinator {
@@ -120,12 +116,17 @@ export class RunTreeCoordinator {
     const writers = new Map<string, { runId: string; intent: Readonly<import("./contracts.js").JournalDispatchState> }>();
     const seen = new Set<string>();
     const unresolved = root.terminal?.unconfirmedEffects ?? [];
-    const visit = async (run: JournalRunSnapshot, effects: typeof unresolved) => {
-      if (!run.closed || run.terminal?.runId !== run.runId || run.terminal.status !== "uncertain" ||
-          !run.checkpoint || seen.has(run.runId)) throw Error("Cannot establish the original writer.");
+    const visit = async (run: JournalRunSnapshot, effects: typeof unresolved | undefined) => {
+      if (!run.checkpoint || seen.has(run.runId) || (effects
+        ? !run.closed || run.terminal?.runId !== run.runId || (effects.length && run.terminal.status !== "uncertain")
+        : run.closed || !run.cancelAccepted)) throw Error("Cannot establish the original writer.");
       seen.add(run.runId);
-      const pending = new Map(effects.map(effect => [effect.callKey, effect]));
-      for (const effect of effects) {
+      // The sealed owner may outlive a cancelled child that never got to seal.
+      // Its cancellation fences new work. Only previously issued writes count.
+      const pending = effects && new Map(effects.map(effect => [effect.callKey, effect]));
+      const local = effects ?? Object.values(run.checkpoint.intentStates).filter(intent =>
+        isEffectWriter(intent) && (intent.effectOutcome === "uncertain" || intent.effectOutcome === "pending"));
+      for (const effect of local) {
         const intent = run.checkpoint.intentStates[effect.callKey];
         if (!intent) continue;
         if (writers.has(effect.callKey) || !isEffectWriter(intent) || intent.callKey !== effect.callKey ||
@@ -133,9 +134,9 @@ export class RunTreeCoordinator {
             !resourceKeysWithin(intent.targetResources, effect.targetResources))
           throw Error("Unconfirmed effect does not match its dispatch.");
         writers.set(effect.callKey, { runId: run.runId, intent });
-        pending.delete(effect.callKey);
+        pending?.delete(effect.callKey);
       }
-      if (!pending.size) return;
+      if (pending?.size === 0) return;
       for (const [id, membership] of childMembership(run.facts)) {
         if (membership !== "foreground") continue;
         const origin = run.facts.findLast(f => f.type === "subrun_spawned" && f.childRunId === id);
@@ -143,21 +144,43 @@ export class RunTreeCoordinator {
         if (origin?.type !== "subrun_spawned" || !origin.childInputId || origin.runId !== run.runId ||
             child?.runId !== id || child.openInputId !== origin.childInputId || child.openingPending ||
             !child.facts.some(f => f.type === "run_opened" && f.runId === id && f.inputId === origin.childInputId) ||
-            recordedParent(child) !== run.runId || child.facts.some(f => f.type === "subrun_promoted_to_background")) continue;
-        if (origin.parentCallKey && !run.checkpoint.intentStates[origin.parentCallKey]?.foreground) continue;
+            recordedParent(child) !== run.runId || child.facts.some(f => f.type === "subrun_promoted_to_background")) {
+          if (!pending) throw Error("Cannot establish the original foreground opening.");
+          continue;
+        }
+        if (origin.parentCallKey !== undefined) {
+          const opening = delegateIds(run.runId, origin.parentCallKey);
+          if (!run.checkpoint.intentStates[origin.parentCallKey]?.foreground ||
+              opening.runId !== id || opening.inputId !== origin.childInputId)
+            throw Error("The foreground delegation does not match its original call.");
+        }
+        // A child that sealed first passed on its actual effects. A timeout instead
+        // covers exactly this opening, including its own late foreground descendants.
+        const marker = foregroundMarker(run.runId, id);
+        if (!pending) {
+          await visit(child, child.terminal?.unconfirmedEffects);
+          continue;
+        }
+        const timeout = pending.get(marker.callKey);
+        if (timeout) {
+          if (timeout.effectIdempotencyKey !== marker.effectIdempotencyKey || timeout.toolName !== marker.toolName ||
+              timeout.targetResources.length !== 1 || timeout.targetResources[0] !== marker.targetResources[0])
+            throw Error("Cannot establish the original foreground opening.");
+          pending.delete(marker.callKey);
+        }
         const owned = child.terminal?.unconfirmedEffects.filter(effect => {
           const parent = pending.get(effect.callKey);
           return parent && parent.effectIdempotencyKey === effect.effectIdempotencyKey && parent.toolName === effect.toolName &&
             resourceKeysWithin(parent.targetResources, effect.targetResources) && resourceKeysWithin(effect.targetResources, parent.targetResources);
         });
-        if (!owned?.length) continue;
-        await visit(child, owned);
-        for (const effect of owned) pending.delete(effect.callKey);
+        if (timeout || owned?.length) await visit(child, timeout ? child.terminal?.unconfirmedEffects : owned);
+        for (const effect of owned ?? []) pending.delete(effect.callKey);
         if (!pending.size) return;
       }
-      throw Error("No committed foreground dispatch owns this effect.");
+      if (pending?.size) throw Error("No committed foreground dispatch owns this effect.");
     };
     await visit(root, unresolved);
+    if (!writers.size) throw Error("No committed dispatch requires a stop proof.");
     return writers;
   }
 
@@ -316,8 +339,7 @@ export class RunTreeCoordinator {
       const snapshot = await this.journal.snapshot(parent.runId);
       if (
         !snapshot ||
-        snapshot.closed ||
-        snapshot.cancelAccepted ||
+        stoppedParent(snapshot, Date.now()) ||
         snapshot.writerEpoch !== parent.getVersionAndEpoch().writerEpoch ||
         stopped()
       ) {
@@ -354,6 +376,11 @@ export class RunTreeCoordinator {
       ) {
         throw new Error("The journal is missing a previously committed named child.");
       }
+      const ancestors = recordedParent(snapshot) === undefined ? [] :
+        await readForegroundAncestors(snapshot, id => this.budgetCoordinator.readLineageSnapshot(id, true));
+      const now = Date.now();
+      if (stopped() || stoppedParent(snapshot, now) || ancestors.some(owner => stoppedParent(owner, now)))
+        throw new Error("The parent can no longer create a foreground child.");
       if (parentCallKey !== undefined) {
         const dispatch = snapshot.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === parentCallKey);
         const scope = child.persistedSpec?.foregroundScope;
@@ -361,11 +388,18 @@ export class RunTreeCoordinator {
             !scope || (dispatch.effectClass === "pure_read" && !scope.readOnly) ||
             !resourceKeysWithin(dispatch.targetResources, scope.resources) ||
             snapshot.facts.some(f => f.type === "tool_settled" && f.settlement.callKey === parentCallKey) ||
-            parent.isToolRevoked(dispatch.toolName) || isHardBudgetExceeded(parent.budgetLease.snapshot()) ||
-            (snapshot.runDeadlineAtMs !== undefined && snapshot.runDeadlineAtMs <= Date.now()) || stopped()) {
+            parent.isToolRevoked(dispatch.toolName) || isHardBudgetExceeded(parent.budgetLease.snapshot())) {
           throw new Error("The originating tool call can no longer delegate.");
         }
       }
+      // Withdrawals after this commit address the child directly. The earlier
+      // ones must travel with its opening, even if the parent is later detached.
+      const family = [projectRunControls(snapshot), ...ancestors];
+      const inheritedRevocations = family.some(run => run.allToolsRevoked)
+        ? "all" as const : [...new Set(family.flatMap(run => run.revokedTools))];
+      const opening = child.initialEntries ?? [];
+      const entries = inheritedRevocations.length ? opening.map(entry => entry.kind === "fact"
+        ? { ...entry, event: { ...entry.event, inheritedRevocations } } : entry) : opening;
       const fact: FactEvent = {
         channel: "fact",
         runId: parent.runId,
@@ -395,13 +429,16 @@ export class RunTreeCoordinator {
                 runId: child.runId,
                 expectedVersion: -1,
                 writerEpoch: child.writerEpoch,
-                entries: child.initialEntries ?? [],
+                entries,
                 create: {
                   inputId: child.inputId,
                   payloadDigest: child.payloadDigest,
                   persistedSpec: child.persistedSpec,
                 },
               },
+          ...ancestors.map(({ runId, version, writerEpoch }) => ({
+            runId, expectedVersion: version, writerEpoch, entries: [],
+          })),
         ]);
         parent.syncCommittedVersion(fact.version, fact);
         return committed(!existing, existing);
@@ -593,7 +630,7 @@ export class RunTreeCoordinator {
         policyGate: local,
         budgetLease: childLease,
       },
-      unattendedPolicy: subSpec.unattendedPolicy ?? parent.spec.unattendedPolicy,
+      unattendedPolicy: childApprovalPolicy(parent.spec.unattendedPolicy, subSpec.unattendedPolicy),
       ...(subSpec.metadata ? { metadata: subSpec.metadata } : {}),
       parentRunId: parent.runId,
       subRunDepth: nextDepth,
@@ -831,15 +868,9 @@ export class RunTreeCoordinator {
     const { parent } = input;
     const hung = await this.stopAndDrainPendingSpawns(parent.runId, input.reason);
     const unresolved = (id: string, reason: string) => {
-      const key = subrunCallKey(id);
-      if (parent.unconfirmedEffects.some(effect => effect.callKey === key)) return;
-      parent.unconfirmedEffects.push({
-        callKey: key,
-        toolName: "spawnSubRun",
-        effectIdempotencyKey: effectKey(parent.runId, { callKey: key }),
-        targetResources: [`domain:subrun:${id}`],
-        reason,
-      });
+      const marker = foregroundMarker(parent.runId, id);
+      if (parent.unconfirmedEffects.some(effect => effect.callKey === marker.callKey)) return;
+      parent.unconfirmedEffects.push({ ...marker, reason });
     };
     for (const id of hung) {
       if (!parent.knownForegroundChildIds.has(id))
@@ -895,6 +926,9 @@ export class RunTreeCoordinator {
 
     return input.withOrderedRunLocks([req.parentRunId, req.childRunId], async () => {
       const requestDigest = computeDetachRequestDigest(req);
+      const rejected = (reason: NonNullable<DetachSubRunReceipt["reason"]>): DetachSubRunReceipt => ({
+        transferId: req.transferId, parentRunId: req.parentRunId, childRunId: req.childRunId, detached: false, reason,
+      });
 
       // Resolve a retry from the bilateral committed facts and transfer index.
       const currentRuntime = <T extends RunTreeParentAccessor | RunTreeChildAccessor>(local: T | undefined, snap: JournalRunSnapshot | undefined) =>
@@ -1045,52 +1079,16 @@ export class RunTreeCoordinator {
             await child.reconcileExternalSnapshot(childSnap);
           }
 
-          // 4. Validate authoritative preconditions on both parent and child BEFORE budget transfer or commit.
-          const parentCancelled = parentSnap?.cancelAccepted || parent?.getVersionAndEpoch().cancelAccepted;
-          if (parentCancelled) {
-            return {
-              transferId: req.transferId,
-              parentRunId: req.parentRunId,
-              childRunId: req.childRunId,
-              detached: false,
-              reason: "parent_cancelled",
-            };
-          }
-          if (!parentSnap || parentSnap.closed || parent?.getVersionAndEpoch().closed) {
-            return {
-              transferId: req.transferId,
-              parentRunId: req.parentRunId,
-              childRunId: req.childRunId,
-              detached: false,
-              reason: "parent_closed",
-            };
-          }
-
-          if (!childSnap || childSnap.closed || child?.getVersionAndEpoch().closed) {
-            return {
-              transferId: req.transferId,
-              parentRunId: req.parentRunId,
-              childRunId: req.childRunId,
-              detached: false,
-              reason: "child_terminal",
-            };
-          }
+          if (!parentSnap) return rejected("parent_closed");
+          const stop = stoppedParent(parentSnap, Date.now());
+          if (stop) return rejected(stop);
+          if (!childSnap || childSnap.closed) return rejected("child_terminal");
           if (childSnap.facts.some(f => f.type === "cancel_accepted" &&
-              f.cascadeParentRunId === req.parentRunId)) {
-            return { transferId: req.transferId, parentRunId: req.parentRunId, childRunId: req.childRunId,
-              detached: false, reason: "parent_cancelled" };
-          }
+              f.cascadeParentRunId === req.parentRunId)) return rejected("parent_cancelled");
 
           const membership = childMembership(parentSnap.facts).get(req.childRunId);
-          if (recordedParent(childSnap) !== req.parentRunId || !membership || membership === "failed") {
-            return {
-              transferId: req.transferId,
-              parentRunId: req.parentRunId,
-              childRunId: req.childRunId,
-              detached: false,
-              reason: "not_foreground_child",
-            };
-          }
+          if (recordedParent(childSnap) !== req.parentRunId || !membership || membership === "failed")
+            return rejected("not_foreground_child");
 
           const childAlreadyDetachedOnJournal = membership === "detached" ||
             childSnap.facts.some(f => f.type === "subrun_promoted_to_background");
@@ -1106,13 +1104,7 @@ export class RunTreeCoordinator {
             if (sameTransferCommitted && casAttempt + 1 < maxCasAttempts) {
               continue;
             }
-            return {
-              transferId: req.transferId,
-              parentRunId: req.parentRunId,
-              childRunId: req.childRunId,
-              detached: false,
-              reason: "already_detached",
-            };
+            return rejected("already_detached");
           }
 
           // The transfer amount, membership and commit preconditions all belong to the sampled pair.
@@ -1136,6 +1128,13 @@ export class RunTreeCoordinator {
             ]),
           });
 
+          // The cascade can lag its committed cancellation. Every still-bound ancestor
+          // participates in this same conditional commit, up to the first prior promotion.
+          const now = Date.now();
+          for (const ancestor of coordPrep.foregroundAncestors) {
+            const reason = stoppedParent(ancestor, now);
+            if (reason) return rejected(reason);
+          }
           const { preDetachAttemptIds, allocation } = coordPrep;
           const nextParentVersion = parentSnap.version + 1;
           const nextChildVersion = childSnap.version + 1;
@@ -1184,7 +1183,7 @@ export class RunTreeCoordinator {
           const readGuards = coordPrep.budgetReadGuards.filter(
             (g) => g.runId !== req.parentRunId && g.runId !== req.childRunId,
           );
-          const release = originLease?.[submitting](journalResources(this.journal), crypto.randomUUID(),
+          const release = originLease?.[submitting](this.budgetCoordinator.accountingAuthority, crypto.randomUUID(),
             allocation.transferredTokens ?? 0, allocation.transferredCostMicros);
           try {
             await this.journal.commitMultiRun!([

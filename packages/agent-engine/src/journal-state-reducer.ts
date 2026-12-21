@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { paymentReceipt } from "./attempt-state.js";
 import type { ApprovalWaitOutcome, JournalDispatchState } from "./contracts.js";
 import { intersectTerms } from "./policy-terms.js";
 import { narrowLimits, RUN_LIMITS } from "./run-limits.js";
@@ -22,14 +23,17 @@ import {
   type DurableInFlightTurnState,
   type DurableParkedRunState,
   type DurablePendingTerminalAfterTurn,
+  type ExternalJobCancelOutcome,
   type FactEvent,
   type JournalRecord,
+  type NotificationSlotTarget,
   type JournalAddress,
   journalAddressId,
   type JournalRunSnapshot,
   type PersistedBudgetIntentRecord,
   type PersistedRunSpecHeader,
   type RunTerminal,
+  type ToolCompletedOutcome,
   type ToolEffectClass,
 } from "./contracts.js";
 
@@ -81,6 +85,29 @@ export function identifiesWriter(writer: WriterIdentity, proof: WriterIdentity, 
   if (proof.dispatchVersion !== undefined && writer.dispatchVersion !== proof.dispatchVersion) return false;
   if (proof.jobId !== undefined && writer.jobId !== proof.jobId) return false;
   return !switched || proof.dispatchPermit !== undefined || proof.dispatchVersion !== undefined || proof.jobId !== undefined;
+}
+
+export function nextControlSeq(state: JournalRunSnapshot): number {
+  return Math.max(state.facts.reduce((n, f) => Math.max(n, f.seq), 0),
+    state.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
+}
+
+/** The dispatch identifies the result. A second source can add a stop,
+ * never another result just because its summary or command id differs. */
+export function recordedReceipt(head: JournalRunSnapshot, receipt: Extract<FactEvent, { type: "late_effect_reconciled" }>) {
+  const current = head.checkpoint?.intentStates[receipt.callKey] ?? head.recoveredWriters?.[receipt.callKey];
+  const switched = (current?.recoveryAttemptCount ?? 0) > 0;
+  return head.facts.find((f): f is typeof receipt => {
+    if (f.type !== "late_effect_reconciled" || f.callKey !== receipt.callKey) return false;
+    if (f.effectIdempotencyKey !== undefined && receipt.effectIdempotencyKey !== undefined &&
+        f.effectIdempotencyKey !== receipt.effectIdempotencyKey) return false;
+    // A job number and a dispatch permit can both identify a single
+    // operation without either report containing the other's selector.
+    const matches = (owner?: WriterIdentity) => owner && identifiesWriter(owner, f, switched) &&
+      identifiesWriter(owner, receipt, switched);
+    return matches(current) || matches(current?.priorWriter) ||
+      identifiesWriter(f, receipt, switched) || identifiesWriter(receipt, f, switched);
+  });
 }
 
 export function applyWriterStop(state: WriterStopState, proof: WriterIdentity): void {
@@ -172,7 +199,7 @@ function writerProjection(writer: JournalDispatchState): WriterStopState {
 function recoveredWriterIndex(doc: Pick<JournalRecoveryCheckpoint, "intentStates">) {
   const writers = dictionary<WriterStopState>();
   for (const st of Object.values(doc.intentStates)) {
-    if (st.recoveryAttemptCount || st.acceptedJob) writers[st.callKey] = writerProjection(st);
+    if (st.recoveryAttemptCount || st.jobId !== undefined) writers[st.callKey] = writerProjection(st);
   }
   return writers;
 }
@@ -211,20 +238,123 @@ function updateWriterIndex(doc: ReducedRunJournalState, writer: JournalDispatchS
   };
 }
 
-function applyEarlyJobStop(doc: ReducedRunJournalState, writer: JournalDispatchState, jobId: string): void {
-  for (const { payload } of Object.values(doc.bufferedNotifications)) {
-    if (payload.notificationKind === "external_job_result" && payload.writerStopped === true && payload.jobId === jobId &&
-        payload.callKey === writer.callKey) applyWriterStop(writer, { jobId });
+/** The holder can supply a missing job binding. A notification cannot invent it. */
+export function jobStopReported(
+  facts: readonly FactEvent[], writer: WriterIdentity & Pick<JournalDispatchState, "callKey" | "recoveryAttemptCount">,
+  match: ReturnType<typeof jobReceipt>,
+): boolean {
+  return match?.entry.payload.writerStopped === true || facts.some(f => (f.type === "writer_termination_verified" ||
+    (f.type === "late_effect_reconciled" && f.writerStopped)) && f.callKey === writer.callKey &&
+    identifiesWriter(writer, f, writer.recoveryAttemptCount > 0));
+}
+
+export function jobBindingEvidence(
+  doc: Pick<JournalRunSnapshot, "facts" | "bufferedNotifications">, writer: JournalDispatchState, jobId: string,
+) {
+  const { callKey, dispatchPermit, dispatchVersion, recoveryAttemptCount } = writer;
+  const match = jobReceipt(writer, jobId, key => doc.bufferedNotifications?.[key]);
+  const stopped = jobStopReported(doc.facts, { callKey, dispatchPermit, dispatchVersion, recoveryAttemptCount, jobId }, match);
+  return { match, stopped };
+}
+
+export type Completion = Pick<ToolCompletedOutcome, "content" | "writeReceipt" | "isError">;
+
+/** Keep the issued result stable and bounded while the journal is read or retried. */
+export function completionReceipt(outcome: Completion) {
+  const text = typeof outcome.content === "string" ? outcome.content : outcome.content.find(part => part.type === "text")?.text;
+  const fallback = outcome.writeReceipt?.committed ? "Write committed" : outcome.isError ? "Job failed" : "Job completed";
+  return { outcomeSummary: (text || fallback).slice(0, 1024), isError: outcome.isError === true,
+    ...(outcome.writeReceipt && { writeReceipt: { ...outcome.writeReceipt } }) };
+}
+
+/** Only the issuing dispatch or a matched notification can supply a result.
+ * Its receipt can refine that identity, never substitute another operation. */
+export function lateEffectEntries(
+  head: JournalRunSnapshot, writer: Pick<JournalDispatchState,
+    "callKey" | "dispatchPermit" | "dispatchVersion" | "effectIdempotencyKey" | "settledSnapshot">, jobId: string | undefined,
+  evidence: { stopped?: boolean; match?: ReturnType<typeof jobReceipt>; completion?: ReturnType<typeof completionReceipt> },
+  seq?: number,
+): JournalRecord["entry"][] {
+  const { match, stopped } = evidence;
+  const outcome = match ? completionReceipt(match.entry.payload.outcome as ToolCompletedOutcome) : evidence.completion;
+  if (!outcome || !sameEffect(writer, outcome) ||
+      (writer.settledSnapshot && writer.settledSnapshot.status !== "uncertain")) return [];
+  const { callKey, dispatchPermit, dispatchVersion, effectIdempotencyKey } = writer;
+  const event = { channel: "fact" as const, type: "late_effect_reconciled" as const, runId: head.runId, callKey,
+    dispatchPermit, dispatchVersion, jobId, effectIdempotencyKey, ...outcome, writerStopped: stopped,
+    version: head.version + 1, seq: seq ?? nextControlSeq(head) };
+  if (recordedReceipt(head, event)) return [];
+  const entries: JournalRecord["entry"][] = [{ kind: "fact", event }];
+  if (match && stopped) entries.push({ kind: "notification_consumed", requestId: getNotificationSlotRawId(match.slot),
+    slot: match.slot, commandId: match.entry.commandId });
+  return entries;
+}
+
+export type IssuedWriter = WriterIdentity & { readonly writerEpoch: number };
+export interface DispatchEvidence extends ExternalJobCancelOutcome {
+  readonly noExternalJob?: boolean;
+  readonly completion?: ReturnType<typeof completionReceipt>;
+}
+
+/** Join physical evidence to the issued operation at the current version.
+ * A displaced holder may report its own result, never settle its replacement. */
+export function writerEvidenceEntries(
+  state: JournalRunSnapshot, issued: IssuedWriter & { readonly callKey: string }, evidence: DispatchEvidence,
+): JournalRecord["entry"][] | undefined {
+  const { callKey, writerEpoch, dispatchPermit, dispatchVersion, jobId } = issued;
+  if (state.writerEpoch < writerEpoch || (dispatchPermit === undefined && dispatchVersion === undefined)) return;
+  const matches = (writer: WriterIdentity) => identifiesWriter(writer, { dispatchPermit, dispatchVersion }, true) &&
+    (jobId === undefined || writer.jobId === undefined || jobId === writer.jobId);
+  const stop = (): JournalRecord["entry"] => ({ kind: "fact", event: {
+    type: "writer_termination_verified", runId: state.runId, channel: "fact",
+    seq: nextControlSeq(state), version: state.version + 1, callKey, dispatchPermit, dispatchVersion,
+    evidence: "The original writer can no longer commit.",
+  } });
+  const current = state.checkpoint?.intentStates[callKey];
+  if (!current || current.writerEpoch !== writerEpoch || !matches(current)) {
+    // Private memory runs keep the dispatch fact only. It also identifies an
+    // earlier execution after its stop obligation has already been discharged.
+    const previous = current?.priorWriter;
+    const sent = state.facts.findLast(f => f.type === "tool_dispatched" && f.callKey === callKey &&
+      f.writerEpoch === writerEpoch && matches(f));
+    const stopped = commitExcluded({ writerEpoch, writerLiveness: evidence.writerStopped ? "terminated_verified" : "alive",
+      finalCommitEpochFenced: evidence.finalCommitEpochFenced }, state.writerEpoch);
+    if (sent?.type === "tool_dispatched" && isEffectWriter(sent) && (!current ||
+        (current.recoveryAttemptCount && sent.effectIdempotencyKey === current.effectIdempotencyKey &&
+         sent.dispatchPermit !== current.dispatchPermit && (!previous || matches(previous))))) {
+      const entries = lateEffectEntries(state, sent, jobId, { completion: evidence.completion, stopped });
+      if (entries.length) return entries;
+      if (stopped && (previous || !current) && !jobStopReported(state.facts, {
+        callKey, dispatchPermit, dispatchVersion, jobId, recoveryAttemptCount: current?.recoveryAttemptCount ?? 0,
+      }, undefined)) return [stop()];
+      return [];
+    }
+    return previous && matches(previous) && stopped ? [stop()] : undefined;
   }
-  for (const fact of doc.facts) {
-    if ((fact.type === "writer_termination_verified" || (fact.type === "late_effect_reconciled" && fact.writerStopped))
-      && fact.callKey === writer.callKey && fact.jobId === jobId) applyWriterStop(writer, fact);
+  if (jobId !== undefined && current.noExternalJob) return;
+  const unbound = current.jobId === undefined && !current.noExternalJob;
+  const discovered = jobId !== undefined && unbound;
+  const noJob = evidence.noExternalJob && unbound && !current.recoveryAttemptCount;
+  const binding = discovered ? jobBindingEvidence(state, current, jobId) : undefined;
+  const live = current.writerLiveness !== "terminated_verified" && !binding?.stopped;
+  const stopped = live && evidence.writerStopped === true;
+  const fenced = live && !stopped && evidence.finalCommitEpochFenced === true && !current.finalCommitEpochFenced;
+  const changes = lateEffectEntries(state, current, current.jobId ?? jobId, {
+    completion: evidence.completion, match: state.closed ? binding?.match : undefined,
+    stopped: binding?.stopped || evidence.writerStopped,
+  });
+  if (!changes.length && stopped) changes.push(stop());
+  if (discovered || noJob || fenced) {
+    const change = { kind: "writer_state_update" as const, callKey,
+      ...(discovered && { jobId }), ...(noJob && { noExternalJob: true as const }), ...(fenced && { finalCommitEpochFenced: true }) };
+    changes.push(...(discovered || noJob ? sealedJobChanges(state, change, changes) : [change]));
   }
+  return changes;
 }
 
 /** Only an identified stopped writer or its effect-side fence releases the old write lease. */
 export function hasVerifiedWriterStop(
-  doc: Pick<ReducedRunJournalState, "activeWriters" | "intentStates" | "records" | "facts">,
+  doc: Pick<ReducedRunJournalState, "activeWriters" | "intentStates" | "records" | "facts" | "bufferedNotifications">,
   callKey: string,
   jobId?: string,
 ): boolean {
@@ -232,10 +362,7 @@ export function hasVerifiedWriterStop(
   if (st && jobId !== undefined && st.jobId === undefined && !st.priorWriter && st.recoveryAttemptCount === 0) {
     // A timed-out local writer can learn its job identity after the terminal and
     // after a peer's proof. Only the actual holder can supply this missing binding.
-    const bound = { ...st, jobId };
-    return doc.facts.some(fact =>
-      (fact.type === "writer_termination_verified" || (fact.type === "late_effect_reconciled" && fact.writerStopped)) &&
-      fact.callKey === callKey && fact.jobId === jobId && identifiesWriter(bound, fact, false));
+    return jobBindingEvidence(doc, st, jobId).stopped;
   }
   if (doc.activeWriters[callKey] !== undefined) return false;
   if (st) {
@@ -357,9 +484,140 @@ export function readRunRecords(doc: ReducedRunJournalState, fromVersion: number)
   return rows;
 }
 
-type BufferedDecision = { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> };
+type BufferedDecision = { readonly commandId?: string; readonly version?: number; readonly payload: Readonly<Record<string, unknown>> };
 type DecisionLookup = (slotKey: string) => BufferedDecision | undefined;
-type DecisionTarget = { kind: "approval"; requestId: string } | { kind: "extjob_keyed"; jobId: string; callKey: string };
+type JobNotice = Extract<JournalRecord["entry"], { kind: "buffered_notification" }>;
+type JobSlot = Extract<NotificationSlotTarget, { jobId: string }>;
+type JobHistory = Pick<JournalRecoveryCheckpoint, "intentStates" | "parkedState">;
+
+export function sameEffect(call: { readonly effectIdempotencyKey?: string }, outcome?: Pick<Completion, "writeReceipt">) {
+  const effect = outcome?.writeReceipt?.effectIdempotencyKey;
+  return effect === undefined || effect === call.effectIdempotencyKey;
+}
+
+function jobCandidates(doc: JobHistory, jobId: string, outcome?: ToolCompletedOutcome) {
+  const possible = new Set<string>();
+  let confirmed = 0;
+  for (const call of Object.values(doc.intentStates)) {
+    if (call.foreground || call.isMetaWrapper || !sameEffect(call, outcome)) continue;
+    if (call.jobId === jobId || call.priorWriter?.jobId === jobId) confirmed++;
+    else if (call.noExternalJob || call.jobId !== undefined) continue;
+    possible.add(call.callKey);
+  }
+  for (const pending of doc.parkedState?.pendingExternalJobs ?? []) {
+    if (pending.foregroundChildId === undefined && pending.jobId === jobId && !doc.intentStates[pending.callKey] && sameEffect(pending, outcome)) {
+      possible.add(pending.callKey);
+      confirmed++;
+    }
+  }
+  return { candidateCallKeys: [...possible], ...(confirmed > 1 && { ambiguousAtArrival: true }) };
+}
+
+/** Legacy stop commands can name a job without naming its call. Only
+ * dispatches already issued at the proof's position may own the evidence. */
+function applyAnonymousStop(doc: ReducedRunJournalState, proof: FactEvent, facts: readonly FactEvent[]) {
+  if (proof.type !== "writer_termination_verified" || proof.callKey || proof.jobId === undefined) return;
+  const issued = new Set<string>();
+  for (const f of facts) if (f.type === "tool_dispatched" && f.version < proof.version &&
+      f.dispatchPermit === doc.intentStates[f.callKey]?.dispatchPermit) issued.add(f.callKey);
+  const owners = jobCandidates(doc, proof.jobId).candidateCallKeys.filter(key => issued.has(key) &&
+    identifiesWriter(doc.intentStates[key] ?? {}, { dispatchPermit: proof.dispatchPermit, dispatchVersion: proof.dispatchVersion }, false));
+  const call = owners.length === 1 && doc.intentStates[owners[0]!];
+  if (call && call.jobId === proof.jobId) {
+    applyWriterStop(call, proof);
+    updateWriterIndex(doc, call);
+  }
+}
+
+/** A job number belongs to the issuing tool. Freeze the possible calls at the
+ * notification cut. A later dispatch cannot acquire an earlier completion. */
+function addressJob(doc: JobHistory, entry: JobNotice, slot: JobSlot): JobNotice {
+  const { payload } = entry;
+  if (Array.isArray(payload.candidateCallKeys)) return entry;
+  const { jobId } = slot;
+  const callKey = slot.kind === "extjob_keyed" ? slot.callKey : payload.callKey;
+  const outcome = payload.outcome as ToolCompletedOutcome | undefined;
+  if (callKey !== undefined) {
+    const issued = typeof callKey === "string" && doc.intentStates[callKey];
+    if (typeof callKey !== "string" || !callKey || (payload.callKey !== undefined && payload.callKey !== callKey) ||
+        (issued && !sameEffect(issued, outcome)))
+      return { ...entry, payload: { ...payload, candidateCallKeys: [] } };
+    return { ...entry, slot: { kind: "extjob_keyed", callKey, jobId } };
+  }
+  const scope = jobCandidates(doc, jobId, outcome);
+  const { candidateCallKeys } = scope;
+  if (!payload.ambiguousAtArrival && candidateCallKeys.length === 1)
+    return { ...entry, slot: { kind: "extjob_keyed", callKey: candidateCallKeys[0]!, jobId } };
+  return { ...entry, slot, payload: { ...payload, ...scope } };
+}
+
+/** A failed or drained operation can still own a job. Only its own binding
+ * to another number or proof of no job removes it from a pending receipt. */
+function* narrowJobNotices(
+  pending: JournalRunSnapshot["bufferedNotifications"], callKey: string, jobId?: string,
+) {
+  for (const [key, entry] of Object.entries(pending ?? {})) {
+    const { candidateCallKeys: candidates, ambiguousAtArrival } = entry.payload;
+    if (ambiguousAtArrival || !Array.isArray(candidates) || !candidates.includes(callKey)) continue;
+    const slot = parseNotificationSlotKey(key);
+    if (slot?.kind !== "extjob_bare" || slot.jobId === jobId) continue;
+    const remaining = (candidates as string[]).filter(candidate => candidate !== callKey);
+    yield { key, slot, remaining, payload: { ...entry.payload, candidateCallKeys: remaining } };
+  }
+}
+
+/** A sealed run may learn which call owned a completion from a different
+ * call's reply. Record the newly attributable receipt with that reply. */
+export function sealedJobChanges(
+  head: JournalRunSnapshot, change: JobNotice | Extract<JournalRecord["entry"], { kind: "writer_state_update" }>,
+  prefix: readonly JournalRecord["entry"][] = [],
+): JournalRecord["entry"][] {
+  const { checkpoint, terminal, bufferedNotifications } = head;
+  if (!checkpoint || !terminal) return [change];
+  const unresolved = terminal.unconfirmedEffects;
+  const entries: JournalRecord["entry"][] = [];
+  let seq = nextControlSeq(head) + prefix.filter(e => e.kind === "fact").length;
+  function record(writer: JournalDispatchState, jobId: string, match: ReturnType<typeof jobReceipt>) {
+    if (!match || writer.jobId !== jobId) return;
+    const stopped = match.entry.payload.writerStopped === true;
+    const version = head.version + prefix.length + entries.length;
+    if (unresolved.some(e => e.callKey === writer.callKey)) {
+      const facts = lateEffectEntries({ ...head, version }, writer, jobId, { match, stopped }, seq);
+      if (facts.length) {
+        entries.push(...facts);
+        seq++;
+        return;
+      }
+    }
+    if (stopped && !writersStopped(writer)) entries.push({ kind: "fact", event: {
+      channel: "fact", type: "writer_termination_verified", runId: head.runId, seq: seq++, version: version + 1,
+      callKey: writer.callKey, dispatchPermit: writer.dispatchPermit, dispatchVersion: writer.dispatchVersion,
+      jobId, evidence: "The original job and its in-flight writes have stopped.",
+    } });
+  }
+  if (change.kind === "buffered_notification") {
+    if (!change.slot || !("jobId" in change.slot)) return [];
+    const notice = addressJob(checkpoint, change, change.slot);
+    const slot = notice.slot;
+    if (slot?.kind !== "extjob_keyed") {
+      const { candidateCallKeys, ambiguousAtArrival } = notice.payload;
+      return !ambiguousAtArrival && Array.isArray(candidateCallKeys) && candidateCallKeys.length ? [notice] : [];
+    }
+    const writer = checkpoint.intentStates[slot.callKey];
+    if (!writer || writer.noExternalJob) return [];
+    const match = matchJob(writer, slot, notice);
+    if (match && writer.jobId === undefined && unresolved.some(e => e.callKey === writer.callKey)) return [notice];
+    record(writer, slot.jobId, match);
+  } else {
+    entries.push(change);
+    for (const { key, slot, remaining, payload } of narrowJobNotices(bufferedNotifications, change.callKey, change.jobId)) {
+      const owner = remaining.length === 1 && checkpoint.intentStates[remaining[0]!];
+      if (owner) record(owner, slot.jobId, jobReceipt(owner, slot.jobId, id =>
+        id === key ? { ...bufferedNotifications![key], payload } : bufferedNotifications?.[id]));
+    }
+  }
+  return entries;
+}
 
 function matchesApproval(requestId: string, payload: Readonly<Record<string, unknown>>): boolean {
   return typeof payload.approved === "boolean" &&
@@ -377,28 +635,35 @@ export function approvalOutcome(payload: Readonly<Record<string, unknown>>): App
   };
 }
 
-export function matchingParkedDecision(target: DecisionTarget, lookup: DecisionLookup, allowBare = false) {
+export function matchingParkedDecision(target: { kind: "approval"; requestId: string }, lookup: DecisionLookup) {
   const direct = lookup(encodeNotificationSlotKey(target));
-  const payload = direct?.payload;
-  if (target.kind === "approval") {
-    return direct && payload && matchesApproval(target.requestId, payload)
-      ? { slot: target, entry: direct } : undefined;
-  }
-  const isJobResult = (data: Readonly<Record<string, unknown>>) =>
-    data.outcome !== undefined && (data.notificationKind === "external_job_result" || data.notificationKind === undefined) &&
-    (data.jobId === undefined || data.jobId === target.jobId);
-  if (direct && payload && isJobResult(payload) && (payload.callKey === undefined || payload.callKey === target.callKey))
-    return { slot: target, entry: direct };
-  if (!allowBare) return undefined;
-  const slot = { kind: "extjob_bare" as const, jobId: target.jobId };
-  const bare = lookup(encodeNotificationSlotKey(slot));
-  return bare && isJobResult(bare.payload) && bare.payload.callKey === undefined && bare.payload.ambiguousAtArrival !== true
-    ? { slot, entry: bare } : undefined;
+  return direct && matchesApproval(target.requestId, direct.payload) ? { slot: target, entry: direct } : undefined;
 }
 
-export function checkpointHasDecision(state: DurableParkedRunState, lookup: DecisionLookup, ownerCount: (jobId: string) => number): boolean {
+type JobSubject = { readonly callKey: string; readonly effectIdempotencyKey?: string };
+function matchJob(call: JobSubject, slot: JobSlot, entry?: BufferedDecision) {
+  if (!entry) return;
+  const { notificationKind, outcome, candidateCallKeys: owners, ambiguousAtArrival, callKey, jobId } = entry.payload;
+  if ((notificationKind !== undefined && notificationKind !== "external_job_result") ||
+      (outcome as ToolCompletedOutcome | undefined)?.kind !== "completed" ||
+      (jobId !== undefined && jobId !== slot.jobId) || (callKey !== undefined && callKey !== call.callKey) ||
+      (slot.kind === "extjob_bare" && (ambiguousAtArrival || !Array.isArray(owners) || owners.length !== 1 || owners[0] !== call.callKey))) return;
+  return sameEffect(call, outcome as ToolCompletedOutcome) ? { slot, entry } : undefined;
+}
+
+export function jobReceipt(call: JobSubject, jobId: string, lookup: DecisionLookup) {
+  const read = (slot: JobSlot) => matchJob(call, slot, lookup(encodeNotificationSlotKey(slot)));
+  const direct = read({ kind: "extjob_keyed", callKey: call.callKey, jobId });
+  const bare = read({ kind: "extjob_bare", jobId });
+  if (!direct || !bare) return direct ?? bare;
+  const first = (bare.entry.version ?? Infinity) < (direct.entry.version ?? Infinity) ? bare : direct;
+  if (bare.entry.payload.writerStopped !== true && direct.entry.payload.writerStopped !== true) return first;
+  return { ...first, entry: { ...first.entry, payload: { ...first.entry.payload, writerStopped: true } } };
+}
+
+export function checkpointHasDecision(state: DurableParkedRunState, lookup: DecisionLookup): boolean {
   return state.pendingApprovals.some(a => matchingParkedDecision({ kind: "approval", requestId: a.ticket.requestId }, lookup)) ||
-    state.pendingExternalJobs.some(j => j.foregroundChildId === undefined && matchingParkedDecision({ kind: "extjob_keyed", jobId: j.jobId, callKey: j.callKey }, lookup, ownerCount(j.jobId) === 1));
+    state.pendingExternalJobs.some(j => j.foregroundChildId === undefined && jobReceipt(j, j.jobId, lookup));
 }
 
 export interface JournalAppendAttempt {
@@ -433,6 +698,21 @@ export const outcomeDigest = (entries: readonly JournalRecord["entry"][]) =>
   createHash("sha256").update(canonicalJsonStringify(entries.map(contentOf))).digest("hex");
 
 const sameEntry = (a: unknown, b: unknown) => canonicalJsonStringify(a) === canonicalJsonStringify(b);
+
+/** A standalone recovery has no live driver queue. Only its own versioned
+ * replay may store the result or attach the final spill metadata. */
+export function replayOutcomeEntries(
+  head: JournalRunSnapshot, epoch: number, permit: string,
+  update: Extract<JournalRecord["entry"], { kind: "writer_state_update" }>,
+): JournalRecord["entry"][] | undefined {
+  const writer = head.checkpoint?.intentStates[update.callKey];
+  if (!isCurrentWriter(head, epoch) || writer?.dispatchPermit !== permit) return;
+  if (update.settledSnapshot && writer.settledSnapshot && sameEntry(update.settledSnapshot, writer.settledSnapshot))
+    return [];
+  if (!update.settledSnapshot && update.jobId !== undefined && writer.jobId === update.jobId &&
+      update.acceptedJob && writer.acceptedJob && sameEntry(update.acceptedJob, writer.acceptedJob)) return [];
+  return [update];
+}
 
 /** Inspect only the original CAS range. A gap after compaction is not evidence of a failed write. */
 export async function inspectOutcome(journal: JournalPort, runId: string, attempt: JournalAppendAttempt,
@@ -511,18 +791,33 @@ export function definitiveAppendError(error: unknown): boolean {
     error instanceof IdempotencyConflictError || error instanceof CommandAlreadyAdmittedExternallyError;
 }
 
-/** Receipt admission has no local effect until acknowledged or read back at the submitted position. */
+/** A keyed admission can be proved without a raw log range. Later consumption
+ * still needs the original canonical or notification binding. */
+export async function checkCommandAdmission(journal: JournalPort, runId: string, entries: readonly JournalRecord["entry"][]) {
+  if (entries.some(e => e.kind === "canonical" || e.kind === "notification_consumed")) return;
+  const proposed = entries.find(e => e.kind === "command_receipt");
+  if (!proposed) return;
+  const stored = await readJournalCommandReceipt(journal, runId, proposed.commandId);
+  if (!stored) return;
+  if (stored.digest !== proposed.digest) throw new IdempotencyConflictError(proposed.commandId);
+  throw new CommandAlreadyAdmittedExternallyError(proposed.commandId, stored.receipt);
+}
+
+/** Only an exact position confirms this writer's own sequence and callbacks. */
 export function appendCommandBatch(journal: JournalPort, runId: string, version: number, epoch: number, entries: readonly JournalRecord["entry"][]) {
   if (entries.at(-1)?.kind !== "command_receipt") return journal.append(runId, version, epoch, entries);
   const readback = async (error: unknown) => {
     if (definitiveAppendError(error)) throw error;
-    let observed;
+    let observed: Awaited<ReturnType<typeof inspectOutcome>> = "unknown";
     try { observed = await inspectOutcome(journal, runId, { version, epoch, entries }); }
     catch (readError) {
       if (readError instanceof StaleWriterEpochError) throw readError;
+    }
+    if (observed === "unknown") {
+      try { await checkCommandAdmission(journal, runId, entries); }
+      catch (cause) { if (definitiveAppendError(cause)) throw cause; }
       throw new UnconfirmedJournalAppend(error, { version, epoch, entries });
     }
-    if (observed === "unknown") throw new UnconfirmedJournalAppend(error, { version, epoch, entries });
     if (observed === "absent") throw error;
     return { version: version + entries.length };
   };
@@ -677,7 +972,7 @@ export async function readRecoveryView(journal: JournalPort, runId: string, init
       nowMs: rec.timestampMs,
       cloneAndFreezeEntries: false,
       storeRecords: false,
-      skipItemsAndFactsPush: true,
+      skipItemsAndFactsPush: true, replayFacts: facts,
       openingInputSeq: openingIndex !== undefined ? snap.items[openingIndex]!.seq : undefined,
     });
   }
@@ -942,6 +1237,7 @@ export function applyJournalEntriesToState(
     readonly confirmationDigest?: string;
     readonly storeRecords?: boolean;
     readonly skipItemsAndFactsPush?: boolean;
+    readonly replayFacts?: readonly FactEvent[];
     readonly openingInputSeq?: number;
     readonly onImplicitConsumption?: (commandId: string, outcome: ReducedCommandReceiptEntry) => void;
     readonly onSlotClosed?: (slotKey: string, commandId?: string) => void;
@@ -965,6 +1261,30 @@ export function applyJournalEntriesToState(
   // One writer serializes result batches. Control submissions do not replace its outstanding receipt.
   if (digest) {
     doc.lastOutcomeCommit = { version: doc.version, epoch: writerEpoch, digest, timestampMs: now, endVersion: doc.version + entries.length };
+  }
+
+  function bindJob(writer: JournalDispatchState, jobId: string | undefined) {
+    if (writer.jobId !== undefined || writer.noExternalJob) return;
+    if (jobId === undefined) writer.noExternalJob = true;
+    else {
+      writer.jobId = jobId;
+      const source = options?.replayFacts ? { facts: options.replayFacts, bufferedNotifications: doc.bufferedNotifications } : doc;
+      if (jobBindingEvidence(source, writer, jobId).stopped) writer.writerLiveness = "terminated_verified";
+    }
+    for (const { key, slot, remaining, payload } of narrowJobNotices(doc.bufferedNotifications, writer.callKey, jobId)) {
+      if (!remaining.length) delete doc.bufferedNotifications[key];
+      else doc.bufferedNotifications[key] = { ...doc.bufferedNotifications[key]!, payload };
+      const sole = remaining.length === 1 && doc.intentStates[remaining[0]!];
+      if (sole && sole.jobId === slot.jobId && jobReceipt(sole, slot.jobId, id => doc.bufferedNotifications[id])?.entry.payload.writerStopped === true) {
+        applyWriterStop(sole, { jobId: slot.jobId });
+        updateWriterIndex(doc, sole);
+      }
+    }
+    if (jobId !== undefined || Object.values(doc.activeWriters).some(w => w.jobId !== undefined)) {
+      const facts = options?.replayFacts ?? doc.facts;
+      for (const proof of facts) if (proof.type === "writer_termination_verified" && !proof.callKey && proof.version <= doc.version)
+        applyAnonymousStop(doc, proof, facts);
+    }
   }
 
   let openingEnd = -1;
@@ -1003,30 +1323,9 @@ export function applyJournalEntriesToState(
         entry.slot,
       );
       const parsedSlot = parseNotificationSlotKey(resolvedSlotKey);
-      if (parsedSlot?.kind === "extjob_bare") {
-        const targetJobId = parsedSlot.jobId;
-        const candidateCallKeys = new Set<string>();
-        for (const j of doc.parkedState?.pendingExternalJobs ?? []) {
-          if (j.foregroundChildId === undefined && j.jobId === targetJobId) candidateCallKeys.add(j.callKey);
-        }
-        for (const st of Object.values(doc.intentStates)) {
-          if (st.jobId === targetJobId) candidateCallKeys.add(st.callKey);
-        }
-        if (candidateCallKeys.size > 1) {
-          const updated = {
-            ...entry,
-            ...(entry.slot === undefined && parsedSlot ? { slot: parsedSlot } : {}),
-            payload: {
-              ...entry.payload,
-              ambiguousAtArrival: true,
-              candidateCallKeys: [...candidateCallKeys],
-            },
-          };
-          entry = shouldFreeze ? deepCloneAndFreeze(updated) : updated;
-        } else if (entry.slot === undefined && parsedSlot) {
-          const updated = { ...entry, slot: parsedSlot };
-          entry = shouldFreeze ? deepCloneAndFreeze(updated) : updated;
-        }
+      if (parsedSlot?.kind === "extjob_bare" || parsedSlot?.kind === "extjob_keyed") {
+        const updated = addressJob(doc, entry, parsedSlot);
+        entry = shouldFreeze ? deepFreezeInPlace(updated) : updated;
       } else if (entry.slot === undefined && parsedSlot) {
         const updated = { ...entry, slot: parsedSlot };
         entry = shouldFreeze ? deepCloneAndFreeze(updated) : updated;
@@ -1156,7 +1455,6 @@ export function applyJournalEntriesToState(
         ...(entry.terminateAfterCall || prevIntent?.terminateAfterCall
           ? { terminateAfterCall: true }
           : {}),
-        ...(entry.jobId !== undefined ? { jobId: entry.jobId } : {}),
         effectOutcome: entry.effectOutcome,
         writerLiveness: entry.writerLiveness,
         ...(entry.finalCommitEpochFenced !== undefined
@@ -1176,6 +1474,7 @@ export function applyJournalEntriesToState(
         doc.forbiddenEffectKeys.push(entry.effectIdempotencyKey);
       }
       const writer = doc.intentStates[entry.callKey]!;
+      if (entry.jobId !== undefined) bindJob(writer, entry.jobId);
       updateWriterIndex(doc, writer);
     } else if (entry.kind === "writer_state_update") {
       const st = doc.intentStates[entry.callKey];
@@ -1191,7 +1490,8 @@ export function applyJournalEntriesToState(
           st.batchPlan = entry.batchPlan;
           st.incrementalBatchPlan = entry.incrementalBatchPlan;
         }
-        if (entry.jobId !== undefined) st.jobId = entry.jobId;
+        if (entry.jobId !== undefined) bindJob(st, entry.jobId);
+        else if (entry.noExternalJob) bindJob(st, undefined);
         if (entry.acceptedJob) st.acceptedJob = entry.acceptedJob;
         if (entry.effectOutcome !== undefined) st.effectOutcome = entry.effectOutcome;
         if (entry.writerLiveness === "terminated_verified") st.writerLiveness = "terminated_verified";
@@ -1211,7 +1511,6 @@ export function applyJournalEntriesToState(
           doc.forbiddenEffectKeys.push(st.effectIdempotencyKey);
         }
       }
-      if (st && entry.jobId !== undefined) applyEarlyJobStop(doc, st, entry.jobId);
       if (st) updateWriterIndex(doc, st);
       else if (entry.writerLiveness === "terminated_verified") delete doc.activeWriters[entry.callKey];
     } else if (entry.kind === "in_flight_turn") {
@@ -1230,9 +1529,8 @@ export function applyJournalEntriesToState(
           if (job.foregroundChildId !== undefined) continue;
           const writer = doc.intentStates[job.callKey];
           if (writer) {
-            writer.jobId = job.jobId;
+            bindJob(writer, job.jobId);
             if (job.finalCommitEpochFenced) writer.finalCommitEpochFenced = true;
-            applyEarlyJobStop(doc, writer, job.jobId);
             updateWriterIndex(doc, writer);
           } else if (!job.finalCommitEpochFenced || job.ownerEpoch >= doc.writerEpoch) {
             doc.activeWriters[job.callKey] = {
@@ -1253,20 +1551,28 @@ export function applyJournalEntriesToState(
       const notification = entry.payload;
       if (entry.slot?.kind === "approval" && (entry.requestId !== entry.slot.requestId ||
           !matchesApproval(entry.slot.requestId, notification))) continue;
-      if (notification.notificationKind === "external_job_result" && notification.writerStopped === true &&
-          typeof notification.callKey === "string" && typeof notification.jobId === "string") {
-        const writer = doc.intentStates[notification.callKey];
+      const slotKey = resolveBufferedNotificationSlotKey(entry.requestId, notification, entry.commandId, entry.slot);
+      // A contradictory selector must not reserve a slot ahead of a real result.
+      if (Array.isArray(notification.candidateCallKeys) && !notification.candidateCallKeys.length &&
+          (entry.slot?.kind === "extjob_keyed" || (notification.outcome as ToolCompletedOutcome | undefined)?.writeReceipt?.effectIdempotencyKey !== undefined)) continue;
+      if (entry.slot && "jobId" in entry.slot && notification.writerStopped === true) {
+        const { jobId } = entry.slot;
+        const candidates = notification.candidateCallKeys;
+        const owner = entry.slot.kind === "extjob_keyed" ? entry.slot.callKey :
+          Array.isArray(candidates) && candidates.length === 1 ? candidates[0] : undefined;
+        const writer = typeof owner === "string" && doc.intentStates[owner];
+        if (writer && !matchJob(writer, entry.slot, entry)) continue;
         if (writer) {
-          applyWriterStop(writer, { jobId: notification.jobId });
+          applyWriterStop(writer, { jobId });
           updateWriterIndex(doc, writer);
         }
+        // Keep the first result. A second delivery can strengthen stop
+        // evidence only for the same set of possible owners.
+        const first = doc.bufferedNotifications[slotKey];
+        if (first && first.payload.writerStopped !== true && (writer ||
+            (entry.slot.kind === "extjob_bare" && sameEntry(first.payload.candidateCallKeys, notification.candidateCallKeys))))
+          doc.bufferedNotifications[slotKey] = { ...first, payload: { ...first.payload, writerStopped: true } };
       }
-      const slotKey = resolveBufferedNotificationSlotKey(
-        entry.requestId,
-        entry.payload,
-        entry.commandId,
-        entry.slot,
-      );
       const slotByCmd = (doc.notificationSlotByCommandId ??= {});
       if (entry.commandId !== undefined) {
         slotByCmd[entry.commandId] = slotKey;
@@ -1333,10 +1639,7 @@ export function applyJournalEntriesToState(
       const prevIntent = doc.budgetIntents[entry.attemptId];
       // A late withdrawal or payment can finish before its waiting driver records the timeout.
       if (prevIntent?.status === "released") continue;
-      if (prevIntent?.paymentPending) {
-        const confirmed = !entry.paymentPending && (entry.status === "settled" || entry.conservativeSettled);
-        if (!confirmed || entry.writerEpoch !== prevIntent.writerEpoch) continue;
-      }
+      if (prevIntent?.paymentPending && paymentReceipt(prevIntent, entry) !== "outstanding") continue;
       if (prevIntent?.status === "settled" ||
           (prevIntent?.reconcileDeadlineMs !== undefined && now >= prevIntent.reconcileDeadlineMs)) {
         if (prevIntent.paymentPending) {
@@ -1378,6 +1681,7 @@ export function applyJournalEntriesToState(
     } else if (entry.kind === "fact") {
       const proof = entry.event;
       if (proof.type === "writer_termination_verified" || (proof.type === "late_effect_reconciled" && proof.writerStopped)) {
+        if (!proof.callKey) applyAnonymousStop(doc, proof, options?.replayFacts ?? doc.facts);
         const writer = doc.intentStates[proof.callKey];
         if (writer) {
           applyWriterStop(writer, proof);
@@ -1442,7 +1746,21 @@ export function applyJournalEntriesToState(
               };
             }
           }
-          doc.bufferedNotifications = dictionary();
+          // A missing acceptance can still arrive after the seal.
+          const unresolved = new Set(doc.terminal.unconfirmedEffects.map(effect => effect.callKey));
+          for (const key of Object.keys(doc.bufferedNotifications)) {
+            const slot = parseNotificationSlotKey(key);
+            if (slot?.kind === "extjob_bare") {
+              const { candidateCallKeys, ambiguousAtArrival } = doc.bufferedNotifications[key]!.payload;
+              if (!ambiguousAtArrival && Array.isArray(candidateCallKeys) && candidateCallKeys.some(k => unresolved.has(k))) continue;
+            }
+            if (slot?.kind !== "extjob_keyed" || !unresolved.has(slot.callKey)) {
+              delete doc.bufferedNotifications[key];
+              continue;
+            }
+            const bound = doc.intentStates[slot.callKey]?.jobId;
+            if (bound !== undefined && bound !== slot.jobId) delete doc.bufferedNotifications[key];
+          }
           for (const [cmdId, recEntry] of Object.entries(doc.commandReceipts)) {
             // An input is sealed only by its actual terminal manifest. Other pending
             // notifications have no user-input payload in that manifest.
@@ -1637,8 +1955,8 @@ export function isRunReady(doc: ReducedRunJournalState): boolean {
   return hasOpeningData(doc, doc.parkedState) || (doc.version > 0 && Object.keys(doc.intentStates).length > 0);
 }
 
-export function historicalJobOwners(doc: Pick<JournalRecoveryCheckpoint, "intentStates" | "parkedState">,
-  recorded?: JournalRunSnapshot["historicalJobCallKeys"]) {
+/** Diagnostic history for public snapshots, never used as a uniqueness proof. */
+export function historicalJobOwners(doc: JobHistory, recorded?: JournalRunSnapshot["historicalJobCallKeys"]) {
   const jobOwners = new Map<string, Set<string>>();
   const addOwner = (jobId: string, callKey: string): void => {
     let set = jobOwners.get(jobId);
@@ -1661,24 +1979,18 @@ export function historicalJobOwners(doc: Pick<JournalRecoveryCheckpoint, "intent
   return jobOwners;
 }
 
-function jobOwnerIndex(doc: Pick<JournalRecoveryCheckpoint, "intentStates" | "parkedState">,
-  recorded?: JournalRunSnapshot["historicalJobCallKeys"]) {
+function jobOwnerIndex(doc: JobHistory) {
   const owners: Record<string, readonly string[]> = dictionary();
-  for (const [jobId, keys] of historicalJobOwners(doc, recorded)) owners[jobId] = [...keys];
+  for (const [jobId, keys] of historicalJobOwners(doc)) owners[jobId] = [...keys];
   return owners;
-}
-
-function hasNotificationIndex(head: JournalRunSnapshot): boolean {
-  const buffers = head.bufferedNotifications;
-  return !!buffers &&
-    (!!head.historicalJobCallKeys || !Object.keys(buffers).some(k => parseNotificationSlotKey(k)?.kind === "extjob_bare"));
 }
 
 /** A stop needs the current controller and any prior completion at one cut. */
 export async function readDecisionSnapshot(journal: JournalPort, runId: string, initial?: JournalRunSnapshot, withDispatch = false) {
   const head = initial ?? await journal.snapshot(runId, withDispatch ? { checkpoint: true } : undefined);
   if (!head) return;
-  if ((!withDispatch || head.checkpoint) && head.recoveredWriters && hasNotificationIndex(head)) return projectRunControls(head);
+  if ((!withDispatch || (head.checkpoint && head.budgetIntents)) && head.recoveredWriters && head.bufferedNotifications)
+    return projectRunControls(head);
   const view = await readRecoveryView(journal, runId, head);
   if (!view) return;
   const { snapshot, reduced } = view;
@@ -1686,8 +1998,7 @@ export async function readDecisionSnapshot(journal: JournalPort, runId: string, 
   const bufferedNotifications = dictionary(reduced.bufferedNotifications);
   for (const key of Object.keys(bufferedNotifications)) if (consumedNotifications[key]) delete bufferedNotifications[key];
   return { ...snapshot, bufferedNotifications, checkpoint: { intentStates, parkedState, consumedNotifications, approvalDecisions },
-    recoveredWriters: snapshot.recoveredWriters ?? recoveredWriterIndex(reduced),
-    historicalJobCallKeys: jobOwnerIndex(reduced, snapshot.historicalJobCallKeys) };
+    recoveredWriters: snapshot.recoveredWriters ?? recoveredWriterIndex(reduced) };
 }
 
 /** A waiter supplies the committed input boundary, never proof that it is still parked.
@@ -1699,20 +2010,20 @@ export async function readParkedWake(journal: JournalPort,
   let head = initial ?? await journal.snapshot(runId, { checkpoint: true });
   if (!head || !isCurrentWriter(head, writerEpoch)) return;
   let transition: JournalRecord | undefined;
-  if (!head.checkpoint && hasNotificationIndex(head)) {
+  if (!head.checkpoint && head.bufferedNotifications) {
     const cut = await readRunJournalView(journal, runId, undefined, head, parkedStateVersion - 1);
     if (!cut) return;
     head = cut.snapshot;
     transition = cut.records.findLast(row => row.entry.kind === "parked_state");
   }
-  const view = hasNotificationIndex(head) ? projectRunControls(head) : await readDecisionSnapshot(journal, runId, head);
+  const view = head.bufferedNotifications ? projectRunControls(head) : await readDecisionSnapshot(journal, runId, head);
   if (!view || !isCurrentWriter(view, writerEpoch) || view.version < parkedStateVersion || view.parked === false) return;
   // A null checkpoint clears a previous wait. An old run_parked event cannot restore it.
   const state = view.checkpoint ? view.checkpoint.parkedState :
     transition?.entry.kind === "parked_state" ? transition.entry.state : undefined;
   if (!state) return;
   const at = checkpointWakeAt(state, transition?.version ?? parkedStateVersion, view,
-    key => view.bufferedNotifications?.[key], id => view.historicalJobCallKeys?.[id]?.length ?? 0);
+    key => view.bufferedNotifications?.[key]);
   return { at, version: view.version, children: waitingChildren(state) };
 }
 
@@ -1729,9 +2040,8 @@ export function checkpointWakeAt(
   run: Pick<RunControlSnapshot, "facts" | "cancelAccepted" | "runDeadlineAtMs" | "allToolsRevoked"> &
     { readonly revokedTools: Iterable<string> },
   lookup: DecisionLookup,
-  ownerCount: (jobId: string) => number,
 ): number | null {
-  if (run.cancelAccepted || checkpointHasDecision(state, lookup, ownerCount)) return 0;
+  if (run.cancelAccepted || checkpointHasDecision(state, lookup)) return 0;
   const children = waitingChildren(state);
   if (children.length) {
     const roles = childMembership(run.facts);
@@ -1764,10 +2074,8 @@ export function runnableAt(doc: ReducedRunJournalState): number | null {
   if (!doc.parked || !doc.parkedState) return 0;
   const boundary = doc.records.findLast(row => row.entry.kind === "parked_state")?.version;
   if (boundary === undefined) throw new Error("Missing parking boundary for " + doc.runId);
-  const owners = historicalJobOwners(doc);
   return checkpointWakeAt(doc.parkedState, boundary, doc,
-    key => doc.consumedNotifications[key] ? undefined : doc.bufferedNotifications[key],
-    id => owners.get(id)?.size ?? 0);
+    key => doc.consumedNotifications[key] ? undefined : doc.bufferedNotifications[key]);
 }
 
 /** The deadline itself commits the upper-bound charge. Reads after it need no

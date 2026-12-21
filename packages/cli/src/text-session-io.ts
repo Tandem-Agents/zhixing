@@ -95,6 +95,7 @@ export class TextSessionOutput {
   };
   yield(event: AgentYield): void {
     switch (event.type) {
+      case 'progress_gap': this.line('[运行进度有缺段，请查看完整记录]'); break;
       case 'text_delta':
         if (this.#thinking) { this.ensureSegmentBreak(); this.#thinking = false; }
         this.appendInline(event.text); break;

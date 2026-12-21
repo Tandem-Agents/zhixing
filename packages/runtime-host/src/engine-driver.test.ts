@@ -3,19 +3,20 @@ import { createTempDir } from "@zhixing-ai/test-utils";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import {
-  createAgentEngine, DefaultPolicyGate, emptyNormalizedUsage, FileArtifactSpillStore,
+  createAgentEngine, DefaultPolicyGate, emptyNormalizedUsage, FileArtifactSpillStore, InMemoryBudgetLease, type BudgetLease,
   FileTransactionalJournal, MemoryJournal, type JournalPort, type ModelPort, type ModelStreamFrame, type EngineToolSpec,
 } from "@zhixing-ai/agent-engine/durable";
 import type { Message, RunInputPort } from "@zhixing-ai/core/types";
 import { bindInput } from "./engine-input.js";
 import { digest, settlementBlock } from "./engine-transcript.js";
+import { assignmentBudget, scopedMeter } from "./engine-session.js";
 import { executionAuthority } from "./engine-driver.js";
 import { bindTools } from "./host-tools.js";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { BoundaryRegistry, SecurityPipeline } from "@zhixing-ai/core/security";
 import { emptyDeviceCapacityBudget } from "@zhixing-ai/core/resources";
 import { createToolSecurity } from "@zhixing-ai/orchestrator/security";
-import { governToolExecution } from "@zhixing-ai/orchestrator/runtime";
+import { governToolExecution, meteredProviderCall } from "@zhixing-ai/orchestrator/runtime";
 import type { ToolDefinition } from "@zhixing-ai/core/types";
 
 const target = { provider: "test", endpoint:"local", model:"m", authDomain:"t", protocol:"openai-responses" } as const;
@@ -188,7 +189,8 @@ it.each(["ok", "lost", "capacity", "permission", "expired while queued", "read e
   expect(seen).toEqual(mode === "cancel" ? ["none"] : ["none", started ? "started" : "none"]);
 });
 
-it.each([false, true])("routes verified stop evidence to the actual foreground dispatch, child=%s", async child => {
+it.each([[false, "normal"], [false, "before"], [false, "after"], [true, "after"], [true, "receipt"]] as const)(
+  "routes verified stop evidence to the actual foreground dispatch, child=%s, interruption=%s", async (child, cut) => {
   const { fresh, journal, binding } = await fixture();
   const starts: { id: string; key: string }[] = [];
   const seen = new Set<string>();
@@ -219,13 +221,39 @@ it.each([false, true])("routes verified stop evidence to the actual foreground d
   const owner = starts[0]!;
   expect(owner.id !== binding.runId).toBe(child);
   expect(end.unconfirmedEffects[0]?.callKey).toBe(owner.key);
-  const authority = executionAuthority(fresh());
+  await journal.compactRun(owner.id);
+  const port = fresh(), append = port.append.bind(port);
+  let submissions = 0;
+  port.append = async (...args) => {
+    if (args[3].some(entry => entry.kind === "fact" && entry.event.type === "writer_termination_verified") && ++submissions === 1) {
+      if (cut === "before") throw Error("not committed");
+      const result = await append(...args);
+      if (cut === "after" || cut === "receipt") {
+        await journal.compactRun(owner.id);
+        if (cut === "receipt") {
+          // The keyed read remains available when the range read fails.
+          const read = port.read.bind(port);
+          port.read = async () => { port.read = read; throw Error("missing range"); };
+        }
+        throw Error("lost confirmation");
+      }
+      return result;
+    }
+    return append(...args);
+  };
+  const authority = executionAuthority(port);
   const proof = "sha256:" + "0".repeat(64);
   await expect(authority.verifyWriterStop!({ ...binding, inputDigest: "other" }, proof)).rejects.toThrow();
   expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(false);
-  await authority.verifyWriterStop!(binding, proof);
+  if (cut === "before") {
+    await expect(authority.verifyWriterStop!(binding, proof)).rejects.toThrow("not committed");
+    expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(false);
+  }
   await authority.verifyWriterStop!(binding, proof);
   expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(true);
+  await authority.verifyWriterStop!(binding, proof);
+  expect(submissions).toBe(cut === "before" ? 2 : 1);
+  expect((await journal.snapshot(owner.id))?.facts.filter(f => f.type === "writer_termination_verified")).toHaveLength(1);
   expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(0);
   expect((await journal.snapshot(binding.runId))?.terminal).toEqual(end);
 }, 15000);
@@ -360,3 +388,260 @@ it("reads only the published original settlement in bounded pages, including aft
   expect(execute).toHaveBeenCalledOnce();
   expect((await journal.snapshot("r"))?.terminal?.status).toBe("completed");
 });
+
+it("charges a delegated tool's auxiliary requests against the same slice before another child step", async () => {
+  let enter!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { enter = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  let contacts = 0, auxiliary = 0;
+  const modelPort: ModelPort = {
+    canContinue: () => false, countInputTokensUpperBound: ({ runId }) => runId === "p" ? 3 : 1000,
+    async *stream(request) {
+      if (request.runId === "p") {
+        enter(); await hold;
+      } else if (++contacts === 1) {
+        yield { type: "tool_call_start", ...id, name: "one" };
+        yield { type: "tool_call_delta", ...id, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...id };
+        yield { type: "turn_end", stopReason: "tool_use", usage: { ...usage, totalInputTokens: 999, uncachedInputTokens: 999, outputTokens: 1 } };
+        return;
+      }
+      yield { type: "turn_end", stopReason: "end_turn", usage };
+    },
+  };
+  let meter: ReturnType<typeof scopedMeter>;
+  const engine = createAgentEngine({ modelPort });
+  const parent = await engine.open("p", {
+    target, input: "p", maxOutputTokens: 2,
+    governance: { policyGate: { authorize: context => {
+      meter = scopedMeter(context.modelCharges!);
+      return { decision: "allow", policyRev: "live" };
+    } } },
+    tools: [{ ...base, async execute() {
+      const light = meteredProviderCall({ meter, defaultMaxOutputTokens: 32, async *call() {
+        auxiliary++;
+        yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 99, outputTokens: 1 } };
+      } });
+      for await (const frame of light({ model: "light", messages: [{ role: "user", content: [{ type: "text", text: "read" }] }] }))
+        expect(frame.type).toBe("message_end");
+      return "read";
+    } }],
+  }, "input");
+  try {
+    await started;
+    const child = await engine.spawnSubRun!("p", { runId: "c", input: "work", budgetSlice: { maxTotalTokens: 2050 } }, "work");
+    const result = await child.waitForTerminal();
+    expect(result.status).toBe("limit_exceeded");
+    expect(result.usage.totalInputTokens + result.usage.outputTokens).toBe(1100);
+    expect([contacts, auxiliary]).toEqual([1, 1]);
+  } finally { release(); await parent.waitForTerminal(); }
+});
+
+it.each(["partial", "error", "billed"])("retains a higher auxiliary reading before another send (%s)", async mode => {
+  const journal = new MemoryJournal(), sent: string[] = [];
+  const budgetLease = new InMemoryBudgetLease({ maxTotalTokens: 546 });
+  const engine = createAgentEngine({ journal, modelPort: {
+    canContinue: () => false, countInputTokensUpperBound: () => 3,
+    async *stream() { sent.push("main"); yield { type: "turn_end", stopReason: "end_turn", usage }; },
+  } });
+  const handle = await engine.open("r", { target, input: "task", maxOutputTokens: 10, governance: { budgetLease },
+    contextTransform: { id: "window", async beforeModelStep(ctx) {
+      const run = meteredProviderCall({ meter: scopedMeter(ctx.modelCharges!), defaultMaxOutputTokens: 10,
+        async *call() {
+          sent.push("auxiliary");
+          if (mode === "error") yield { type: "error", error: Error("interrupted"), attemptUsage: {
+            ...usage, totalInputTokens: 545, uncachedInputTokens: 245, cacheReadTokens: 300, outputTokens: 0,
+          } };
+          else yield { type: "message_end", stopReason: "end_turn", usageAuthoritative: mode === "billed",
+            usage: { inputTokens: 545, cacheReadTokens: 300, outputTokens: 0 } };
+        } });
+      for await (const frame of run({ model: "summary", messages: [] })) expect(frame).toBeDefined();
+    } },
+  }, "i");
+  const result = await handle.waitForTerminal();
+  expect(sent).toEqual(["auxiliary"]);
+  expect(result.status).toBe("limit_exceeded");
+  expect(result.usage).toMatchObject({ totalInputTokens: 545, cacheReadTokens: 300, authoritative: mode === "billed" });
+  const [bill] = Object.values((await journal.snapshot("r"))!.budgetIntents!);
+  expect(mode === "billed" ? bill!.actualTokens : bill!.reservedTokens).toBe(545);
+  expect(!!bill!.conservativeSettled).toBe(mode !== "billed");
+});
+
+it.each([false, true])("a delegated model enters and pays the original scope once, denied=%s", async denied => {
+  const sent: string[] = [];
+  const port: ModelPort = {
+    canContinue: () => false, countInputTokensUpperBound: () => 3,
+    async *stream({ runId }) { sent.push(runId); yield { type: "turn_end", stopReason: "end_turn", usage }; },
+  };
+  const budgetLease = new InMemoryBudgetLease({ maxTotalTokens: 7 });
+  const engine = createAgentEngine({ modelPort: port });
+  let checks = 0;
+  const parent = await engine.open("parent", { target, input: "task", maxOutputTokens: 2, governance: { budgetLease },
+    contextTransform: { id: "work", async beforeModelStep(ctx) {
+      const meter = scopedMeter(ctx.modelCharges!, async () => () => {
+        checks++;
+        if (denied) throw Error("withdrawn");
+      });
+      const child = await createAgentEngine({ modelPort: port }).open("child", {
+        target, input: "work", maxOutputTokens: 2, governance: { budgetLease: assignmentBudget({ modelCallResourceMeter: meter }) },
+      }, "work");
+      await child.waitForTerminal();
+    } },
+  }, "i");
+  const result = await parent.waitForTerminal();
+  expect(checks).toBe(1);
+  expect(sent).toEqual([denied ? "parent" : "child"]);
+  expect(result.status).toBe(denied ? "completed" : "limit_exceeded");
+  expect(budgetLease.snapshot()).toMatchObject({ consumedTokens: 5, reservedPendingTokens: 0 });
+});
+
+it.each([false, true, "resolved", "pending"] as const)("recovers an exposed auxiliary attempt after compaction without inventing a turn, cancel=%s", async cancel => {
+  const { journal, fresh } = await fixture();
+  let start!: () => void, done!: () => void;
+  const entered = new Promise<void>(resolve => { start = resolve; });
+  const wait = new Promise<void>(resolve => { done = resolve; });
+  let release!: () => void;
+  const payment = new Promise<void>(resolve => { release = resolve; });
+  const sent: string[] = [], paid: string[] = [];
+  const account = new InMemoryBudgetLease({ maxTotalTokens: 800 });
+  const lease: BudgetLease = {
+    authorityId: "account", snapshot: () => account.snapshot(),
+    reserve: r => account.reserve(r), releaseUndelivered: id => account.releaseUndelivered(id),
+    settle: r => {
+      paid.push(r.attemptId);
+      if (cancel === "pending") return payment.then(() => account.settle(r));
+      account.settle(r);
+      if (cancel === "resolved") return Promise.resolve();
+    },
+  };
+  const governance = { budgetLease: lease };
+  const modelPort: ModelPort = {
+    canContinue: () => false, countInputTokensUpperBound: () => 3,
+    async *stream({ attemptId }) { sent.push(attemptId); yield { type: "turn_end", stopReason: "end_turn", usage }; },
+  };
+  const h = await createAgentEngine({ journal, modelPort }).open("r", { target, input: "task", maxOutputTokens: 2, governance,
+    contextTransform: { id: "window", async beforeModelStep(ctx) {
+      const call = await ctx.modelCharges!.reserve({ estimatedInputTokens: 9, effectiveMaxOutputTokens: 2 });
+      await call.enter(async () => { start(); await wait; });
+      await call.finish(usage);
+    } },
+  }, "i");
+  void h.waitForTerminal().catch(() => undefined);
+  try {
+    await entered;
+    const [attempt] = Object.keys((await journal.snapshot("r"))!.budgetIntents!);
+    await journal.compactRun("r");
+    const peer = createAgentEngine({ journal: fresh(), modelPort });
+    if (cancel) await peer.submit("r", "stop", { type: "cancel" });
+    const terminal = await (await peer.resume("r", { governance })).waitForTerminal();
+    if (cancel === "pending") {
+      expect((await journal.snapshot("r"))!.budgetIntents![attempt!]!.paymentPending).toBe(true);
+      release();
+      await vi.waitFor(async () => expect((await journal.snapshot("r"))!.budgetIntents![attempt!]?.paymentPending)
+        .toBeUndefined(), { timeout: 3000 });
+      expect((await journal.snapshot("r"))!.terminal).toEqual(terminal);
+    }
+    const bill = (await journal.snapshot("r"))!.budgetIntents![attempt!]!;
+    expect(bill).toMatchObject({ reservedTokens: 11, conservativeSettled: true });
+    expect(bill.reconcileDeadlineMs).toBeGreaterThan(Date.now());
+    expect(paid).toEqual([attempt, ...sent]);
+    expect(account.snapshot()).toMatchObject({ consumedTokens: cancel ? 0 : 5, reservedPendingTokens: 11 });
+    expect(sent).toHaveLength(cancel ? 0 : 1);
+    expect(terminal.usage.authoritative).toBe(false);
+    expect(terminal.status).toBe(cancel ? "cancelled" : "completed");
+  } finally { release(); done(); }
+});
+
+it.each(["denied", "lost", "blocked"])("distinguishes a refused reservation from uncertain delivery on reattachment (%s)", async mode => {
+  const { journal, fresh, binding, modelPort, requests } = await fixture();
+  const withdrawn: string[] = [];
+  let available = false;
+  const account = { assignmentId: "old", modelCallResourceMeter: {
+    async reserve() {
+      if (mode === "denied") throw new TypeError("Resource commitments calls exceeds budget");
+      throw Error("lost grant");
+    },
+    async consume(bill: { usageId: string; tokens: number }) {
+      if (!available) {
+        if (mode === "blocked") return new Promise<void>(() => {});
+        throw Error("payer down");
+      }
+      withdrawn.push(bill.usageId);
+    },
+  } };
+  const h = await createAgentEngine({ journal, modelPort }).open("r", { target, input: "task",
+    governance: { budgetLease: assignmentBudget(account) },
+  }, "i");
+  const result = await h.waitForTerminal();
+  expect(requests).toHaveLength(0);
+  expect(result.status).toBe(mode === "denied" ? "limit_exceeded" : "failed");
+  await journal.compactRun("r");
+  const cold = executionAuthority(fresh());
+  const ids = await cold.unpaidAttempts!(binding);
+  expect(ids).toHaveLength(mode === "denied" ? 0 : 1);
+  if (ids.length) await expect(cold.cancelAndCheck!(binding, async () => account)).rejects.toThrow();
+  available = true;
+  for (let i = 0; i < 2; i++) expect(await cold.cancelAndCheck!(binding, async () => account)).toBe(true);
+  expect(withdrawn).toEqual(ids.map(id => "usage:old:model:" + id));
+  expect(await cold.unpaidAttempts!(binding)).toEqual([]);
+  expect((await journal.snapshot("r"))?.terminal).toEqual(result);
+});
+
+it.each(["normal", "before", "after"])("reattaches a sealed unpaid assignment to its original payer before allowing finalization (%s)", async cut => {
+  const { journal, fresh, binding } = await fixture();
+  const charges: string[] = [], sent: string[] = [];
+  let available = false;
+  const account = {
+    assignmentId: "old", modelCallResourceMeter: {
+      async reserve() { return { usageId: "accepted" }; },
+      async consume(bill: { usageId: string; tokens: number }) {
+        if (!available) throw new Error("payer unavailable");
+        charges.push(bill.usageId + ":" + bill.tokens);
+      },
+    },
+  };
+  const modelPort: ModelPort = {
+    canContinue: () => false, countInputTokensUpperBound: () => 9,
+    async *stream({ attemptId }) {
+      sent.push(attemptId);
+      yield { type: "turn_end", stopReason: "end_turn", usage: { ...usage, authoritative: true } };
+    },
+  };
+  const engine = createAgentEngine({ modelPort, journal });
+  const h = await engine.open("r", { target, input: "text", maxOutputTokens: 2,
+    governance: { budgetLease: assignmentBudget(account) } }, "i");
+  const original = await h.waitForTerminal();
+  expect(sent).toHaveLength(1);
+  expect((await journal.snapshot("r"))?.budgetIntents?.[sent[0]!]?.paymentPending).toBe(true);
+  await journal.compactRun("r");
+  const port = fresh(), append = port.append.bind(port);
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  let receipts = 0;
+  port.append = async (...args) => {
+    if (!args[3].some(e => e.kind === "budget_intent" && e.status === "settled")) return append(...args);
+    receipts++;
+    if (cut === "before") await promise;
+    const reply = await append(...args);
+    if (cut === "after") await promise;
+    return reply;
+  };
+  const cold = executionAuthority(port);
+  expect(await cold.unpaidAttempts!(binding)).toEqual(sent);
+  await expect(cold.cancelAndCheck!(binding, async () => account)).rejects.toThrow();
+  available = true;
+  try {
+    const finalization = cold.cancelAndCheck!(binding, async () => account);
+    if (cut === "before") {
+      await expect(finalization).rejects.toThrow();
+      expect(await cold.unpaidAttempts!(binding)).toEqual(sent);
+    } else expect(await finalization).toBe(true);
+    expect(receipts).toBe(1);
+  } finally { release(); }
+  await vi.waitFor(async () => expect(await cold.unpaidAttempts!(binding)).toEqual([]), { timeout: 2000 });
+  expect(await cold.cancelAndCheck!(binding, async () => account)).toBe(true);
+  expect(await cold.unpaidAttempts!(binding)).toEqual([]);
+  expect(charges).toEqual(["usage:old:model:" + sent[0] + ":5"]);
+  expect((await journal.snapshot("r"))?.terminal).toEqual(original);
+  expect(sent).toHaveLength(1);
+}, 12000);

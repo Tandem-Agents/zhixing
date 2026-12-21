@@ -6,7 +6,7 @@
  * 接入面各自理解工具私有格式。
  */
 
-import type { Message } from "@zhixing-ai/core/types";
+import { deriveToolCalls, type Message } from "@zhixing-ai/core/types";
 
 export interface TaskUsageEntry {
   /** Task 工具调用顺序索引(1-based,按消息中出现顺序)。 */
@@ -30,46 +30,21 @@ const USAGE_REGEX =
 export function parseTaskUsageFromMessages(
   messages: readonly Message[],
 ): TaskUsageEntry[] {
-  const taskCalls = new Map<string, { description: string; order: number }>();
-  let nextOrder = 0;
-  for (const msg of messages) {
-    if (msg.role !== "assistant") continue;
-    for (const block of msg.content) {
-      if (block.type !== "tool_use" || block.name !== "Task") continue;
-      const desc =
-        typeof block.input?.description === "string"
-          ? block.input.description
-          : "";
-      taskCalls.set(block.id, { description: desc, order: nextOrder });
-      nextOrder++;
-    }
-  }
-
-  if (taskCalls.size === 0) return [];
-
   const entries: TaskUsageEntry[] = [];
-  for (const msg of messages) {
-    if (msg.role !== "user") continue;
-    for (const block of msg.content) {
-      if (block.type !== "tool_result") continue;
-      const taskCall = taskCalls.get(block.toolUseId);
-      if (!taskCall) continue;
-
-      const usageMatch = USAGE_REGEX.exec(block.content);
-      if (!usageMatch) continue;
-
-      entries.push({
-        index: taskCall.order + 1,
-        description: taskCall.description,
-        tokens: Number.parseInt(usageMatch[2]!, 10),
-        toolUses: Number.parseInt(usageMatch[3]!, 10),
-        durationMs: Number.parseInt(usageMatch[4]!, 10),
-        subId: usageMatch[5],
-        status: usageMatch[1] as TaskUsageEntry["status"],
-      });
-    }
+  let index = 0;
+  for (const call of deriveToolCalls(messages)) {
+    if (call.name !== "Task") continue;
+    index++;
+    const usage = USAGE_REGEX.exec(call.result);
+    if (usage) entries.push({
+      index,
+      description: typeof call.input.description === "string" ? call.input.description : "",
+      tokens: Number.parseInt(usage[2]!, 10),
+      toolUses: Number.parseInt(usage[3]!, 10),
+      durationMs: Number.parseInt(usage[4]!, 10),
+      subId: usage[5],
+      status: usage[1] as TaskUsageEntry["status"],
+    });
   }
-
-  entries.sort((a, b) => a.index - b.index);
   return entries;
 }

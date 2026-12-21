@@ -63,6 +63,8 @@ import type {
   Signature,
 } from "./foundation.js";
 import type { WireSchemaV1 } from "../types/distributed.js";
+import { ExecutionStartRefusedError } from "@zhixing-ai/agent-engine/contracts";
+import { modelConsumption } from "../types/llm.js";
 
 export type AuthorityPrincipal =
   | { kind: "assignment"; capability: AuthorityCapability }
@@ -676,12 +678,14 @@ export interface ModelCallBudgetSnapshot {
   readonly leaseMaxCalls: number;
   readonly leaseMaxCostMinor: number;
   readonly committedTokens: number;
+  /** Included in committedTokens until confirmed or withdrawn. */
+  readonly pendingTokens?: number;
   readonly committedCalls: number;
   readonly maxReservableTokens: number;
   readonly maxReservableCalls: number;
 }
 
-type MeterBill = { readonly tokens: number; readonly modelUsage?: import("../types/llm.js").TokenUsage };
+type MeterBill = { readonly tokens: number; readonly modelUsage?: import("../types/llm.js").TokenUsage; readonly provisional?: true };
 
 export interface LeaseBudgetTracker {
   snapshot(): ModelCallBudgetSnapshot;
@@ -728,8 +732,11 @@ export function createLeaseBudgetTracker(
     },
     recordBill(usageId, bill) {
       const current = pending.get(usageId);
-      if (typeof current === "number") pending.set(usageId, bill);
-      else if (current && current.tokens !== bill.tokens) throw new TypeError("Conflicting outstanding model bill");
+      if (current === undefined) return;
+      if (typeof current === "number" || current.provisional) {
+        if (!bill.provisional || bill.tokens > (typeof current === "number" ? current : current.tokens))
+          pending.set(usageId, bill);
+      } else if (current.tokens !== bill.tokens) throw new TypeError("Conflicting outstanding model bill");
     },
     snapshot(): ModelCallBudgetSnapshot {
       let pendingTokens = 0;
@@ -743,6 +750,7 @@ export function createLeaseBudgetTracker(
         leaseMaxCalls,
         leaseMaxCostMinor,
         committedTokens,
+        ...(pendingTokens > 0 && { pendingTokens }),
         committedCalls,
         maxReservableTokens: Math.max(0, leaseMaxTokens - committedTokens),
         maxReservableCalls: Math.max(0, leaseMaxCalls - committedCalls),
@@ -775,20 +783,47 @@ export function modelAttemptUsageId(assignmentId: string, attemptId: string): st
 /** Recovered attempts keep their identity even when a new provider client is bound. */
 export interface ModelCallResourceMeter {
   readonly budgetSnapshot?: () => ModelCallBudgetSnapshot;
-  readonly availableTokens?: () => Promise<number>;
-  reserve(input: { readonly tokenUpperBound: number; readonly maxOutputTokens?: number; readonly signal?: AbortSignal } & (
-    | { readonly callIndex: number; readonly attemptId?: never }
+  reserve(input: {
+    readonly tokenUpperBound: number;
+    readonly maxOutputTokens?: number;
+    readonly minOutputTokens?: number;
+    readonly signal?: AbortSignal;
+  } & (
+    | { readonly callIndex: number; readonly attemptId?: string }
     | { readonly callIndex?: never; readonly attemptId: string }
   )): Promise<{
     readonly usageId: string;
+    readonly maxOutputTokens?: number;
+    readonly observer?: import("@zhixing-ai/agent-engine/contracts").ModelChargeObserver;
     readonly enter?: <T>(begin: () => Promise<T>) => Promise<T>;
-    readonly close?: (usage?: import("../types/llm.js").TokenUsage | "undelivered") => Promise<void>;
+    readonly close?: (usage?: import("../types/llm.js").ModelUsageReading | "undelivered") => Promise<void>;
   }>;
   consume(input: {
     readonly usageId: string;
     readonly tokens: number;
     readonly modelUsage?: import("../types/llm.js").TokenUsage;
   }): Promise<void>;
+}
+
+// Different clients can receive separate copies of the same signed lease.
+// Its live commitments must be visible even before a correction is payable.
+const liveLeases = new Map<string, WeakRef<LeaseBudgetTracker>>();
+const retiredLeases = new FinalizationRegistry<string>(digest => {
+  if (!liveLeases.get(digest)?.deref()) liveLeases.delete(digest);
+});
+
+function trackerFor(lease: ResourceLease, supplied?: LeaseBudgetTracker) {
+  const key = lease.digest;
+  if (key) {
+    const active = liveLeases.get(key)?.deref();
+    if (active) return active;
+  }
+  const tracker = supplied ?? createLeaseBudgetTracker(lease.budget);
+  if (key) {
+    liveLeases.set(key, new WeakRef(tracker));
+    retiredLeases.register(tracker, key);
+  }
+  return tracker;
 }
 
 /** A confirmed reservation and its bill share one key. Only the lease authority acknowledges a charge. */
@@ -799,31 +834,52 @@ export function bindLeaseMeter(
     method: "reserveUsage" | "consume",
     usage: { usageId: string; tokens?: number; calls: number; modelUsage?: import("../types/llm.js").TokenUsage },
   ) => Promise<void>,
-  tracker = createLeaseBudgetTracker(lease.budget),
-): { meter: ModelCallResourceMeter; nextCallIndex: () => number } {
+  supplied?: LeaseBudgetTracker,
+) {
+  const tracker = trackerFor(lease, supplied);
   let index = 0;
-  return {
-    nextCallIndex: () => ++index,
-    meter: {
-      budgetSnapshot: () => tracker.snapshot(),
-      async reserve(input) {
-        const usageId = usageKey(scope, input.attemptId ?? input.callIndex);
-        await post("reserveUsage", { usageId, tokens: input.tokenUpperBound, calls: 1 });
-        tracker.recordReserved(usageId, input.tokenUpperBound);
-        return { usageId };
-      },
-      async consume({ usageId, tokens, modelUsage }) {
-        // Keep a reported amount separate from acknowledgement. On a lost
-        // reply the original id, bill and payer are the only valid retry.
-        tracker.recordBill?.(usageId, { tokens, modelUsage });
-        const usage = { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1, ...(modelUsage && { modelUsage }) };
-        try { await post("consume", usage); }
-        catch (error) {
-          if (error instanceof TypeError) throw error;
-          await post("consume", usage);
-        }
-        tracker.recordConsumed(usageId, tokens);
-      },
+  // The payer may still see the smaller reservation until it acknowledges
+  // a correction. Guard both a new reservation and an already queued start.
+  function checkOutstanding(usageId: string, extraTokens = 0) {
+    const budget = tracker.snapshot();
+    if (budget.committedTokens + extraTokens <= budget.leaseMaxTokens) return;
+    for (const [id, , bill] of tracker.pendingReservations()) {
+      if (!bill || id === usageId) continue;
+      const message = "Resource cumulative usage tokens exceeds budget";
+      if (!extraTokens) throw new ExecutionStartRefusedError("budget_exceeded", "cancelled", message);
+      throw new TypeError(message);
+    }
+  }
+  const meter: ModelCallResourceMeter = {
+    budgetSnapshot: () => tracker.snapshot(),
+    async reserve(input) {
+      const id = input.attemptId ?? input.callIndex;
+      if (id === undefined) throw new TypeError("Missing model attempt identity");
+      const usageId = usageKey(scope, id);
+      checkOutstanding(usageId, input.tokenUpperBound);
+      await post("reserveUsage", { usageId, tokens: input.tokenUpperBound, calls: 1 });
+      tracker.recordReserved(usageId, input.tokenUpperBound);
+      return {
+        usageId,
+        observer: { observe(reading) {
+          const extra = modelConsumption({ ...reading, authoritative: false }, input.tokenUpperBound);
+          if (extra) tracker.recordBill?.(usageId, { ...extra, provisional: true });
+        } },
+        enter(begin) { checkOutstanding(usageId); return begin(); },
+      };
+    },
+    async consume({ usageId, tokens, modelUsage }) {
+      // Keep a reported amount separate from acknowledgement. On a lost
+      // reply the original id, bill and payer are the only valid retry.
+      tracker.recordBill?.(usageId, { tokens, modelUsage });
+      const usage = { usageId, ...(tokens === 0 ? {} : { tokens }), calls: 1, ...(modelUsage && { modelUsage }) };
+      try { await post("consume", usage); }
+      catch (error) {
+        if (error instanceof TypeError) throw error;
+        await post("consume", usage);
+      }
+      tracker.recordConsumed(usageId, tokens);
     },
   };
+  return { meter, nextCallIndex: () => ++index };
 }

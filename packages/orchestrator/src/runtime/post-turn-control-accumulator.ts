@@ -24,28 +24,18 @@ export function mergePostTurnControl(
   };
 }
 
-export function subscribePostTurnControlAccumulator(
-  eventBus: IEventBus<AgentEventMap>,
-  onEvent?: (intent: PostTurnControlIntent) => void,
-) {
-  const pending = new Map<string | undefined, PostTurnControlOutcome>();
-  const unsubscribe = eventBus.on("post_turn_control:requested", (intent) => {
-    onEvent?.(intent);
+export function subscribePostTurnControlAccumulator(eventBus: IEventBus<AgentEventMap>) {
+  const pending = new Map<string, PostTurnControlOutcome>();
+  const dispose = eventBus.on("post_turn_control:requested", (intent) => {
     const key = runContextStorage.getStore()?.toolCallKey;
-    pending.set(key, mergePostTurnControl(pending.get(key), { intent }));
+    if (key !== undefined) pending.set(key, mergePostTurnControl(pending.get(key), { intent }));
   });
-  let disposed = false;
   return {
-    getOutcome: () => pending.get(undefined),
+    dispose,
     take(key: string) {
       const value = pending.get(key);
       pending.delete(key);
       return value;
-    },
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      unsubscribe();
     },
   };
 }

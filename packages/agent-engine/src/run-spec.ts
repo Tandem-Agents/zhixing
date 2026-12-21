@@ -1,14 +1,15 @@
 import type {
   BudgetLease, EngineLimits, EngineRunSpec, EngineToolSpec, FactEvent, InputPart, ModelTargetDescriptor,
-  PersistedBudgetSpec, PersistedRunSpecHeader, PolicyAuthorizationContext, PolicyGate, PolicyTerms,
+  PersistedBudgetScopeCap, PersistedBudgetSpec, PersistedRunSpecHeader, PolicyAuthorizationContext, PolicyGate, PolicyTerms,
 } from "./contracts.js";
 import { assertCeiling } from "./run-limits.js";
 import { deepCloneAndFreeze } from "./memory-journal.js";
-import { DefaultPolicyGate, ExternalBudgetLease, recordedBudgetScopes, unwrapInMemoryBudgetLease } from "./retry-and-budget.js";
+import { DefaultPolicyGate, ExternalBudgetLease, budgetScope, narrowsBudget, recordedBudgetScopes, unwrapInMemoryBudgetLease } from "./retry-and-budget.js";
 import { IntersectedSubRunPolicyGate, wrapPolicyGateWithUnattendedPolicy } from "./policy.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { type AuthorityView, type ToolStartControl, composedPolicy, recheckPolicy, resolveAuthority } from "./tool-invocation-pipeline.js";
 import { describeVisibility, textActionBinding } from "./strategy-binding.js";
+import { assertSupportedToolSchema } from "./schema-validator.js";
 
 /** An unverified estimate is neither a reservation bound nor a settlement rate. */
 export function verifiedPricing(spec: Pick<EngineRunSpec, "pricing" | "pricingKnown">) {
@@ -19,7 +20,20 @@ export function verifiedPricing(spec: Pick<EngineRunSpec, "pricing" | "pricingKn
     .every(rate => Number.isFinite(rate) && rate >= 0) ? rates : undefined;
 }
 
-export function freezeToolSpecData(tool: EngineToolSpec): EngineToolSpec {
+/** Opening, replacement and strategy extensions share one name space. */
+export function freezeCatalog(
+  tools: readonly EngineToolSpec[], bindings = new Map<string, EngineToolSpec>(),
+): readonly EngineToolSpec[] {
+  return Object.freeze(tools.map(source => {
+    const tool = freezeToolSpecData(source);
+    if (bindings.has(tool.name)) throw new TypeError(`Duplicate tool name "${tool.name}".`);
+    assertSupportedToolSchema(tool.schema);
+    bindings.set(tool.name, tool);
+    return tool;
+  }));
+}
+
+function freezeToolSpecData(tool: EngineToolSpec): EngineToolSpec {
   const project = tool.projectForegroundResult;
   if (tool.foregroundSystemPrompt !== undefined &&
       (tool.executionMode !== "foreground" || typeof tool.foregroundSystemPrompt !== "string")) {
@@ -34,6 +48,7 @@ export function freezeToolSpecData(tool: EngineToolSpec): EngineToolSpec {
     schema: deepCloneAndFreeze(tool.schema),
     ...(tool.version !== undefined ? { version: tool.version } : {}),
     ...(tool.effectClass !== undefined ? { effectClass: tool.effectClass } : {}),
+    ...(tool.operations && { operations: deepCloneAndFreeze(tool.operations) }),
     ...(tool.conflictDomain !== undefined ? { conflictDomain: tool.conflictDomain } : {}),
     ...(tool.durabilityRequirement !== undefined
       ? { durabilityRequirement: tool.durabilityRequirement }
@@ -200,7 +215,8 @@ export function acceptedGovernance(gate: PolicyGate, lease: BudgetLease) {
   const external = lease instanceof ExternalBudgetLease ? lease : undefined;
   const inner = unwrapInMemoryBudgetLease(external?.meter ?? lease);
   const lineageScopes = inner?.getLineageScopes();
-  const { hardBudget, maxTotalTokens, maxCostMicros } = lineageScopes?.at(-1) ?? lease.snapshot();
+  const { hardBudget, maxTotalTokens, maxCostMicros } = external && lineageScopes?.length === 1
+    ? external.terms : lineageScopes?.at(-1) ?? lease.snapshot();
   const budgetSpec: PersistedBudgetSpec = {
     hardBudget: hardBudget === true,
     ...(inner && inner.defaultReconcileWindowMs !== 60_000 && { reconcileWindowMs: inner.defaultReconcileWindowMs }),
@@ -390,13 +406,14 @@ export function stepPolicy(
   ctx: { readonly spec: EngineRunSpec; readonly policyGate: PolicyGate; readonly autoGrantStrategyMetaTools: boolean;
     readonly allToolsRevoked: boolean; readonly revokedTools: ReadonlySet<string> },
   metaNames: ReadonlySet<string>,
+  modelCharges?: PolicyAuthorizationContext["modelCharges"],
 ): ToolStartControl["policyGate"] {
   const chain = ctx.policyGate;
   if (chain instanceof ForegroundPolicy) {
     const capture = () => {
       const view = chain.capture();
       const gate = stepPolicy({ spec: ctx.spec, policyGate: view.gate, autoGrantStrategyMetaTools: false,
-        revokedTools: ctx.revokedTools, allToolsRevoked: ctx.allToolsRevoked }, metaNames);
+        revokedTools: ctx.revokedTools, allToolsRevoked: ctx.allToolsRevoked }, metaNames, modelCharges);
       return { ...view, gate };
     };
     return {
@@ -412,7 +429,7 @@ export function stepPolicy(
     ? wrapPolicyGateWithUnattendedPolicy(ctx.policyGate, ctx.spec.unattendedPolicy) : ctx.policyGate;
   const scope = ctx.spec.foregroundScope;
   const implicitMeta = ctx.autoGrantStrategyMetaTools && metaNames.size > 0;
-  if (!scope && !implicitMeta) return gate;
+  if (!scope && !implicitMeta && !modelCharges) return gate;
   const decide = (request: PolicyAuthorizationContext) => {
     const policyRev = gate.policyRev?.() ?? "p0";
     if (scope && ((scope.readOnly && request.effectClass !== "pure_read") ||
@@ -427,18 +444,25 @@ export function stepPolicy(
   return {
     [composedPolicy]: true,
     policyRev: () => gate.policyRev?.() ?? "p0",
-    authorize: request => decide(request) ?? gate.authorize(request),
-    reauthorizeOnAcquire: request => decide(request) ?? recheckPolicy(gate, request),
+    authorize: request => decide(request) ?? gate.authorize({ ...request, modelCharges }),
+    reauthorizeOnAcquire: request => decide(request) ?? recheckPolicy(gate, { ...request, modelCharges }),
   };
 }
 
 /** A replacement client may serve the same account. An unrelated local lease cannot replace the recorded root. */
 export function matchBudgetAuthority(
   recorded: PersistedBudgetSpec | undefined, candidate?: BudgetLease,
-): { lease?: BudgetLease; root?: import("./retry-and-budget.js").InMemoryBudgetLease } {
+): {
+  lease?: BudgetLease;
+  root?: import("./retry-and-budget.js").InMemoryBudgetLease;
+  restrictions?: readonly PersistedBudgetScopeCap[] | { readonly client: PersistedBudgetScopeCap };
+} {
   if (!candidate) return {};
   const local = unwrapInMemoryBudgetLease(candidate);
   if (!recorded) return { lease: candidate };
+  const path = recordedBudgetScopes(recorded);
+  const restrictions = (offered: readonly PersistedBudgetScopeCap[]) =>
+    offered.some((scope, i) => narrowsBudget(path[i], scope)) ? offered : undefined;
   const within = (value: number | undefined, cap: number | undefined) =>
     cap === undefined || (value !== undefined && value <= cap);
   if (recorded.externalAuthorityRequired) {
@@ -449,14 +473,14 @@ export function matchBudgetAuthority(
     if (original.hardBudget && (!live.hardBudget ||
       !within(live.maxTotalTokens, original.maxTotalTokens) ||
       !within(live.maxCostMicros, original.maxCostMicros))) return {};
-    return { lease: candidate };
+    const id = recorded.rootLeaseId;
+    if (id === undefined) return { lease: candidate };
+    const client = budgetScope(id, live.hardBudget, live.maxTotalTokens, live.maxCostMicros);
+    const accepted = budgetScope(id, original.hardBudget, original.maxTotalTokens, original.maxCostMicros);
+    return { lease: candidate, ...(narrowsBudget(accepted, client) && { restrictions: { client } }) };
   }
   if (!local || recorded.rootLeaseId === undefined) return {};
-  const root = local.findMatchingAncestorForScopes([recorded.rootLeaseId])?.node;
-  if (!root) return {};
-  const live = root.snapshot();
-  const original = recordedBudgetScopes(recorded)[0]!;
-  return !original.hardBudget || (live.hardBudget &&
-    within(live.maxTotalTokens, original.maxTotalTokens) &&
-    within(live.maxCostMicros, original.maxCostMicros)) ? { root } : {};
+  // Match only the common ancestry. A sibling cannot replace this run's own slice.
+  const root = local.findMatchingAncestorForScopes(path.map(scope => scope.scopeId))?.node;
+  return root ? { root, restrictions: restrictions(root.getLineageScopes()) } : {};
 }

@@ -36,6 +36,9 @@ export interface AgentNodeExecutorOptionsV1 {
   readonly loopThinking?: ThinkingConfig;
   readonly roleThinking?: ResolvedRoleThinking;
   readonly llmRoles: LLMRoles;
+  readonly modelSettings?: (role?: keyof LLMRoles) => import("../subagent/child-run.js").ChildModelSettings & {
+    readonly chat: LLMProvider["chat"];
+  };
   readonly securityPipeline: SecurityPipeline;
   readonly securityApproval: KernelSecurityApprovalPort;
   readonly agentIdentity?: import("@zhixing-ai/core/identity").AgentIdentity;
@@ -86,10 +89,13 @@ export class ChildAgentNodeExecutorV1 implements AgentNodeExecutorV1 {
     }
 
     const selectedModel = selectNodeModel(this.options, node.policy.modelRole);
+    const settings = this.options.modelSettings?.(node.policy.modelRole);
     const selectedRole = node.policy.modelRole ?? this.options.effectivePrimaryRoleName;
     const result = await this.runChildAgent({
       execution: this.options.execution,
-      provider: selectedModel.provider,
+      provider: settings ? { ...selectedModel.provider, chat: settings.chat } : selectedModel.provider,
+      ...(settings && { modelSettings: { contextWindow: settings.contextWindow,
+        maxOutputTokens: settings.maxOutputTokens, prepareModelRequest: settings.prepareModelRequest } }),
       model: selectedModel.model,
       loopThinking: selectedModel.loopThinking,
       roleThinking: this.options.roleThinking,

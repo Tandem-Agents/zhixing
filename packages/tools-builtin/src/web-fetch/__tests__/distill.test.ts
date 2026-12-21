@@ -53,34 +53,42 @@ describe("collectStream", () => {
   it("忽略 thinking_delta", async () => {
     const text = await collectStream(
       makeStream([
+        { type: "thinking_block_start" },
         { type: "thinking_delta", thinking: "internal thought" },
+        { type: "thinking_block_end" },
         { type: "text_delta", text: "answer" },
+        { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 2 } },
       ]),
     );
     expect(text).toBe("answer");
     expect(text).not.toContain("internal thought");
   });
 
-  it("忽略 tool_call_* 事件", async () => {
-    const text = await collectStream(
-      makeStream([
-        { type: "tool_call_start", id: "1", name: "x" },
-        { type: "tool_call_delta", id: "1", argsFragment: '{"a":1}' },
-        { type: "tool_call_end", id: "1" },
-        { type: "text_delta", text: "result" },
-      ]),
-    );
-    expect(text).toBe("result");
+  it("orders interleaved items by output index and preserves repeated fragments", async () => {
+    const stream = makeStream([
+      { type: "text_delta", outputIndex: 0, text: "A" },
+      { type: "text_delta", outputIndex: 1, text: "B" },
+      { type: "text_delta", outputIndex: 0, text: "A" },
+      { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 2 } },
+    ]);
+    await expect(collectStream(stream)).resolves.toBe("AAB");
   });
 
-  it("空 stream 返回空字符串", async () => {
-    expect(await collectStream(makeStream([]))).toBe("");
+  it.each(["missing", "error", "max_tokens", "tool", "after"] as const)("rejects partial text on %s", async mode => {
+    const events: StreamEvent[] = [{ type: "text_delta", text: "partial" }];
+    if (mode === "error") events.push({ type: "error", error: new Error("broken") });
+    if (mode === "tool") events.push({ type: "tool_call_start", id: "1", name: "x" });
+    if (mode !== "missing") events.push({ type: "message_end", stopReason: mode === "max_tokens" ? "max_tokens" : "end_turn",
+      usage: { inputTokens: 1, outputTokens: 2 } });
+    if (mode === "after") events.push({ type: "text_delta", text: "trailing" });
+    await expect(collectStream(makeStream(events))).rejects.toThrow();
   });
 
-  it("仅 text_delta 也工作", async () => {
-    const text = await collectStream(
-      makeStream([{ type: "text_delta", text: "only text" }]),
-    );
-    expect(text).toBe("only text");
+  it("stops at the local limit without waiting for more frames", async () => {
+    async function* source(): AsyncGenerator<StreamEvent, void, undefined> {
+      yield { type: "text_delta", text: "abc".repeat(30) };
+      throw Error("read past limit");
+    }
+    await expect(collectStream(source(), 17)).resolves.toBe("ab[... truncated]");
   });
 });

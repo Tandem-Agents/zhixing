@@ -1,5 +1,6 @@
-import { ExecutionStartRefusedError } from "@zhixing-ai/agent-engine";
+import { ExecutionStartRefusedError, toolOperation } from "@zhixing-ai/agent-engine";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
+import { scopedMeter } from "./engine-session.js";
 import { foregroundTool, taskName } from "./foreground.js";
 import {
   type ApprovalTicketSpec,
@@ -12,7 +13,7 @@ import {
 } from "@zhixing-ai/agent-engine/durable";
 import { DEFAULT_CONFIRMATION_TIMEOUT_MS } from "@zhixing-ai/core/confirmation";
 import { COMMITMENT_SIGNAL, type ToolDefinition, type ToolResult } from "@zhixing-ai/core/types";
-import type { RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
+import type { RunContext, RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
 import { SecurityBlockError, type ToolInspection } from "@zhixing-ai/orchestrator/security";
 import { digest } from "./engine-transcript.js";
 
@@ -38,7 +39,8 @@ export function bindTools(
   const task = request.task;
   const childTools = new Map(task?.tools.map((tool) => [tool.name, tool]));
   for (const name of childTools.keys()) if (!catalog.has(name)) throw Error("超出委派工具范围: " + name);
-  const prepared = new Map<string, ToolInspection>();
+  const rootScope = runContextStorage.getStore();
+  const prepared = new Map<string, { inspection: ToolInspection; context?: RunContext }>();
   const presentation = new Map<string, Pick<ToolResult, "presentation" | "committedToUser">>();
   const scope = (key: string, inspection: ToolInspection) =>
     "confirm:" + digest(JSON.stringify([key, inspection.scope]));
@@ -47,20 +49,20 @@ export function bindTools(
     tool: ToolDefinition,
     args: Readonly<Record<string, unknown>>,
     runId = root,
+    charges?: PolicyAuthorizationContext["modelCharges"],
+    inspectionSignal?: AbortSignal,
   ) => {
-    const child = runId === root ? undefined : task?.enter(runId);
+    const scope = runId === root ? rootScope : task?.enter(runId);
+    const context = scope && charges
+      ? { ...scope, modelCallMetering: { meter: scopedMeter(charges, engineRun?.authorize) } }
+      : scope;
     const evaluate = () =>
-      security!.inspect(tool, { ...args }, { ...toolContext, toolCallId: key }, !prepared.has(key));
-    const assessment = child ? await runContextStorage.run(child, evaluate) : await evaluate();
-    const entry = !child
-      ? assessment
-      : {
-          ...assessment,
-          execute: (...args: Parameters<ToolInspection["execute"]>) =>
-            runContextStorage.run(child, () => assessment.execute(...args)),
-        };
-    prepared.set(key, entry);
-    return entry;
+      security!.inspect(tool, { ...args }, {
+        ...toolContext, toolCallId: key, ...(inspectionSignal && { abortSignal: inspectionSignal }),
+      }, !prepared.has(key));
+    const inspection = context ? await runContextStorage.run(context, evaluate) : await evaluate();
+    prepared.set(key, { inspection, context });
+    return inspection;
   };
   const policy: PolicyGate = {
     async authorize(ctx: PolicyAuthorizationContext) {
@@ -82,7 +84,7 @@ export function bindTools(
         return { decision: "allow", policyRev, terminateAfterCall: request.finishOn === tool.name };
       }
       try {
-        const admission = await inspect(ctx.callKey, tool, ctx.args, ctx.runId);
+        const admission = await inspect(ctx.callKey, tool, ctx.args, ctx.runId, ctx.modelCharges);
         if (!admission.needsConfirmation) return { decision: "allow", policyRev };
         if (ctx.runId !== root) return { decision: "deny", policyRev, reason: "子运行没有新增审批权限" };
         const requestedAtMs = Date.now();
@@ -112,27 +114,28 @@ export function bindTools(
     runId: string,
     ticket: ApprovalTicketSpec,
     record?: DurableParkedApprovalRecord,
+    signal = abortSignal,
   ) => {
     const { requestId, requestedAtMs, deadlineMs } = ticket;
     const pending = async () => {
       if (!journal) return true;
-      const state = await journal.snapshot(runId);
-      return state?.parked && !state.cancelAccepted &&
+      const state = await journal.snapshot(runId, { checkpoint: true });
+      return state?.parked && !state.cancelAccepted && (!record || !state.checkpoint?.approvalDecisions?.[record.callKey]) &&
         state.pendingApprovals?.some(entry => entry.ticket.requestId === requestId) &&
         !Object.values(state.bufferedNotifications ?? {}).some(({ payload }) =>
           payload.notificationKind === "approval_decision" && payload.approvalRequestId === requestId);
     };
-    if (abortSignal?.aborted || !(await pending())) return;
+    if (signal?.aborted || !(await pending())) return;
     let decision = await engineRun?.readApproval(requestId);
     if (decision === undefined && Date.now() < deadlineMs) {
       if (requestedAtMs === undefined) throw new Error("Missing approval issue time");
       const tool = catalog.get(ticket.toolName);
       try {
         const action = record && tool
-          ? await inspect(record.callKey, tool, record.args)
-          : [...prepared.entries()].find(([key, inspection]) => scope(key, inspection) === requestId)?.[1];
+          ? await inspect(record.callKey, tool, record.args, root, undefined, signal)
+          : [...prepared.entries()].find(([key, { inspection }]) => scope(key, inspection) === requestId)?.[1].inspection;
         if (!action || (record && scope(record.callKey, action) !== requestId))
-          throw Error("原审批的权限或对象已变更");
+          throw new SecurityBlockError("原审批的权限或对象已变更", ticket.toolName, "preflight");
         const response = await action.confirm({ requestId, requestedAtMs, deadlineMs });
         if (response === "steward") decision = { approved: true };
         else if (engineRun) decision = await engineRun.readApproval(requestId);
@@ -141,13 +144,14 @@ export function bindTools(
           ...(response.kind === "edit-then-allow" && { editedArgs: response.modifiedInput }),
         };
       } catch (err) {
+        if (signal?.aborted) return;
         if (!(err instanceof SecurityBlockError)) throw err;
         const recorded = await engineRun?.readApproval(requestId);
         decision = recorded && !recorded.approved ? recorded : { approved: false, reason: err.message };
       }
       if (!await pending()) return;
     }
-    if (!abortSignal?.aborted) {
+    if (!signal?.aborted) {
       const reply = decision?.approved !== false && Date.now() >= deadlineMs
         ? { approved: false, reason: "expired" }
         : decision ?? { approved: false, reason: "未收到有效审批" };
@@ -157,12 +161,18 @@ export function bindTools(
 
   const wrapped: ToolDefinition[] = request.tools.map((tool) => ({
     ...tool,
+    ...(tool.readReceipt && {
+      readReceipt: (input: Readonly<Record<string, unknown>>, { toolCallId }: { toolCallId?: string }) => {
+        const read = () => tool.readReceipt!(input, { toolCallId, turnId: envelope.identity.turnContext?.turnId ?? toolContext.turnId });
+        return rootScope ? runContextStorage.run(rootScope, read) : read();
+      },
+    }),
     async call(args, ctx) {
       const id = ctx.toolCallId!;
       const entry = prepared.get(id);
       prepared.delete(id);
       if (security && !entry) throw new ExecutionStartRefusedError("permission_denied", "denied", "缺少本次工具调用的运行上下文");
-      const monitor = tool.effectClass !== "pure_read" && !tool.isReadOnly ? observer : undefined;
+      const monitor = toolOperation(tool, args).effectClass !== "pure_read" ? observer : undefined;
       const authorize = engineRun?.authorize && (async () => {
         const refused = () => new ExecutionStartRefusedError("permission_denied", "denied", "执行许可已失效");
         try {
@@ -176,7 +186,9 @@ export function bindTools(
       const token = monitor && (await monitor.start(tool, args));
       let result: ToolResult | undefined;
       try {
-        const scope = runContextStorage.getStore();
+        // Bind the actual call once, with its own principal, child and payer.
+        // An inspection must never re-enter an earlier context inside this one.
+        const scope = entry?.context ?? rootScope;
         const refuse = (error: unknown): never => {
           if (error instanceof ExecutionStartRefusedError) throw error;
           if (ctx.abortSignal?.aborted)
@@ -185,11 +197,11 @@ export function bindTools(
             error instanceof Error ? error.message : "未获得本次工具调用所需的资源或权限");
         };
         const invoke = () => {
-          if (entry) return entry.execute(ctx, refuse, authorize);
+          if (entry) return entry.inspection.execute(ctx, refuse, authorize);
           const call = () => { check?.(); return tool.call(args, { ...toolContext, ...ctx }); };
           return ctx.atStart ? ctx.atStart(call) : call();
         };
-        result = await (scope && request.takeControl
+        result = await (scope
           ? runContextStorage.run({ ...scope, toolCallKey: id }, invoke)
           : invoke());
         if (!result.isError) await delivery.control(id, request.takeControl?.(id));
@@ -245,6 +257,6 @@ export function bindTools(
     approve,
     controls,
 
-    presentation: (key: string, id: string) => presentation.get(key) ?? presentation.get(id),
+    presentation: (key: string) => presentation.get(key),
   };
 }

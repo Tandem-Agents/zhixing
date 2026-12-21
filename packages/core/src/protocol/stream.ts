@@ -725,6 +725,7 @@ export function validateAgentYield(value: AgentYield): void {
       assertExactKeys(value, ["text", "type"], "Text delta yield");
       assertString(value.text, "Text delta");
       return;
+    case "progress_gap":
     case "thinking_block_start":
     case "thinking_block_end":
       assertExactKeys(value, ["type"], "Thinking boundary yield");

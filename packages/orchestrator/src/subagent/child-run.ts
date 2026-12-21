@@ -33,7 +33,12 @@ export interface ChildOutcome {
   abortReason?: AbortReason;
   error?: { type: AgentErrorType; message: string };
 }
+export type ChildModelSettings = Pick<import("../runtime/invocation.js").RuntimeInvocation,
+  "contextWindow" | "maxOutputTokens" | "prepareModelRequest">;
+
 export interface ChildRequest {
+  modelSettings?: ChildModelSettings;
+  metering?: RunContext["modelCallMetering"];
   readonly execution: RuntimeExecution;
   systemPrompt: string;
   messages: Message[];
@@ -89,13 +94,14 @@ export async function executeChild(opts: ChildRequest): Promise<ChildOutcome> {
     envelope: {
       modelInput: { messages: opts.messages },
       identity: { turnIndex: 0 },
-      control: { abortSignal: child.signal, watchdog: opts.watchdog },
+      control: { abortSignal: child.signal, watchdog: opts.watchdog, modelCallResourceMeter: opts.metering?.meter },
       correctness: { authorizeToolExecution: opts.authorizeToolExecution },
       observation: {},
     },
     provider: opts.provider,
     model: opts.model,
     thinking: opts.loopThinking,
+    ...opts.modelSettings,
     maxTurns: opts.maxTurns,
     maxRetries: 0,
     maxTokens: opts.maxTokens,

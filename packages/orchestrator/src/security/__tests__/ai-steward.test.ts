@@ -40,8 +40,9 @@ describe("AISecuritySteward", () => {
   it("将取消交到供应端，不再采纳迟到的结论", async () => {
     const stop = new AbortController();
     const steward = stewardWith(async function* (req) {
-      expect(req.abortSignal).toBe(stop.signal);
+      expect(req.abortSignal?.aborted).toBe(false);
       stop.abort(Error("cancelled"));
+      expect(req.abortSignal?.reason).toBe(stop.signal.reason);
       yield* emitting('{"decision":"safe","reason":"ok","confidence":1}')(req);
     });
     await expect(steward.review(INPUT, stop.signal)).rejects.toThrow("cancelled");

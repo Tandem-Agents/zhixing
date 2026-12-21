@@ -165,6 +165,7 @@ export function stripOpaqueProtocolStateFromMessage(message: Message): Message {
 }
 
 export function projectProcessYield(source: SessionProcessSource, delta: AgentYield): SessionProcessProjection {
+  if (delta.type === 'progress_gap') return { version: 1, source, payload: { kind: 'gap', reason: '运行进度有缺段，请刷新正文。' } };
   const artifact = delta.type === 'tool_end' ? projectSessionArtifact(delta.result.presentation, delta.id) : undefined;
   let projected = stripPresentationFromAgentYield(delta), truncated = false;
   // The live text has its own incremental path. A final persistence snapshot

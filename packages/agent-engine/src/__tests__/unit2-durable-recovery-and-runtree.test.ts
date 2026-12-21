@@ -45,6 +45,18 @@ const TEST_TARGET: ModelTargetDescriptor = {
   model: "mock-model-1",
 };
 
+// A reservation may also commit multiple rows while detach is queued.
+function loseTransferAck(root: string, transferId: string, message: string) {
+  let lost = false;
+  return async (txId: string) => {
+    if (lost) return;
+    const marker = await fs.readFile(path.join(root, "tx", txId + ".commit.json"), "utf8");
+    if (!marker.includes(JSON.stringify(transferId))) return;
+    lost = true;
+    throw new Error(message);
+  };
+}
+
 function makeScriptedModelPort(
   turns: readonly ((req: Parameters<ModelPort["stream"]>[0]) => AsyncIterable<ModelStreamFrame>)[],
 ): { readonly port: ModelPort; readonly requests: Parameters<ModelPort["stream"]>[0][] } {
@@ -501,6 +513,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
           toolName: "remote_pay",
           effectClass: "external",
           effectIdempotencyKey: `${runId}:${runId}:c0`,
+          supportsIdempotentReplay: scenario.idempotent,
           argsDigest: "d",
           args: { id: 1 },
           targetResources: ["account:1"],
@@ -924,15 +937,9 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
     // 5B. Same-authority multi-run atomic `detachSubRun` races + global PolicyGate revocation + cross-authority rejection + crash roll-forward!
     const detachDir = path.join(tmpDir, "journal-detach");
-    let simulateCrashAfterCommitMarker = false;
     const jDetach = new FileTransactionalJournal({
       rootDir: detachDir,
-      onAfterMultiRunCommitMarker: () => {
-        if (simulateCrashAfterCommitMarker) {
-          simulateCrashAfterCommitMarker = false;
-          throw new Error("SIMULATED_CRASH_AFTER_MULTI_RUN_COMMIT_MARKER");
-        }
-      },
+      onAfterMultiRunCommitMarker: loseTransferAck(detachDir, "tx-detach-1", "SIMULATED_CRASH_AFTER_MULTI_RUN_COMMIT_MARKER"),
     });
     const globalGate = new DefaultPolicyGate({ allowedTools: ["slow_tool", "second_tool"] });
     const parentBudget = new HierarchicalBudgetLease({ maxTotalTokens: 10_000, hardBudget: true });
@@ -1095,7 +1102,6 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     ).rejects.toBeInstanceOf(CrossAuthorityMigrationError);
 
     // Simulate crash right after multi-run commit marker is durably written!
-    simulateCrashAfterCommitMarker = true;
     await expect(
       engTree.detachSubRun!({
         transferId: "tx-detach-1",
@@ -4072,15 +4078,9 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
   it("R3 #6: keeps shared lease slice across lost-confirmation commit, transfers cost-only slices, cleans failed pre-header spawnSubRun, and allows detaching C after detaching grandchild G", async () => {
     // 21A. Shared root lease lost-confirmation + retry consistency + cost-only slice!
     const jLostDir = path.join(tmpDir, "journal-r3-ext-lost");
-    let throwAfterMarkerOnce = false;
     const jLost = new FileTransactionalJournal({
       rootDir: jLostDir,
-      onAfterMultiRunCommitMarker: async () => {
-        if (throwAfterMarkerOnce) {
-          throwAfterMarkerOnce = false;
-          throw new Error("simulated-lost-confirmation-after-redo-marker");
-        }
-      },
+      onAfterMultiRunCommitMarker: loseTransferAck(jLostDir, "tx-ext-lost-1", "simulated-lost-confirmation-after-redo-marker"),
     });
     const sharedLostLease = new HierarchicalBudgetLease({
       leaseId: "r3-lost-root",
@@ -4123,7 +4123,6 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       "in-lp",
     );
     const hLC = await engLost.spawnSubRun!("r3-lp", { runId: "r3-lc", input: "c" }, "in-lc");
-    throwAfterMarkerOnce = true;
     await expect(
       engLost.detachSubRun!({
         transferId: "tx-ext-lost-1",
@@ -8741,9 +8740,8 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
       await hP.waitForTerminal();
     };
 
-    await run46AScenario("hot_c_40");
-    await run46AScenario("cold_c_40");
-    await run46AScenario("cold_c_20");
+    // Each mode owns its journal, budget and gates. Keep the same deadline for all three.
+    await Promise.all([run46AScenario("hot_c_40"), run46AScenario("cold_c_40"), run46AScenario("cold_c_20")]);
 
     // ── 46B: Shared parent HierarchicalBudgetLease(500) + C(100) + concurrent foreground G reserving 40
     //         BETWEEN aux engine subtree read and commitMultiRun -> sharedBudgetTransferGuard retries & commits 60;

@@ -174,7 +174,7 @@ export class SegmentManager {
    * 调用方：agent-loop 在 turn 边界（assistant 输出完成、newMessages 重建后）
    * 调用一次。返回 modified=true 时替换 state.messages 为 newSegmentMessages。
    */
-  async evaluate(input: SegmentManagerInput): Promise<SegmentManagerOutput> {
+  async evaluate(input: SegmentManagerInput, defer?: (apply: () => Promise<void>) => void): Promise<SegmentManagerOutput> {
     const currentTokens = this.estimateTotalTokens(input);
     // ephemeral（无 conversationId）照常评估与切段；任务进行中守卫依赖任务
     // 清单，ephemeral 无清单 → 视为无进行中任务
@@ -196,7 +196,12 @@ export class SegmentManager {
       return { decision, modified: false, ledger: input.ledger };
     }
 
-    return await this.performTransition(input, decision, currentTokens);
+    const { activate, ...result } = await this.performTransition(input, decision, currentTokens);
+    if (activate) {
+      if (defer) defer(activate);
+      else await activate();
+    }
+    return result;
   }
 
   // ─── 切段流程 ───
@@ -205,7 +210,7 @@ export class SegmentManager {
     input: SegmentManagerInput,
     decision: SegmentDecision & { kind: "trigger" },
     tokensBefore: number,
-  ): Promise<SegmentManagerOutput> {
+  ): Promise<SegmentManagerOutput & { activate?: () => Promise<void> }> {
     const conversationId = input.conversationId;
     const segmentId = this.cfg.generateSegmentId();
     const startedAt = this.cfg.clock();
@@ -329,22 +334,6 @@ export class SegmentManager {
     }
 
     // hook: beforeNewSegmentStart —— 同样降级 warning 不中止
-    const newSegHookErr = await this.runHooksCatch((h) =>
-      h.beforeNewSegmentStart?.(ctx),
-    );
-    if (newSegHookErr) {
-      await this.cfg.eventBus?.emit("segment:hook_failed", {
-        segmentId,
-        hookPhase: "beforeNewSegmentStart",
-        error: errorMessage(newSegHookErr),
-        abortedTransition: false,
-      });
-    }
-
-    // ── 拼新段 ──
-    // 摘要对与 owner 折叠后的窗口首部同一构造、同一文本；保留的配对、本次输入与
-    // 步骤保持原生消息，工具调用与结果不被文本化。摘要对显式标记 windowHead: "context"，
-    // 确保段切换后紧接的发送视图投影识别其为受信系统首部、不误做同形标签碰撞转义。
     const summaryText = flattenSummary(summary);
     const newSegmentMessages = [
       ...buildCompactSummaryPair(summaryText).map((m) => ({
@@ -365,45 +354,48 @@ export class SegmentManager {
       tokensBefore,
       tokensAfter,
     };
+    const activate = async () => {
+      const newSegHookErr = await this.runHooksCatch((h) =>
+        h.beforeNewSegmentStart?.(ctx),
+      );
+      if (newSegHookErr) {
+        await this.cfg.eventBus?.emit("segment:hook_failed", {
+          segmentId,
+          hookPhase: "beforeNewSegmentStart",
+          error: errorMessage(newSegHookErr),
+          abortedTransition: false,
+        });
+      }
+      if (conversationId) {
+        const meta: SegmentMeta = {
+          segmentId,
+          timestamp: startedAt.toISOString(),
+          tokensBefore,
+          tokensAfter,
+        };
+        try {
+          await this.cfg.persistence.appendSegment(conversationId, meta);
+        } catch (e) {
+          await this.cfg.eventBus?.emit("segment:metadata_persist_failed", {
+            segmentId,
+            error: errorMessage(e),
+          });
+          // 不 return —— 段切换主流程已完成（指令即将通过 segment:new_started 流出）
+        }
+      }
 
-    // segmentMetadata 累积写入 —— 失败走专属 warning 事件，**不**复用 transition_failed
-    // （避免"成功 + 失败"事件并存的语义矛盾）。
-    //
-    // 设计原因：窗口重构指令经 segment:new_started 事件流向 orchestrator
-    // accumulator、随 RunResult 带出，由会话层在接受协议中折叠窗口——压缩是
-    // 窗口的视图操作，原文持久化 append-only 不参与。
-    // segmentMetadata 是独立观测元数据流（仅服务于段历史 UI），缺失不影响
-    // 段切换语义完成度。
-    // ephemeral 运行体无对话身份 → 跳过 segmentMeta 持久化（唯一的副作用差分）
-    if (conversationId) {
-      const meta: SegmentMeta = {
+      await this.cfg.eventBus?.emit("segment:new_started", {
         segmentId,
-        timestamp: startedAt.toISOString(),
+        bufferTurns: this.cfg.bufferTurns,
         tokensBefore,
         tokensAfter,
-      };
-      try {
-        await this.cfg.persistence.appendSegment(conversationId, meta);
-      } catch (e) {
-        await this.cfg.eventBus?.emit("segment:metadata_persist_failed", {
-          segmentId,
-          error: errorMessage(e),
-        });
-        // 不 return —— 段切换主流程已完成（指令即将通过 segment:new_started 流出）
-      }
-    }
-
-    await this.cfg.eventBus?.emit("segment:new_started", {
-      segmentId,
-      bufferTurns: this.cfg.bufferTurns,
-      tokensBefore,
-      tokensAfter,
-      windowCompact,
-    });
-
+        windowCompact,
+      });
+    };
     return {
       decision,
       modified: true,
+      activate,
       newSegmentMessages,
       windowCompact,
       ledger: nextLedger,
@@ -484,7 +476,7 @@ export class SegmentManager {
     ledger: SegmentLedger,
     coverage: SegmentCoverage,
     summarizeError: string,
-  ): Promise<SegmentManagerOutput> {
+  ): Promise<SegmentManagerOutput & { activate: () => Promise<void> }> {
     const facts = emergencyFloorFacts(ledger, coverage);
     const note = describeEmergencyFloor(facts);
     const newSegmentMessages = [
@@ -504,30 +496,32 @@ export class SegmentManager {
       tokensAfter,
     };
 
-    await this.cfg.eventBus?.emit("segment:emergency_floor", {
-      segmentId,
-      error: summarizeError,
-      droppedTurns: facts.droppedTurns,
-      droppedRunSteps: facts.droppedRunSteps,
-      priorContext: facts.priorContext,
-      tokensBefore,
-      tokensAfter,
-    });
-    // 折叠指令与成功切段共用同一出口：经 segment:new_started 流向
-    // orchestrator accumulator、随 RunResult 带出，会话层窗口才会同步折叠。
-    // 不发则 run 内 state 已截而跨 run 窗口持续增长——地板在自动路径失效。
-    // emergency_floor 表达降级方式（诊断 + UI 警示），不承担指令交付。
-    await this.cfg.eventBus?.emit("segment:new_started", {
-      segmentId,
-      bufferTurns: this.cfg.bufferTurns,
-      tokensBefore,
-      tokensAfter,
-      windowCompact,
-    });
-
+    const activate = async () => {
+      await this.cfg.eventBus?.emit("segment:emergency_floor", {
+        segmentId,
+        error: summarizeError,
+        droppedTurns: facts.droppedTurns,
+        droppedRunSteps: facts.droppedRunSteps,
+        priorContext: facts.priorContext,
+        tokensBefore,
+        tokensAfter,
+      });
+      // 折叠指令与成功切段共用同一出口：经 segment:new_started 流向
+      // orchestrator accumulator、随 RunResult 带出，会话层窗口才会同步折叠。
+      // 不发则 run 内 state 已截而跨 run 窗口持续增长——地板在自动路径失效。
+      // emergency_floor 表达降级方式（诊断 + UI 警示），不承担指令交付。
+      await this.cfg.eventBus?.emit("segment:new_started", {
+        segmentId,
+        bufferTurns: this.cfg.bufferTurns,
+        tokensBefore,
+        tokensAfter,
+        windowCompact,
+      });
+    };
     return {
       decision,
       modified: true,
+      activate,
       newSegmentMessages,
       windowCompact,
       ledger: nextLedger,

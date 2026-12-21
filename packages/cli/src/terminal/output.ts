@@ -120,6 +120,7 @@ export class TerminalOutputProjection {
       stream = { key, block: 0, assistantUnits: 0 }; this.#streams.set(key, stream);
     }
     switch (event.type) {
+      case 'progress_gap': this.#pause(Error('terminal-progress-gap')); return;
       case 'text_delta': this.#text(stream, 'assistant', event.text); stream.assistantUnits += event.text.length; break;
       case 'assistant_message': {
         let offset = 0;

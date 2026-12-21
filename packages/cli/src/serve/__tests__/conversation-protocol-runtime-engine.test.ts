@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { createWorkmodeExitTool } from "../workmode-tools.js";
+import { createWorksceneRunToolApplication } from "../workscene-application-adapter.js";
 import { referenceEngine } from "./engine-reference.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { ExecutorWorkspaceAdministrationControl } from "../../runtime/local-workspace-control.js";
@@ -52,23 +55,31 @@ async function exercise(
   mode:
     | "reference approve"
     | "reference deny"
+    | "exit scene"
     | "approve"
     | "deny"
     | "changed"
+    | "cancel after approval restart"
+    | "cancel after terminal restart"
     | "approval restart"
     | "denial before submit"
     | "denial after submit"
     | "terminal restart"
+    | "lost seal acknowledgement"
     | "lost acknowledgement"
     | "lost write receipt"
     | "lost executor receipt"
     | "delegated read",
 ) {
+  const exit = mode === "exit scene";
+  const secondTool = exit ? "workmode_exit" : "write";
+  const published: Array<string | undefined> = [];
   const delegated = mode === "delegated read";
   const parentUsage = delegated ? { ...usage, uncachedInputTokens: 1, cacheReadTokens: 2 } : usage;
   const children: Array<{event:string; parentToolCallId:string; childLineage:string; childAgentId:string; status?:string; label?:string}> = [];
   const reference = mode.startsWith("reference");
-  const variant = mode.replace("reference ", "");
+  const cancelAtRestart = mode.startsWith("cancel after ");
+  const variant = mode.replace("reference ", "").replace("cancel after ", "");
   const denialRestart = variant === "denial before submit" || variant === "denial after submit";
   const missingWrite = variant === "lost write receipt" || variant === "lost executor receipt";
   const home = await createTempDir("conversation-engine");
@@ -78,7 +89,7 @@ async function exercise(
   const executorReadiness = {
     ...TEST_EXECUTOR_READINESS,
     ...mockReadiness,
-    tools: [...(delegated ? ["Task"] : []), "read", "write"],
+    tools: [...(delegated ? ["Task"] : []), "read", secondTool],
   };
   const capacity = createDeviceCapacityRuntime(join(home, "capacity"));
   const authority = await setupAuthorityRuntime({
@@ -92,6 +103,10 @@ async function exercise(
     executorId: authority.executorId,
     resources: authority.executorResourceGovernor,
   });
+  let releaseApproval!: () => void;
+  const approvalRelease = new Promise<void>(resolve => { releaseApproval = resolve; });
+  onTestFinished(() => releaseApproval());
+  const scanned = new Set<string>();
   const { bindingRef } = await control.execute(
     { requestId: `environment-admin:${authority.deviceId}:minutes` },
     new AbortController().signal,
@@ -179,10 +194,10 @@ async function exercise(
         const read = calls.length === 1;
         if (!read) expect(JSON.stringify(request.messages)).toContain("original");
         const identity = { sourceIndex: 0, providerCallId: read ? "read-id" : "write-id" };
-        yield { type: "tool_call_start", name: read ? "read" : "write", ...identity };
+        yield { type: "tool_call_start", name: read ? "read" : secondTool, ...identity };
         yield {
           type: "tool_call_delta",
-          argsFragment: JSON.stringify({ path: file, ...(read ? {} : { content: "revised" }) }),
+          argsFragment: !read && exit ? "{}" : JSON.stringify({ path: file, ...(read ? {} : { content: "revised" }) }),
           ...identity,
         };
         yield { type: "tool_call_end", ...identity };
@@ -193,7 +208,7 @@ async function exercise(
         expect(calls).toHaveLength(3);
         expect(decisionSent).toBe(true);
         expect(request.messages.at(-1)?.blocks).toContainEqual(
-          expect.objectContaining({ type: "tool_result", toolName: "write" }),
+          expect.objectContaining({ type: "tool_result", toolName: secondTool }),
         );
         yield { type: "text_delta", text: "result" };
         yield { type: "turn_end", stopReason: "end_turn", usage };
@@ -201,12 +216,19 @@ async function exercise(
     },
   };
   const effectLedger = vi.spyOn(ConversationAssignmentLedger.prototype, "startSideEffect");
+  const sealResult = ConversationAssignmentLedger.prototype.sealConversationBundle;
   const seal = vi.spyOn(ConversationAssignmentLedger.prototype, "sealConversationBundle");
   const original = InProcessAssignmentSubmission.prototype.submitSealedBundle;
   const submit = vi.spyOn(InProcessAssignmentSubmission.prototype, "submitSealedBundle");
   const start = vi.spyOn(ConversationAssignmentLedger.prototype, "start");
   const afterCrash = new Error("execution interrupted at controlled boundary");
   if (variant === "terminal restart") seal.mockRejectedValueOnce(afterCrash);
+  if (variant === "lost seal acknowledgement") {
+    seal.mockImplementationOnce(async function (this: ConversationAssignmentLedger, ...args) {
+      await sealResult.apply(this, args);
+      throw afterCrash;
+    });
+  }
   if (variant === "lost acknowledgement") {
     submit.mockImplementationOnce(async function (this: InProcessAssignmentSubmission, ...args) {
       await original.apply(this, args);
@@ -234,6 +256,7 @@ async function exercise(
           expect(activeSlots).toBe(0);
           expect(writes).not.toHaveBeenCalled();
           if (variant === "changed") await writeFile(join(workspace, file), "external");
+          if (!first && variant === "approval restart") await approvalRelease;
           decisionSent = true;
           await broker.resolve(request.id, denialRestart ? {kind:"deny", reason:"refused by owner"} : { kind: variant === "deny" ? "deny" : "allow-once" });
         })();
@@ -278,7 +301,7 @@ async function exercise(
             return result;
           },
         },
-        {
+        exit ? createWorkmodeExitTool(createWorksceneRunToolApplication()) : {
           ...createWriteTool(),
           requiresExplicitConfirmation: true,
           maxResultChars:1024,
@@ -353,6 +376,7 @@ async function exercise(
       authority,
       manager: () => manager,
       interactions,
+      recoverAuxiliary: async id => { scanned.add(id); },
       onFailure: (error, context) => {
         if (context.phase === "recovery") recoveryFailures.push(error);
       },
@@ -369,6 +393,7 @@ async function exercise(
         throw new Error("unexpected non-durable append");
       },
       appendCommittedRun: async (_id, record) => {
+        published.push(record.postTurnControl?.intent.kind);
         const appended = !committed.has(record.runId);
         committed.add(record.runId);
         return { runIndex: record.runIndex, shardId: "committed", appended };
@@ -376,7 +401,7 @@ async function exercise(
       durableTurnExecutor: protocol,
       onTurnCommitted: () => {},
     });
-    return { manager, protocol, journal };
+    return { manager, protocol, journal, spool };
   }
   const first = boot(true);
   const { conversationId } = await getOrCreateActiveConversation(authority, first.manager, "minutes");
@@ -384,8 +409,10 @@ async function exercise(
     const iter = runTurnWithCommit(
       manager,
       conversationId,
-      instruction,
-      { source: "interactive", turnContext: { turnId: "minutes-1" } },
+      exit ? "读纪要后退出当前场景" : instruction,
+      { source: "interactive", turnContext: { turnId: "minutes-1",
+        ...(exit && { turnOrigin: { channel: "rpc" as const, triggeredBy: "guest", surface: { capabilities: { postTurnControl: true } } } }),
+      } },
       undefined,
       environment,
     );
@@ -424,6 +451,7 @@ async function exercise(
     denialRestart || variant === "approval restart" ||
     variant === "terminal restart" ||
     variant === "lost acknowledgement" ||
+    variant === "lost seal acknowledgement" ||
     missingWrite
   ) {
     await expect(hot).rejects.toThrow(/interrupted/);
@@ -447,17 +475,75 @@ async function exercise(
       expect(writes).toHaveBeenCalledOnce();
     }
     current = boot(false);
-    await current.manager.getOrCreate(conversationId);
+    expect(current.manager.getSession(conversationId)).toBeUndefined();
+    const bind = vi.spyOn(current.manager, "bindExecutionConfirmation");
     await current.protocol.recoverReadinessProjections();
-    await current.protocol.recover();
+    if (cancelAtRestart) {
+      const assigned = (await authority.authorityLog.readAll()).flatMap(commit => commit.entries)
+        .map(entry => entry.body as { t?: string; runId?: string; assignmentId?: string })
+        .find(entry => entry.t === "assigned");
+      if (!assigned?.runId || !assigned.assignmentId) throw Error("Missing original assignment");
+      const { runId, assignmentId } = assigned;
+      const original = await current.spool.snapshot(assignmentId);
+      expect(original.terminal).toBe(false);
+      await current.protocol.cancel({
+        conversationId, runId, requestId: "cancel-during-handoff",
+        principal: current.protocol.controlPrincipal({ surfacePrincipal: "rpc:fixture", connectionId: "1" }),
+      });
+      await current.protocol.recover();
+      await current.protocol.recover();
+      const states = (await current.protocol.statusHistory([{ conversationId, runId, afterStatusRevision: 0 }]))
+        .notices.map(notice => notice.state);
+      expect(states.at(-1)).toBe("cancelled");
+      expect(committed.size).toBe(0);
+      expect(recoveryFailures).toEqual([]);
+      expect(writes).toHaveBeenCalledTimes(variant === "approval restart" ? 0 : 1);
+      expect((await current.journal.snapshot(execution.id!))?.terminal?.status)
+        .toBe(variant === "approval restart" ? "cancelled" : "completed");
+      const saved = await current.spool.snapshot(assignmentId);
+      expect(saved.terminal).toBe(true);
+      expect(saved.finalSeq).toBe(saved.lastSeq);
+      if (original.finalSeq !== undefined) expect(saved.finalSeq).toBe(original.finalSeq);
+      else expect(saved.lastSeq).toBe(original.lastSeq + 2); // The pending interaction closes before the final.
+      await current.protocol.stopRecoveryLoop();
+      return;
+    }
+    const scan = current.protocol.recover();
+    if (variant === "approval restart") {
+      try {
+        await vi.waitFor(() => {
+          if (recoveryFailures.length) throw recoveryFailures[0];
+          expect(confirmations).toHaveLength(1);
+        }, { timeout: 5000 });
+        expect(current.manager.getSession(conversationId)?.busy).toBe(true);
+        const other = await getOrCreateActiveConversation(authority, current.manager, "independent");
+        const second = current.protocol.recoverConversation(other.conversationId);
+        await vi.waitFor(() => expect(scanned.has(other.conversationId)).toBe(true), { timeout: 5000 });
+        await second;
+        expect(writes).not.toHaveBeenCalled();
+        expect(confirmations).toHaveLength(1);
+      } finally { releaseApproval(); }
+    }
+    await scan;
+    await current.manager.waitForSessionIdle(conversationId, AbortSignal.timeout(15000));
+    if (variant === "terminal restart") expect(bind).not.toHaveBeenCalled();
+    if (variant === "approval restart") expect(bind).toHaveBeenCalledOnce();
   } else {
     expect((await hot).agentResult.reason).toBe("completed");
   }
   await current.protocol.recover();
   if (recoveryFailures.length) throw recoveryFailures[0];
+  // Exercise idempotent user reattachment only after the recovery worker has committed.
+  expect(committed.size).toBe(1);
+  await current.manager.getOrCreate(conversationId);
   expect((await invoke(current.manager)).agentResult.reason).toBe("completed");
   const terminal = (await current.journal.snapshot(execution.id!))?.terminal;
-  expect(terminal?.settlements.map((s) => s.toolName)).toEqual(delegated ? ["Task"] : ["read", "write"]);
+  expect(terminal?.settlements.map((s) => s.toolName)).toEqual(delegated ? ["Task"] : ["read", secondTool]);
+  if (exit) {
+    expect(terminal?.settlements[1]).toMatchObject({ status: "ok", executionStarted: true });
+    expect(seal.mock.calls.at(-1)?.[1].runRecord).toMatchObject({ postTurnControl: { intent: { kind: "exit" } } });
+    expect(published).toEqual(["exit"]);
+  }
   if (missingWrite) {
     const write = terminal?.settlements[1];
     expect(write?.writeReceipt?.committed).toBe(true);
@@ -471,12 +557,14 @@ async function exercise(
   if (delegated) {
     expect(new Set(calls.map((c) => c.runId)).size).toBe(2);
     expect(children).toHaveLength(2);
+    expect(terminal!.settlements[0]!.providerCallId).toBe("task-id");
+    const parentToolCallId = createHash("sha256").update(terminal!.settlements[0]!.callKey).digest("hex");
     expect(children[0]).toMatchObject({
-      event: "start", parentToolCallId: "task-id", label: "inspect notes",
+      event: "start", parentToolCallId, label: "inspect notes",
       childAgentId: expect.any(String), childLineage: expect.stringMatching(/^main\/sub-/u),
     });
     expect(children[1]).toMatchObject({
-      event: "end", parentToolCallId: "task-id", status: "succeeded",
+      event: "end", parentToolCallId, status: "succeeded",
       childAgentId: children[0]!.childAgentId, childLineage: children[0]!.childLineage,
     });
   } else expect(children).toEqual([]);
@@ -487,7 +575,7 @@ async function exercise(
   expect(confirmations).toHaveLength(delegated ? 0 : 1);
   expect(reads).toHaveBeenCalledOnce();
   if (denialRestart) expect(terminal?.settlements[1]?.status).toBe("denied");
-  const approved = !denialRestart && !delegated && !["changed", "deny"].includes(variant);
+  const approved = !exit && !denialRestart && !delegated && !["changed", "deny"].includes(variant);
   expect(writes).toHaveBeenCalledTimes(approved ? 1 : 0);
   expect(await readFile(join(workspace, file), "utf8")).toBe(
     approved ? "revised" : variant === "changed" ? "external" : "original",
@@ -514,19 +602,27 @@ async function exercise(
   expect(records.filter((record) => record.t === "committed")).toHaveLength(1);
   if (!delegated) expect(records.some((record) => record.t === "interaction-mirror")).toBe(true);
   expect(seal).toHaveBeenCalledTimes(variant === "terminal restart" ? 2 : 1);
+  const [assignmentId, { streamFinal }] = seal.mock.calls.at(-1)!;
+  expect(await current.spool.snapshot(assignmentId)).toMatchObject({
+    terminal: true, lastSeq: streamFinal.finalSeq, finalSeq: streamFinal.finalSeq,
+  });
   if (delegated) expect(seal.mock.calls.at(-1)?.[1].usage).toMatchObject({inputTokens: 6,outputTokens: 2});
   await current.protocol.stopRecoveryLoop();
 }
 it.each([
   "reference approve",
   "reference deny",
+  "exit scene",
   "approve",
   "deny",
   "changed",
+  "cancel after approval restart",
+  "cancel after terminal restart",
   "approval restart",
   "denial before submit",
   "denial after submit",
   "terminal restart",
+  "lost seal acknowledgement",
   "lost acknowledgement",
   "lost write receipt",
   "lost executor receipt",

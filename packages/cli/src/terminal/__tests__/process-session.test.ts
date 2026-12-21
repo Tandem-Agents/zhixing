@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { projectProcessYield, type SessionProcessProjection } from '@zhixing-ai/rpc/session-wire';
-import { processViewRows } from '@zhixing-ai/terminal-ui/process-model';
 import { TerminalProcessSession } from '../process-session.js';
 import { TerminalOutputProjection } from '../output.js';
 
@@ -209,4 +208,9 @@ describe('terminal process session activity', () => {
     f.session.end('conversation', 'turn-late', 'late');
     expect(duration()).toEqual(expect.any(Number));
   });
+});
+
+it('keeps a gap in the engine progress stream visible to history recovery', () => {
+  const source = { conversationId: 'conversation', runId: 'run', assignmentId: 'assignment-run', streamEpoch: 1, sourceSeq: 3 };
+  expect(projectProcessYield(source, { type: 'progress_gap' })).toMatchObject({ source, payload: { kind: 'gap' } });
 });

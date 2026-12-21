@@ -1,4 +1,4 @@
-import { bindTextMode, recoverableStrategy } from "./strategy-binding.js";
+import { bindTextMode, directVisibility, recoverableStrategy, toProjectedDeclaration } from "./strategy-binding.js";
 import type {
   CanonicalItem,
   ContextTransformContext,
@@ -32,18 +32,6 @@ export interface OnDemandToolSearchOptions {
   readonly preferInlineToolDeltas?: boolean;
   /** Names always exposed directly regardless of catalog size. */
   readonly alwaysDirectTools?: readonly string[];
-}
-
-function toProjectedDeclaration(
-  tool: EngineToolSpec,
-  deferLoading?: boolean,
-): ProjectedToolDeclaration {
-  return {
-    name: tool.name,
-    ...(tool.description !== undefined ? { description: tool.description } : {}),
-    schema: tool.schema,
-    ...(deferLoading === true || tool.deferLoading === true ? { deferLoading: true } : {}),
-  };
 }
 
 function tokenizeSearchText(text: string): string[] {
@@ -88,6 +76,7 @@ export function createOnDemandToolSearchStrategy(
   const preferNativeDefer = options.preferNativeDeferLoading ?? true;
   const preferInline = options.preferInlineToolDeltas ?? true;
   const alwaysDirect = new Set(options.alwaysDirectTools ?? []);
+  const searchName = "tool_search";
 
   const sessionBaselines = new Map<
     string,
@@ -119,7 +108,7 @@ export function createOnDemandToolSearchStrategy(
   return recoverableStrategy({
     id: "on-demand-tool-search",
     discoveredToolNamesFromSettlement(settlement) {
-      if (settlement.toolName !== "tool_search" || settlement.isError) return [];
+      if (!settlement.isMetaTool || settlement.toolName !== searchName || settlement.isError) return [];
       const names: string[] = [];
       for (const part of settlement.content) {
         if (part.type !== "text") continue;
@@ -140,8 +129,9 @@ export function createOnDemandToolSearchStrategy(
       }
       const baseline = sessionBaselines.get(sessionKey);
       const sortedCatalog = [...ctx.catalog].sort((a, b) => a.name.localeCompare(b.name, "en-US"));
-
-      // Small catalog: direct deterministic exposure with zero extra search round-trip.
+      const native = sortedCatalog.length > threshold && preferNativeDefer && ctx.target.supportsNativeDeferLoading === true;
+      const isDirect = (tool: EngineToolSpec) => alwaysDirect.has(tool.name) || ctx.discoveredToolNames.has(tool.name);
+      const project = (tool: EngineToolSpec) => toProjectedDeclaration(tool, native && !isDirect(tool));
       if (sortedCatalog.length <= threshold) {
         if (
           preferInline &&
@@ -155,7 +145,7 @@ export function createOnDemandToolSearchStrategy(
           const projectedByName = new Map<string, ProjectedToolDeclaration>();
           let initialDeclarationChanged = false;
           for (const tool of sortedCatalog) {
-            const decl = toProjectedDeclaration(tool);
+            const decl = project(tool);
             projectedByName.set(tool.name, decl);
             const prevDigest = baseline.digestByName.get(tool.name);
             if (prevDigest !== undefined && prevDigest !== canonicalJsonStringify(decl)) {
@@ -192,7 +182,7 @@ export function createOnDemandToolSearchStrategy(
           };
         }
 
-        const direct = sortedCatalog.map((t) => toProjectedDeclaration(t));
+        const direct = sortedCatalog.map(project);
         if (baseline === undefined && direct.length > 0) {
           setBaseline(sessionKey, direct);
         }
@@ -202,20 +192,13 @@ export function createOnDemandToolSearchStrategy(
         };
       }
 
-      // Large catalog (> threshold): native defer_loading when supported, otherwise compact meta tool_search + discovered subset.
-      if (preferNativeDefer && ctx.target.supportsNativeDeferLoading === true) {
-        const declarations = sortedCatalog.map((tool) => {
-          const isDirect = alwaysDirect.has(tool.name) || ctx.discoveredToolNames.has(tool.name);
-          return toProjectedDeclaration(tool, !isDirect);
-        });
-        return {
-          catalogRev: ctx.catalogRev,
-          visibleTools: declarations,
-        };
+      // Native deferral needs no helper. A registered name belongs to the caller.
+      if (native || ctx.catalog.some(tool => tool.name === searchName)) {
+        return { catalogRev: ctx.catalogRev, visibleTools: sortedCatalog.map(project) };
       }
 
       const searchTool: EngineToolSpec = {
-        name: "tool_search",
+        name: searchName,
         description:
           "Search registered tools by keyword to reveal their schemas for subsequent steps. Discovery does not grant execution permission.",
         schema: {
@@ -256,9 +239,6 @@ export function createOnDemandToolSearchStrategy(
         },
       };
 
-      const exposedTools = sortedCatalog.filter(
-        (tool) => alwaysDirect.has(tool.name) || ctx.discoveredToolNames.has(tool.name),
-      );
       if (preferInline && ctx.target.supportsInlineToolBlocks === true) {
         const directBase = sortedCatalog.filter((tool) => alwaysDirect.has(tool.name));
         const discoveredOnly = sortedCatalog.filter(
@@ -267,13 +247,13 @@ export function createOnDemandToolSearchStrategy(
         // Emit cumulative discovered set relative to frozen base on EVERY step!
         const deltas: InlineToolDelta[] = discoveredOnly.map((tool) => ({
           action: "add",
-          tool: toProjectedDeclaration(tool),
+          tool: project(tool),
         }));
         return {
           catalogRev: ctx.catalogRev,
           visibleTools: [
             toProjectedDeclaration(searchTool),
-            ...directBase.map((t) => toProjectedDeclaration(t)),
+            ...directBase.map(project),
           ],
           ...(deltas.length > 0 ? { inlineToolDeltas: deltas } : {}),
           metaTools: [searchTool],
@@ -282,7 +262,7 @@ export function createOnDemandToolSearchStrategy(
 
       const visibleDecls: ProjectedToolDeclaration[] = [
         toProjectedDeclaration(searchTool),
-        ...exposedTools.map((t) => toProjectedDeclaration(t)),
+        ...sortedCatalog.filter(isDirect).map(project),
       ];
 
       return {
@@ -319,13 +299,15 @@ export function createCodeModeOrchestrationStrategy(
   options: CodeModeOrchestrationOptions,
 ): ToolVisibilityStrategy {
   const maxNested = options.maxNestedCallsPerBatch ?? 16;
+  const batchName = "run_tool_batch";
 
   return recoverableStrategy({
     id: "code-mode-orchestration",
     policyGate: options.policyGate,
     planVisibleTools(ctx): ToolVisibilityPlan {
+      if (ctx.catalog.some(tool => tool.name === batchName)) return directVisibility(ctx.catalog, ctx.catalogRev);
       const metaTool: EngineToolSpec = {
-        name: "run_tool_batch",
+        name: batchName,
         description:
           "Execute a bounded sequence of registered tool calls in one step; every nested call passes schema, durability, lock, and PolicyGate checks.",
         schema: {

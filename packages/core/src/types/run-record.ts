@@ -2,7 +2,6 @@
 import type { AgentResult } from "./run.js";
 import type {
   Message,
-  ToolResultBlock,
   ToolUseBlock,
 } from "./messages.js";
 import {
@@ -83,27 +82,26 @@ export function finalAssistantMessageOf(messages: readonly Message[]): Message {
 /**
  * 从协议序列派生扁平工具调用清单（审计 / 渲染用）。
  *
- * 算法：先建 toolUseId → tool_result 索引，再按 tool_use 出现顺序配对。
+ * 协议号只在一条响应中有效，后续响应复用同号不得改写先前结果。
  * Orphan（tool_use 无对应 result——中途被打断）→ result=""、isError 缺省，
  * 记录保留作审计（谁发起了这个调用）。
  */
 export function deriveToolCalls(
   messages: readonly Message[],
 ): ToolCallRecord[] {
-  const resultsById = new Map<string, ToolResultBlock>();
-  for (const msg of messages) {
-    for (const block of msg.content) {
-      if (block.type === "tool_result") {
-        resultsById.set(block.toolUseId, block);
-      }
-    }
-  }
-
+  const pending = new Map<string, number>();
   const records: ToolCallRecord[] = [];
   for (const msg of messages) {
+    if (msg.role === "assistant") pending.clear();
     for (const block of msg.content) {
       if (block.type === "tool_use") {
-        records.push(buildToolCallRecord(block, resultsById.get(block.id)));
+        pending.set(block.id, records.length);
+        records.push(buildToolCallRecord(block));
+      } else if (block.type === "tool_result") {
+        const index = pending.get(block.toolUseId);
+        if (index === undefined) continue;
+        records[index] = { ...records[index]!, result: block.content, isError: block.isError };
+        pending.delete(block.toolUseId);
       }
     }
   }
@@ -112,13 +110,11 @@ export function deriveToolCalls(
 
 function buildToolCallRecord(
   use: ToolUseBlock,
-  result: ToolResultBlock | undefined,
 ): ToolCallRecord {
   return {
     id: use.id,
     name: use.name,
     input: use.input,
-    result: result?.content ?? "",
-    isError: result?.isError,
+    result: "",
   };
 }

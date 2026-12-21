@@ -1,13 +1,14 @@
-import { isDeepStrictEqual } from "node:util";
+import { type ModelChargeObserver, ModelFrameSequence, ModelOutput, readModelReply } from "./model-frames.js";
 import { ModelStreamLimitError, scheduleDeadline, waitForPort } from "./run-limits.js";
-import { assertStartDeadline, beginAtAuthority } from "./start-admission.js";
+import { assertStartDeadline } from "./start-admission.js";
+import { JournalOperationFailure } from "./journal-state-reducer.js";
 import {
   assistantTurnText,
+  checkedAttemptUsage,
   isCompleteTurn,
   isSameReasoningOrigin,
-  mergeAttemptUsage,
   pickModelOrigin,
-  type AdmitStart,
+  type ExecutionStartRequest,
   ExecutionStartRefusedError,
   type AssistantBlock,
   type AssistantTurnItem,
@@ -21,17 +22,10 @@ import {
   type ProjectedModelMessage,
   type ProjectedToolDeclaration,
   type ReasoningBlock,
-  type TextPart,
   type ToolCallItem,
 } from "./contracts.js";
 import type { DualSpeedEventHub } from "./memory-journal.js";
 import type { QueuedInput, RunInboxCoordinator } from "./run-inbox.js";
-
-type AssistantSegment = { readonly outputIndex?: number } & (
-  | { readonly kind: "reasoning"; block?: ReasoningBlock }
-  | { readonly kind: "text"; part: TextPart }
-  | { readonly kind: "tool_call"; readonly sourceIndex: number }
-);
 
 export interface ToolCallStreamSink {
   notifyPendingGateCleared(): void;
@@ -44,24 +38,6 @@ export interface ToolCallStreamSink {
     readonly toolCalls: readonly ToolCallItem[];
     readonly invalidCallErrors: Readonly<Record<string, string>>;
   };
-}
-
-/** Frame pulls and steering confirmations are evidence only if the original reply wins.
- * Close the window before disposing the transport, which may itself settle the reply. */
-async function readModelReply<T>(
-  signal: AbortSignal, read: () => Promise<T>,
-): Promise<T | { readonly aborted: true }> {
-  if (signal.aborted) return { aborted: true };
-  let onAbort!: () => void;
-  const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
-    onAbort = () => resolve({ aborted: true });
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([abortPromise, read()]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
 }
 
 export async function racePromiseWithAbortSignal<T>(
@@ -113,6 +89,8 @@ function isPositiveRemoteDeliveryFrame(frame: ModelStreamFrame): boolean {
     case "tool_call_end":
     case "turn_end":
       return true;
+    // A bill alone can raise the hold without confirming input consumption.
+    case "usage":
     case "stream_error":
       return false;
   }
@@ -131,42 +109,20 @@ function sanitizeReasoningBlock(raw: ReasoningBlock): ReasoningBlock {
 }
 
 function assembleAssistantBlocks(
-  segments: AssistantSegment[],
+  output: ModelOutput<ReasoningBlock>,
   toolCalls: readonly ToolCallItem[],
+  target: ModelTargetDescriptor,
 ): { blocks: AssistantBlock[]; complete: boolean } {
   const bySourceIndex = new Map(toolCalls.map(call => [call.sourceIndex, call]));
   const blocks: AssistantBlock[] = [];
-  let complete = true;
-  if (segments.some(seg => seg.outputIndex !== undefined)) {
-    // No array indexed by a remote number. Missing/unsupported non-tool
-    // items can leave gaps. The protocol decoder checks wire completeness.
-    segments.sort((a, b) => a.outputIndex! - b.outputIndex!);
-    let lastIndex = -1, lastTool = -1;
-    for (const seg of segments) {
-      const index = seg.outputIndex;
-      if (index === undefined || !Number.isSafeInteger(index) || index <= lastIndex) complete = false;
-      else lastIndex = index;
-      if (seg.kind === "tool_call") {
-        if (seg.sourceIndex <= lastTool) complete = false;
-        lastTool = seg.sourceIndex;
-      }
-    }
-  } else {
-    // Legacy ports order only tools. Preserve surrounding text/reading order.
-    for (let i = 0; i < segments.length;) {
-      if (segments[i]!.kind !== "tool_call") { i++; continue; }
-      const start = i;
-      while (segments[i]?.kind === "tool_call") i++;
-      if (i > start + 1) {
-        const run = segments.slice(start, i) as Extract<AssistantSegment, { kind: "tool_call" }>[];
-        run.sort((a, b) => a.sourceIndex - b.sourceIndex);
-        for (const [offset, seg] of run.entries()) segments[start + offset] = seg;
-      }
-    }
-  }
-  for (const seg of segments) {
+  let complete = output.finish();
+  for (const seg of output.segments) {
     const block = seg.kind === "tool_call" ? bySourceIndex.get(seg.sourceIndex) :
-      seg.kind === "text" ? seg.part : seg.block;
+      seg.kind === "text" ? {
+        type: "text" as const, text: seg.text, blockId: seg.blockId, origin: pickModelOrigin(target),
+        ...(seg.phase && { phase: seg.phase }), ...(seg.itemId && { itemId: seg.itemId }),
+        ...(seg.refusal && { refusal: seg.refusal }),
+      } : seg.block;
     if (block) blocks.push(block);
     else complete = false;
   }
@@ -174,14 +130,21 @@ function assembleAssistantBlocks(
 }
 
 export interface ConsumeModelAttemptStreamInput {
-  readonly admitStart?: AdmitStart;
+  readonly observer?: ModelChargeObserver;
+  readonly start: <T>(
+    request: () => Omit<Extract<ExecutionStartRequest, { kind: "model" }>, "kind" | "runId" | "attemptId">,
+    signal: AbortSignal, begin: (deadlineAtMs?: number) => Promise<T>,
+  ) => Promise<T>;
   readonly deadlineAtMs: () => number | undefined;
   readonly writerEpoch: () => number;
   readonly inputVersion: number;
   readonly step: number;
+  readonly enter?: <T>(begin: () => Promise<T>) => Promise<T>;
+  readonly watchReceipt: () => () => void;
+  readonly admitDirection?: (parts: QueuedInput["parts"], signal: AbortSignal) => boolean | Promise<boolean>;
   readonly staged: readonly QueuedInput[];
   readonly inbox: RunInboxCoordinator;
-  readonly canStart: () => boolean | Promise<void>;
+  readonly canStart: () => boolean;
   readonly runId: string;
   readonly attemptId: string;
   readonly target: ModelTargetDescriptor;
@@ -210,6 +173,7 @@ export interface ConsumeModelAttemptStreamInput {
 export interface ModelAttemptStreamResult {
   readonly stopReason: AssistantTurnItem["stopReason"];
   readonly attemptUsage?: NormalizedTokenUsage;
+  readonly unconfirmedUsage?: NormalizedTokenUsage;
   readonly responseId?: string;
   readonly streamErrorFrame?: Extract<ModelStreamFrame, { type: "stream_error" }>;
   readonly receivedTurnEnd: boolean;
@@ -223,17 +187,38 @@ export interface ModelAttemptStreamResult {
  * frame retires unsent work. Only an offer already at the port gets grace.
  * Abnormal closure cuts off replies before either transport cleanup hook. */
 function modelExchange(input: ConsumeModelAttemptStreamInput) {
-  const { attemptId, step, inbox, staged, runSignal, scheduler, modelPort } = input;
+  const { attemptId, step, inbox, staged, scheduler, modelPort } = input;
+  const runSignal = input.observer?.signal
+    ? AbortSignal.any([input.runSignal, input.observer.signal]) : input.runSignal;
   const reading = new AbortController(), sending = new AbortController(), transport = new AbortController();
   const steer = modelPort.steerInFlight?.bind(modelPort);
   let detach: (() => void) | undefined;
   let contact: ModelAttemptStreamResult["contact"] = "unstarted";
+  let verify: (() => void) | void;
   let delivery: Promise<void> | undefined;
   let sent: AbortController | undefined;
   let grace: ReturnType<typeof scheduleDeadline> | undefined;
   let iterator: AsyncIterator<ModelStreamFrame> | undefined;
   let lastPull: Promise<IteratorResult<ModelStreamFrame>> | undefined;
   let disposal: Promise<boolean> | undefined;
+
+  // An adapter can already have seen a bill while projecting the winning
+  // reply. A stop in that gap cuts off content, never the charge.
+  let projecting: NormalizedTokenUsage | undefined;
+  let amendment: Promise<void> | void;
+  const observeUsage = (usage: NormalizedTokenUsage) => {
+    if (reading.signal.aborted) return;
+    projecting = checkedAttemptUsage(usage);
+    amendment = input.observer?.observe(projecting);
+    if (amendment) void amendment.catch(() => {});
+  };
+  const observer = {
+    reading: input.observer?.reading,
+    observe(usage: NormalizedTokenUsage) {
+      if (!projecting) return input.observer?.observe(usage);
+      return amendment;
+    },
+  };
 
   const awaitingReply = () => !!sent && !sent.signal.aborted;
   // A generator queues return() behind a pending next(). Interrupt the
@@ -261,35 +246,23 @@ function modelExchange(input: ConsumeModelAttemptStreamInput) {
     ? input.eventHub.beginModelProgress(!!input.checkControl, () =>
         !reading.signal.aborted && !inbox.pendingSteer(attemptId)) : undefined;
 
-  // Re-enter the authority only after a pending local control has resolved.
-  // Waiting inside it would block the very control we need to observe.
-  async function start<T>(
+  function start<T>(
     signal: AbortSignal, begin: (deadline?: number) => Promise<T>, initial = false,
   ): Promise<T> {
-    for (;;) {
-      let pending: Promise<void> | undefined;
-      try {
-        return await beginAtAuthority(input.admitStart, {
-          kind: "model", runId: input.runId, writerEpoch: input.writerEpoch(), deadlineAtMs: input.deadlineAtMs(),
-          ...(initial && { attemptId, inputVersion: input.inputVersion,
-            appendCommandId: staged.find(entry => entry.kind === "append_input")?.commandId }),
-        }, signal, deadline => {
-          const permit = input.canStart();
-          if (permit !== true) {
-            if (permit) pending = permit;
-            throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Model dispatch is fenced.");
-          }
-          if (initial) {
-            contact = "started";
-            detach = inbox.attach(attemptId, onSteer);
-          }
-          return begin(deadline);
-        });
-      } catch (error) {
-        if (!pending) throw error;
-        await readWhileActive(signal, () => pending);
+    return input.start(() => ({
+      writerEpoch: input.writerEpoch(), deadlineAtMs: input.deadlineAtMs(),
+      ...(initial && { inputVersion: input.inputVersion,
+        appendCommandId: staged.find(entry => entry.kind === "append_input")?.commandId }),
+    }), signal, deadline => {
+      if (!input.canStart())
+        throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "Model dispatch is fenced.");
+      verify?.();
+      if (initial) {
+        contact = "started";
+        detach = inbox.attach(attemptId, onSteer);
       }
-    }
+      return begin(deadline);
+    });
   }
 
   async function deliver(offer: NonNullable<ModelPort["steerInFlight"]>) {
@@ -297,15 +270,18 @@ function modelExchange(input: ConsumeModelAttemptStreamInput) {
     let confirmed: QueuedInput | undefined;
     try {
       if (input.checkControl) await input.checkControl(signal);
-      confirmed = await start(signal, async () => {
-        // Synchronization may have discovered an earlier command. Choose
-        // the head only at the physical send, inside the start authority.
-        const next = inbox.nextSteer(attemptId, staged);
-        if (!next) return;
-        sent = new AbortController();
-        const reply = await readModelReply(sent.signal, () => offer(attemptId, next.parts));
-        return reply === true ? next : undefined;
-      });
+      const next = inbox.nextSteer(attemptId, staged);
+      const allowed = next && !signal.aborted && input.admitDirection?.(next.parts, signal);
+      if (next && (allowed instanceof Promise ? await readWhileActive(signal, () => allowed) : allowed)) {
+        confirmed = await start(signal, async () => {
+          // Recheck the quoted head after the asynchronous reservation,
+          // inside the same start authority as the first physical pull.
+          if (inbox.nextSteer(attemptId, staged)?.commandId !== next.commandId) return;
+          sent = new AbortController();
+          const reply = await readModelReply(sent.signal, () => offer(attemptId, next.parts));
+          return reply === true ? next : undefined;
+        });
+      }
     } catch { /* A failed check or an unverified offer requires replay. */ }
     finally {
       grace?.();
@@ -348,20 +324,36 @@ function modelExchange(input: ConsumeModelAttemptStreamInput) {
 
   return {
     get contact() { return contact; },
+    get projecting() { return projecting; },
     get awaitingReply() { return awaitingReply(); },
     signal: reading.signal,
     stop, closeOffers,
-    first: <T>(request: Omit<ModelStreamRequest, "abortSignal">, begin: (deadline?: number) => Promise<T>) =>
-      start(reading.signal, deadline => {
-        iterator = modelPort.stream({ ...request, abortSignal: transport.signal })[Symbol.asyncIterator]();
-        return begin(deadline);
-      }, true),
-    async next() {
-      const reply = await readModelReply(reading.signal, () => {
+    async prepare(request: Omit<ModelStreamRequest, "abortSignal">) {
+      verify = await readWhileActive(reading.signal, () =>
+        modelPort.beforeStream?.({ ...request, abortSignal: transport.signal }));
+    },
+    first<T>(request: Omit<ModelStreamRequest, "abortSignal">, begin: (deadline?: number) => Promise<T>) {
+      const first = () => {
+        let clear = input.checkControl && input.watchReceipt();
+        return start(reading.signal, deadline => {
+          clear?.();
+          clear = undefined;
+          iterator = modelPort.stream({ ...request, abortSignal: transport.signal, observeUsage })[Symbol.asyncIterator]();
+          return begin(deadline);
+        }, true).finally(() => clear?.());
+      };
+      return input.enter ? ModelFrameSequence.enter(reading.signal, input.enter, first, input.watchReceipt) : first();
+    },
+    async next<R>(sequence: ModelFrameSequence<ModelStreamFrame>, receive: (frame: ModelStreamFrame) => R,
+      disputed: () => boolean) {
+      const reply = await sequence.pull(reading.signal, () => {
         lastPull = iterator!.next();
         return lastPull;
-      });
-      if ("done" in reply && reply.done) iterator = undefined;
+      }, receive, disputed, observer);
+      if ("done" in reply) {
+        if (reply.done) iterator = undefined;
+        else if (reply.value.type !== "stream_error" || reply.value.usage) projecting = undefined;
+      }
       return reply;
     },
     undelivered() { if (contact === "started") contact = "undelivered"; },
@@ -394,29 +386,12 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
 }> {
   const exchange = modelExchange(input);
   const { signal, closeOffers } = exchange;
-  const segments: AssistantSegment[] = [];
-  const textSegmentsByKey = new Map<string, Extract<AssistantSegment, { kind: "text" }>>();
-  const openReasoning = new Map<number | undefined, Extract<AssistantSegment, { kind: "reasoning" }>>();
-  const toolPositions = new Map<number, number | undefined>();
-  let currentImplicitTextKey: string | undefined;
-  let implicitTextCounter = 0;
-
+  const output = new ModelOutput<ReasoningBlock>();
   let stopReason: AssistantTurnItem["stopReason"] = "end_turn";
-  let attemptUsage: NormalizedTokenUsage | undefined;
-  let responseId: string | undefined;
   let streamErrorFrame: Extract<ModelStreamFrame, { type: "stream_error" }> | undefined;
   let receivedTurnEnd = false;
-  let lastFrameSeq = -1;
-  const bySequence = new Map<number, ModelStreamFrame>();
-  let conflicting = false;
+  const sequence = new ModelFrameSequence<ModelStreamFrame>();
   let drained: Promise<void>;
-
-  const recordTool = (sourceIndex: number, outputIndex?: number): void => {
-    if (!toolPositions.has(sourceIndex)) {
-      toolPositions.set(sourceIndex, outputIndex);
-      segments.push({ kind: "tool_call", sourceIndex, outputIndex });
-    } else if (outputIndex !== undefined && toolPositions.get(sourceIndex) !== outputIndex) conflicting = true;
-  };
 
   let bytes = 0, frames = 0;
   const { modelIdleTimeoutMs, maxModelStreamBytes, maxModelStreamFrames } = input.limits;
@@ -453,6 +428,13 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
   const resetIdle = () => {
     if (idle) { clearTimeout(idle); idle = undefined; input.onIdleTimer(); }
   };
+  const receive = (frame: ModelStreamFrame) => {
+    const identity = sequence.accept(frame, frame.type === "turn_start" ? "start" :
+      frame.type === "turn_end" ? "end" : frame.type === "stream_error" ? "error" : undefined,
+      "usage" in frame ? frame.usage : undefined);
+    if (identity === "conflict") output.conflict = true;
+    return identity;
+  };
   const pull = (deadlineAtMs?: number) => {
     if (frames === 0) assertStartDeadline(deadlineAtMs);
     if (modelIdleTimeoutMs) {
@@ -461,7 +443,7 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
     }
     // Observe the actual pull, including the first one inside admitStart.
     // Neither journal readback nor evidence commits are model silence.
-    return exchange.next().then(reply => {
+    return exchange.next(sequence, receive, () => output.conflict).then(reply => {
       resetIdle();
       if ("aborted" in reply) return reply;
       if (!reply.done) frames++;
@@ -472,6 +454,8 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
       } else if (reply.value.type === "turn_end" || reply.value.type === "stream_error") {
         closeOffers(reply.value.type === "turn_end");
       }
+      if (!reply.done && reply.amendment)
+        return ModelFrameSequence.acknowledge(signal, reply.amendment, input.watchReceipt).then(() => reply);
       return reply;
     }, error => {
       resetIdle();
@@ -479,6 +463,7 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
       throw error;
     });
   };
+  let first: ReturnType<typeof pull> | undefined;
   try {
     if (!signal.aborted) {
       const request: Omit<ModelStreamRequest, "abortSignal"> = {
@@ -497,7 +482,12 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
         ...(input.preparedInput && { preparedInput: input.preparedInput }),
         ...(input.inlineToolDeltas ? { inlineToolDeltas: input.inlineToolDeltas } : {}),
       };
-      let first: ReturnType<typeof pull> | undefined = exchange.first(request, pull);
+      if (input.modelPort.beforeStream) {
+        if (modelIdleTimeoutMs) { since = performance.now(); armIdle(); }
+        try { await exchange.prepare(request); }
+        finally { resetIdle(); }
+      }
+      first = exchange.first(request, pull);
       while (true) {
         const stepRes = await (first ?? pull());
         first = undefined;
@@ -506,18 +496,12 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
           break;
         }
         const frame = stepRes.value;
-        // Even a conflicting replay can prove a higher charge. Observe it before
-        // frame deduplication, the terminal fence and the stream size limits.
-        if ((frame.type === "turn_end" || frame.type === "stream_error") && frame.usage && Object.keys(frame.usage).length) {
-          attemptUsage = mergeAttemptUsage(attemptUsage, frame.type === "stream_error"
-            ? { ...frame.usage, authoritative: false } : frame.usage);
-        }
-        const duplicate = frame.frameSeq !== undefined && frame.frameSeq <= lastFrameSeq;
+        const duplicate = stepRes.received !== "new";
         // A reply that won the read owns its delivery and billing evidence.
         // Closing dispatch cannot revoke it or admit another proposal.
         if (!duplicate && frame.type === "stream_error") {
           streamErrorFrame = frame;
-          if (frame.undelivered === true && !frame.usage) exchange.undelivered();
+          if (frame.undelivered === true && !exchange.projecting && !sequence.reading()) exchange.undelivered();
         } else if (!duplicate && exchange.contact !== "received" && isPositiveRemoteDeliveryFrame(frame)) {
           await exchange.received(frame);
         }
@@ -536,27 +520,18 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
         const overflow = frames > maxModelStreamFrames || bytes > maxModelStreamBytes;
         if (duplicate) {
           if (overflow) throw new ModelStreamLimitError("Model stream exceeds its byte or frame limit.");
-          if (!isDeepStrictEqual(frame, bySequence.get(frame.frameSeq!))) conflicting = true;
           continue;
-        }
-        if (frame.frameSeq !== undefined) {
-          lastFrameSeq = frame.frameSeq;
-          if (!overflow) bySequence.set(frame.frameSeq, frame);
         }
 
-        if (receivedTurnEnd) {
-          // Wire adapters have already consumed terminal usage trailers.
-          conflicting = true;
-          if (overflow) throw new ModelStreamLimitError("Model stream exceeds its byte or frame limit.");
-          continue;
-        }
         if (frame.type === "turn_end") {
           receivedTurnEnd = true;
           stopReason = frame.stopReason;
-          if (frame.responseId && responseId && frame.responseId !== responseId) conflicting = true;
-          if (frame.responseId) responseId = frame.responseId;
+          output.identify(frame.responseId);
         }
 
+        // A conflicting prefix cannot authorize a later early read. Continue
+        // pulling to retain the real charge and original completion boundary.
+        if (output.conflict && !overflow) continue;
         if (frame.type === "tool_call_end" && input.checkControl) await input.checkControl(signal);
         if (signal.aborted) break;
 
@@ -564,25 +539,21 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
 
         switch (frame.type) {
           case "turn_start":
-            if (frame.responseId && responseId && frame.responseId !== responseId) conflicting = true;
-            if (frame.responseId) responseId = frame.responseId;
+            output.identify(frame.responseId);
             break;
           case "reasoning_start":
           case "reasoning_delta":
           case "reasoning_end": {
-            currentImplicitTextKey = undefined;
-            const { outputIndex } = frame;
-            let seg = openReasoning.get(outputIndex);
-            if (!seg) {
-              seg = { kind: "reasoning", outputIndex };
-              openReasoning.set(outputIndex, seg);
-              segments.push(seg);
-            } else if (frame.type === "reasoning_start") conflicting = true;
+            const seg = output.thought(frame.outputIndex, frame.type === "reasoning_start"
+              ? "start" : frame.type === "reasoning_end" ? "end" : undefined);
             if (frame.type === "reasoning_end") {
-              if (!isSameReasoningOrigin(frame.block.origin, input.target)) conflicting = true;
-              seg.block = sanitizeReasoningBlock(frame.block);
-              openReasoning.delete(outputIndex);
-            } else if (frame.type === "reasoning_delta" && input.exposeRawReasoningProgress) {
+              if (!isSameReasoningOrigin(frame.block.origin, input.target)) output.conflict = true;
+              const block = sanitizeReasoningBlock(frame.block);
+              seg.block = block.summaryText === undefined && seg.text ? { ...block, summaryText: seg.text } : block;
+              delete seg.text;
+            } else if (frame.type === "reasoning_delta") {
+              seg.text = (seg.text ?? "") + frame.text;
+              if (!input.exposeRawReasoningProgress) break;
               input.eventHub.publishProgress({
                 channel: "progress",
                 runId: input.runId,
@@ -593,51 +564,7 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
             break;
           }
           case "text_delta": {
-            let segKey: string;
-            let blockId: string;
-            if (frame.blockId !== undefined) {
-              segKey = `explicit:${frame.blockId}`;
-              blockId = frame.blockId;
-              currentImplicitTextKey = undefined;
-            } else if (frame.outputIndex !== undefined) {
-              blockId = segKey = `indexed:${frame.outputIndex}`;
-              currentImplicitTextKey = undefined;
-            } else {
-              if (!currentImplicitTextKey) {
-                currentImplicitTextKey = `implicit:${implicitTextCounter++}`;
-              }
-              segKey = currentImplicitTextKey;
-              blockId = segKey;
-            }
-            const existingSeg = textSegmentsByKey.get(segKey);
-            if (existingSeg) {
-              const { phase, itemId } = existingSeg.part;
-              if (existingSeg.outputIndex !== frame.outputIndex ||
-                  (phase && frame.phase && phase !== frame.phase) ||
-                  (itemId && frame.itemId && itemId !== frame.itemId)) conflicting = true;
-              existingSeg.part = {
-                ...existingSeg.part,
-                text: existingSeg.part.text + frame.text,
-                ...(frame.phase ? { phase: frame.phase } : {}),
-                ...(frame.itemId ? { itemId: frame.itemId } : {}),
-              };
-            } else {
-              const part: TextPart = {
-                type: "text",
-                text: frame.text,
-                blockId,
-                ...(frame.phase ? { phase: frame.phase } : {}),
-                ...(frame.itemId ? { itemId: frame.itemId } : {}),
-                origin: pickModelOrigin(input.target),
-              };
-              const seg: Extract<AssistantSegment, { kind: "text" }> = {
-                kind: "text",
-                outputIndex: frame.outputIndex,
-                part,
-              };
-              textSegmentsByKey.set(segKey, seg);
-              segments.push(seg);
-            }
+            const { blockId } = output.text(frame.outputIndex, frame.blockId, frame, frame.text);
             if (frame.text.length > 0) {
               input.eventHub.publishProgress({
                 channel: "progress",
@@ -650,9 +577,8 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
             break;
           }
           case "tool_call_start":
-            currentImplicitTextKey = undefined;
             if (!input.isConvergenceStep) {
-              recordTool(frame.sourceIndex, frame.outputIndex);
+              output.tool(frame.sourceIndex, frame.outputIndex);
               input.scheduler.onToolCallStart(
                 frame.sourceIndex,
                 frame.providerCallId,
@@ -662,7 +588,7 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
             break;
           case "tool_call_delta":
             if (!input.isConvergenceStep) {
-              recordTool(frame.sourceIndex, frame.outputIndex);
+              output.tool(frame.sourceIndex, frame.outputIndex);
               input.scheduler.onToolCallDelta(
                 frame.sourceIndex,
                 frame.providerCallId,
@@ -672,8 +598,11 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
             break;
           case "tool_call_end":
             if (!input.isConvergenceStep) {
-              recordTool(frame.sourceIndex, frame.outputIndex);
-              await input.scheduler.onToolCallEnd(frame.sourceIndex, frame.providerCallId, frame.release);
+              output.tool(frame.sourceIndex, frame.outputIndex);
+              // Preserve the closed proposal for pairing, never early-release
+              // a read whose own end frame contradicted its source position.
+              await input.scheduler.onToolCallEnd(frame.sourceIndex, frame.providerCallId,
+                output.conflict ? "after_turn" : frame.release);
             }
             break;
         }
@@ -684,7 +613,7 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
     const errorObj = idleError ?? (err instanceof Error ? err : new Error(String(err)));
     exchange.stop(errorObj);
     const zeroConsumption = exchange.contact === "unstarted" ||
-      (err as { readonly zeroConsumption?: unknown } | null | undefined)?.zeroConsumption === true;
+      (!exchange.projecting && !sequence.reading() && (err as { readonly zeroConsumption?: unknown } | null | undefined)?.zeroConsumption === true);
     if (zeroConsumption) exchange.undelivered();
     streamErrorFrame = {
       type: "stream_error",
@@ -703,14 +632,16 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
   }
 
   const { toolCalls, invalidCallErrors, complete } = input.scheduler.closeCalls();
-  const { blocks: assistantBlocks, complete: blocksComplete } = assembleAssistantBlocks(segments, toolCalls);
-  if ((conflicting || !complete || !blocksComplete) && isCompleteTurn(stopReason)) stopReason = "incomplete";
-  if (conflicting && attemptUsage) attemptUsage = { ...attemptUsage, authoritative: false };
+  const { blocks: assistantBlocks, complete: blocksComplete } = assembleAssistantBlocks(output, toolCalls, input.target);
+  if ((!complete || !blocksComplete) && isCompleteTurn(stopReason, assistantBlocks)) stopReason = "incomplete";
+  const attemptUsage = exchange.projecting ?? sequence.reading(output.conflict);
+  const { responseId } = output;
 
   const stream = {
     stopReason, contact: exchange.contact,
-    ...(attemptUsage ? { attemptUsage } : {}),
-    ...(responseId && isCompleteTurn(stopReason) ? { responseId } : {}),
+    ...(attemptUsage && (first && streamErrorFrame?.error instanceof JournalOperationFailure
+      ? { unconfirmedUsage: { ...attemptUsage, authoritative: false } } : { attemptUsage })),
+    ...(responseId && isCompleteTurn(stopReason, assistantBlocks) ? { responseId } : {}),
     ...(streamErrorFrame ? { streamErrorFrame } : {}),
     receivedTurnEnd,
     assistantBlocks,

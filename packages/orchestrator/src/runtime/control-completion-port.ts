@@ -69,10 +69,17 @@ export function createControlCompletionPort(
         request.lease, request.lease.reservationId + ":control",
         (method, usage) => options.meter[method](request.lease, usage, ctx),
       );
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const remaining = Date.parse(request.deadlineAt) - Date.now();
+        if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("Control completion deadline expired");
+        const deadline = new AbortController();
+        const signal = request.abort ? AbortSignal.any([request.abort, deadline.signal]) : deadline.signal;
+        timer = setTimeout(() => deadline.abort(new Error("Control completion timed out")), Math.min(remaining, 2_147_483_647));
         const metered = meteredProviderCall({
+          provider: role.provider,
           call: (providerRequest) => role.chat(providerRequest),
-          ...metering,
+          meter: metering.meter,
           defaultMaxOutputTokens: roleMaxOutputTokens,
           ...(role.provider.protocol !== undefined
             ? { protocol: role.provider.protocol }
@@ -90,7 +97,7 @@ export function createControlCompletionPort(
               },
             ]
           : [];
-        const response = await collectModelCompletion(metered({
+        const response = await collectModelCompletion(abortSignal => metered({
           includeStreamMetadata: true,
           model: role.model,
           messages: request.messages,
@@ -100,14 +107,16 @@ export function createControlCompletionPort(
             request.role === "light"
               ? options.thinking?.light
               : options.thinking?.main,
-          abortSignal: request.abort,
-        }), request.abort, request.schemaToolName);
+          abortSignal,
+        }), signal, request.schemaToolName);
         return { ok: true, ...response };
       } catch (error) {
         return {
           ok: false,
           error: toAuthorityError(error),
         };
+      } finally {
+        clearTimeout(timer);
       }
     },
   };

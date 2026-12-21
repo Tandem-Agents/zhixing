@@ -1,7 +1,7 @@
 import {
   addNormalizedUsage, assistantTurnText, emptyNormalizedUsage,
   type CanonicalItem, type DurableInFlightTurnState, type DurableTurnHeader, type ExecutionStartRefusedError,
-  type FactEvent, type NormalizedTokenUsage, type PersistedBudgetIntentRecord, type RetryCheckpoint,
+  type FactEvent, type JournalRecord, type NormalizedTokenUsage, type PersistedBudgetIntentRecord, type RetryCheckpoint,
 } from "./contracts.js";
 import { computeRetryDelayMs } from "./retry-and-budget.js";
 import { ModelStreamLimitError } from "./run-limits.js";
@@ -86,13 +86,39 @@ export function decideAttempt(input: {
   return { ended, disposition, requiresFullReplay, retry };
 }
 
+export function paid(hold: PersistedBudgetIntentRecord) {
+  return !hold.paymentPending && (hold.status === "settled" || hold.conservativeSettled === true);
+}
+
 /** An expired local estimate never acknowledges an outstanding external bill. */
 export function paymentAction(hold: PersistedBudgetIntentRecord, turn?: DurableInFlightTurnState) {
-  if (hold.status === "released") return "none";
+  if (hold.status === "released" || paid(hold)) return "none";
   if (hold.paymentPending) return "pay";
-  if (hold.status === "settled" || hold.conservativeSettled || turn?.budgetSettled) return "none";
+  if (turn?.budgetSettled) return "none";
   if (hold.undelivered) return "withdraw";
-  return turn || (hold.undelivered === false && hold.contact) ? "pay" : "none";
+  return turn || hold.paymentBasis || (hold.undelivered === false && hold.contact) ? "pay" : "none";
+}
+
+export type PaymentEntry = Extract<JournalRecord["entry"], { kind: "budget_intent" }>;
+
+/** Confirmation belongs to the original bill. A paid bill can outlive the
+ * writer that received it, without having authorized the turn. */
+export function paymentReceipt(hold: PersistedBudgetIntentRecord | undefined, receipt: PaymentEntry) {
+  if (!hold || hold.attemptId !== receipt.attemptId || hold.writerEpoch !== receipt.writerEpoch ||
+      receipt.paymentPending) return;
+  if (receipt.status === "released") {
+    if (hold.status === "released") return "confirmed";
+    if (paymentAction(hold) === "withdraw") return "outstanding";
+    return;
+  }
+  if (receipt.status === "settled") {
+    if (hold.actualTokens !== receipt.actualTokens || hold.actualCostMicros !== receipt.actualCostMicros) return;
+  } else if (receipt.conservativeSettled) {
+    if (hold.reservedTokens !== receipt.reservedTokens || hold.reservedCostMicros !== receipt.reservedCostMicros ||
+        (hold.reservedCostMicros === undefined && hold.actualCostMicros !== receipt.actualCostMicros)) return;
+  } else return;
+  if (hold.paymentPending) return "outstanding";
+  if (paid(hold)) return "confirmed";
 }
 
 export function completedStep(step: number, retry?: RetryCheckpoint) {
@@ -113,12 +139,18 @@ export function projectAttempts(input: {
   let lastAssistantText = "";
   let totalUsage = emptyNormalizedUsage();
   const results = new Map<string, NormalizedTokenUsage | undefined>();
+  const readings = new Map<string, NormalizedTokenUsage>();
   let reported: Extract<FactEvent, { type: "budget_updated" }> | undefined;
   const dispatched = new Set<string>();
   let interruptedAttemptId: string | undefined;
   for (const fact of input.facts) {
     if (fact.type === "tool_dispatched" && fact.attemptId) dispatched.add(fact.attemptId);
     if (fact.type !== "budget_updated" || !fact.attemptId) continue;
+    // A reading without a transport outcome cannot spend or reset a retry.
+    if (fact.usageDelta && fact.completedStep === undefined && !fact.retry) {
+      readings.set(fact.attemptId, fact.usageDelta);
+      continue;
+    }
     results.set(fact.attemptId, fact.usageDelta ?? results.get(fact.attemptId));
     currentStep = Math.max(currentStep, fact.completedStep ?? (fact.retry ? completedStep(fact.retry.step, fact.retry) : 0));
     if (fact.retry) reported = fact;
@@ -142,7 +174,8 @@ export function projectAttempts(input: {
   for (const hold of input.holds) {
     if (!hold.contact || hold.undelivered || hold.status === "released" || results.has(hold.attemptId)) continue;
     const usage = hold.paymentBasis?.usage ?? emptyNormalizedUsage();
-    results.set(hold.attemptId, { ...usage, authoritative: false });
+    results.set(hold.attemptId, readings.get(hold.attemptId) ?? { ...usage, authoritative: false });
+    if (hold.contact === "auxiliary") continue;
     // Both an admitted steer and an actual early call spend this step, not a retry.
     const steer = input.pendingInputs && pendingSteer(input.pendingInputs, hold.attemptId);
     if (steer || dispatched.has(hold.attemptId)) {
@@ -158,6 +191,7 @@ export function projectAttempts(input: {
       retry = { ...hold.contact, earliestMs: 0 };
     }
   }
+  for (const [id, usage] of readings) if (!results.has(id)) results.set(id, usage);
   for (const usage of results.values()) if (usage) totalUsage = addNormalizedUsage(totalUsage, usage);
   const overflowAdopted = retry?.overflow && reported &&
     input.facts.some(f => f.type === "compaction_adopted" && f.version > reported.version);

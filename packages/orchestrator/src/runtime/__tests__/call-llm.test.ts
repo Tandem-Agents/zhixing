@@ -120,7 +120,9 @@ describe("createMainCallLLM · 路由契约", () => {
     await callLLM([userMessage("input")], { abortSignal: ac.signal });
 
     const callArg = mainChat.mock.calls[0]![0] as Omit<ChatRequest, "model">;
-    expect(callArg.abortSignal).toBe(ac.signal);
+    expect(callArg.abortSignal?.aborted).toBe(false);
+    ac.abort(Error("cancelled"));
+    expect(callArg.abortSignal?.reason).toBe(ac.signal.reason);
   });
 
   it("ChatRequest 不带 model 字段（由 LLMRole.chat 内部绑定）", async () => {
@@ -227,7 +229,9 @@ describe("createLightCallLLM · 路由契约", () => {
     await callLLM([userMessage("input")], { abortSignal: ac.signal });
 
     const callArg = lightChat.mock.calls[0]![0] as Omit<ChatRequest, "model">;
-    expect(callArg.abortSignal).toBe(ac.signal);
+    expect(callArg.abortSignal?.aborted).toBe(false);
+    ac.abort(Error("cancelled"));
+    expect(callArg.abortSignal?.reason).toBe(ac.signal.reason);
   });
 
   it("lightThinking 注入时透传给 light.chat", async () => {

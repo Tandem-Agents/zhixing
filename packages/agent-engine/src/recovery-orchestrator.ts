@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { permitsTurnCalls, priorToolActivity } from "./attempt-actions.js";
+import { refusal, startBlock } from "./start-admission.js";
 import { pendingSteer, projectAttempts, resolveTurnControl } from "./attempt-state.js";
 import { storedCallOrigin } from "./journal-legacy.js";
-import type { RunCommitChannel } from "./commit-channel.js";
-import { acceptedJobBinding, jobInspector, jobReceipt, JOB_QUERY_LIMIT_MS, parkJob, shouldStopJob, unconfirmedJob } from "./job-actions.js";
+import { deliverReceipts, type RunCommitChannel } from "./commit-channel.js";
+import { acceptedJobBinding, jobInspector, JOB_QUERY_LIMIT_MS, parkJob, shouldStopJob, unconfirmedJob } from "./job-actions.js";
 import { CausalToolScheduler, StepEffects, type RestoredApproval, type RestoredSlot } from "./scheduler.js";
 import { readQueuedInput, type QueuedInput } from "./run-inbox.js";
-import { finishCalls, parkedTurn, turnFailure, type TurnProgress } from "./turn.js";
+import { finishCalls, parkedTurn, type TurnProgress } from "./turn.js";
 import { readWhileActive } from "./stream-consumer.js";
 import { effectKey, nestedCall, type CallIdentity } from "./call-identity.js";
 export { deserializeModelTarget, runSpecSettings, serializeRunSpecHeader } from "./run-spec.js";
 import {
   encodeNotificationSlotKey,
+  toolOperation,
   getNotificationSlotRawId,
   type ApprovalTicketSpec,
   type ArtifactSpillPort,
@@ -60,14 +62,15 @@ import {
   matchingParkedDecision,
   createInitialReducedRunState,
   historicalJobOwners,
+  jobReceipt,
   hasVerifiedWriterStop,
   inspectOutcome,
   isEffectWriter,
-  readRecoveryView, commitExcluded, identifiesWriter,
+  readRecoveryView, replayOutcomeEntries, commitExcluded,
   itemsAfterOpening,
   writersStopped,
 } from "./journal-state-reducer.js";
-import { acquireExecution, ExecutionSlotLimiter, journalResources, resourceKeySetsOverlap, writerKey, type ResourceLockCoordinator, type ResourceLockLease } from "./resource-lock.js";
+import { acquireExecution, ExecutionSlotLimiter, journalResources, localLockKeys, resourceKeySetsOverlap, writerKey, type ResourceLockCoordinator, type ResourceLockLease } from "./resource-lock.js";
 import { validateToolArgsObject } from "./schema-validator.js";
 import {
   applyCallTerminateBinding,
@@ -86,12 +89,12 @@ import {
 
   isNotStartedErrorFlag,
 
-  sameNormalizedResourceKeySet, originalTool, queryEffect,
+  sameNormalizedResourceKeySet, originalTool, queryEffect, finishInterruptedJob,
   toNestedBatchItemResult,
   verifyLiveToolIntegrity,
 } from "./tool-invocation-pipeline.js";
 import {
-  completedFields,
+  committedOutcome, completedFields,
   effectOutcomeOf,
   type RunWriterLivenessGuard,
   type WriterLivenessTracker,
@@ -157,7 +160,7 @@ export interface ReconstructedRunState {
   readonly budgetIntents: readonly PersistedBudgetIntentRecord[];
   readonly bufferedNotifications: Map<
     string,
-    { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
+    { readonly commandId?: string; readonly version?: number; readonly payload: Readonly<Record<string, unknown>> }
   >;
   readonly consumedNotificationIds: Set<string>;
   readonly approvalDecisions?: Readonly<Record<string, ApprovalWaitOutcome>>;
@@ -197,6 +200,7 @@ function replayEntry(intent: ReconstructedDispatchIntent): Extract<JournalRecord
   return {
     kind: "dispatch_intent", callKey, nested, providerCallId, sourceIndex, toolName, toolVersion, effectClass,
     ...(intent.executionMode && { executionMode: intent.executionMode }),
+    ...(intent.ownerSerialized && { ownerSerialized: true }),
     ...(intent.supportsIdempotentReplay && { supportsIdempotentReplay: true }),
     effectIdempotencyKey, argsDigest, args, approval, expectedResourceVersion, dispatchPermit, terminateAfterCall,
     targetResources, conflictDomain, recoveryAttemptCount, effectOutcome, writerLiveness, finalCommitEpochFenced, isMetaWrapper,
@@ -205,7 +209,7 @@ function replayEntry(intent: ReconstructedDispatchIntent): Extract<JournalRecord
 
 async function settleRecovered(
   settlement: ToolSettlementItem,
-  writer: Pick<WriterUpdate, "jobId" | "writerLiveness" | "finalCommitEpochFenced">,
+  writer: Pick<WriterUpdate, "jobId" | "noExternalJob" | "writerLiveness" | "finalCommitEpochFenced">,
   options: {
     signal: AbortSignal; port?: ArtifactSpillPort; limit?: number; deadline?: number;
     save?: SaveWriter; notification?: JobConsumption;
@@ -230,6 +234,7 @@ export interface ReconciledIntentResolution {
   readonly unconfirmed?: UnconfirmedEffectRecord;
   readonly parkedJob?: DurableParkedExternalJobRecord;
   readonly writerVerifiedStopped: boolean;
+  readonly noExternalJob?: true;
   readonly finalCommitEpochFenced: boolean;
   readonly newEffectOutcome: "committed" | "failed" | "uncertain" | "pending";
 }
@@ -310,6 +315,7 @@ export class DurableRecoveryOrchestrator {
     private readonly lockCoordinator: ResourceLockCoordinator,
     private readonly writerLiveness: WriterLivenessTracker,
     private readonly watchWriter?: (runId: string) => void,
+    private readonly readEffectReceipt?: import("./contracts.js").ReadEffectReceipt,
   ) {
     this.admitStart = journal.admitStart?.bind(journal);
     this.tryAcquireExecutionSlot = journal.tryAcquireExecutionSlot?.bind(journal);
@@ -353,42 +359,8 @@ export class DurableRecoveryOrchestrator {
    * Only the original permit may gain that evidence. */
   writerGuard(runId: string, holder = this.writerLiveness.forRun(runId)) {
     if (holder.runId !== runId) throw new Error("The writer guard belongs to another run.");
-    return holder.withProofPublisher(async (issued, evidence) => {
-      const { callKey, writerEpoch, dispatchPermit, dispatchVersion, jobId } = issued;
-      if (dispatchPermit === undefined && dispatchVersion === undefined) return;
-      const matches = (writer: import("./contracts.js").WriterIdentity) =>
-        identifiesWriter(writer, { dispatchPermit, dispatchVersion }, true) &&
-        (jobId === undefined || writer.jobId === undefined || jobId === writer.jobId);
-      await this.appendAtCurrentVersion(runId, (state, intents) => {
-        const current = intents?.[callKey];
-        if (!current || state.writerEpoch < writerEpoch) return;
-        if (current.writerEpoch === writerEpoch && matches(current)) {
-          const discovered = jobId !== undefined && current.jobId === undefined;
-          const live = current.writerLiveness !== "terminated_verified";
-          const stopped = live && evidence.writerStopped === true;
-          const fenced = live && !stopped && evidence.finalCommitEpochFenced === true && !current.finalCommitEpochFenced;
-          const changes: JournalRecord["entry"][] = [];
-          if (stopped) changes.push(this.stopRecord(state, callKey, dispatchPermit, dispatchVersion));
-          if (discovered || fenced) changes.push({ kind: "writer_state_update", callKey,
-            ...(discovered && { jobId }), ...(fenced && { finalCommitEpochFenced: true }) });
-          return changes;
-        } else if (current.priorWriter && matches(current.priorWriter) &&
-            commitExcluded({ writerEpoch, writerLiveness: evidence.writerStopped ? "terminated_verified" : "alive",
-              finalCommitEpochFenced: evidence.finalCommitEpochFenced }, state.writerEpoch))
-          return this.stopRecord(state, callKey, dispatchPermit, dispatchVersion, "The predecessor can no longer commit.");
-      }, true);
-      await this.refreshWriterProofs(runId);
-    });
-  }
-
-  private stopRecord(state: JournalRunSnapshot, callKey: string, permit?: string, version?: number,
-    evidence = "Local execution verified writer termination."): JournalRecord["entry"] {
-    const seq = Math.max(state.facts.reduce((n, f) => Math.max(n, f.seq), 0),
-      state.items.reduce((n, item) => Math.max(n, item.seq), 0)) + 1;
-    return { kind: "fact", event: {
-      type: "writer_termination_verified", runId: state.runId, channel: "fact", seq, version: state.version + 1,
-      callKey, dispatchPermit: permit, dispatchVersion: version, evidence,
-    } };
+    return holder.withJournal(this.journal, (issued, proof) =>
+      this.refreshWriterProofs(runId, issued.jobId !== undefined || proof.noExternalJob ? undefined : issued.callKey));
   }
 
   releaseVerifiedWriterLock(runId: string, callKey: string, jobId?: string, dispatchPermit?: string, dispatchVersion?: number): void {
@@ -441,10 +413,11 @@ export class DurableRecoveryOrchestrator {
     }
     try {
       const holders = this.registry.heldLocksByWriterKey;
+      const keys = localLockKeys(intent);
       let held: ReturnType<typeof holders.get>;
       try {
         const execution = await acquireExecution(
-          this.lockCoordinator, intent.targetResources, readOnly ? "read" : "write", signal,
+          this.lockCoordinator, keys, readOnly ? "read" : "write", signal,
           {
             runId, writerEpoch, callKey: intent.callKey, toolName: intent.toolName,
             conflictDomain: intent.conflictDomain,
@@ -454,9 +427,9 @@ export class DurableRecoveryOrchestrator {
             retained: () => {
               held = holders.get(key);
               if (held && (confirmedUnstarted ||
-                !sameNormalizedResourceKeySet(held.lease.keys, intent.targetResources) ||
+                !sameNormalizedResourceKeySet(held.lease.keys, keys) ||
                 [...holders].some(([other, holder]) =>
-                  other !== key && resourceKeySetsOverlap(holder.targets, intent.targetResources))))
+                  other !== key && resourceKeySetsOverlap(holder.targets, keys))))
                 throw new ExecutionStartRefusedError(
                   "conflicting_writer_unverified", "denied", "Another unresolved writer holds the recorded resource.",
                 );
@@ -470,14 +443,12 @@ export class DurableRecoveryOrchestrator {
         if (signal.reason instanceof ExecutionStartRefusedError) err = signal.reason;
         if (err instanceof ExecutionStartRefusedError)
           return blocked({ notStartedReason: err.reason, status: err.status, text: err.message });
-        if (signal.aborted) return blocked({
-          notStartedReason: "cancelled_before_dispatch", status: "cancelled", text: "Cancelled before recovery execution.",
-        });
+        if (signal.aborted) return blocked(startBlock("cancelled_before_dispatch"));
         throw err;
       }
       const resolution = await execute(acquired);
       if (
-        acquired &&
+        acquired.keys.length &&
         !readOnly &&
         (this.writerLiveness.hasOutstandingPredecessor(runId, intent.callKey) ||
           (!resolution.writerVerifiedStopped && (resolution.parkedJob || resolution.unconfirmed)))
@@ -565,8 +536,14 @@ export class DurableRecoveryOrchestrator {
     }
   }
 
-  async refreshWriterProofs(snapshot: JournalRunSnapshot | string): Promise<void> {
+  async refreshWriterProofs(snapshot: JournalRunSnapshot | string, callKey?: string): Promise<void> {
     const runId = typeof snapshot === "string" ? snapshot : snapshot.runId;
+    if (callKey) {
+      const held = this.registry.heldLocksByWriterKey.get(writerKey(runId, callKey));
+      if (held || this.writerLiveness.hasActiveHolder(runId, callKey))
+        await this.recheckHolders([held ?? { runId, callKey }]);
+      return;
+    }
     const holders = new Map(this.writerLiveness.listActiveHolders(runId).map(h => [h.callKey, h]));
     for (const h of this.registry.heldLocksByWriterKey.values()) {
       if (h.runId === runId) holders.set(h.callKey, h);
@@ -597,6 +574,7 @@ export class DurableRecoveryOrchestrator {
   private async reconstructSingleDomain(conflictDomain: string): Promise<void> {
     const entries = await this.journal.listUnverifiedWritersInDomain!(conflictDomain);
     const activeWriterKeys = new Set<string>();
+    const checked = new Set<string>();
     for (const entry of entries) {
       if (
         conflictDomain !== "*" &&
@@ -607,6 +585,12 @@ export class DurableRecoveryOrchestrator {
       }
       const key = writerKey(entry.runId, entry.callKey);
       activeWriterKeys.add(key);
+      // A recovered store can now accept a physical receipt left pending
+      // during an outage. Never make a disjoint target wait for its response.
+      if (!checked.has(entry.runId)) {
+        checked.add(entry.runId);
+        void deliverReceipts(this.journal, entry.runId);
+      }
       if (
         this.registry.heldLocksByWriterKey.has(key) ||
         this.registry.acquiringWriterKeys.has(key) ||
@@ -616,10 +600,12 @@ export class DurableRecoveryOrchestrator {
         continue;
       }
 
+      const keys = localLockKeys(entry);
+      if (!keys.length) continue;
       this.registry.acquiringWriterKeys.add(key);
       try {
         const lease = await this.lockCoordinator.acquire(
-          entry.targetResources,
+          keys,
           "write",
           undefined,
           { coHolderGroup: this.registry },
@@ -720,16 +706,10 @@ export class DurableRecoveryOrchestrator {
     }
 
     const parkedState = reduced.parkedState;
-    const bufferedNotifications = new Map<
-      string,
-      { readonly commandId?: string; readonly payload: Readonly<Record<string, unknown>> }
-    >();
+    const bufferedNotifications: ReconstructedRunState["bufferedNotifications"] = new Map();
     for (const [sk, entry] of Object.entries(reduced.bufferedNotifications)) {
       if (!reduced.consumedNotifications[sk]) {
-        bufferedNotifications.set(sk, {
-          ...(entry.commandId !== undefined ? { commandId: entry.commandId } : {}),
-          payload: entry.payload,
-        });
+        bufferedNotifications.set(sk, entry);
       }
     }
     const consumedNotificationIds = new Set<string>(Object.keys(reduced.consumedNotifications));
@@ -884,7 +864,9 @@ export class DurableRecoveryOrchestrator {
         continue;
       }
       // Even a pure read owns its accepted job until the original result is paired.
-      if (!intent.foreground && !requiresJobProbe(intent) && intent.effectClass === "pure_read" && !parkedApprovalCallKeys.has(intent.callKey)) {
+      // A dispatched read remains an existing operation even after its model response closes.
+      // Only a nested owner may absorb a leaf. A denied retry cannot certify the original never ran.
+      if (intent.nested && !intent.foreground && !requiresJobProbe(intent) && intent.effectClass === "pure_read" && !parkedApprovalCallKeys.has(intent.callKey)) {
         const owner = intent.nested && intentsByCallKey.get(intent.nested.parentCallKey);
         if (!owner || owner.isMetaWrapper || settledCallKeys.has(owner.callKey)) continue;
       }
@@ -892,8 +874,6 @@ export class DurableRecoveryOrchestrator {
       if (!intent.foreground && parkedJobCallKeys.has(intent.callKey)) continue;
       unsettledIntents.push(intent);
     }
-
-    const historicalJobCallKeys = historicalJobOwners(reduced, snap.historicalJobCallKeys);
 
     if (!snap.closed && !parkedState && !inFlightTurn && !pendingTerminalAfterTurn) {
       for (let i = items.length - 1; i > (openingIndex ?? -1); i--) {
@@ -940,7 +920,7 @@ export class DurableRecoveryOrchestrator {
       nestedCalls,
       settledFactsByCallKey,
       orphanMetaWrappers,
-      historicalJobCallKeys,
+      historicalJobCallKeys: historicalJobOwners(reduced, snap.historicalJobCallKeys),
       unsettledIntents,
       budgetIntents,
       bufferedNotifications,
@@ -986,6 +966,7 @@ export class DurableRecoveryOrchestrator {
       prior.providerCallId === intent.providerCallId && prior.sourceIndex === intent.sourceIndex &&
       prior.nested?.parentCallKey === intent.nested?.parentCallKey && prior.nested?.index === intent.nested?.index &&
       !!prior.isMetaWrapper === !!intent.isMetaWrapper && !prior.foreground && (!prior.terminateAfterCall || intent.terminateAfterCall === true) &&
+      prior.ownerSerialized === intent.ownerSerialized &&
       !!prior.supportsIdempotentReplay === !!intent.supportsIdempotentReplay &&
       prior.executionMode === intent.executionMode && prior.toolVersion === intent.toolVersion && prior.conflictDomain === intent.conflictDomain &&
       prior.expectedResourceVersion === intent.expectedResourceVersion &&
@@ -1045,31 +1026,6 @@ export class DurableRecoveryOrchestrator {
     }
   }
 
-  /** Standalone hosts have no run commit channel. Recheck ownership on every CAS retry. */
-  private async appendAtCurrentVersion(
-    runId: string, prepare: (state: JournalRunSnapshot, intents?: Readonly<Record<string, Readonly<JournalDispatchState>>>) =>
-      JournalRecord["entry"] | JournalRecord["entry"][] | undefined, withDispatch = false,
-  ): Promise<void | false> {
-    for (let retry = 0; retry < 8; retry++) {
-      const view = withDispatch ? await readRecoveryView(this.journal, runId) : undefined;
-      const state = withDispatch ? view?.snapshot : await this.journal.snapshot(runId);
-      const entry = state && prepare(state, view?.reduced.intentStates);
-      if (!state || !entry) return false;
-      const epoch = state.writerEpoch;
-      const entries = Array.isArray(entry) ? entry : [entry];
-      if (!entries.length) return false;
-      try {
-        await this.journal.append(runId, state.version, epoch, entries);
-        return;
-      } catch (err) {
-        if (err instanceof VersionConflictError || err instanceof StaleWriterEpochError) continue;
-        if (await inspectOutcome(this.journal, runId, { version: state.version, epoch, entries }) === "committed") return;
-        throw err;
-      }
-    }
-    return false;
-  }
-
   /** Reconcile old effects immediately, return any proposed new execution without starting it. */
   async probeIntent(input: Omit<ToolStartControl, "admitStart" | "isDurableJournal"> & {
     readonly isDurableJournal?: boolean;
@@ -1105,16 +1061,22 @@ export class DurableRecoveryOrchestrator {
     const finish = async (res: ReconciledIntentResolution) => {
       if (replay.superseded) return res;
       const permit = replay.permit;
-      const commit = input.save ?? (permit === undefined ? undefined :
-        (update: WriterUpdate) => this.appendAtCurrentVersion(runId, state =>
-          !state.closed && state.writerEpoch === res.intent.writerEpoch &&
-          state.recoveredWriters?.[update.callKey]?.dispatchPermit === permit ? update : undefined));
       const guard = this.writerGuard(runId);
-      const save: SaveWriter = (update, notification) => guard.publish(res.intent, update,
-        commit && (entry => commit(entry, notification)));
+      const save: SaveWriter = async (update, notification) => {
+        const commit = input.save;
+        if (commit || permit === undefined)
+          return guard.publish(res.intent, update, commit && (entry => commit(entry, notification)));
+        // A standalone replay may return its bounded output while delivery
+        // continues. Only a change of ownership downgrades it to a proof.
+        const result = await deliverReceipts(this.journal, runId,
+          head => replayOutcomeEntries(head, res.intent.writerEpoch, permit, update),
+          status => { if (status === "inapplicable") void guard.publish(res.intent, update); });
+        if (result !== "recorded") return false;
+      };
       const jobId = res.parkedJob?.jobId ?? res.intent.jobId;
       const writer = {
         ...(jobId !== undefined ? { jobId } : {}),
+        ...(res.noExternalJob && { noExternalJob: true as const }),
         ...(res.parkedJob ? { acceptedJob: acceptedJobBinding(res.parkedJob) } :
           res.intent.acceptedJob ? { acceptedJob: res.intent.acceptedJob } : {}),
         writerLiveness: res.writerVerifiedStopped ? "terminated_verified" as const : "alive" as const,
@@ -1129,6 +1091,20 @@ export class DurableRecoveryOrchestrator {
         await replay.release?.();
       };
       const result = res.settlement;
+      const spec = input.frozenToolSnapshot ?? input.reconciliationTool ?? input.toolSpec;
+      const output = { signal: input.abortSignal, port: input.spillPort, limit: spec?.maxOutputBytes,
+        deadline: replay.deadline ?? intent.acceptedJob?.deadlineMs };
+      if (result?.status === "uncertain" && jobId !== undefined && input.firstExecution?.replayChannel) {
+        const { settlement, stopped } = await finishInterruptedJob(guard, res.intent, jobInspector(input.firstExecution.replayChannel),
+          result, { ...writer, callKey: intent.callKey, jobId }, {
+            ...output, attach: settledSnapshot => save({ kind: "writer_state_update", callKey: intent.callKey, settledSnapshot }),
+          });
+        res = { ...res, settlement, writerVerifiedStopped: stopped, newEffectOutcome: effectOutcomeOf(settlement),
+          unconfirmed: settlement.status === "uncertain" ? res.unconfirmed : undefined };
+        input.observe?.(settlement);
+        await release();
+        return res;
+      }
       if (result) input.observe?.(result);
       if (!result || (intent.settledSnapshot && intent.settledSnapshot.status !== "uncertain")) {
         await save({
@@ -1138,11 +1114,8 @@ export class DurableRecoveryOrchestrator {
         await release();
         return res;
       }
-      const spec = input.frozenToolSnapshot ?? input.reconciliationTool ?? input.toolSpec;
       const settlement = await settleRecovered(result, writer, {
-        save, signal: input.abortSignal, port: input.spillPort, limit: spec?.maxOutputBytes,
-        deadline: replay.deadline ?? intent.acceptedJob?.deadlineMs, notification: replay.notification,
-        release,
+        ...output, save, notification: replay.notification, release,
       });
       return { ...res, settlement };
     };
@@ -1204,7 +1177,7 @@ export class DurableRecoveryOrchestrator {
     let rec: ReconcileResult = input.jobReceipt ?? { state: "unknown" };
     if (!input.jobReceipt && (!knownOutcome || !writerStopped)) {
       const lookup = await queryEffect(input.reconciliationTool ?? toolSpec, intent, this.writerGuard(runId), {
-        frozen: frozenToolSnapshot, until: abortSignal.aborted ? input.reconcileUntil : undefined,
+        readReceipt: this.readEffectReceipt, frozen: frozenToolSnapshot, until: abortSignal.aborted ? input.reconcileUntil : undefined,
         inspect: !knownOutcome && executionScope?.replayChannel ? jobInspector(executionScope.replayChannel) : undefined,
       });
       rec = lookup.result;
@@ -1241,7 +1214,7 @@ export class DurableRecoveryOrchestrator {
         callKey: intent.callKey,
         providerCallId: intent.providerCallId,
         toolName: intent.toolName,
-        ...completedFields(outcome ?? { kind: "completed", content: `Reconciled committed effect for "${intent.toolName}".` }),
+        ...completedFields(committedOutcome(intent.toolName, outcome)),
       };
       return withTerminateStamp({
         intent,
@@ -1345,7 +1318,7 @@ export class DurableRecoveryOrchestrator {
     }
 
     const historicalPureRead = intent.effectClass === "pure_read";
-    const currentSpecPureRead = (toolSpec?.effectClass ?? "external") === "pure_read";
+    const currentSpecPureRead = toolOperation(toolSpec, intent.args).effectClass === "pure_read";
     const verifiedAbsentEffect = intent.effectOutcome === "pending" && rec.state === "not_started" && isFencedOrStopped &&
       !this.isEffectKeyForbidden(runId,intent.effectIdempotencyKey) && !executionScope?.hasPriorChild;
     const confirmedUnstarted = verifiedAbsentEffect && intent.jobId === undefined && !intent.settledSnapshot &&
@@ -1363,7 +1336,7 @@ export class DurableRecoveryOrchestrator {
           ...base, ...refusedFields(block),
           // A denied replacement proves nothing about whether the original
           // read ran. Only a verified absence can reopen a zero-start window.
-          ...(executionScope?.interruptedAttemptId !== undefined && !confirmedUnstarted && { notStartedReason: undefined }),
+          ...(!confirmedUnstarted && { executionStarted: null }),
         },
         writerVerifiedStopped: true, finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
         newEffectOutcome: "failed",
@@ -1383,7 +1356,7 @@ export class DurableRecoveryOrchestrator {
     });
     const toolVersionMatches = originalTool(toolSpec, intent, frozenToolSnapshot) && verifyLiveToolIntegrity({
       toolName: intent.toolName, spec: toolSpec, frozenSnapshot: frozenToolSnapshot,
-      expectedVersion: expectedToolVersion ?? intent.toolVersion, expectedEffectClass: intent.effectClass,
+      expectedVersion: expectedToolVersion ?? intent.toolVersion, expectedEffectClass: intent.effectClass, args: intent.args,
       metaToolNames: input.metaToolNames, metaBatchWrapperNames: input.metaBatchWrapperNames,
     }).ok;
     const argsValidation =
@@ -1408,7 +1381,7 @@ export class DurableRecoveryOrchestrator {
         ...input, getNowMs, isDurableJournal: this.isDurableJournal && input.isDurableJournal !== false,
         admitStart: scheduled ? executionScope?.admitStart ?? this.admitStart : this.admitStart,
         get mutationsLocked() { return input.mutationsLocked; },
-        isDispatchFenced: () => checkCancelled() || checkDeadline() || !!input.isDispatchFenced?.() ||
+        isDispatchFenced: () => checkCancelled() || checkDeadline() || input.isDispatchFenced?.() ||
           this.isEffectKeyForbidden(runId, intent.effectIdempotencyKey),
       });
       const blockedByPredecessor = () => effects.blocks(intent, intent.effectClass, intent.targetResources);
@@ -1418,7 +1391,7 @@ export class DurableRecoveryOrchestrator {
       wait.limitApproval(approvedTicket);
       const admission = toolAdmission(control, toolSpec, abortSignal, {
         isMetaTool: input.metaToolNames?.has(intent.toolName), readOnlyParent: executionScope?.readOnlyParent,
-        ordinaryChild: executionScope?.ordinaryChild,
+        ordinaryChild: executionScope?.ordinaryChild, effectClass: intent.effectClass,
         blockedByPredecessor, limitApproval: wait.limitApproval,
       });
       try {
@@ -1512,7 +1485,8 @@ export class DurableRecoveryOrchestrator {
             result = { kind: "rejected", error };
           }
           const decision = this.writerGuard(runId).finishExecution(result, {
-            callKey: intent.callKey, dispatchPermit, invoked, writer: !historicalPureRead, executionMode: intent.executionMode,
+            callKey: intent.callKey, dispatchPermit, effectIdempotencyKey: intent.effectIdempotencyKey,
+            invoked, writer: !historicalPureRead, executionMode: intent.executionMode,
             inspectJob: executionScope?.replayChannel && jobInspector(executionScope.replayChannel),
             writerEpoch, targetResources: intent.targetResources,
             priorEffectUnknown: !noPriorMutation,
@@ -1543,6 +1517,7 @@ export class DurableRecoveryOrchestrator {
           }
           const settlement: ToolSettlementItem = {
             kind: "tool_settlement", seq: nextSeq(), callKey, providerCallId, toolName,
+            ...(input.metaToolNames?.has(toolName) && { isMetaTool: true }),
             ...(intent.nested ? { nested: intent.nested } : {}), ...decision.fields,
           };
           const uncertain = settlement.status === "uncertain";
@@ -1552,6 +1527,7 @@ export class DurableRecoveryOrchestrator {
             ...(uncertain ? { unconfirmed: { callKey, toolName, effectIdempotencyKey, targetResources,
               reason: `Effect unconfirmed after recovery of "${toolName}" (${callKey}).` } } : {}),
             writerVerifiedStopped: decision.writerStopped, finalCommitEpochFenced: decision.finalCommitEpochFenced === true,
+            ...(decision.noExternalJob && (confirmedUnstarted || intent.noExternalJob) && { noExternalJob: true }),
             newEffectOutcome: effectOutcomeOf(settlement),
           };
           return settlement.executionStarted || uncertain ? withTerminateStamp(res) : res;
@@ -1561,35 +1537,17 @@ export class DurableRecoveryOrchestrator {
       }
     };
 
-    this.forbidEffectKey(runId, intent.effectIdempotencyKey);
-    const reason = !toolVersionMatches
-      ? `Tool "${intent.toolName}" version changed during recovery; zero retries issued.`
-      : intent.recoveryAttemptCount >= 1
-        ? `Recovery retry budget exhausted for "${intent.toolName}" (${intent.callKey}); zero further retries issued.`
-        : `Unreconciled effect for "${intent.toolName}" (${intent.callKey}) after restart; zero retries issued.`;
-    return withTerminateStamp({
-      intent,
-      action: "settled",
-      settlement: {
-        kind: "tool_settlement",
-        seq: nextSeq(),
-        callKey: intent.callKey,
-        providerCallId: intent.providerCallId,
-        toolName: intent.toolName,
-        status: "uncertain",
-        content: [{ type: "text", text: reason }],
-        isError: true,
-      },
-      unconfirmed: {
-        callKey: intent.callKey,
-        toolName: intent.toolName,
-        effectIdempotencyKey: intent.effectIdempotencyKey,
-        targetResources: intent.targetResources,
-        reason,
-      },
-      writerVerifiedStopped: isFencedOrStopped,
-      finalCommitEpochFenced: rec.finalCommitEpochFenced === true,
-      newEffectOutcome: "uncertain",
+    if (!toolVersionMatches) return blocked({
+      status: "denied", notStartedReason: toolSpec || input.reconciliationTool ? "tool_changed" : "tool_removed",
+      text: `Tool "${intent.toolName}" changed during recovery; zero retries issued.`,
+    });
+    if (intent.recoveryAttemptCount >= 1) return blocked({
+      status: "cancelled", notStartedReason: "recovery_exhausted",
+      text: `Recovery retry budget exhausted for "${intent.toolName}" (${intent.callKey}); zero further retries issued.`,
+    });
+    return blocked({
+      status: "denied", notStartedReason: "admission_refused",
+      text: `Cannot replay "${intent.toolName}" (${intent.callKey}) after restart.`,
     });
   }
 }
@@ -2106,13 +2064,14 @@ export async function resumeDurableCheckpoint(input: {
   for (const app of pendingApprovalMap.values()) {
     if (!approvalOwners.has(app.ticket.requestId)) approvalOwners.set(app.ticket.requestId, app.callKey);
   }
-  const restoreApproval = (app: DurableParkedApprovalRecord): RestoredApproval => {
+  const restoreApproval = (app: DurableParkedApprovalRecord, snapshot?: JournalRunSnapshot): RestoredApproval => {
     const requestId = app.ticket.requestId;
     if (approvalOwners.get(requestId) !== app.callKey) return { record: app };
     const decided = reconstructed.approvalDecisions?.[app.callKey];
     if (decided) return { record: app, decision: decided };
     const match = matchingParkedDecision({ kind: "approval", requestId },
-      key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key));
+      key => consumedSlotKeySet.has(key) ? undefined :
+        snapshot ? snapshot.bufferedNotifications?.[key] : reconstructed.bufferedNotifications.get(key));
     if (!match) return { record: app };
     const decision = approvalOutcome(match.entry.payload);
     approvalNotifications.set(app.callKey, {
@@ -2128,14 +2087,14 @@ export async function resumeDurableCheckpoint(input: {
     priorToolActivity: priorToolActivity(reconstructed.settlements),
     closedCalls: turn.assistantBlocks.flatMap(block => block.type === "tool_call" ? [{ callKey: block.callKey, name: block.name }] : []),
   };
-  const lost = reconstructed.interruptedAttemptId;
-  const superseded = (turn?.stopReason === "interrupted" && inFlight?.closedThroughSeq !== undefined) ||
-    (lost !== undefined && !!pendingSteer(reconstructed.unconsumedAcceptedInputs, lost));
+  const interrupted = inFlight?.stopReason === "interrupted" ? inFlight.attemptId : reconstructed.interruptedAttemptId;
+  const superseded = interrupted !== undefined &&
+    !!pendingSteer(reconstructed.unconsumedAcceptedInputs, interrupted, inFlight?.closedThroughSeq);
   const startControl = effects.control({
     attemptView: () => attemptView ?? undefined,
     policyGate,
     isDurableJournal: orchestrator.isDurableJournal && input.isDurableJournal !== false,
-    isTerminating: input.failure ? () => true : input.isTerminating,
+    isTerminating: input.isTerminating,
     usageLimit: input.usageLimit,
     isDurabilityBlocked: input.isDurabilityBlocked,
     isCancelPending: input.isCancelPending, waitForPendingCancel: input.waitForPendingCancel,
@@ -2143,7 +2102,8 @@ export async function resumeDurableCheckpoint(input: {
       (!!inFlight && !inFlight.mutationsUnlocked))); },
     admitStart: input.admitStart ?? orchestrator.admitStart, isToolRevoked,
     onRevocation: input.onRevocation, isGovernanceAuthorityMissing, getNowMs,
-    isDispatchFenced: () => superseded || isCancelAccepted() || isDeadlineExceeded() || !!input.isDispatchFenced?.(),
+    isDispatchFenced: () => isCancelAccepted() || isDeadlineExceeded() || input.isDispatchFenced?.() ||
+      (superseded && "steer_pending") || (!!input.failure && "dispatch_failed"),
     getDeadlineAtMs: input.getDeadlineAtMs ?? (() => reconstructed.runDeadlineAtMs),
     isHardBudgetExceeded: checkHardBudgetExceeded, getLiveToolSpec: input.getLiveToolSpec,
   });
@@ -2172,6 +2132,20 @@ export async function resumeDurableCheckpoint(input: {
     restoreApproval: ({ callKey }) => {
       const original = requested.get(callKey);
       return original && restoreApproval(original);
+    },
+    // While a peer is running, the same journal observer can deliver a later ticket without a new claim.
+    observeApprovals: wake => {
+      if (![...approvals.values()].some(item => !item.decision)) return;
+      return input.replayChannel?.observe?.(head => {
+        if (!head?.bufferedNotifications || head.closed || head.writerEpoch !== input.writerEpoch) return;
+        for (const [key, pending] of approvals) {
+          if (pending.decision) continue;
+          const next = restoreApproval(pending.record, head);
+          if (!next.decision) continue;
+          approvals.set(key, next);
+          wake(next);
+        }
+      });
     },
     onApprovalRequested: (ticket, record) => {
       extraFactEvents.push({ channel: "fact", runId, seq: nextSeq(), version: 0, type: "approval_requested", ticket, record });
@@ -2504,8 +2478,7 @@ export async function resumeDurableCheckpoint(input: {
     }
   }
 
-  // First collect every existing outcome, including job notifications, without entering a tool.
-  // Only then can a replay inspect the complete set of sibling and predecessor effects.
+  // A previously settled delegation can identify its writers only through the original child.
   for (const key of activeCalls) {
     const intent = reconstructed.allIntentsByCallKey.get(key);
     const childId = foregroundChildren.get(key);
@@ -2521,9 +2494,7 @@ export async function resumeDurableCheckpoint(input: {
   const retries = new Map<string, ProposedStart>();
   const orderedIntents = [...unreconciledIntentMap.values()].sort((a, b) =>
     a.sourceIndex - b.sourceIndex || (a.nested?.index ?? Infinity) - (b.nested?.index ?? Infinity));
-  for (const intent of orderedIntents) {
-    if (handledCallKeys.has(intent.callKey)) continue;
-    if (input.failure && (!requiresJobProbe(intent) || !activeCalls.has(intent.callKey))) continue;
+  async function checkIntent(intent: ReconstructedDispatchIntent) {
     const matchingParkedApproval = parkedApprovalByCallKey.get(intent.callKey);
     if (matchingParkedApproval) {
       const slot = { kind: "approval" as const, requestId: matchingParkedApproval.ticket.requestId };
@@ -2532,8 +2503,7 @@ export async function resumeDurableCheckpoint(input: {
     }
     const jobId = intent.jobId;
     const match = jobId !== undefined && !intent.foreground && !intent.settledSnapshot ? jobReceipt(
-      intent.callKey, jobId, key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key),
-      reconstructed.historicalJobCallKeys.get(jobId),
+      intent, jobId, key => consumedSlotKeySet.has(key) ? undefined : reconstructed.bufferedNotifications.get(key),
     ) : undefined;
     const outcome = match?.entry.payload.outcome as ToolCompletedOutcome | undefined;
     const toolSpec = catalogByName.get(intent.toolName);
@@ -2585,15 +2555,6 @@ export async function resumeDurableCheckpoint(input: {
       throw error;
     }
   }
-  // Failure closes the turn after the same receipt/stop pass, before any replay or new start.
-  if (input.failure && inFlight) {
-    for (const settlement of settlements) knownLeafSettlements.set(settlement.callKey, settlement);
-    for (const prior of reconstructed.unconfirmedEffects) addUnconfirmed(prior);
-    const failed = turnFailure(inFlight, input.failure.cause, knownSettlement, unconfirmedEffects,
-      key => reconstructed.allIntentsByCallKey.has(key));
-    return { kind: "turn", ...failed, consumedNotifications, writerUpdates, extraFactEvents };
-  }
-
   async function retry(key: string, signal: AbortSignal) {
     const start = retries.get(key);
     if (!start) return;
@@ -2646,7 +2607,7 @@ export async function resumeDurableCheckpoint(input: {
       });
       const writerEpoch = input.writerEpoch;
       const gate = await admission.prepare({ ...w, runId, writerEpoch }, { approvedTicket: w.approvedTicket });
-      if (gate.blocked) throw new ExecutionStartRefusedError(gate.notStartedReason, gate.status, gate.text);
+      if (gate.blocked) throw refusal(gate);
       const dispatchPermit = randomUUID();
       const result = await admission.start({
         runId, writerEpoch, callKey: w.callKey, args: w.args,
@@ -2723,15 +2684,17 @@ export async function resumeDurableCheckpoint(input: {
   // Keep retries, unfinished programs and child follows at their original causal
   // positions. A parked leaf resumes its typed suffix without entering the wrapper.
   const roots = new Map<string, ReconstructedDispatchIntent>();
-  const children = new Map<string, ReconstructedDispatchIntent[]>();
+  const checks = new Map<string, ReconstructedDispatchIntent[]>();
   for (const intent of orderedIntents) {
     const parent = intent.nested?.parentCallKey;
     if (parent === undefined) roots.set(intent.callKey, intent);
-    else if (retries.has(intent.callKey)) {
-      const group = children.get(parent) ?? [];
-      group.push(intent);
-      children.set(parent, group);
-    }
+    if (handledCallKeys.has(intent.callKey)) continue;
+    const owner = pendingJobMap.get(intent.callKey)?.nestedBatchContinuation?.batchCallKey ??
+      parkedApprovalByCallKey.get(intent.callKey)?.nestedBatchContinuation?.batchCallKey ??
+      parent ?? intent.callKey;
+    const group = checks.get(owner) ?? [];
+    group.push(intent);
+    checks.set(owner, group);
   }
   for (const [key, wrapper] of unhandledOrphanWrappers) roots.set(key, wrapper);
   if (!turn) {
@@ -2761,7 +2724,7 @@ export async function resumeDurableCheckpoint(input: {
       }, signal);
       return;
     }
-    for (const child of children.get(key) ?? []) await retry(child.callKey, signal);
+    for (const child of checks.get(key) ?? []) if (child.nested) await retry(child.callKey, signal);
     await retry(key, signal);
     const pending = pendingNestedContinuations.get(key);
     if (pending) {
@@ -2793,48 +2756,59 @@ export async function resumeDurableCheckpoint(input: {
       throw error;
     }
     pendingApprovalMap.delete(app.callKey);
-    if (child.kind === "parked_approval") stillPendingApprovals.push({ ...child.record, nestedBatchContinuation: cont });
+    if (child.kind === "parked_approval") pendingApprovalMap.set(app.callKey, { ...child.record, nestedBatchContinuation: cont });
     else if (child.kind === "parked_external_job") stillPendingJobs.push({ ...child.record, nestedBatchContinuation: cont });
     else await advanceNestedBatchContinuation(cont, child.settlement, signal);
   }
 
   const header = turnHeader(recoveredCallsForOrphanTurn);
-  const known = new Map(settlements.map(s => [s.callKey, s]));
-  const jobs = new Map(stillPendingJobs.map(record => [byParent(record), record]));
+  const outcomeFor = (key: string) => ({
+    prior: settlements.find(s => s.callKey === key),
+    parkedApproval: stillPendingApprovals.find(record => byParent(record) === key) ??
+      pendingApprovalMap.get(approvals.get(key)?.record.callKey ?? key),
+    job: stillPendingJobs.find(record => byParent(record) === key),
+  });
   const slots: RestoredSlot[] = [];
   for (const call of header.assistantBlocks) {
     if (call.type !== "tool_call") continue;
     const key = call.callKey;
     const approval = approvals.get(key);
     const root = roots.get(key) ?? reconstructed.allIntentsByCallKey.get(key);
-    const nested = children.get(key);
-    const pending = pendingNestedContinuations.has(key) || approval?.record.nestedBatchContinuation;
-    if (retries.has(key) || unhandledOrphanWrappers.has(key) || pending || nested) {
-      const leaf = approval?.record.nestedBatchContinuation?.remainingCalls.length === 0 ? approval.record : undefined;
-      slots.push({ call, resume: {
-        targetResources: leaf?.targetResources ?? root?.targetResources ?? ["domain:*:*"],
-        effectClass: leaf?.effectClass ?? root?.effectClass ?? "external",
-        editing: !!approval?.decision?.editedArgs,
-        follow: root?.foreground && !nested && !pending,
-        async run(signal) {
-          await continueRoot(key, signal);
-          return {
-            prior: settlements.find(s => s.callKey === key),
-            parkedApproval: stillPendingApprovals.find(record => byParent(record) === key),
-            job: stillPendingJobs.find(record => byParent(record) === key),
-          };
+    const group = checks.get(key);
+    const continuation = approval?.record.nestedBatchContinuation;
+    const wrapper = unhandledOrphanWrappers.has(key);
+    if (!group && !wrapper && !continuation) {
+      slots.push({
+        call, prior: outcomeFor(key).prior, approval, deferred: pendingDeferredMap.get(key),
+        invalidArgs: inFlight?.invalidCallErrors?.[key],
+      });
+      continue;
+    }
+    const leaf = continuation?.remainingCalls.length === 0 ? approval?.record : undefined;
+    slots.push({ call, resume: {
+      targetResources: leaf?.targetResources ?? root?.targetResources ?? ["domain:*:*"],
+      effectClass: leaf?.effectClass ?? root?.effectClass ?? "external",
+      editing: !!approval?.decision?.editedArgs,
+      follow: root?.foreground && !continuation,
+      check: group && {
+        terminating: group.some(i => i.terminateAfterCall || parkedApprovalByCallKey.get(i.callKey)?.terminateAfterCall),
+        async inspect() {
+          // Nested receipts belong to the parent's original program. Only that program may replay them.
+          for (const item of group) await checkIntent(item);
+          if (wrapper || continuation || pendingNestedContinuations.has(key) || group.some(i => retries.has(i.callKey))) return;
+          return outcomeFor(key);
         },
-      } });
-    } else slots.push({
-      call, prior: known.get(key), approval, deferred: pendingDeferredMap.get(key),
-      job: jobs.get(key), invalidArgs: inFlight?.invalidCallErrors?.[key],
-    });
+      },
+      async run(signal) {
+        await continueRoot(key, signal);
+        return outcomeFor(key);
+      },
+    } });
   }
-  await scheduler.restoreSlots(slots);
   // A dispatch-only embedding has no model response to classify. If a model
   // was contacted, only that attempt can grant or withhold execution.
   const source = turn ?? (reconstructed.interruptedAttemptId !== undefined ? header : undefined);
-  const outcome = await finishCalls(scheduler, source, input.failure ? "dispatch_failed" : input.usageLimit);
+  const outcome = await finishCalls(scheduler, source, input.failure ? "dispatch_failed" : input.usageLimit, slots);
   for (const record of outcome.unconfirmedEffects) {
     addUnconfirmed(record);
     orchestrator.forbidEffectKey(runId, record.effectIdempotencyKey);
@@ -2842,7 +2816,7 @@ export async function resumeDurableCheckpoint(input: {
   const finalSettlements = outcome.settlements;
   for (const settled of finalSettlements) {
     observeSettlement(settled);
-    if (!known.has(settled.callKey) && !handledCallKeys.has(settled.callKey)) settlements.push(settled);
+    if (!handledCallKeys.has(settled.callKey)) settlements.push(settled);
     pendingApprovalMap.delete(settled.callKey);
     pendingDeferredMap.delete(settled.callKey);
   }
@@ -2861,7 +2835,8 @@ export async function resumeDurableCheckpoint(input: {
     kind: "turn",
     ...(turn || recoveredCallsForOrphanTurn.length ? { turn: header } : {}),
     outcome: {
-      ...outcome, unconfirmedEffects: [...(parked?.unconfirmedEffects ?? []), ...unconfirmedEffects],
+      ...outcome, ...(input.failure && { fatalDispatchError: input.failure.cause }),
+      unconfirmedEffects: [...(parked?.unconfirmedEffects ?? []), ...unconfirmedEffects],
       hardBudgetExceeded: outcome.hardBudgetExceeded || checkHardBudgetExceeded(),
     },
     consumedNotifications, writerUpdates, extraFactEvents,

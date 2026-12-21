@@ -35,6 +35,7 @@ export type AgentResult =
   | { readonly reason: "error"; readonly error: AgentError; readonly usage: TokenUsage };
 
 export type AgentYield =
+  | { readonly type: "progress_gap" }
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "thinking_block_start" }
   | { readonly type: "thinking_delta"; readonly thinking: string }

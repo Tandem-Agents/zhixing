@@ -60,13 +60,14 @@ describe("Host Advancement model provider projection", () => {
     });
   });
 
-  it("projects validated thinking, protocol budgets, workspace, attention, and session budget", () => {
+  it.each([false, true])("projects validated thinking, protocol budgets, workspace, attention, and session budget (recommended=%s)", recommended => {
     const mainProvider = {
       models: [{
         id: "main-model",
         name: "main",
         contextWindow: 32_000,
         maxOutputTokens: 4_000,
+        ...(recommended && { recommendedMaxOutputTokens: 4_000 }),
         thinkingControl: {
           type: "effort",
           efforts: ["high"],
@@ -80,21 +81,21 @@ describe("Host Advancement model provider projection", () => {
         name: "light",
         contextWindow: 16_000,
         maxOutputTokens: 2_000,
+        ...(recommended && { recommendedMaxOutputTokens: 2_000 }),
         thinkingControl: { type: "none" },
       }],
     };
+    const connection = { adapter: "openai-compatible", auth: { mode: "none" }, network: { proxy: "direct" },
+      endpoint: "https://fixture.invalid" } as const;
     const resolvedConfig: ZhixingConfig = {
       llm: {
-        main: {
-          provider: "main",
-          model: "main-model",
-          thinking: { mode: "effort", effort: "high" },
+        schemaVersion: 2,
+        connections: {
+          main: { ...connection, name: "main" },
+          light: { ...connection, name: "light" },
         },
-        light: {
-          provider: "light",
-          model: "light-model",
-          thinking: { mode: "on" },
-        },
+        main: { connectionId: "main", model: "main-model", params: { thinking: { mode: "effort", effort: "high" } } },
+        light: { connectionId: "light", model: "light-model", params: { thinking: { mode: "on" } } },
       },
       advancement: { sessionTokenBudget: 42_000 },
     };
@@ -126,6 +127,7 @@ describe("Host Advancement model provider projection", () => {
       credentials: {},
     }).create(Object.freeze({ resourceMeter }));
 
+    const main = recommended ? 4_000 : 2_222, light = recommended ? 2_000 : 1_111;
     expect(doubles.createControlCompletionPort).toHaveBeenCalledWith({
       roles: {
         main: { provider: mainProvider, model: "main-model" },
@@ -136,10 +138,8 @@ describe("Host Advancement model provider projection", () => {
         light: undefined,
       },
       meter: resourceMeter,
-      defaultMaxOutputTokens: {
-        main: 4_000,
-        light: 2_000,
-      },
+      defaultMaxOutputTokens: { main, light },
+      contextWindows: { main: 32_000, light: 16_000 },
     });
     expect(doubles.createAdvancementRuntime).toHaveBeenCalledWith(expect.objectContaining({
       provider: mainProvider,
@@ -149,8 +149,10 @@ describe("Host Advancement model provider projection", () => {
       lightModel: "light-model",
       lightThinking: undefined,
       resourceMeter,
-      defaultMaxOutputTokens: 4_000,
-      lightDefaultMaxOutputTokens: 2_000,
+      defaultMaxOutputTokens: main,
+      lightDefaultMaxOutputTokens: light,
+      modelContextWindow: 32_000,
+      lightContextWindow: 16_000,
       workingDirectory: "C:\\workspace",
       contextWindow: {
         capability: {

@@ -72,6 +72,7 @@ interface ActiveThoughtStep {
 
 interface ActiveModelOutputStep {
   readonly kind: "model_output";
+  text: string;
 }
 
 interface ActiveFunctionCallStep {
@@ -89,6 +90,36 @@ type ActiveStepState =
   | ActiveModelOutputStep
   | ActiveFunctionCallStep;
 
+function completedGoogleStep(raw: unknown) {
+  const step = asRecord(raw);
+  if (!step || (step.status !== undefined && step.status !== "completed"))
+    throw new Error("Incomplete Google terminal step.");
+  return step;
+}
+
+/** A completion may echo a closed step. Its supplied body must agree
+ * with the data already presented or proposed for execution. */
+function verifyGoogleStep(prior: ActiveStepState, step: Record<string, unknown>) {
+  const kind = step.type === "tool_call" ? "function_call" : step.type;
+  if (kind !== prior.kind) throw new Error("Conflicting Google step type.");
+  if (prior.kind === "model_output") {
+    if (step.content !== undefined && extractContentArrayText(step.content) !== prior.text)
+      throw new Error("Conflicting Google step text.");
+  } else if (prior.kind === "thought") {
+    const parts: Record<string, unknown>[] = [];
+    appendThoughtSummaryItems(parts, step.summary);
+    if ((step.signature !== undefined && step.signature !== prior.signature) ||
+        (step.summary !== undefined && !isDeepStrictEqual(parts, prior.summaryItems)))
+      throw new Error("Conflicting Google thought step.");
+  } else {
+    const parse = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
+    const args = prior.fragments || prior.initialArguments;
+    if ((step.id !== undefined && step.id !== prior.id) || (step.name !== undefined && step.name !== prior.name) ||
+        (step.arguments !== undefined && step.arguments !== args && !isDeepStrictEqual(parse(step.arguments), parse(args))))
+      throw new Error("Conflicting Google call step.");
+  }
+}
+
 export function createGoogleInteractionsProvider(
   input: ResolvedProvider,
 ): LLMProvider {
@@ -99,8 +130,9 @@ export function createGoogleInteractionsProvider(
   return {
     id: resolved.id,
     ...provenance,
-    appendOnlyTurnContext: false,
+    appendOnlyTurnContext: true,
     models: resolved.declaredModels,
+    ...(resolved.modelInputCapabilities && { modelInputCapabilities: resolved.modelInputCapabilities }),
 
     async prepare(): Promise<void> {
       // 无外部重型 SDK，受控 fetch 就绪即可
@@ -111,7 +143,7 @@ export function createGoogleInteractionsProvider(
     },
 
     async *chat(request: ChatRequest): AsyncGenerator<StreamEvent, void, undefined> {
-      const meter = new AttemptMeter();
+      const meter = new AttemptMeter(request.includeStreamMetadata === true);
       yield* withOptionalStreamMetadata(
         (async function* (): AsyncGenerator<StreamEvent, void, undefined> {
       const inputSteps = convertMessagesToInteractionSteps(
@@ -187,7 +219,7 @@ export function createGoogleInteractionsProvider(
       const order = new OutputOrder<{ eventType: string; payload: Record<string, unknown> }>(
         request.includeStreamMetadata ? undefined : frame => frame.eventType === "step.stop",
       );
-      const closed = new Set<number>();
+      const closed = new Map<number, ActiveStepState>();
       let responseId: string | undefined;
 
       yield { type: "message_start", frameSeq: nextSeq() };
@@ -205,7 +237,7 @@ export function createGoogleInteractionsProvider(
         delivery: ReturnType<typeof newDelivery>,
       ): Generator<StreamEvent, boolean, undefined> {
         activeSteps.delete(index);
-        closed.add(index);
+        closed.set(index, step);
         if (step.kind === "thought") {
           const thoughtPayload: Record<string, unknown> = { type: "thought" };
           if (step.signature) thoughtPayload.signature = step.signature;
@@ -340,21 +372,42 @@ export function createGoogleInteractionsProvider(
             if (!payload) throw new Error("Invalid Google stream event.");
             const eventType = typeof payload.event_type === "string" ? payload.event_type : frame.event;
             if (!eventType) throw new Error("Missing Google event type.");
-            if (eventType === "interaction.completed" || eventType === "interaction.failed") {
-              observeGoogleUsage(meter, asRecord(payload.interaction)?.usage);
+            const usage = asRecord(payload.interaction)?.usage;
+            if (usage) {
+              observeGoogleUsage(meter, usage, eventType !== "interaction.completed");
+              yield* meter.progress(nextSeq);
             }
             if (receivedTerminalEvent) throw new Error("Conflicting event after Google completion.");
             if (eventType.startsWith("step.")) {
               yield* order.accept(readStepIndex(payload.index), { eventType, payload });
             } else {
-              if (eventType === "interaction.completed") yield* order.finish();
+              if (eventType === "interaction.completed") {
+                const final = asRecord(payload.interaction);
+                // A complete terminal array uses the same native decoder. An
+                // open streamed step still needs its own stop, even on replay.
+                if ((final?.status === "completed" || final?.status === "requires_action") && final.steps != null) {
+                  if (!Array.isArray(final.steps)) throw new Error("Invalid Google completion steps.");
+                  for (const [index, raw] of final.steps.entries()) {
+                    const step = completedGoogleStep(raw);
+                    const prior = closed.get(index);
+                    if (prior) verifyGoogleStep(prior, step);
+                    else if (!activeSteps.has(index)) {
+                      yield* order.accept(index, { eventType: "step.start", payload: { index, step } });
+                      yield* order.accept(index, { eventType: "step.stop", payload: { index } });
+                    }
+                  }
+                }
+                yield* order.finish();
+              }
               if (eventType === "interaction.failed" || eventType === "error") yield* order.drain();
               yield { eventType, payload };
             }
           }
           yield* order.finish();
         };
-        for await (const { eventType, payload } of order.read(orderedEvents(response.body))) {
+        for await (const frame of order.read(orderedEvents(response.body))) {
+          if ("type" in frame) { yield frame; continue; }
+          const { eventType, payload } = frame;
           if (eventType.startsWith("step.") && closed.has(readStepIndex(payload.index))) {
             throw new Error("Google step already closed.");
           }
@@ -387,8 +440,8 @@ export function createGoogleInteractionsProvider(
                 yield { type: "thinking_delta", outputIndex: index, thinking: initialDisplay, frameSeq: nextSeq() };
               }
             } else if (stepType === "model_output") {
-              activeSteps.set(index, { kind: "model_output" });
-              const initialText = extractContentArrayText(step?.content);
+              const initialText = extractContentArrayText(step.content);
+              activeSteps.set(index, { kind: "model_output", text: initialText });
               if (initialText) {
                 yield {
                   type: "text_delta", outputIndex: index,
@@ -425,7 +478,8 @@ export function createGoogleInteractionsProvider(
             } else if (deltaType === "text") {
               if (active && active.kind !== "model_output") throw new Error("Conflicting Google text step.");
               if (typeof delta.text !== "string") throw new Error("Invalid Google text.");
-              if (!active) activeSteps.set(index, { kind: "model_output" });
+              if (active) active.text += delta.text;
+              else activeSteps.set(index, { kind: "model_output", text: delta.text });
               if (delta.text.length > 0) {
                 yield {
                   type: "text_delta", outputIndex: index,
@@ -449,6 +503,7 @@ export function createGoogleInteractionsProvider(
             const index = readStepIndex(payload.index);
             const step = activeSteps.get(index);
             if (!step) throw new Error("Orphan Google step stop.");
+            if (payload.step !== undefined) verifyGoogleStep(step, completedGoogleStep(payload.step));
             if (!(yield* flushStep(index, step, delivery))) return;
           } else if (eventType === "interaction.completed") {
             const interaction = asRecord(payload.interaction);
@@ -897,16 +952,13 @@ function buildGoogleStreamError(
   );
 }
 
-function observeGoogleUsage(meter: AttemptMeter, raw: unknown): void {
+function observeGoogleUsage(meter: AttemptMeter, raw: unknown, provisional: boolean): void {
   const u = asRecord(raw);
   if (!u || !Object.keys(u).length) return;
-  const candidate = extractGoogleInteractionsUsage(u);
-  const authoritative = (isTokenCount(u.total_input_tokens) || isTokenCount(u.input_tokens)) &&
-    (isTokenCount(u.total_output_tokens) || isTokenCount(u.output_tokens)) &&
-    (u.total_thought_tokens === undefined || u.total_thought_tokens === 0 || isTokenCount(u.total_tokens)) &&
-    (u.total_tokens === undefined || u.total_tokens === candidate.inputTokens + candidate.outputTokens) &&
-    !(isTokenCount(u.total_thought_tokens) && u.total_thought_tokens > candidate.outputTokens);
-  meter.observe(candidate, authoritative);
+  meter.observeInclusive(extractGoogleInteractionsUsage(u), {
+    input: [u.total_input_tokens, u.input_tokens], output: [u.total_output_tokens, u.output_tokens], total: u.total_tokens,
+    cache: [u.total_cached_tokens, u.cached_tokens], reasoning: u.total_thought_tokens, separateThoughts: true,
+  }, provisional);
 }
 
 export function extractGoogleInteractionsUsage(raw: unknown): TokenUsage {

@@ -1,4 +1,5 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { createCodeModeOrchestrationStrategy } from "../strategies.js";
 import { expect, it, vi } from "vitest";
 import {
   createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, InMemoryBudgetLease, MemoryJournal, rootBudgetCoordStreamId,
@@ -76,6 +77,98 @@ it.each(["memory", "file"])("retains a closed reply and digest across a peer and
   }
 });
 
+it.each(["admission", "interruption", "claim", "append"] as const)(
+  "keeps the accepted direction and the same bill across the read %s boundary", async boundary => {
+    const rootDir = await createTempDir("direction-admission"), journal = new FileTransactionalJournal({ rootDir });
+    const ready = gate(), release = gate(), finished = gate(), stream = gate();
+    const atResult = gate(), publish = gate();
+    const store = journal.append.bind(journal);
+    if (boundary === "claim") vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      if (args[3].some(e => e.kind === "writer_state_update" && e.settledSnapshot)) {
+        atResult.release();
+        await publish.wait;
+      }
+      return store(...args);
+    });
+    const admit = journal.admitStart.bind(journal);
+    vi.spyOn(journal, "admitStart").mockImplementation(async (request, begin) => {
+      if (request.kind !== "tool") return admit(request, begin);
+      ready.release();
+      await release.wait;
+      try { await admit(request, begin); } finally { finished.release(); }
+    });
+    const execute = vi.fn(async () => "ok");
+    const tools = [{ ...base, name: "doit", effectClass: "pure_read" as const, resolveResources: () => ["test:item"], execute }];
+    const requests: string[] = [];
+    const modelPort: ModelPort = { ...done, async *stream(input) {
+      requests.push(input.attemptId);
+      if (requests.length === 1) {
+        input.abortSignal.addEventListener("abort", stream.release, { once: true });
+        yield { type: "text_delta", text: "OLD" };
+        const key = { providerCallId: "run1", sourceIndex: 0 };
+        yield { type: "tool_call_start", ...key, name: "doit" };
+        yield { type: "tool_call_delta", ...key, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...key };
+        await stream.wait;
+        yield close;
+      } else yield end;
+    } };
+    const peer = createAgentEngine({ modelPort, journal: new FileTransactionalJournal({ rootDir }) });
+    const budgetLease = new InMemoryBudgetLease({ leaseId: "shared", maxTotalTokens: boundary === "claim" ? 1212 : 1200 });
+    const handle = await createAgentEngine({ journal, modelPort }).open("r", {
+      target: { ...target, provider: "test", authDomain: "t", contextWindow: 4096 }, input: "old task",
+      tools, maxOutputTokens: 8, governance: { budgetLease }, limits: { deadlineMs: 12000, maxModelRetriesPerStep: 0 },
+    }, "i");
+    const terminal = handle.waitForTerminal();
+    try {
+      await Promise.race([ready.wait, terminal.then(() => { throw Error("missed the original permit"); })]);
+      const prior = (await journal.snapshot("r"))!.facts.find(f => f.type === "tool_dispatched");
+      expect(prior).toMatchObject({ attemptId: requests[0], toolName: "doit" });
+      const command = { type: boundary === "append" ? "append_input" as const : "steer" as const,
+        parts: [{ type: "text" as const, text: "NEW-ROUTE" }] };
+      expect((await peer.submit("r", "X", command)).status).toBe("accepted_in_run");
+      const accepted = (await journal.snapshot("r"))!.facts.find(f => f.type === "input_accepted");
+      expect(accepted!.version).toBeGreaterThan(prior!.version);
+      let wait = terminal;
+      if (boundary === "claim") {
+        await Promise.race([atResult.wait, terminal.then(() => { throw Error("missed the result commit"); })]);
+        const cut = await journal.snapshot("r");
+        expect(cut?.inFlightTurn).toMatchObject({ attemptId: requests[0], stopReason: "interrupted" });
+        expect(cut!.facts.some(f => f.type === "tool_settled")).toBe(false);
+        await journal.compactRun("r");
+        const next = await peer.resume("r", { tools, governance: { budgetLease } });
+        expect((await journal.snapshot("r"))!.writerEpoch).toBeGreaterThan(cut!.writerEpoch);
+        wait = next.waitForTerminal();
+        publish.release();
+      }
+      if (boundary === "admission" || boundary === "append") release.release();
+      if (boundary === "append") stream.release();
+      const result = await wait;
+      if (boundary === "append") {
+        expect(execute).toHaveBeenCalledOnce();
+        expect(result.settlements).toMatchObject([{ status: "ok", executionStarted: true }]);
+        return;
+      }
+      // 286 tokens remain reserved for the interrupted attempt. The full
+      // second request (including the authoritative refusal) needs 926.
+      expect(execute).not.toHaveBeenCalled();
+      expect(result.settlements).toMatchObject([{ status: "cancelled", notStartedReason: "steer_pending",
+        content: [{ type: "text", text: "The request predates an accepted steer." }] }]);
+      const claimed = boundary === "claim";
+      expect(result.status).toBe(claimed ? "completed" : "limit_exceeded");
+      expect(result.unconsumedInputs.map(input => input.commandId)).toEqual(claimed ? [] : ["X"]);
+      expect(requests).toHaveLength(claimed ? 2 : 1);
+      if (claimed) {
+        expect(result.settlements[0]?.executionStarted).toBeNull();
+        expect(requests[1]).toContain(":step-2:try-0");
+      }
+      expect(budgetLease.snapshot().reservedPendingTokens).toBe(286);
+      await journal.compactRun("r");
+      expect(await peer.submit("r", "X", command)).toMatchObject(claimed
+        ? { status: "consumed", seenAtStep: 2 } : { status: "sealed_unconsumed" });
+    } finally { publish.release(); stream.release(); release.release(); await finished.wait; }
+  }, 20000);
+
 it.each(["direct", "same", "peer", "compact"])("keeps append outside an interrupted attempt's retry (%s)", async mode => {
   const rootDir = mode === "compact" ? await createTempDir("retry-append") : undefined;
   const journal = rootDir ? new FileTransactionalJournal({ rootDir }) : new MemoryJournal();
@@ -126,17 +219,19 @@ it.each(["direct", "same", "peer", "compact"])("keeps append outside an interrup
     .toMatchObject([{ seenAtStep: 2 }]);
 });
 
-it.each(["tool_use", "content_filter", "incomplete", "max_tokens"] as const)(
-  "admits the deferred read from the actual %s frame on both sides of a claim", async stopReason => {
+it.each(["tool_use", "content_filter", "incomplete", "max_tokens", "interrupted"] as const)(
+  "admits the deferred call from the actual %s frame on both sides of a claim", async stopReason => {
     for (const replace of [false, true]) {
       const journal = new MemoryJournal(), atCut = gate(), proceed = gate(), calls: string[] = [];
       const execute = vi.fn(async () => "ok");
-      const tools = [{ ...base, name: "read", effectClass: "pure_read" as const, execute }];
+      const interrupted = stopReason === "interrupted", name = interrupted ? "write" : "read";
+      const tools: EngineToolSpec[] = [{ ...base, name, effectClass: interrupted ? "external" : "pure_read", execute }];
       const write = journal.append.bind(journal);
       let reached = false;
       vi.spyOn(journal, "append").mockImplementation(async (...args) => {
         const receipt = await write(...args);
-        if (replace && !reached && args[3].some(e => e.kind === "in_flight_turn" && e.state?.budgetSettled)) {
+        if (replace && !reached && args[3].some(e => e.kind === "in_flight_turn" &&
+            (interrupted ? e.state?.stopReason === "interrupted" : e.state?.budgetSettled))) {
           reached = true;
           atCut.release();
           await proceed.wait;
@@ -145,8 +240,11 @@ it.each(["tool_use", "content_filter", "incomplete", "max_tokens"] as const)(
       });
       const port: ModelPort = { ...done, async *stream({ priorToolActivity }) {
         if (calls.push(priorToolActivity!) === 1) {
-          yield* call("read", 0, true);
-          yield { ...close, stopReason };
+          yield* call(name, 0, true);
+          if (stopReason === "interrupted") {
+            yield { type: "stream_error", error: Error("lost stream"), status: 400, retryable: false,
+              usage: { ...usage, authoritative: false } };
+          } else yield { ...close, stopReason };
         } else yield end;
       } };
       const fresh = () => createAgentEngine({ journal, modelPort: port });
@@ -160,13 +258,339 @@ it.each(["tool_use", "content_filter", "incomplete", "max_tokens"] as const)(
       }
       const terminal = await handle.waitForTerminal();
       const normal = stopReason === "tool_use";
-      expect(terminal.status).toBe("completed");
+      expect(terminal.status).toBe(interrupted ? "failed" : "completed");
+      if (interrupted) expect(terminal.error?.code).toBe("model_error");
       expect(terminal.settlements).toMatchObject([normal ? { status: "ok" } :
         { status: "cancelled", notStartedReason: "truncated_before_turn_end" }]);
       expect(execute).toHaveBeenCalledTimes(normal ? 1 : 0);
-      expect(calls).toEqual(["none", normal ? "started" : "none"]);
+      expect(calls).toEqual(interrupted ? ["none"] : ["none", normal ? "started" : "none"]);
     }
   });
+
+it.each([
+  ["max_tokens", "offline"], ["content_filter", "offline"], ["incomplete", "offline"],
+  ["tool_use", "offline"], ["tool_use", "transient"], ["tool_use", "moved"],
+  ["max_tokens", "slow"], ["tool_use", "slow"], ["tool_use", "over limit"], ["tool_use", "overflow"],
+] as const)("uses the admitted target after %s (preview=%s)", async (stopReason, mode) => {
+  const deliveries: unknown[] = [];
+  for (const takeover of [false, true]) {
+    const journal = new MemoryJournal(), probed = gate(), atCut = gate(), proceed = gate(), late = gate();
+    const requests: string[] = [], results: string[][] = [], started: number[] = [], targets: string[][] = [];
+    let released = false, lookups = 0;
+    const write = journal.append.bind(journal);
+    vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      const receipt = await write(...args);
+      if (!released && args[3].some(e => e.kind === "in_flight_turn" && e.state?.budgetSettled)) {
+        released = true;
+        atCut.release();
+        await proceed.wait;
+      }
+      return receipt;
+    });
+    const tools: EngineToolSpec[] = [{ ...base, name: "save", timeoutMs: mode === "slow" ? 20 : undefined,
+      async resolveResources() {
+        ++lookups;
+        if (!released) {
+          probed.release();
+          if (mode === "slow") await late.wait;
+          if (mode === "moved") return ["test:old"];
+          throw Error("preview unavailable");
+        }
+        if (mode === "offline") throw Error("cannot locate target");
+        return ["test:current"];
+      },
+      async execute(_, ctx) { started.push(ctx.writerEpoch); return "ok"; },
+    }];
+    const policyGate = new DefaultPolicyGate({
+      allowedTools: ["save"], approvalRequiredTools: mode === "offline" ? ["save"] : [],
+    });
+    const authorize = policyGate.authorize.bind(policyGate);
+    vi.spyOn(policyGate, "authorize").mockImplementation(input => {
+      targets.push([...input.targetResources]);
+      return authorize(input);
+    });
+    const governance = { policyGate };
+    const modelPort: ModelPort = { ...done, async *stream(request) {
+      requests.push(request.attemptId);
+      results.push(request.messages.flatMap(m => m.blocks.flatMap(b => b.type === "tool_result" ? [b.toolName] : [])));
+      if (requests.length === 1) {
+        yield* call("save", 0, mode !== "moved" && mode !== "transient");
+        await probed.wait;
+        if (mode === "slow") await new Promise(resolve => setTimeout(resolve, 60));
+        yield { ...close, stopReason };
+      } else yield end;
+    } };
+    const fresh = () => createAgentEngine({ modelPort, journal });
+    const limit = mode === "over limit" ? "budget_exceeded" : mode === "overflow" ? "context_overflow" : undefined;
+    let run = await fresh().open("r", { ...spec, tools, governance,
+      ...(limit && { limits: mode === "overflow" ? { softMaxInputTokensPerAttempt: 2 } : { softMaxTotalTokens: 4 } }) }, "input");
+    try {
+      await atCut.wait;
+      const cut = (await journal.snapshot("r"))!;
+      expect(cut.inFlightTurn).toMatchObject({ stopReason, attemptId: requests[0], budgetSettled: true });
+      expect([lookups, started, targets, cut.facts.filter(f => f.type === "tool_settled")]).toEqual([1, [], [], []]);
+      if (takeover) run = await fresh().resume("r", { tools, governance });
+      proceed.release();
+      const result = await run.waitForTerminal();
+      const allowed = stopReason === "tool_use" && !limit, failed = allowed && mode === "offline";
+      const executed = allowed && !failed;
+      expect(result.status).toBe(limit ? "limit_exceeded" : failed ? "failed" : "completed");
+      if (failed) expect(result.error?.message).toBe("cannot locate target");
+      expect(started).toEqual(executed ? [takeover ? 2 : 1] : []);
+      if (executed) {
+        expect(targets.length).toBeGreaterThan(1);
+        for (const bound of targets) expect(bound).toEqual(["test:current"]);
+      } else expect(targets).toEqual(failed ? [["domain:test:*"]] : []);
+      expect(result.settlements).toMatchObject([executed ? { status: "ok", executionStarted: true } :
+        failed ? { status: "error", notStartedReason: "dispatch_failed" } :
+        { status: "cancelled", notStartedReason: limit ?? "truncated_before_turn_end" }]);
+      deliveries.push(result.settlements[0]!.content);
+      const snapshot = (await journal.snapshot("r"))!;
+      expect(snapshot.facts.filter(f => f.type === "approval_requested")).toHaveLength(0);
+      expect(snapshot.facts.filter(f => f.type === "tool_dispatched")).toHaveLength(executed ? 1 : 0);
+      expect(snapshot.facts.filter(f => f.type === "tool_settled")).toMatchObject([
+        { settlement: { callKey: result.settlements[0]!.callKey, status: result.settlements[0]!.status } },
+      ]);
+      expect(results).toEqual(failed || limit ? [[]] : [[], ["save"]]);
+      expect(requests.map(id => id.split(":step-").at(-1))).toEqual(failed || limit ? ["1:try-0"] : ["1:try-0", "2:try-0"]);
+      expect(result.usage.totalInputTokens).toBe(failed || limit ? 3 : 6);
+      expect(snapshot.items.flatMap(item => item.kind === "assistant_turn" ? [item.attemptId] : [])).toEqual(requests);
+      expect(snapshot.facts.flatMap(f => f.type === "budget_updated" && f.usageDelta ? [f.attemptId] : [])).toEqual(requests);
+      if (!allowed) expect(lookups).toBe(1);
+    } finally { proceed.release(); late.release(); }
+  }
+  expect(deliveries[0]).toEqual(deliveries[1]);
+});
+
+it("preserves a failed admission across a claim at its first published settlement", async () => {
+  const journal = new MemoryJournal(), receipt = gate(), release = gate();
+  const execute = vi.fn(async () => "must not start");
+  const tools: EngineToolSpec[] = [
+    { ...base, name: "save", resolveResources() { throw Error("unavailable"); }, execute },
+    { ...base, name: "later", resolveResources: () => ["test:b"], execute },
+  ];
+  let requests = 0;
+  const modelPort: ModelPort = { ...done, async *stream() {
+    if (!requests++) { yield* call("save"); yield* call("later", 1); yield close; } else yield end;
+  } };
+  const append = journal.append.bind(journal);
+  vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+    const result = await append(...args);
+    if (args[3].some(e => e.kind === "fact" && e.event.type === "tool_settled")) {
+      receipt.release();
+      await release.wait;
+    }
+    return result;
+  });
+  const fresh = () => createAgentEngine({ journal, modelPort });
+  await fresh().open("r", { ...spec, tools }, "input");
+  try {
+    await receipt.wait;
+    expect((await journal.snapshot("r"))!.facts.filter(f => f.type === "tool_settled")).toMatchObject([
+      { settlement: { status: "error", notStartedReason: "dispatch_failed" } },
+    ]);
+    const next = await fresh().resume("r", { tools });
+    release.release();
+    expect(await next.waitForTerminal()).toMatchObject({
+      status: "failed", error: { message: "unavailable" }, usage: { totalInputTokens: 3 },
+      settlements: [{ status: "error", notStartedReason: "dispatch_failed" },
+        { status: "cancelled", notStartedReason: "cancelled_before_dispatch" }],
+    });
+    expect(requests).toBe(1);
+    expect(execute).not.toHaveBeenCalled();
+  } finally { release.release(); }
+});
+
+it.each(["success", "failure"])("uses the preview only as a source barrier through approval and compaction (%s)", async mode => {
+  const rootDir = await createTempDir("target-preview"), journal = new FileTransactionalJournal({ rootDir });
+  const outside = gate(), scoped = gate(), tail = gate(), started: string[] = [];
+  let closed = false, approved = false, requests = 0;
+  const tools: EngineToolSpec[] = ["save", "same", "other", "outside", "later"].map(name => ({
+    ...base, name, effectClass: name === "save" || name === "later" ? "stateful_local" : "pure_read",
+    conflictDomain: name === "outside" ? "logs" : "test",
+    resolveResources() {
+      if (name === "save" && mode === "failure" && !closed) throw Error("preview unavailable");
+      if (name === "later" && !approved) throw Error("unavailable before approval");
+      return [name === "other" ? "test:b" : name === "outside" ? "logs:a" : "test:a"];
+    },
+    async execute() {
+      started.push(name);
+      if (name === "outside") outside.release();
+      if (name === "other") scoped.release();
+      return name;
+    },
+  }));
+  const governance = { policyGate: new DefaultPolicyGate({
+    allowedTools: tools.map(t => t.name), approvalRequiredTools: ["save"],
+  }) };
+  const modelPort: ModelPort = { ...done, async *stream() {
+    if (requests++) { yield end; return; }
+    for (const [i, tool] of tools.entries()) yield* call(tool.name, i);
+    await tail.wait;
+    closed = true;
+    yield close;
+  } };
+  const owner = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  const run = await owner.open("r", { ...spec, tools, governance }, "input");
+  try {
+    await outside.wait;
+    if (mode === "success") await scoped.wait;
+    expect([...started].sort()).toEqual(mode === "success" ? ["other", "outside"] : ["outside"]);
+  } finally { tail.release(); }
+  for await (const { event } of owner.observe(run)) {
+    if (event.type === "run_parked" || event.type === "run_terminal") break;
+  }
+  const parked = (await journal.getParkedState("r"))!;
+  expect(parked.pendingApprovals).toMatchObject([{ toolName: "save", targetResources: ["test:a"] }]);
+  expect(parked.deferredCalls).toMatchObject([
+    { toolName: "same", targetResources: ["test:a"] }, { toolName: "later", targetResources: [] },
+  ]);
+  expect([...started].sort()).toEqual(["other", "outside"]);
+  await journal.compactRun("r");
+  const peer = createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false });
+  const requestId = parked.pendingApprovals[0]!.ticket.requestId;
+  approved = true;
+  await peer.submit("r", "ok", { type: "approval_decision", requestId, approved: true });
+  const result = await (await peer.resume("r", { tools, governance })).waitForTerminal();
+  expect(result.status).toBe("completed");
+  expect(started.slice(2)).toEqual(["save", "same", "later"]);
+  expect(result.settlements.map(s => [s.toolName, s.status])).toEqual(tools.map(t => [t.name, "ok"]));
+  expect(requests).toBe(2);
+}, 15000);
+
+it.each(["direct", "turn", "park", "leaf", "wrapper", "edit", "edit claim"])(
+  "pairs the failed nested start and cancels its suffix across %s", async route => {
+    const edited = route.startsWith("edit"), approval = edited || route === "park";
+    const rootDir = approval || route === "leaf" ? await createTempDir("nested-location") : undefined;
+    const journal = rootDir ? new FileTransactionalJournal({ rootDir }) : new MemoryJournal();
+    const reached = gate(), release = gate(), names = ["first", "missing", "suffix"], starts: string[] = [];
+    const tools: EngineToolSpec[] = names.map(name => ({ ...base, name,
+      resolveResources(args) {
+        if (name === "missing" && (!edited || args.changed)) throw Error("location failed");
+        return ["test:" + name];
+      },
+      async execute() { starts.push(name); return name; },
+    }));
+    let requests = 0, held = false;
+    const append = journal.append.bind(journal);
+    vi.spyOn(journal, "append").mockImplementation(async (...args) => {
+      const receipt = await append(args[0], args[1], args[2], args[3]);
+      if (!held && args[3].some(e => route === "turn" ? e.kind === "in_flight_turn" && e.state?.budgetSettled :
+        e.kind === "fact" && e.event.type === "tool_settled" &&
+        e.event.settlement.toolName === (route === "leaf" || route === "edit claim" ? "missing" : "run_tool_batch"))) {
+        held = true;
+        reached.release();
+        await release.wait;
+      }
+      return receipt;
+    });
+    const modelPort: ModelPort = { ...done, async *stream() {
+      if (requests++) return yield end;
+      const key = { sourceIndex: 0, providerCallId: "batch" };
+      yield { type: "tool_call_start", name: "run_tool_batch", ...key };
+      yield { type: "tool_call_delta", ...key, argsFragment: JSON.stringify({ calls: names.map(name => ({ name, args: {} })) }) };
+      yield { type: "tool_call_end", ...key };
+      yield close;
+    } };
+    const policyGate = new DefaultPolicyGate({
+      allowedTools: [...names, "run_tool_batch"], approvalRequiredTools: approval ? [edited ? "missing" : "first"] : [],
+    });
+    const bindings = () => ({ tools, governance: { policyGate }, toolVisibilityStrategy: createCodeModeOrchestrationStrategy({ policyGate }) });
+    const fresh = () => createAgentEngine({ modelPort, journal: rootDir ? new FileTransactionalJournal({ rootDir }) : journal,
+      autoResumeParked: false });
+    const owner = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+    let handle = await owner.open("r", { ...spec, ...bindings() }, "i");
+    try {
+      if (approval && journal instanceof FileTransactionalJournal) {
+        for await (const { event } of owner.observe(handle)) {
+          if (event.type === "run_parked" || event.type === "run_terminal") break;
+        }
+        const requestId = (await journal.getParkedState("r"))!.pendingApprovals[0]!.ticket.requestId;
+        await journal.compactRun("r");
+        const peer = route === "edit claim" ? owner : fresh();
+        await peer.submit("r", "vote", { type: "approval_decision", requestId, approved: true,
+          ...(edited && { editedArgs: { changed: true } }) });
+        handle = await peer.resume("r", bindings());
+      }
+      if (route !== "direct" && (!approval || route === "edit claim")) {
+        await Promise.race([reached.wait, handle.waitForTerminal().then(() => { throw Error("missing cut"); })]);
+        if (journal instanceof FileTransactionalJournal) await journal.compactRun("r");
+        handle = await fresh().resume("r", bindings());
+      }
+    } finally { release.release(); }
+    const result = await handle.waitForTerminal();
+    expect(starts).toEqual(["first"]);
+    expect(requests).toBe(1);
+    expect(result).toMatchObject({ status: "failed", error: { message: "location failed" }, usage: { totalInputTokens: 3 },
+      settlements: [{ toolName: "run_tool_batch", status: "error", executionStarted: true }] });
+    const fact = (await journal.snapshot("r"))!.facts.flatMap(f => f.type === "tool_settled" ? [f.settlement] : []);
+    expect(fact.map(s => [s.toolName, s.status])).toEqual([
+      ["first", "ok"], ["missing", "error"], ["suffix", "cancelled"], ["run_tool_batch", "error"],
+    ]);
+    const block = result.settlements[0]!.content[0]!;
+    expect(JSON.parse(block.type === "text" ? block.text : "")).toMatchObject({ results: [
+      { name: "first", status: "ok", output: "first" },
+      { name: "missing", status: "error", notStartedReason: "dispatch_failed", output: "location failed" },
+      { name: "suffix", status: "cancelled", notStartedReason: "cancelled_before_dispatch" },
+    ] });
+  }, 15000);
+
+it.each(["memory", "file"] as const)("keeps progress at its committed cursor for a lagging %s reader", async backing => {
+  const journal = backing === "file" ? new FileTransactionalJournal({ rootDir: await createTempDir("slow-events") }) : undefined;
+  const start = gate();
+  const requests: string[] = [];
+  let late!: () => void;
+  const engine = createAgentEngine({ journal, modelPort: { ...done, async *stream({ attemptId }) {
+    await start.wait;
+    requests.push(attemptId);
+    if (requests.length === 1) {
+      yield* call("read");
+      yield { type: "reasoning_delta", text: "first" };
+      yield { type: "reasoning_end", block: { type: "reasoning", origin: target } };
+      yield close;
+    } else {
+      late();
+      yield { type: "reasoning_delta", text: "next" };
+      yield { type: "reasoning_end", block: { type: "reasoning", origin: target } };
+      yield { type: "text_delta", text: "a" };
+      yield { type: "text_delta", text: "a" };
+      yield end;
+    }
+  } } });
+  const handle = await engine.open("r", { ...spec, exposeRawReasoningProgress: true, tools: [{
+    ...base, name: "read", effectClass: "pure_read", async execute(_, ctx) {
+      ctx.emitProgress!("inside");
+      late = () => ctx.emitProgress!("after");
+      return "ok";
+    },
+  }] }, "i");
+  const iterator = engine.observe(handle)[Symbol.asyncIterator]();
+  const opening = await iterator.next();
+  expect(opening.value).toMatchObject({ cursor: 1, event: { type: "run_opened" } });
+  start.release();
+  expect((await handle.waitForTerminal()).status).toBe("completed");
+  const frames: string[] = [], tools: string[] = [], facts = [opening.value.event];
+  for await (const { event, cursor } of { [Symbol.asyncIterator]: () => iterator }) {
+    if (event.channel === "fact") {
+      facts.push(event);
+      if (event.type === "turn_committed") frames.push(event.attemptId);
+      else if (event.type === "tool_dispatched" || event.type === "tool_settled") tools.push(event.type);
+      else if (event.type === "run_terminal") frames.push(event.type);
+    } else {
+      expect(event.progressGap).toBeFalsy();
+      if (event.type === "tool_progress") tools.push(event.delta);
+      else if (event.type !== "model_idle_warning") frames.push(event.text);
+    }
+    expect(cursor).toBe(facts.length);
+  }
+  expect(requests).toHaveLength(2);
+  expect(frames.join("")).toBe("first" + requests[0] + "nextaa" + requests[1] + "run_terminal");
+  expect(tools).toEqual(["tool_dispatched", "inside", "tool_settled"]);
+  expect(facts).toEqual((await handle.getSnapshot())!.facts);
+  const replay = [];
+  for await (const entry of engine.observe(handle, 1)) replay.push(entry);
+  expect(replay).toEqual(facts.slice(1).map((event, i) => ({ cursor: i + 2, event })));
+});
 
 it.each(["a", "b"])("publishes a ready result while %s is blocked and pairs in source order", async slow => {
   const held = gate(), journal = new MemoryJournal(), quick = slow === "a" ? "b" : "a";
@@ -197,7 +621,7 @@ it.each(["a", "b"])("publishes a ready result while %s is blocked and pairs in s
     if (event.type === "tool_settled") seen.push(event.settlement.toolName);
     if (event.type === "turn_committed") seen.push("paired-" + event.step);
   }
-  expect(seen).toEqual([quick, slow, "paired-1"]);
+  expect(seen).toEqual([quick, slow, "paired-1", "paired-2"]);
 });
 
 it.each(["normal", "absent", "lost", "query", "unknown", "cancel"])(
@@ -384,9 +808,9 @@ it.each(["memory", "file"])("makes the first shared charge recoverable on both w
   }
 });
 
-it.each(["settled", "in-flight"])("preserves pre-tail read activity across a claim (%s)", async mode => {
+it.each(["settled", "in-flight", "closed"])("preserves prior read activity across a claim (%s)", async mode => {
   const journal = new MemoryJournal(), entered = gate(), release = gate(), tail = gate(), activity: string[] = [];
-  const execute = vi.fn(async () => { entered.release(); if (mode === "in-flight") await release.wait; return "read"; });
+  const execute = vi.fn(async () => { entered.release(); if (mode !== "settled") await release.wait; return "read"; });
   const tools: EngineToolSpec[] = [{ ...base, effectClass: "pure_read", name: "read", execute }];
   const modelPort: ModelPort = { ...done, async *stream({ priorToolActivity }) {
     if (activity.push(priorToolActivity!) === 1) {
@@ -401,7 +825,11 @@ it.each(["settled", "in-flight"])("preserves pre-tail read activity across a cla
     await entered.wait;
     if (mode === "settled") await vi.waitFor(async () =>
       expect((await handle.getSnapshot())?.facts.some(f => f.type === "tool_settled")).toBe(true));
-    expect((await handle.getSnapshot())?.inFlightTurn).toBeUndefined();
+    if (mode === "closed") {
+      tail.release();
+      await vi.waitFor(async () => expect((await handle.getSnapshot())?.inFlightTurn?.stopReason).toBe("tool_use"));
+      await original.submit(handle, "stop-read", { type: "revoke_permission", toolName: "read" });
+    } else expect((await handle.getSnapshot())?.inFlightTurn).toBeUndefined();
     const claimed = await createAgentEngine({ journal, modelPort }).resume("r", { tools });
     const terminal = await claimed.waitForTerminal();
     expect(terminal.status).toBe("completed");
@@ -457,7 +885,7 @@ it.each([5, 8])("meters %i before a blocked payer and slow read can let another 
   const journal = new MemoryJournal(), reading = gate(), contacted = gate(), release = gate();
   const charges: string[] = [], requests: string[] = [];
   const budgetLease: BudgetLease = {
-    authorityId: "shared",
+    authorityId: crypto.randomUUID(),
     snapshot: () => ({ maxTotalTokens: 10, hardBudget: true, consumedTokens: 0, consumedCostMicros: 0,
       reservedPendingTokens: 0, reservedPendingCostMicros: 0 }),
     reserve: () => ({ granted: true, reservedTokens: 5 }),

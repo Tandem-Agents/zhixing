@@ -3,6 +3,7 @@
  * into `@zhixing-ai/agent-engine`'s narrow `ModelPort`.
  */
 
+import { chatInputUpperBound, copyChatRequest, ModelResponse, modelReading, modelStopReason, resolveManualThinkingBudgetConstraint, resolveModelInputCapabilities } from "@zhixing-ai/core/types";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -40,7 +41,7 @@ import {
   isResponseStreamInterrupted,
   providerRequestNeverSent,
 } from "@zhixing-ai/core/resilience";
-import { extractRetryAfterMs, normalizeUsage, type MeteredEvent } from "./adapters/protocol-helpers.js";
+import { extractRetryAfterMs } from "./adapters/protocol-helpers.js";
 import { computeSourceOriginKey } from "./resolve.js";
 
 const STATEFUL_CONTINUATION_PROTOCOLS = new Set<string>([
@@ -51,6 +52,7 @@ const STATEFUL_CONTINUATION_PROTOCOLS = new Set<string>([
 export interface CreateProviderModelPortOptions {
   /** Optional default thinking configuration injected into outgoing ChatRequest. */
   readonly thinking?: ThinkingConfig;
+  readonly beforeSend?: (request: ChatRequest) => Promise<void>;
   /** Host-owned full view. The measured projection is reused verbatim at dispatch. */
   readonly project?: (input: ChatRequest, summary?: string) => ChatRequest;
 }
@@ -62,10 +64,15 @@ export function createProviderModelPort(
   provider: LLMProvider,
   options: CreateProviderModelPortOptions = {},
 ): ModelPort {
-  const { protocol, sourceConnectionId = provider.id, sourceOriginKey } = provider;
+  const { protocol, sourceConnectionId = provider.id, sourceOriginKey, sourceAuthDomain } = provider;
   const chat = provider.chat.bind(provider);
+  const canSendImage = (target: ModelTargetDescriptor, hasImageUrl: boolean): boolean => resolveModelInputCapabilities({
+    model: target.model, providerModels: provider.models, overrides: provider.modelInputCapabilities,
+    protocol: target.protocol, admittedImages: target.supportedModalities?.includes("image") === true, hasImageUrl,
+  }).images;
   const matchesRoute = (target: ModelOrigin): boolean =>
     target.provider === sourceConnectionId && target.protocol === protocol &&
+    (sourceAuthDomain === undefined || sourceAuthDomain === target.authDomain) &&
     sourceOriginKey === computeSourceOriginKey(target.endpoint, target.protocol);
   const canContinue = (origin: ModelOrigin, target: ModelTargetDescriptor): boolean =>
     STATEFUL_CONTINUATION_PROTOCOLS.has(target.protocol) && matchesRoute(target) && isSameReasoningOrigin(origin, target);
@@ -77,21 +84,54 @@ export function createProviderModelPort(
   type MeasuredChat = PreparedModelInput & {
     readonly [view]: { readonly full: ChatRequest; readonly cut: number; readonly attemptId: string };
   };
+  const sendView = (request: ModelStreamRequest): ChatRequest => {
+    const { target, continuationToken } = request;
+    const verified = matchesRoute(target);
+    // Legacy providers without route metadata can still serve plain messages.
+    // A suffix on its own must never be sent to an unverified connection.
+    if ((sourceOriginKey !== undefined && !verified) ||
+        target.provider !== sourceConnectionId || (protocol !== undefined && protocol !== target.protocol) ||
+        (continuationToken && (!continuationToken.prefixDigest || !canContinue(continuationToken.origin, target)))) {
+      throw new Error("Model connection cannot serve the frozen target or continuation.");
+    }
+    const measured = (request.preparedInput as MeasuredChat | undefined)?.[view];
+    if (project && (!measured || measured.attemptId !== request.attemptId ||
+        request.maxOutputTokens > measured.full.maxTokens! ||
+      request.maxOutputTokens < (request.preparedInput?.minOutputTokens ?? 1) || (continuationToken && !measured.cut))) {
+      throw new Error("The request has no matching measured send view.");
+    }
+    return measured ? {
+      ...measured.full, maxTokens: request.maxOutputTokens, abortSignal: request.abortSignal,
+      ...(continuationToken && {
+        messages: measured.full.messages.slice(measured.cut),
+        previousResponseId: continuationToken.responseId, invalidatedPrefixBeforeIndex: undefined,
+      }),
+    } : buildChatRequest(request, verified ? protocol : undefined, options.thinking, sourceAuthDomain);
+  };
+  const { beforeSend } = options;
   return {
     canContinue,
+    ...(beforeSend && { async beforeStream(request: ModelStreamRequest) {
+      await beforeSend(copyChatRequest(sendView(request)));
+    } }),
     ...(project && { countInputTokensUpperBound(request): MeasuredChat {
       const { target, continuationToken: prior } = request;
       const source = buildChatRequest({ ...request, continuationToken: undefined, abortSignal: new AbortController().signal },
-        matchesRoute(target) ? protocol : undefined, options.thinking);
+        matchesRoute(target) ? protocol : undefined, options.thinking, sourceAuthDomain);
       const assistant = prior && request.messages[prior.projectedItemCount - 1];
-      const expected = assistant?.role === "assistant" ? projectMessagesToCore([assistant], target, protocol)[0] : undefined;
+      const expected = assistant?.role === "assistant" ? projectMessagesToCore([assistant], target, protocol, sourceAuthDomain)[0] : undefined;
       const { abortSignal: _signal, previousResponseId: _id, ...projected } =
         project(source, request.messages[0]?.compactionSummary);
       const full = { ...structuredClone(projected), maxTokens: projected.maxTokens ?? request.maxOutputTokens };
       if (full.model !== target.model) throw new Error("A send view cannot replace its model.");
-      const { systemPrompt, messages, tools, toolChoice, inlineToolDeltas } = full;
-      const bytes = Buffer.byteLength(JSON.stringify({ systemPrompt, messages, tools, toolChoice, inlineToolDeltas }));
-      const tokenUpperBound = bytes + 64 + messages.length * 16 + ((tools?.length ?? 0) + (inlineToolDeltas?.length ?? 0)) * 32;
+      const { messages } = full;
+      // A host projection may add context not present in the canonical items.
+      for (const message of messages) for (const block of message.content) {
+        if (block.type === "image" && !canSendImage(target, block.source.type === "url"))
+          throw new CapabilityMismatchError("image", target.model, "The receiving model cannot accept the projected image.");
+      }
+      const tokenUpperBound = chatInputUpperBound(full, target.contextWindow);
+      const minOutputTokens = 1 + (resolveManualThinkingBudgetConstraint(protocol, full.model, full.thinking) ?? 0);
 
       // Canonical item offsets do not survive summary replacement, role coalescing
       // or an injected context. Locate the prior answer in the actual full view.
@@ -101,7 +141,7 @@ export function createProviderModelPort(
         at >= (full.invalidatedPrefixBeforeIndex ?? 0) && at + 1 < messages.length &&
         isDeepStrictEqual(messages[at], expected) && prior.inputDigest === inputDigest(full, at) ? at + 1 : 0;
       return {
-        tokenUpperBound, canContinue: cut > 0, maxOutputTokens: full.maxTokens,
+        tokenUpperBound, minOutputTokens, canContinue: cut > 0, maxOutputTokens: full.maxTokens,
         ...(stateful && { inputDigest: inputDigest(full, messages.length) }),
         [view]: { full, cut, attemptId: request.attemptId },
       };
@@ -112,51 +152,35 @@ export function createProviderModelPort(
       media: ContentAddressedMediaRef,
       target: ModelTargetDescriptor,
     ): boolean {
-      if (modality !== "image") {
-        return false;
-      }
-      if (media.inlineDataBase64) {
-        return true;
-      }
-      if (media.url && target.protocol !== "anthropic-messages") {
-        return true;
-      }
-      return false;
+      return modality === "image" && (media.inlineDataBase64 ? canSendImage(target, false) :
+        !!media.url && canSendImage(target, true));
     },
 
     async *stream(request: ModelStreamRequest): AsyncIterable<ModelStreamFrame> {
-      const { target, continuationToken } = request;
+      const { target } = request;
       const verified = matchesRoute(target);
-      // Legacy providers without route metadata can still serve plain messages.
-      // A suffix on its own must never be sent to an unverified connection.
-      if ((sourceOriginKey !== undefined && !verified) ||
-          target.provider !== sourceConnectionId || (protocol !== undefined && protocol !== target.protocol) ||
-          (continuationToken && (!continuationToken.prefixDigest || !canContinue(continuationToken.origin, target)))) {
+      let chatRequest: ChatRequest;
+      try { chatRequest = sendView(request); }
+      catch (error) {
         yield { type: "stream_error", undelivered: true, retryable: false,
-          error: new Error("Model connection cannot serve the frozen target or continuation.") };
+          error: error instanceof Error ? error : new Error(String(error)) };
         return;
       }
-      const measured = (request.preparedInput as MeasuredChat | undefined)?.[view];
-      if (project && (!measured || measured.attemptId !== request.attemptId ||
-          measured.full.maxTokens !== request.maxOutputTokens || (continuationToken && !measured.cut))) {
-        yield { type: "stream_error", undelivered: true, retryable: false,
-          error: new Error("The request has no matching measured send view.") };
-        return;
-      }
-      const chatRequest: ChatRequest = measured ? {
-        ...measured.full, abortSignal: request.abortSignal,
-        ...(continuationToken && {
-          messages: measured.full.messages.slice(measured.cut),
-          previousResponseId: continuationToken.responseId, invalidatedPrefixBeforeIndex: undefined,
-        }),
-      } : buildChatRequest(request, verified ? protocol : undefined, options.thinking);
+      // Plain providers cannot contribute private state or continuation IDs.
+      // Check the original boundaries before projecting those fields away.
+      const plain = verified ? undefined : new ModelResponse();
       const sourceIndexByCallId = new Map<string, number>();
       let nextSourceIndex = 0;
-      const thinking = new Map<number | undefined, string>();
 
       try {
-        const events: AsyncIterable<MeteredEvent> = chat(chatRequest);
-        for await (const event of events) {
+        for await (const event of chat(chatRequest, request.observeUsage)) {
+          if (plain) {
+            plain.accept(event);
+            if (plain.error && event.type !== "error") {
+              yield { type: "stream_error", error: plain.error, retryable: false, usage: plain.reading };
+              return;
+            }
+          }
           const { outputIndex, frameSeq } = event;
           const meta = {
             ...(frameSeq !== undefined ? { frameSeq } : {}),
@@ -164,14 +188,17 @@ export function createProviderModelPort(
           };
           if (!verified && (event.type === "thinking_block_start" || event.type === "thinking_delta" ||
             event.type === "thinking_block_end")) continue;
-        if ("protocolState" in event && event.protocolState) {
+          if ("protocolState" in event && event.protocolState) {
             const state = event.protocolState;
             if (!verified || state.protocol !== protocol || state.sourceConnectionId !== sourceConnectionId ||
-                state.sourceOriginKey !== sourceOriginKey || state.sourceModel !== target.model) {
+                state.sourceAuthDomain !== sourceAuthDomain || state.sourceOriginKey !== sourceOriginKey || state.sourceModel !== target.model) {
               throw new Error("Unexpected source of private model state.");
             }
           }
           switch (event.type) {
+            case "usage":
+              yield event;
+              break;
             case "message_start": {
               yield {
                 type: "turn_start",
@@ -181,7 +208,6 @@ export function createProviderModelPort(
               break;
             }
             case "thinking_block_start": {
-              thinking.set(outputIndex, "");
               yield {
                 type: "reasoning_start",
                 ...meta,
@@ -189,7 +215,6 @@ export function createProviderModelPort(
               break;
             }
             case "thinking_delta": {
-              thinking.set(outputIndex, (thinking.get(outputIndex) ?? "") + event.thinking);
               yield {
                 type: "reasoning_delta",
                 ...meta,
@@ -199,12 +224,9 @@ export function createProviderModelPort(
             }
             case "thinking_block_end": {
               const signature = event.signature ?? event.protocolState?.signature;
-              const summaryText = thinking.get(outputIndex);
-              thinking.delete(outputIndex);
               const block: ReasoningBlock = {
                 type: "reasoning",
                 origin: pickModelOrigin(target),
-                ...(summaryText ? { summaryText } : {}),
                 ...(signature ? { signature } : {}),
                 ...(event.protocolState?.encryptedContent
                   ? { encryptedContent: event.protocolState.encryptedContent }
@@ -225,6 +247,7 @@ export function createProviderModelPort(
                 type: "text_delta",
                 ...meta,
                 text: event.text,
+                ...(event.refusal && { refusal: true as const }),
                 ...(event.blockId ? { blockId: event.blockId } : {}),
                 ...(event.protocolState?.phase ? { phase: event.protocolState.phase } : {}),
                 ...(event.protocolState?.itemId ? { itemId: event.protocolState.itemId } : {}),
@@ -276,8 +299,8 @@ export function createProviderModelPort(
               yield {
                 type: "turn_end",
                 ...meta,
-                stopReason: event.rawStopReason ?? event.stopReason,
-                usage: event.attemptUsage ?? normalizeUsage(event.usage, event.usageAuthoritative),
+                stopReason: modelStopReason(event),
+                usage: modelReading(event),
                 ...(verified && event.responseId ? { responseId: event.responseId } : {}),
               };
               break;
@@ -285,7 +308,7 @@ export function createProviderModelPort(
             case "error": {
               yield {
                 ...toStreamErrorFrame(event.error, event.frameSeq),
-                ...(event.attemptUsage ? { usage: { ...event.attemptUsage, authoritative: false } } : {}),
+                ...(event.attemptUsage && { usage: modelReading(event) }),
               };
               break;
             }
@@ -311,8 +334,9 @@ function buildChatRequest(
   request: ModelStreamRequest,
   protocol: LLMProvider["protocol"],
   thinking?: ThinkingConfig,
+  sourceAuthDomain?: string,
 ): ChatRequest {
-  const messages = projectMessagesToCore(request.messages, request.target, protocol);
+  const messages = projectMessagesToCore(request.messages, request.target, protocol, sourceAuthDomain);
   const tools = request.tools.map(toCoreToolSpec);
   const inlineToolDeltas = request.inlineToolDeltas?.map(toCoreInlineToolDelta);
 
@@ -356,6 +380,7 @@ function projectMessagesToCore(
   messages: readonly ProjectedModelMessage[],
   target: ModelTargetDescriptor,
   protocol: LLMProvider["protocol"],
+  sourceAuthDomain?: string,
 ): Message[] {
   const out: Message[] = [];
 
@@ -373,6 +398,7 @@ function projectMessagesToCore(
           protocolState = {
             protocol: "openai-responses",
             sourceConnectionId: block.origin.provider,
+            ...(sourceAuthDomain && { sourceAuthDomain }),
             sourceOriginKey: computeSourceOriginKey(block.origin.endpoint, protocol),
             sourceModel: block.origin.model,
             ...(block.phase ? { phase: block.phase } : {}),
@@ -391,6 +417,7 @@ function projectMessagesToCore(
         const protocolState: ThinkingProtocolState = {
           protocol,
           sourceConnectionId: block.origin.provider,
+          ...(sourceAuthDomain && { sourceAuthDomain }),
           sourceOriginKey: computeSourceOriginKey(block.origin.endpoint, protocol),
           sourceModel: block.origin.model,
           payloadVersion: 1,
