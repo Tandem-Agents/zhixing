@@ -2,35 +2,132 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
-import { terminalSelectionActions } from '../selection.js';
+import { describe, expect, it, vi } from 'vitest';
+import { chooseTerminalSelection, terminalSelectionActions } from '../selection.js';
+import { projectTerminalConfirmation, resolveTerminalConfirmation } from '../confirmation.js';
+import * as assist from '../../runtime/workscene-create-assist.js';
 
 // Run the production publisher/selection owner with only its transport replaced.
 // In-flight history and IPC delivery are independently controlled at real awaits.
 const source = ts.createSourceFile('application.ts', readFileSync(new URL('../application.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
 const owner = source.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'TerminalApplication')!;
-const methods = ['#publish', '#dropHandoff', '#toUi', '#ownsPage', '#choosePage', '#chooseModelPage', '#runModelCommand', '#invalidateAuxiliary', '#publishHistoryView', '#offlineHistoryPage'].map(name => {
+const methods = ['#publish', '#dropHandoff', '#toUi', '#ownsPage', '#choosePage', '#chooseModelPage', '#runModelCommand', '#invalidateAuxiliary', '#publishHistoryView', '#offlineHistoryPage',
+  '#selectionFlow', '#createScene', '#createSceneInner', '#interrupt', '#action', '#drainConfirmations'].map(name => {
   const method = owner.members.find(node => ts.isMethodDeclaration(node) && node.name.getText(source) === name);
   if (!method) throw Error(`Missing production method ${name}`);
-  return method.getText(source).replace(/#/gu, '');
+  return method.getText(source).replace(/#/gu, '').replace("import('../runtime/workscene-create-assist.js')", 'assist');
 }).join('\n');
-const Fixture = new Function('randomUUID', 'terminalSelectionActions', 'terminalEnvironment', 'AsyncLocalStorage', ts.transpile(`class Fixture {
+const Fixture = new Function('randomUUID', 'terminalSelectionActions', 'terminalEnvironment', 'AsyncLocalStorage',
+  'assist', 'chooseTerminalSelection', 'projectTerminalConfirmation', 'resolveTerminalConfirmation', ts.transpile(`class Fixture {
   abort = new AbortController(); generation = 0; mainView = {kind:'conversation',title:'chat',connected:true};
   uiOpen = true; uiReady = Promise.resolve(); commandScope = new AsyncLocalStorage();
   selectionDepth = 0;
-  drainConfirmations() {};
+  args = []; pendingConfirmations = new Set();
   resumeNoticeDisplay() {};
   ensureModelBinding() { return Promise.resolve(); }
   localView = { refresh: async () => ({}) };
-  async selectionFlow(operation) { this.selectionDepth++; try { return await operation(); } finally { this.selectionDepth--; this.drainConfirmations(); } }
   ${methods}
-} return Fixture;`, { target: ts.ScriptTarget.ES2022 }))(randomUUID, terminalSelectionActions, (localView: any) => localView?.environment, AsyncLocalStorage);
+} return Fixture;`, { target: ts.ScriptTarget.ES2022 }))(randomUUID, terminalSelectionActions, (localView: any) => localView?.environment,
+  AsyncLocalStorage, assist, chooseTerminalSelection, projectTerminalConfirmation, resolveTerminalConfirmation);
+function holdDelivery() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
 function fixture() {
   const target = new Fixture(), views: any[] = [];
   target.channel = { send: async (message: any) => { views.push(message.view); } };
   return { target, views };
 }
 describe('foreground terminal page ownership', () => {
+  it.each(['interrupt', 'expire', 'clarify', 'fallback', 'invalidate', 'allow', 'decline', 'receipt'])(
+    'releases the workscene page and admits the next confirmation on %s', async mode => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const { target } = fixture();
+      const sent: any[] = [];
+      target.channel.send = async (message: any) => { sent.push(message); };
+      const approved = mode === 'allow' || mode === 'receipt';
+      target.workscene = { list: async () => [], create: vi.fn(async (name: string) => {
+        if (mode === 'receipt') await target.interrupt();
+        return { name };
+      }) };
+      target.management = { llmComplete: vi.fn(async () => {
+        if (mode === 'fallback') throw Error('unavailable');
+        if (mode === 'clarify') return '{"final":{"kind":"ask","question":"名称？"}}';
+        if (target.workscene.create.mock.calls.length) return '{"final":{"kind":"created"}}';
+        return '{"call":{"tool":"workscene_create","input":{"name":"写作"}}}';
+      }) };
+      target.confirmations = {
+        readPending: async (id: string, project: (request: unknown) => unknown) => project({
+          id, display: { title: '下一笔', body: { kind: 'generic', summary: '下一笔操作' } },
+          options: [{ kind: 'allow-once', label: '允许一次' }],
+        }),
+        resolve: vi.fn(),
+      };
+      const delivered = vi.fn();
+      try {
+        const task = target.selectionFlow(() => target.createScene('写作', () => {})).then(delivered);
+        await vi.advanceTimersByTimeAsync(1);
+        const page = sent.at(-1)?.view;
+        const field = mode === 'clarify' || mode === 'fallback';
+        expect(page?.field?.id).toBe(field ? 'scene-input' : undefined);
+        if (!field) expect(page?.initialItemId).toBe('option:create');
+        expect(target.selection.id).toBe(page.requestId);
+        target.pendingConfirmations.add('next');
+        target.drainConfirmations();
+        expect(target.confirmations.resolve).not.toHaveBeenCalled();
+        if (approved || mode === 'decline') {
+          await target.action({ kind: 'selection', requestId: page.requestId, itemId: approved ? 'option:create' : 'option:cancel' });
+        } else if (mode === 'invalidate') target.invalidateAuxiliary();
+        else if (mode === 'interrupt') await target.interrupt();
+        else if (field) await target.action({ kind: 'abort' });
+        await vi.advanceTimersByTimeAsync(mode === 'expire' ? 300_000 : 100);
+        expect(delivered).toHaveBeenCalledWith(approved ? '写作' : undefined);
+        await task;
+        expect(target.selectionDepth).toBe(0);
+        expect(target.sceneCreateAbort).toBeUndefined();
+        expect(sent.filter(m => m.type === 'invalidate' && m.requestId === page.requestId))
+          .toHaveLength(approved || mode === 'decline' ? 0 : 1);
+        const next = sent.at(-1)?.view;
+        expect(next).toMatchObject({ kind: 'confirmation', title: '下一笔' });
+        await expect(target.action({ kind: 'selection', requestId: page.requestId, itemId: 'option:create' }))
+          .rejects.toThrow('terminal-selection-expired');
+        await target.action({ kind: 'confirmation', requestId: next.requestId, action: 'option:decision:0' });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(target.confirmations.resolve).toHaveBeenCalledWith('next', { kind: 'allow-once' });
+        expect(target.selection).toBeUndefined();
+        expect(target.workscene.create).toHaveBeenCalledTimes(approved ? 1 : 0);
+      } finally {
+        target.abort.abort();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(['publish', 'activate'])('releases a failed %s without invalidating a later page', async cut => {
+    const { target } = fixture();
+    const controller = new AbortController();
+    const page = { kind: 'selection', title: '创建工作场景' };
+    const send = vi.fn(async (message: any) => {
+      if (cut === 'publish' && message.view?.title === page.title) throw Error('publish failed');
+    });
+    target.channel.send = send;
+    await expect(target.choosePage(page, {
+      signal: controller.signal,
+      onActive: () => { throw Error('activate failed'); },
+    })).rejects.toThrow(cut + ' failed');
+    expect(target.selection).toBeUndefined();
+    const next = target.choosePage({ kind: 'selection', title: '下一笔', choices: [{ id: 'return', label: '返回' }] });
+    await target.publishing;
+    const nextId = target.selection.id;
+    controller.abort();
+    expect(target.selection.id).toBe(nextId);
+    await target.action({ kind: 'selection', requestId: nextId, itemId: 'return' });
+    await expect(next).resolves.toMatchObject({ itemId: 'return' });
+    expect(send.mock.calls.filter(([m]) => m.type === 'invalidate')).toHaveLength(1);
+  });
+
   it('retains a WORK input page and its response target when history finishes in the background', async () => {
     const { target, views } = fixture();
     const response = target.choosePage({kind:'selection',title:'WORK',field:{id:'name',label:'名字',value:'',secret:false},choices:[{id:'save',label:'保存'}]});
@@ -95,7 +192,7 @@ describe('foreground terminal page ownership', () => {
     expect(views.at(-1).connectionState).toBeUndefined();
   });
   it('rechecks ownership of an already queued main update before delivering it', async () => {
-    const { target, views } = fixture(), delivery = Promise.withResolvers<void>();
+    const { target, views } = fixture(), delivery = holdDelivery();
     target.channel.send = async (message: any) => { views.push(message.view); await delivery.promise; };
     const pending = target.publish(target.mainView);
     void target.publishHistoryView();
@@ -199,7 +296,7 @@ describe('foreground terminal page ownership', () => {
         return {};
       },
     };
-    const transitionGate = Promise.withResolvers<void>();
+    const transitionGate = holdDelivery();
     target.modelCommand = {
       invalidate() {},
       async run() {
@@ -267,7 +364,7 @@ describe('foreground terminal page ownership', () => {
 
   it('drops queued conversation frames when /model claims foreground and blocks late chooseModelPage after invalidation/disconnect', async () => {
     const { target, views } = fixture();
-    const firstSend = Promise.withResolvers<void>();
+    const firstSend = holdDelivery();
     let blockSend = true;
     target.channel.send = async (message: any) => {
       if (message.type === 'view') views.push(message.view);
@@ -277,7 +374,7 @@ describe('foreground terminal page ownership', () => {
     // Queue a second conversation update while initial frame is in flight
     void target.publish({ ...target.mainView, message: 'queued-stale-conversation' });
 
-    const gate = Promise.withResolvers<void>();
+    const gate = holdDelivery();
     let secondChooseOutcome: any;
     target.modelCommand = {
       invalidate() {},

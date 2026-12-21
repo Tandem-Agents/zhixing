@@ -13,6 +13,7 @@ import {
 import {
   RecoveredWorkspaceAdministrationOperationsError,
   WorkspaceAdministrationBusinessError,
+  WORKSPACE_CATALOG_RESET_IMPACT,
   WorkspaceAdministrationDurableLifecycleApplicationService,
   type WorkspaceAdministrationConsumptionCredential,
   type WorkspaceAdministrationApplication,
@@ -233,6 +234,16 @@ describe("LocalWorkspaceManagementHost", () => {
 
   it("recovers and confirms a completed legacy two-field control authorization", async () => {
     const home = await createTempDir("workspace-host-control-recovery");
+    const outbox = new LocalWorkspaceOperationOutbox({
+      rootDir: path.join(home, "runtime", "local-workspace-operation-outbox"),
+    });
+    const afterDispatch = new AbortController();
+    const prepare = outbox.prepare.bind(outbox);
+    vi.spyOn(outbox, "prepare").mockImplementationOnce(async input => {
+      const original = await prepare(input);
+      afterDispatch.abort();
+      return original;
+    });
     const lease = await acquireLocalWorkspaceOwner(home);
     const authorization = {
       deviceId: "device-a",
@@ -254,15 +265,25 @@ describe("LocalWorkspaceManagementHost", () => {
         remove: vi.fn(),
         reset: vi.fn(),
       }),
-      outbox: new LocalWorkspaceOperationOutbox({
-        rootDir: path.join(home, "runtime", "local-workspace-operation-outbox"),
-      }),
+      outbox,
     });
     try {
       await host.start();
+      const cancelled = new AbortController();
+      const waiting = new AbortController();
+      const unsent = callLocalWorkspaceHost(home, {
+        kind: "execute", input: { kind: "create", purpose: "control", displayName: "never", absolutePath: "C:\\never" },
+      }, waiting.signal);
+      waiting.abort();
+      await expect(unsent).rejects.toBe(waiting.signal.reason);
+      const prior = createLocalWorkspaceClient(home).authorizeForControl("cancelled", "C:\\other", cancelled.signal);
+      cancelled.abort();
+      await expect(prior).rejects.toBe(cancelled.signal.reason);
+      expect(await callLocalWorkspaceHost(home, { kind: "pending", afterSeq: 0 })).toMatchObject({ operations: [] });
       await expect(
-        createLocalWorkspaceClient(home).authorizeForControl("paper", "C:\\paper"),
+        createLocalWorkspaceClient(home).authorizeForControl("paper", "C:\\paper", afterDispatch.signal),
       ).resolves.toEqual(authorization);
+      expect(afterDispatch.signal.aborted).toBe(true);
       const pending = await callLocalWorkspaceHost(home, {
         kind: "pending",
         afterSeq: 0,
@@ -290,6 +311,10 @@ describe("LocalWorkspaceManagementHost", () => {
         ),
       ).resolves.toEqual([]);
       expect(recovered).toHaveBeenCalledTimes(1);
+      const next = createLocalWorkspaceClient(home);
+      await expect(next.authorizeForControl("next", "C:\\next")).resolves.toEqual(authorization);
+      await next.confirmDelivered();
+      expect((await outbox.pending()).operations).toEqual([]);
     } finally {
       await host.close();
       await lease.release();
@@ -313,6 +338,7 @@ describe("LocalWorkspaceManagementHost", () => {
         status: async () => ({ state: "healthy" as const, catalogGeneration: "catalog-a" }),
         previewReset: async (input: { expectedCatalogGeneration: string; impact: string }) => input,
         list: async () => [],
+        viewByReference: vi.fn(async () => null),
         viewByName,
         create: vi.fn(),
         authorizeForControl: vi.fn(async () => authorization),
@@ -428,6 +454,7 @@ describe("LocalWorkspaceManagementHost", () => {
         status: async () => ({ state: "healthy" as const, catalogGeneration: "catalog-a" }),
         previewReset: async (input: { expectedCatalogGeneration: string; impact: string }) => input,
         list: async () => [],
+        viewByReference: vi.fn(async () => null),
         viewByName,
         create: async ({ displayName, absolutePath }) => ({
           name: displayName,
@@ -686,7 +713,7 @@ describe("LocalWorkspaceManagementHost", () => {
 
   it("previews and confirms reset with the same durable identity", async () => {
     const home = await createTempDir("workspace-host-reset-preview");
-    const reset = vi.fn(async () => ({
+    const reset = vi.fn<TestWorkspaceApplications["reset"]>(async () => ({
       requestId: "request-a",
       confirmationDigest: "sha256:confirmation",
       previousCatalogGeneration: "catalog-a",
@@ -727,6 +754,11 @@ describe("LocalWorkspaceManagementHost", () => {
     try {
       await host.start();
       const client = createLocalWorkspaceClient(home);
+      await expect(callLocalWorkspaceHost(home, {
+        kind: "execute",
+        input: { kind: "reset", expectedCatalogGeneration: "catalog-a", impact: WORKSPACE_CATALOG_RESET_IMPACT },
+      })).rejects.toThrow("requires preview and confirmation");
+      expect(reset).not.toHaveBeenCalled();
       const preview = await client.previewReset("catalog-a");
       expect(decodeLocalWorkspaceResetPreview(encodeLocalWorkspaceResetPreview(preview)))
         .toEqual(preview);

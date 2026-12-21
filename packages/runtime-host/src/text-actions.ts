@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createAgentEngine, type ModelPort, type ProjectedModelMessage } from "@zhixing-ai/agent-engine";
+import { createAgentEngine, ExecutionStartRefusedError, type ModelPort, type ProjectedModelMessage } from "@zhixing-ai/agent-engine";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
 import {
   extractJsonObject,
   type TextActionOutcome,
@@ -34,6 +35,7 @@ export async function runTextActions<R>(
       const history = previousResults(request.messages);
       if (feedback) history.push(feedback);
       const prompt = buildPrompt(spec, history);
+      active.throwIfAborted();
       const decision = deps.consumeComplete
         ? await deps.consumeComplete(prompt, parseDecision, active)
         : parseDecision(await deps.complete(prompt, active));
@@ -67,7 +69,8 @@ export async function runTextActions<R>(
       };
     },
   };
-  const prompts = new Map<string, (signal: AbortSignal) => Promise<boolean>>();
+  // The text protocol proposes at most one action per response. Retain only its prompt.
+  let prompt: { requestId: string; ask: (signal: AbortSignal) => Promise<boolean> } | undefined;
   const engine = createAgentEngine({ modelPort });
   const id = randomUUID();
   const handle = await engine.open(
@@ -88,9 +91,9 @@ export async function runTextActions<R>(
             const tool = spec.tools.find((t) => t.name === ctx.toolName);
             if (!tool) return { decision: "deny", reason: "Unknown tool", policyRev: id };
             if (!tool.confirm) return { decision: "allow", policyRev: id };
-            const requestId = ctx.callKey;
+            const { callKey: requestId, args } = ctx;
             const confirm = tool.confirm;
-            prompts.set(requestId, (signal) => confirm({ ...ctx.args }, signal));
+            prompt = { requestId, ask: signal => confirm({ ...args }, signal) };
             return {
               decision: "require_approval",
               policyRev: id,
@@ -115,8 +118,8 @@ export async function runTextActions<R>(
         effectClass: tool.readOnly ? "pure_read" : "external",
         async execute(args, ctx) {
           const active = signal ? AbortSignal.any([signal, ctx.abortSignal]) : ctx.abortSignal;
-          active.throwIfAborted();
-          report(deps, { round, phase: "calling", tool: tool.name, input: args });
+          if (!active.aborted) report(deps, { round, phase: "calling", tool: tool.name, input: args });
+          if (active.aborted) throw new ExecutionStartRefusedError("cancelled_before_dispatch", "cancelled", "aborted");
           try {
             return truncate(stringify(await tool.run({ ...args }, active)));
           } catch (error) {
@@ -140,18 +143,24 @@ export async function runTextActions<R>(
         if (event.type === "run_terminal") break;
         if (event.type !== "approval_requested") continue;
         const { requestId, deadlineMs } = event.ticket;
-        const prompt = prompts.get(requestId);
-        const timeout = AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()));
-        const active = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        const ask = prompt?.requestId === requestId ? prompt.ask : undefined;
+        prompt = undefined;
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0 || signal?.aborted) continue;
+        // A silent UI cannot hold the observer. Expiry belongs to the engine, never submit it as a refusal.
+        const expiry = new AbortController();
+        const timer = setTimeout(() => expiry.abort(new DOMException("Approval expired", "TimeoutError")), remaining);
+        const active = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
         let approved = false;
         let reason: string | undefined;
         try {
-          active.throwIfAborted();
-          approved = !!(await prompt?.(active)) && !active.aborted;
+          approved = !!ask && await waitForRead(active, () => ask(active));
         } catch (error) {
           reason = truncate(error instanceof Error ? error.message : String(error));
+        } finally {
+          clearTimeout(timer);
         }
-        if (!signal?.aborted)
+        if (!active.aborted && Date.now() < deadlineMs)
           await engine.submit(handle, `decision:${requestId}`, {
             type: "approval_decision",
             requestId,

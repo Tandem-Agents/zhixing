@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
 import { buildWorksceneChangeSummary, normalizeSceneName, normalizeWorkdir, probeWorkdir } from "@zhixing-ai/core/workscene";
 import { runTextActions } from "@zhixing-ai/runtime-host/text-actions";
 import type { TextAction, TextActionProgress, TextActionRequest } from "@zhixing-ai/core/types";
@@ -27,20 +28,15 @@ export type WorksceneCreateAssistResult =
   | { readonly kind: "fallback"; readonly prefill: string; readonly reason: string };
 
 export interface WorksceneCreateAssistDeps {
-  readonly listScenes: () => Promise<readonly WorksceneCreateAssistScene[]>;
+  readonly listScenes: (signal?: AbortSignal) => Promise<readonly WorksceneCreateAssistScene[]>;
   readonly complete: (prompt: string, signal?: AbortSignal) => Promise<string>;
   readonly createWithLocalWorkspace: (
     name: string,
     absolutePath: string,
+    signal: AbortSignal,
   ) => Promise<WorksceneSummary>;
-  readonly create: (
-    name: string,
-    workspace?: { deviceId: string; bindingRef: string },
-  ) => Promise<WorksceneSummary>;
-  readonly confirm: (
-    proposal: WorksceneCreateProposal,
-    signal?: AbortSignal,
-  ) => Promise<boolean>;
+  readonly create: (name: string, signal: AbortSignal) => Promise<WorksceneSummary>;
+  readonly confirm: (proposal: WorksceneCreateProposal, signal: AbortSignal) => Promise<boolean>;
   readonly askUser: (question: string, signal?: AbortSignal) => Promise<string | null>;
   readonly onProgress?: (message: string, progress: TextActionProgress) => void;
 }
@@ -63,14 +59,18 @@ export async function runWorksceneCreateAssist(
   signal?: AbortSignal,
 ): Promise<WorksceneCreateAssistResult> {
   const prefill = firstInput.trim();
-  if (!prefill) return { kind: "cancelled" };
-  if (signal?.aborted) return { kind: "cancelled" };
+  if (!prefill || signal?.aborted) return { kind: "cancelled" };
 
-  const scenes = await deps.listScenes();
+  const read = <T>(request: () => Promise<T>) => waitForRead(signal, request).catch(error => {
+    if (signal?.aborted) return null;
+    throw error;
+  });
+  const scenes = await read(() => deps.listScenes(signal));
+  if (!scenes) return { kind: "cancelled" };
   const exchanges: Exchange[] = [{ role: "user", text: prefill }];
   let createdScene: WorksceneSummary | null = null;
-  let cancelled = false;
   const interaction = new AbortController();
+  const cancel = () => interaction.abort();
   const executionSignal = signal ? AbortSignal.any([signal, interaction.signal]) : interaction.signal;
 
   for (let clarificationCount = 0; clarificationCount <= MAX_CLARIFICATIONS; clarificationCount++) {
@@ -79,18 +79,22 @@ export async function runWorksceneCreateAssist(
       scenes,
       exchanges,
       getCreatedScene: () => createdScene,
-      isCancelled: () => cancelled,
       confirm: async (input, sig) => {
         if (createdScene) return true;
-        const proposal = await prepareCreateProposal(input);
-        sig.throwIfAborted();
-        if (await deps.confirm(proposal, sig)) return true;
-        cancelled = true;
-        interaction.abort();
-        return false;
+        // The one-shot creation ends with this ticket, even if the page never replies.
+        sig.addEventListener("abort", cancel, { once: true });
+        try {
+          const proposal = await prepareCreateProposal(input);
+          sig.throwIfAborted();
+          const approved = await deps.confirm(proposal, sig);
+          sig.throwIfAborted();
+          if (!approved) cancel();
+          return approved;
+        } finally {
+          sig.removeEventListener("abort", cancel);
+        }
       },
-      create: async (input, sig) => {
-        if (cancelled) return { ok: false, cancelled: true, message: '用户取消了本次创建' };
+      create: async (input, sig = executionSignal) => {
         if (createdScene) {
           return {
             ok: true,
@@ -101,10 +105,10 @@ export async function runWorksceneCreateAssist(
         }
 
         const proposal = await prepareCreateProposal(input);
-        sig?.throwIfAborted();
+        sig.throwIfAborted();
         const scene = proposal.workdir
-          ? await deps.createWithLocalWorkspace(proposal.name, proposal.workdir)
-          : await deps.create(proposal.name);
+          ? await deps.createWithLocalWorkspace(proposal.name, proposal.workdir, sig)
+          : await deps.create(proposal.name, sig);
         createdScene = scene;
         return {
           ok: true,
@@ -127,11 +131,10 @@ export async function runWorksceneCreateAssist(
     }, executionSignal);
 
     if (createdScene) return { kind: "created", scene: createdScene };
-    if (cancelled) return { kind: "cancelled" };
     if (result.kind === "error" && result.uncertain) throw new Error("创建结果尚未确认，请先在工作场景列表核实。");
+    if (executionSignal.aborted) return { kind: "cancelled" };
 
     if (result.kind === "error") {
-      if (signal?.aborted || result.reason === "aborted") return { kind: "cancelled" };
       return { kind: "fallback", prefill, reason: result.reason };
     }
     if (result.kind === "exhausted") {
@@ -148,8 +151,9 @@ export async function runWorksceneCreateAssist(
     if (clarificationCount === MAX_CLARIFICATIONS) {
       return { kind: "fallback", prefill, reason: "需要澄清的信息过多" };
     }
-    exchanges.push({ role: "assistant", text: result.result.question });
-    const answer = await deps.askUser(result.result.question, signal);
+    const { question } = result.result;
+    exchanges.push({ role: "assistant", text: question });
+    const answer = await read(() => deps.askUser(question, signal));
     const normalizedAnswer = answer?.trim();
     if (!normalizedAnswer) return { kind: "cancelled" };
     exchanges.push({ role: "user", text: normalizedAnswer });
@@ -203,7 +207,6 @@ interface CreateAssistSpecOptions {
   readonly scenes: readonly WorksceneCreateAssistScene[];
   readonly exchanges: readonly Exchange[];
   readonly getCreatedScene: () => WorksceneSummary | null;
-  readonly isCancelled: () => boolean;
   readonly confirm: NonNullable<TextAction["confirm"]>;
   readonly create: (
     input: Record<string, unknown>,
@@ -232,11 +235,7 @@ function createAssistSpec(opts: CreateAssistSpecOptions): TextActionRequest<Assi
     goal: buildGoal(opts.scenes, opts.exchanges),
     tools: [createTool],
     maxRounds: MAX_ROUNDS,
-    parseFinal: (payload) =>
-      parseFinal(payload, {
-        createdScene: opts.getCreatedScene(),
-        cancelled: opts.isCancelled(),
-      }),
+    parseFinal: (payload) => parseFinal(payload, opts.getCreatedScene()),
   };
 }
 
@@ -279,14 +278,14 @@ function formatSceneSnapshot(
 
 function parseFinal(
   payload: unknown,
-  state: { readonly createdScene: WorksceneSummary | null; readonly cancelled: boolean },
+  createdScene: WorksceneSummary | null,
 ): { ok: true; result: AssistFinal } | { ok: false; reason: string } {
   if (typeof payload !== "object" || payload === null) {
     return { ok: false, reason: "final 必须是对象，包含 kind 字段。" };
   }
   const rec = payload as Record<string, unknown>;
   if (rec.kind === "created") {
-    return state.createdScene
+    return createdScene
       ? { ok: true, result: { kind: "created" } }
       : { ok: false, reason: "还没有真实调用 workscene_create 成功，不能声称已创建。" };
   }
@@ -296,11 +295,8 @@ function parseFinal(
   if (rec.kind === "ask") {
     const question = typeof rec.question === "string" ? rec.question.trim() : "";
     if (!question) return { ok: false, reason: "ask 必须提供非空 question。" };
-    if (state.createdScene) {
+    if (createdScene) {
       return { ok: false, reason: "已经创建成功，请用 created 收尾。" };
-    }
-    if (state.cancelled) {
-      return { ok: false, reason: "用户已经取消，请用 cancelled 收尾。" };
     }
     return { ok: true, result: { kind: "ask", question } };
   }

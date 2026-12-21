@@ -19,6 +19,28 @@ function linkWithRequest(
 }
 
 describe("RpcManagementFacade", () => {
+  it.each(["connecting", "consuming"])("owns a late transport failure after synchronous cancellation while %s", async cut => {
+    const controller = new AbortController();
+    let fail!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => { fail = reject; });
+    const observed = vi.spyOn(pending, "then");
+    const stop = () => { controller.abort("leaving"); return pending; };
+    const request = vi.fn(async () => ({ cancelled: true }));
+    const facade = new RpcManagementFacade({
+      getClient: () => cut === "connecting"
+        ? stop()
+        : Promise.resolve({ consume: stop, request } as unknown as RpcClient),
+      onNotification: () => () => {},
+    });
+    const consume = vi.fn();
+    await expect(facade.llmConsume("fixture", consume, "main", controller.signal)).rejects.toThrow("aborted");
+    expect(consume).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(cut === "connecting" ? 0 : 1);
+    if (cut === "consuming") expect(request).toHaveBeenCalledWith("llm.cancel", { callId: expect.any(String) });
+    expect(observed).toHaveBeenCalled();
+    fail(Error("late transport result"));
+  });
+
   it("notifies only the original producer when the caller backs out",async()=>{
     const stop = new AbortController();
     const calls: {method:string;id:string}[] = [];

@@ -297,6 +297,7 @@ export function createWorksceneFromLocalWorkspaceAuthorization(
   sceneName: string,
   authorization: WorkspaceControlAuthorization,
   credential: WorkspaceAdministrationConsumptionCredential,
+  signal?: AbortSignal,
 ): Promise<WorksceneSummary> {
   return workscenes.create(
     sceneName,
@@ -305,6 +306,7 @@ export function createWorksceneFromLocalWorkspaceAuthorization(
       bindingRef: authorization.bindingRef,
     },
     worksceneCreateRequestIdForLocalWorkspace(credential),
+    signal,
   );
 }
 

@@ -20,6 +20,28 @@ const scene = {
 };
 
 describe("RpcWorksceneFacade", () => {
+  it.each(["list", "create"])("does not send a delayed %s after cancellation", async method => {
+    const gate = new AbortController();
+    const fake = makeFakeHostLink();
+    const facade = new RpcWorksceneFacade(fake.link);
+    const pending = method === "list"
+      ? facade.list(gate.signal)
+      : facade.create("写作", undefined, "workscene-create:pending", gate.signal);
+    gate.abort();
+    if (method === "list") await expect(pending).rejects.toBe(gate.signal.reason);
+    else await expect(pending).rejects.toMatchObject({ effectNotStarted: true, writerStopped: true });
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("waits for an issued creation receipt even when cancellation races the reply", async () => {
+    const gate = new AbortController();
+    const fake = makeFakeHostLink();
+    fake.setResponder(() => { gate.abort(); return scene; });
+    await expect(new RpcWorksceneFacade(fake.link).create("写作", undefined, "workscene-create:sent", gate.signal))
+      .resolves.toEqual(scene);
+    expect(fake.requests).toEqual([{ method: "workscene.create", params: { name: "写作", requestId: "workscene-create:sent" } }]);
+  });
+
   it("queries task references and stops only the selected root using a stable request id", async () => {
     const fake = makeFakeHostLink();
     const task = { conversationId: "main-1", runId: "run-1", goal: "报告" };

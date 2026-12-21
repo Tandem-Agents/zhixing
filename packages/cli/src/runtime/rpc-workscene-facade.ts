@@ -8,6 +8,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
+import { OperationNotSubmitted } from "../serve/operation-receipt.js";
 import type {
   WorksceneEnterResult,
   WorksceneListResult,
@@ -29,9 +31,10 @@ export class RpcWorksceneFacade {
   }
 
   /** 场景候选列表(/work 选择器数据源)。 */
-  async list(): Promise<WorksceneSummary[]> {
-    const client = await this.link.getClient();
-    const result = await client.request<WorksceneListResult>("workscene.list");
+  async list(signal?: AbortSignal): Promise<WorksceneSummary[]> {
+    const client = await waitForRead(signal, () => this.link.getClient());
+    signal?.throwIfAborted();
+    const result = await client.request<WorksceneListResult>("workscene.list", undefined, signal && { signal });
     return result.scenes;
   }
 
@@ -40,8 +43,18 @@ export class RpcWorksceneFacade {
     name: string,
     workspace?: { deviceId: string; bindingRef: string },
     requestId = `workscene-create:${randomUUID()}`,
+    signal?: AbortSignal,
   ): Promise<WorksceneSummary> {
-    const client = await this.link.getClient();
+    // Only connection setup is disposable. Once sent, the original receipt still matters.
+    let client;
+    try {
+      client = await waitForRead(signal, () => this.link.getClient());
+      signal?.throwIfAborted();
+    } catch (error) {
+      // With a workspace the preceding authorization may already have committed.
+      if (!workspace && signal?.aborted) throw new OperationNotSubmitted("已取消创建工作场景");
+      throw error;
+    }
     return client.request<WorksceneSummary>("workscene.create", {
       name,
       ...(workspace ? { workspace } : {}),

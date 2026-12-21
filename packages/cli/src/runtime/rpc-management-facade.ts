@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
  */
 
 import type { ChannelStatus } from "@zhixing-ai/core/channels";
+import { waitForRead } from "@zhixing-ai/core/interrupt";
 import type { BackupRecoveryPublicStatus } from "@zhixing-ai/core/backup-recovery/application";
 import type {
   TrustAdministrationRule,
@@ -432,7 +433,11 @@ export class RpcManagementFacade {
   async #completion<T>(prompt: string, read: (result: { text: string }) => T,
     role?: "main" | "light", signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
-    const client = signal ? await abortable(this.link.getClient(), signal) : await this.link.getClient();
+    const wait = <R>(read: () => Promise<R>) => waitForRead(signal, read).catch(error => {
+      if (signal?.aborted && error === signal.reason && !(error instanceof Error)) throw new Error("aborted");
+      throw error;
+    });
+    const client = await wait(() => this.link.getClient());
     signal?.throwIfAborted();
     const request = { prompt, role, callId: randomUUID() };
     let received = false;
@@ -442,10 +447,9 @@ export class RpcManagementFacade {
       return read(result);
     };
     try {
-      const result = client.consume
+      return await wait(() => client.consume
         ? client.consume<{ text: string }, T>("llm.complete", request, project, { signal })
-        : client.request<{ text: string }>("llm.complete", request, { signal }).then(project);
-      return await (signal ? abortable(result, signal) : result);
+        : client.request<{ text: string }>("llm.complete", request, { signal }).then(project));
     } catch (error) {
       // RPC transport interruption retires its local request. Stop the original
       // producer on that connection too, including a lost or timed-out reply.
@@ -454,30 +458,6 @@ export class RpcManagementFacade {
       throw error;
     }
   }
-}
-
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortError(signal));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(abortError(signal));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
-function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error("aborted");
 }
 
 function decodeDutyMigrationTargets(input: unknown): DutyMigrationTarget[] {

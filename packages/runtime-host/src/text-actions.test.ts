@@ -1,6 +1,6 @@
 /**
  * 轻量工具循环测试 —— 全程注入 mock（complete / 工具 / onProgress），无真网、无真 LLM、
- * 无定时器。覆盖六类路径：done / 护栏自愈 / exhausted / 解析容错 / 工具错误回灌 / 框架级错误，
+ * 时限由虚拟时钟控制。覆盖六类路径：done / 护栏自愈 / exhausted / 解析容错 / 工具错误回灌 / 框架级错误，
  * 外加 abort 与进度。
  */
 
@@ -29,6 +29,53 @@ function spec(
 }
 
 describe("runTextActions", () => {
+  it.each(["abort", "expire"])("releases a silent approval on %s and ignores its late answer", async mode => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const controller = new AbortController();
+    let answer!: (approved: boolean) => void;
+    const confirm = vi.fn((_input: unknown, _signal: AbortSignal) =>
+      new Promise<boolean>(resolve => { answer = resolve; }));
+    const run = vi.fn(async () => "saved");
+    const complete = scripted('{"call":{"tool":"save","input":{}}}', '{"final":"closed"}');
+    const delivered = vi.fn();
+    try {
+      const task = runTextActions(spec([{ ...makeTool("save", run), readOnly: false, confirm }]),
+        { complete }, controller.signal).then(delivered);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(confirm).toHaveBeenCalledOnce();
+      const active = confirm.mock.calls[0]![1];
+      expect(active.aborted).toBe(false);
+      if (mode === "abort") controller.abort();
+      await vi.advanceTimersByTimeAsync(mode === "abort" ? 100 : 300_000);
+      expect(active.aborted).toBe(true);
+      expect(delivered).toHaveBeenCalledWith(mode === "abort"
+        ? { kind: "error", reason: "aborted" }
+        : { kind: "done", result: "closed", rounds: 2 });
+      answer(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await task;
+      expect(complete).toHaveBeenCalledTimes(mode === "abort" ? 1 : 2);
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      answer?.(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["deciding", "calling"])("checks cancellation after %s progress before contacting the port", async phase => {
+    const controller = new AbortController();
+    const complete = scripted('{"call":{"tool":"save","input":{}}}');
+    const run = vi.fn(async () => "saved");
+    const result = await runTextActions(spec([{ ...makeTool("save", run), readOnly: false }]), {
+      complete,
+      onProgress: progress => { if (phase === progress.phase) controller.abort(); },
+    }, controller.signal);
+    expect(complete).toHaveBeenCalledTimes(phase === "deciding" ? 0 : 1);
+    expect(run).not.toHaveBeenCalled();
+    expect(result).toEqual({ kind: "error", reason: "aborted" });
+  });
+
   it("parses within the result consumer and releases it before running a tool or requesting the next round", async () => {
     let inside = false,
       round = 0;

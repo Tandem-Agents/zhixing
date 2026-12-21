@@ -507,7 +507,6 @@ class TerminalApplication {
       // 断线也是换代：未写出的交接帧作废，不在断线画面之前补发过期页面
       this.#dropHandoff();
       this.#invalidateAuxiliary();
-      this.#sceneCreateAbort?.abort();
       this.#sessionCommands?.invalidate();
       this.#decisionCommands?.invalidate(); this.#trustCandidates?.invalidate(); this.#candidates.close();
       this.#selection?.resolve({ itemId: 'cancelled', cancelCause: 'aborted' }); this.#selection = undefined;
@@ -994,7 +993,7 @@ class TerminalApplication {
         management: this.#management, recovery: this.#recovery,
         resumeExecuting: publishExecuting,
         ensureManagement: async () => { this.#abort.signal.throwIfAborted(); await this.#connection.ensure(); this.#abort.signal.throwIfAborted(); },
-        choose: (view, options) => this.#choosePage(view, options), send: message => this.#channel.send(message, 'body'),
+        choose: view => this.#choosePage(view, this.#abort.signal), send: message => this.#channel.send(message, 'body'),
         completeConfiguration: async () => {
           this.#abort.signal.throwIfAborted();
           const { checkStartupConfiguration } = await import('../runtime/startup-application.js');
@@ -1267,42 +1266,25 @@ class TerminalApplication {
     view: View,
     signalOrOptions?: AbortSignal | TerminalSelectionOptions,
   ): Promise<TerminalSelectionResponse | undefined> {
-    if (this.#selection) throw Error('terminal-selection-capacity');
     const options =
       signalOrOptions && 'aborted' in signalOrOptions
         ? { signal: signalOrOptions }
         : signalOrOptions;
     const signal = options?.signal;
-    if (signal?.aborted) return { itemId: 'cancelled', cancelCause: 'aborted' };
+    if (signal?.aborted || this.#abort.signal.aborted) return { itemId: 'cancelled', cancelCause: 'aborted' };
+    if (this.#selection) throw Error('terminal-selection-capacity');
     const id = randomUUID();
     const kind = view.kind === 'confirmation' ? 'confirmation' : 'selection';
-    const allowed = terminalSelectionActions(view);
-    let cleanupSignal: (() => void) | undefined;
-    let entry!: {
-      id: string;
-      allowed: ReadonlySet<string>;
-      field: boolean;
-      resolve(selected?: TerminalSelectionResponse): void;
+    let resolve!: (selected?: TerminalSelectionResponse) => void;
+    const response = new Promise<TerminalSelectionResponse | undefined>(done => { resolve = done; });
+    const entry = { id, resolve, field: !!view.field, allowed: terminalSelectionActions(view) };
+    this.#selection = entry;
+    const invalidate = () => {
+      if (this.#selection !== entry) return;
+      this.#selection = undefined;
+      resolve({ itemId: 'cancelled', cancelCause: 'aborted' });
+      void this.#toUi({ type: 'invalidate', requestId: id }).catch(() => {});
     };
-    const response = new Promise<TerminalSelectionResponse | undefined>(resolve => {
-      const finish = (result: TerminalSelectionResponse | undefined) => {
-        cleanupSignal?.();
-        cleanupSignal = undefined;
-        resolve(result);
-      };
-      entry = { id, resolve: finish, field: !!view.field, allowed };
-      this.#selection = entry;
-      if (signal) {
-        const onAbort = () => {
-          if (this.#selection !== entry) return;
-          this.#selection = undefined;
-          finish({ itemId: 'cancelled', cancelCause: 'aborted' });
-          void this.#toUi({ type: 'invalidate', requestId: id }).catch(() => {});
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        cleanupSignal = () => signal.removeEventListener('abort', onAbort);
-      }
-    });
     const isActive = () => this.#selection === entry && !this.#abort.signal.aborted;
     const liveHandle: TerminalSelectionLiveHandle = {
       isActive,
@@ -1315,11 +1297,16 @@ class TerminalApplication {
         return isActive();
       },
     };
-    await this.#publish({ ...view, kind, requestId: id }, isActive);
-    if (isActive()) {
-      options?.onActive?.(liveHandle);
+    signal?.addEventListener('abort', invalidate, { once: true });
+    try {
+      await this.#publish({ ...view, kind, requestId: id }, isActive);
+      if (isActive()) options?.onActive?.(liveHandle);
+      return await response;
+    } finally {
+      signal?.removeEventListener('abort', invalidate);
+      // A failed transport or activation must surrender only its own page.
+      invalidate();
     }
-    return response;
   }
 
   async #selectionFlow<T>(operation: () => Promise<T>): Promise<T> {
@@ -2661,6 +2648,7 @@ class TerminalApplication {
   }
 
   #invalidateAuxiliary(): void {
+    this.#sceneCreateAbort?.abort();
     this.#startupWatch = undefined;
     this.#activeModelRun = undefined; this.#modelSession = undefined;
     this.#information?.invalidate(); this.#modelCommand?.invalidate(); this.#tasks?.invalidate(); this.#taskNotices?.invalidate();
@@ -3101,7 +3089,12 @@ class TerminalApplication {
     const signal = AbortSignal.any([abort.signal, this.#abort.signal]);
     try {
       await this.#publish({ kind: 'selection', title: '创建工作场景', requestId: 'workscene-preparing', busy: true, message: '正在准备工作场景；Ctrl+C 可取消。' });
-      return await this.#createSceneInner(input, () => { current(); signal.throwIfAborted(); }, signal);
+      const created = await this.#createSceneInner(input, () => { signal.throwIfAborted(); current(); }, signal);
+      if (created) current();
+      return created;
+    } catch (error) {
+      if (signal.aborted && error === signal.reason) return;
+      throw error;
     } finally {
       if (this.#sceneCreateAbort === abort) this.#sceneCreateAbort = undefined;
     }
@@ -3118,7 +3111,7 @@ class TerminalApplication {
       for (;;) {
         current();
         const response = await this.#choosePage({ kind: 'selection', title: '创建工作场景', message: title,
-          field: { id: 'scene-input', secret: false, label, value, ...(error ? { error } : {}) }, fieldSubmit: { id: 'submit', label: '继续' }, cancelLabel: '取消' });
+          field: { id: 'scene-input', secret: false, label, value, ...(error ? { error } : {}) }, fieldSubmit: { id: 'submit', label: '继续' }, cancelLabel: '取消' }, signal);
         current();
         if (response?.itemId !== 'submit') return null;
         value = response.input?.trim() ?? '';
@@ -3128,32 +3121,39 @@ class TerminalApplication {
       await this.#publish({ kind: 'selection', title: '创建工作场景', requestId: 'workscene-preparing', busy: true, message: '正在准备工作场景；Ctrl+C 可取消。' });
       return value;
     };
+    const create = (name: string, active: AbortSignal) => {
+      current();
+      return this.#workscene.create(name, undefined, undefined, active);
+    };
     const result = await runWorksceneCreateAssist(input, {
-      listScenes: () => { current(); return this.#workscene.list(); },
+      listScenes: active => { current(); return this.#workscene.list(active); },
       complete: async (prompt, signal) => { current(); const result = await this.#management.llmComplete(prompt, 'main', signal); current(); return result; },
-      create: async (name, workspace) => { current(); const result = await this.#workscene.create(name, workspace); current(); return result; },
-      createWithLocalWorkspace: async (name, absolutePath) => {
-        current();
+      create,
+      createWithLocalWorkspace: async (name, absolutePath, active) => {
+        const check = () => { active.throwIfAborted(); current(); };
+        check();
         const { withLocalWorkspaceClient, createWorksceneFromLocalWorkspaceAuthorization, localWorkspaceUserError } = await import('../runtime/workspace-command.js');
-        current();
+        check();
         // 失败原因按用户可读说明回给创建助手（它据此告诉用户），诊断原文留在 cause 里
-        return withLocalWorkspaceClient(workspace => { current(); return workspace.authorizeForControl(name, absolutePath); }, {
+        return withLocalWorkspaceClient(workspace => { check(); return workspace.authorizeForControl(name, absolutePath, active); }, {
           result: async (workspace, credential) => {
-            current(); if (!credential) throw Error('本机工作区授权缺少可恢复的消费凭据。');
-            const scene = await createWorksceneFromLocalWorkspaceAuthorization(this.#workscene, name, workspace, credential); current(); return scene;
+            check(); if (!credential) throw Error('本机工作区授权缺少可恢复的消费凭据。');
+            return createWorksceneFromLocalWorkspaceAuthorization(this.#workscene, name, workspace, credential, active);
           },
           recovered: async operations => {
-            current();
             for (const operation of operations) {
-              if (operation.controlWorkspace) await createWorksceneFromLocalWorkspaceAuthorization(this.#workscene, operation.target, operation.controlWorkspace, operation.credential);
-              current();
+              check();
+              if (operation.controlWorkspace) await createWorksceneFromLocalWorkspaceAuthorization(this.#workscene, operation.target, operation.controlWorkspace, operation.credential, active);
             }
           },
           failure: async error => { throw error; },
         }, this.home, this.#logging).catch(error => { throw localWorkspaceUserError(error); });
       },
-      confirm: async proposal => {
-        current(); const selected = await chooseTerminalSelection(createWorksceneCreateSelectionRequest(proposal), view => this.#choosePage({ ...view, title: '创建工作场景', message: [view.title, view.message].filter(Boolean).join('\n') }));
+      confirm: async (proposal, ticket) => {
+        current();
+        const selected = await chooseTerminalSelection(createWorksceneCreateSelectionRequest(proposal), view =>
+          this.#choosePage({ ...view, title: '创建工作场景', message: [view.title, view.message].filter(Boolean).join('\n') }, ticket));
+        ticket.throwIfAborted();
         current();
         const accepted = selected?.kind === 'selected' && selected.value === 'create';
         if (accepted) await this.#publish({ kind: 'selection', title: '创建工作场景', requestId: 'workscene-preparing', busy: true, message: '正在创建工作场景；Ctrl+C 可取消。' });
@@ -3161,13 +3161,11 @@ class TerminalApplication {
       },
       askUser: question => ask(question),
     }, signal);
-    current();
     if (result.kind === 'created') return result.scene.name;
     if (result.kind !== 'fallback') return undefined;
     const name = await ask('智能创建暂不可用 · 输入场景名称', result.prefill, '场景名称');
     if (!name) return undefined;
-    const scene = await this.#workscene.create(name); current();
-    return scene.name;
+    return (await create(name, signal)).name;
   }
 
   async #sessionCommand(name: string, argument: string): Promise<void> {

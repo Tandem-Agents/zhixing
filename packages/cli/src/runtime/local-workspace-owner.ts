@@ -211,7 +211,9 @@ function closeServer(server: Server): Promise<void> {
 export async function callLocalWorkspaceHost(
   zhixingHome: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  signal?.throwIfAborted();
   const endpoint = localWorkspaceEndpoint(zhixingHome);
   const secret = validateSecret(
     JSON.parse(await readFile(path.join(zhixingHome, "runtime", "local-workspace-management.transport.json"), "utf8")),
@@ -226,10 +228,18 @@ export async function callLocalWorkspaceHost(
     body,
   };
   const response = await new Promise<ResponseEnvelope>((resolve, reject) => {
+    signal?.throwIfAborted();
     const socket = net.createConnection(endpoint);
     socket.setEncoding("utf8");
     let output = "";
-    socket.once("connect", () => socket.write(`${canonicalize(request)}\n`));
+    const cancel = () => { socket.destroy(); reject(signal?.reason); };
+    const release = () => signal?.removeEventListener("abort", cancel);
+    signal?.addEventListener("abort", cancel, { once: true });
+    socket.once("close", release);
+    socket.once("connect", () => {
+      release();
+      if (!signal?.aborted) socket.write(`${canonicalize(request)}\n`);
+    });
     socket.on("data", (chunk) => {
       output += chunk;
       const newline = output.indexOf("\n");

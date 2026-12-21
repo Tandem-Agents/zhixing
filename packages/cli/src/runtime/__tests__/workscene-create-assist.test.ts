@@ -39,12 +39,7 @@ function makeDeps(
       deviceId: "device-local",
       bindingRef: "workspace-local",
     }));
-  const create = vi.fn(
-    async (
-      name: string,
-      workspace?: { deviceId: string; bindingRef: string },
-    ) => scene(name, workspace),
-  );
+  const create = vi.fn(async (name: string) => scene(name));
   const askUser = vi.fn(async () => null);
   return {
     listScenes: vi.fn(async () => []),
@@ -62,11 +57,53 @@ function makeDeps(
 }
 
 describe("runWorksceneCreateAssist", () => {
+  it.each(["list", "ask", "confirm", "expire"])("ends a stalled %s without reopening creation", async cut => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const controller = new AbortController();
+    const stuck = vi.fn(() => new Promise<never>(() => {}));
+    const complete = vi.fn(async () => cut === "ask"
+      ? '{"final":{"kind":"ask","question":"场景名称？"}}'
+      : '{"call":{"tool":"workscene_create","input":{"name":"写作"}}}');
+    const deps = makeDeps({
+      complete,
+      ...(cut === "list" ? { listScenes: stuck } : cut === "ask" ? { askUser: stuck } : { confirm: stuck }),
+    });
+    const delivered = vi.fn();
+    try {
+      const task = runWorksceneCreateAssist("写作", deps, controller.signal).then(delivered);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stuck).toHaveBeenCalledOnce();
+      if (cut !== "expire") controller.abort();
+      await vi.advanceTimersByTimeAsync(cut === "expire" ? 300_000 : 100);
+      expect(delivered).toHaveBeenCalledWith({ kind: "cancelled" });
+      await task;
+      expect(complete).toHaveBeenCalledTimes(cut === "list" ? 0 : 1);
+      expect(stuck).toHaveBeenCalledOnce();
+      expect(deps.create).not.toHaveBeenCalled();
+      expect(deps.createWithLocalWorkspace).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      vi.useRealTimers();
+    }
+  });
+
+  it("写入回执在中断时仍然有效，不再请求下一轮模型", async () => {
+    const controller = new AbortController();
+    const deps = makeDeps({
+      complete: scripted('{"call":{"tool":"workscene_create","input":{"name":"写作"}}}'),
+      create: vi.fn(async () => { controller.abort(); return scene(); }),
+    });
+    await expect(runWorksceneCreateAssist("写作", deps, controller.signal))
+      .resolves.toEqual({ kind: "created", scene: scene() });
+    expect(deps.create).toHaveBeenCalledOnce();
+    expect(deps.complete).toHaveBeenCalledOnce();
+  });
+
   it("确认后用规范化名称与目录创建，并在确认面展示缺失目录提示", async () => {
     const root = await createTempDir("workscene-create-assist");
     const missing = path.join(root, "missing-project");
     const normalized = path.normalize(missing);
-    let proposal: WorksceneCreateProposal | null = null;
+    const proposals: WorksceneCreateProposal[] = [];
     const deps = makeDeps({
       complete: scripted(
         JSON.stringify({
@@ -78,7 +115,7 @@ describe("runWorksceneCreateAssist", () => {
         '{"final":{"kind":"created"}}',
       ),
       confirm: vi.fn(async (p: WorksceneCreateProposal) => {
-        proposal = p;
+        proposals.push(p);
         return true;
       }),
     });
@@ -89,10 +126,11 @@ describe("runWorksceneCreateAssist", () => {
     expect(deps.createWithLocalWorkspace).toHaveBeenCalledWith(
       "论文项目",
       normalized,
+      expect.any(AbortSignal),
     );
     expect(deps.create).not.toHaveBeenCalled();
-    expect(proposal?.summary).toContain(`工作目录：${normalized}`);
-    expect(proposal?.summary).toContain("下次进入将自动创建");
+    expect(proposals[0]?.summary).toContain(`工作目录：${normalized}`);
+    expect(proposals[0]?.summary).toContain("下次进入将自动创建");
   });
 
   it("信息不足时先澄清，再用用户补充创建", async () => {
@@ -112,7 +150,7 @@ describe("runWorksceneCreateAssist", () => {
       "这个场景叫什么名字？",
       undefined,
     );
-    expect(deps.create).toHaveBeenCalledWith("写作");
+    expect(deps.create).toHaveBeenCalledWith("写作", expect.any(AbortSignal));
   });
 
   it("本地预检失败不弹确认门，并把校验错误回灌给模型澄清", async () => {
@@ -165,7 +203,7 @@ describe("runWorksceneCreateAssist", () => {
     expect(result.kind).toBe("created");
     expect(deps.confirm).toHaveBeenCalledTimes(1);
     expect(deps.create).toHaveBeenCalledTimes(1);
-    expect(deps.create).toHaveBeenCalledWith("写作");
+    expect(deps.create).toHaveBeenCalledWith("写作", expect.any(AbortSignal));
   });
 
   it("确认返回时已取消，不发起写入", async () => {

@@ -65,10 +65,14 @@ it("Terminal workspace creation binds authorization and recovered receipts to it
   });
   vi.stubEnv("ZHIXING_HOME", "unrelated-home-b");
   try {
-    await invoke("new-scene", "/workspace");
+    const controller = new AbortController();
+    await invoke("new-scene", "/workspace", controller.signal);
     expect(withWorkspace).toHaveBeenCalledOnce();
-    expect(create).toHaveBeenNthCalledWith(1, facade, "recovered-scene", authorization, credential);
-    expect(create).toHaveBeenNthCalledWith(2, facade, "new-scene", authorization, credential);
+    expect(create).toHaveBeenNthCalledWith(1, facade, "recovered-scene", authorization, credential, controller.signal);
+    expect(create).toHaveBeenNthCalledWith(2, facade, "new-scene", authorization, credential, controller.signal);
+    controller.abort();
+    await expect(invoke("cancelled", "/workspace", controller.signal)).rejects.toBe(controller.signal.reason);
+    expect(withWorkspace).toHaveBeenCalledOnce();
   } finally {
     vi.unstubAllEnvs();
   }
@@ -87,6 +91,7 @@ function client(confirmDelivered: () => Promise<void>): LocalWorkspaceClient {
     status: vi.fn(),
     list: vi.fn(),
     viewByName: vi.fn(),
+    viewByReference: vi.fn(),
     create: vi.fn(),
     authorizeForControl: vi.fn(),
     rename: vi.fn(),
@@ -200,6 +205,7 @@ describe("createWorksceneFromLocalWorkspaceAuthorization", () => {
       "Paper",
       { deviceId: "device-a", bindingRef: "binding-a" },
       expect.stringMatching(/^workscene-create:sha256:/u),
+      undefined,
     );
     expect(workspace.viewByName).toHaveBeenCalledWith("Paper");
     expect(workspace.list).not.toHaveBeenCalled();

@@ -48,7 +48,7 @@ type HostRequest =
   | { readonly kind: "view"; readonly displayName: string }
   | { readonly kind: "view-reference"; readonly reference: WorkspaceControlAuthorization }
   | {
-      readonly kind: "prepare";
+      readonly kind: "prepare" | "execute";
       readonly input: WorkspaceAdministrationDurableOperation;
     }
   | {
@@ -78,6 +78,7 @@ export interface LocalWorkspaceClient {
   authorizeForControl(
     displayName: string,
     absolutePath: string,
+    signal?: AbortSignal,
   ): Promise<WorkspaceControlAuthorization>;
   rename(currentName: string, displayName: string, expectedRevision: number): Promise<WorkspaceAdministrationView>;
   repath(name: string, absolutePath: string, expectedRevision: number): Promise<WorkspaceAdministrationView>;
@@ -205,10 +206,10 @@ export class LocalWorkspaceManagementHost {
     if (request.kind === "acknowledge") {
       return this.#lifecycle.acknowledge(request);
     }
-    if (request.kind === "prepare") {
-      return this.#lifecycle.prepare(request.input);
-    }
-    return this.#lifecycle.commit(request.identity, request.confirmation);
+    if (request.kind === "commit") return this.#lifecycle.commit(request.identity, request.confirmation);
+    // The host owns an issued write through its receipt. Only an explicit preview stops at preparation.
+    const prepared = await this.#lifecycle.prepare(request.input);
+    return request.kind === "prepare" ? prepared : this.#lifecycle.commit(identityOf(prepared));
   }
 }
 
@@ -290,8 +291,8 @@ export function createLocalWorkspaceClient(zhixingHome: string): LocalWorkspaceC
   };
   const write = (
     input: WorkspaceAdministrationDurableOperation,
-    confirmation?: { readonly impact: string },
-  ) => execute(zhixingHome, delivery, input, confirmation).then((completed) =>
+    signal?: AbortSignal,
+  ) => execute(zhixingHome, delivery, input, signal).then((completed) =>
     workspaceAdministrationResultValue(input, completed.result),
   );
   return {
@@ -303,14 +304,8 @@ export function createLocalWorkspaceClient(zhixingHome: string): LocalWorkspaceC
       return result === null ? null : validateWorkspaceView(result);
     },
     create: (displayName, absolutePath) => write({ kind: "create", purpose: "settings", displayName, absolutePath }) as Promise<WorkspaceAdministrationView>,
-    authorizeForControl: async (displayName, absolutePath) => {
-      return write({
-        kind: "create",
-        purpose: "control",
-        displayName,
-        absolutePath,
-      }) as Promise<WorkspaceControlAuthorization>;
-    },
+    authorizeForControl: (displayName, absolutePath, signal) =>
+      write({ kind: "create", purpose: "control", displayName, absolutePath }, signal) as Promise<WorkspaceControlAuthorization>,
     rename: (currentName, displayName, expectedRevision) =>
       write({ kind: "rename", currentName, displayName, expectedRevision }) as Promise<WorkspaceAdministrationView>,
     repath: (name, absolutePath, expectedRevision) =>
@@ -427,13 +422,15 @@ async function execute(
   zhixingHome: string,
   delivery: WorkspaceAdministrationResultDeliveryApplication,
   input: WorkspaceAdministrationDurableOperation,
-  confirmation?: { readonly impact: string },
+  signal?: AbortSignal,
 ): Promise<{
   readonly result: WorkspaceAdministrationDurableResult;
   readonly operation: WorkspaceAdministrationDurableOperationRecord;
 }> {
   const normalized = validateWorkspaceAdministrationDurableOperation(input);
+  signal?.throwIfAborted();
   await awaitWritableHost(zhixingHome);
+  signal?.throwIfAborted();
   const claimed = await delivery.recover({
     kind: "operation-input",
     input: normalized,
@@ -444,17 +441,9 @@ async function execute(
       operation: claimed,
     };
   }
-  const prepared = validateLocalWorkspaceOperation(
-    await callLocalWorkspaceHost(zhixingHome, {
-      kind: "prepare",
-      input: normalized,
-    }),
+  const completed = validateLocalWorkspaceOperation(
+    await callLocalWorkspaceHost(zhixingHome, { kind: "execute", input: normalized }, signal),
   );
-  const completed = validateLocalWorkspaceOperation(await callLocalWorkspaceHost(zhixingHome, {
-    kind: "commit",
-    identity: identityOf(prepared),
-    ...(confirmation ? { confirmation } : {}),
-  }));
   const result = validateWorkspaceAdministrationDurableResult(completed.result);
   await delivery.capture(completed);
   return { result, operation: completed };
@@ -536,6 +525,7 @@ function validateHostRequest(value: unknown): HostRequest {
     view: ["displayName", "kind"],
     "view-reference": ["kind", "reference"],
     prepare: ["input", "kind"],
+    execute: ["input", "kind"],
     commit: "confirmation" in request
       ? ["confirmation", "identity", "kind"]
       : ["identity", "kind"],
@@ -565,10 +555,12 @@ function validateHostRequest(value: unknown): HostRequest {
       }
       return { kind: "view", displayName: request.displayName };
     case "prepare":
-      return {
-        kind: "prepare",
-        input: validateWorkspaceAdministrationDurableOperation(request.input),
-      };
+    case "execute": {
+      const input = validateWorkspaceAdministrationDurableOperation(request.input);
+      if (request.kind === "execute" && input.kind === "reset")
+        throw new TypeError("Local workspace reset requires preview and confirmation");
+      return { kind: request.kind, input };
+    }
     case "commit": {
       const confirmation = request.confirmation === undefined
         ? undefined

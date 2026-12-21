@@ -37,6 +37,19 @@ const call = (tool: string, input: Record<string, unknown>) =>
 const final = (choices: unknown) => JSON.stringify({ final: { choices } });
 
 describe("runMcpDiscovery", () => {
+  it.each(["deciding", "calling"])("cancel from %s progress prevents the next contact", async phase => {
+    const controller = new AbortController();
+    const search = vi.fn(async () => [pkg("late")]);
+    const complete = scripted(call("search_npm", { query: "x" }), final([{ name: "late" }]));
+    const result = await runMcpDiscovery("x", {
+      runTextActions, search, complete, fetchSource: noSource,
+      onProgress: progress => { if (progress.phase === phase) controller.abort(); },
+    }, controller.signal);
+    expect(result.ok).toBe(false);
+    expect(complete).toHaveBeenCalledTimes(phase === "deciding" ? 0 : 1);
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("搜到 + final 真实候选 → ok choices", async () => {
     const search = vi.fn(async () => [pkg("@upstash/context7-mcp", 1735792)]);
     const complete = scripted(
@@ -111,7 +124,7 @@ describe("runMcpDiscovery", () => {
 
   it("read_readme 工具可用（LLM 据此确认用途）", async () => {
     const search = vi.fn(async () => [pkg("foo-mcp", 10)]);
-    const fetchSource = vi.fn(
+    const fetchSource = vi.fn<McpDiscoveryDeps["fetchSource"]>(
       async (): Promise<McpManagementSourceResult> => ({ kind: "found", readme: "# foo-mcp\nMCP server" }),
     );
     const complete = scripted(
