@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { rm, readFile, writeFile } from "node:fs/promises";
+import fs, { rm, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { createBuiltinToolPort } from "@zhixing-ai/tools-builtin";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { FileAuthorityCommitLog, FileArtifactStore } from "@zhixing-ai/core/authority";
@@ -16,7 +18,7 @@ import { createTempDir } from "@zhixing-ai/test-utils";
 describe("extension product bindings", { timeout: 20_000 }, () => {
   it("keeps local configuration results pending until a real conversation can receive them", async () => {
     let target: string | undefined;
-    const admit = vi.fn(async () => ({ shouldEnqueue: false }));
+    const admit = vi.fn(async (_request: unknown) => ({ shouldEnqueue: false }));
     const continuation = createExtensionContinuation({ manager: { admitDurableTurn: admit } as never,
       communication: { invoke: vi.fn() }, deviceId: "device", fallbackConversation: async () => target });
     const operation: ExtensionOperation = { id: "local-verify", instanceId: "legacy", revision: 1, phase: "verifying" };
@@ -42,6 +44,41 @@ describe("extension product bindings", { timeout: 20_000 }, () => {
         expect(JSON.parse(await readFile(join(root, "candidate.json"), "utf8"))).toEqual(candidate);
         expect((await source.call({ operationId: "repair", path: "candidate.json" }, { workingDirectory: root })).isError).toBe(true);
         expect((await source.call({ operationId: "repair", path: "../escape.json" }, { workingDirectory: root })).isError).toBe(true);
+
+        const initial = fs.open.bind(fs);
+        const partial = join(root, "partial.json");
+        const open = vi.spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
+          const handle = await initial(path, flags, mode);
+          if (path === partial && flags === "wx") {
+            vi.spyOn(handle, "writeFile").mockImplementation(async () => {
+              await handle.write("{");
+              throw Error("lost after create");
+            });
+          }
+          return handle;
+        });
+        syncBuiltinESMExports();
+        try {
+          const [port] = createBuiltinToolPort([source], { workingDirectory: root, durableReceiptDir: join(root, "receipts") });
+          const args = { operationId: "repair", path: "partial.json" };
+          const ctx = { runId: "run", callKey: "partial", writerEpoch: 1, dispatchPermit: "partial-permit",
+            effectIdempotencyKey: "partial-key", abortSignal: new AbortController().signal };
+          await expect(port!.execute(args, ctx)).rejects.toMatchObject({ writerStopped: true, effectFailedCleanly: false });
+          expect(await readFile(partial, "utf8")).toBe("{");
+          expect(open).toHaveBeenCalledWith(partial, "wx", 0o600);
+          const created = await port!.execute({ ...args, path: "other.json" }, {
+            ...ctx, callKey: "created", effectIdempotencyKey: "new-key", dispatchPermit: "new-permit",
+          });
+          expect(created).toMatchObject({ writeReceipt: { committed: true } });
+          expect(await port!.reconcile!("created")).toMatchObject({ state: "committed", writerStopped: true });
+        } finally { open.mockRestore(); syncBuiltinESMExports(); }
+        const [control, connect] = createExtensionTools({ invoke: async () => { throw Error("lost after acceptance"); } });
+        const input = { operationId: "op", expectedRevision: 1, candidatePath: "candidate.json" };
+        expect((await connect!.call({ ...input, digest: "wrong" }, { workingDirectory: root })).isError).toBe(true);
+        expect(await connect!.call({ ...input, digest: candidate.manifest.digest }, { workingDirectory: root }))
+          .toMatchObject({ isError: true, executionEvidence: { writerStopped: false, effectFailedCleanly: false } });
+        expect(await control!.call({ action: "cancel", operationId: "op", expectedRevision: 1 }, { workingDirectory: root }))
+          .toMatchObject({ isError: true, executionEvidence: { writerStopped: false, effectFailedCleanly: false } });
       });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -49,7 +86,7 @@ describe("extension product bindings", { timeout: 20_000 }, () => {
   it("keeps maintenance notifications reachable outside the affected channel and retains a fallback receipt", async () => {
     const admitted: Array<{ conversationId: string; options: { turnContext: object } }> = [];
     const manager = { admitDurableTurn: async (request: { conversationId: string; options: { turnContext: object } }) => {
-      admitted.push(request); if (request.conversationId === "deleted") throw new DurableConversationAdmissionRejectedError("gone"); return { shouldEnqueue: false };
+      admitted.push(request); if (request.conversationId === "deleted") throw new DurableConversationAdmissionRejectedError("conversation-not-found", "gone"); return { shouldEnqueue: false };
     }, findDurableRunByIngress: vi.fn(async () => ({ state: "failed" })) };
     const continuation = createExtensionContinuation({ manager: manager as never, communication: { invoke: vi.fn() }, deviceId: "device", fallbackConversation: async () => "default" });
     const operation: ExtensionOperation = { id: "repair", instanceId: "app", revision: 1, phase: "blocked", purpose: "repair",
@@ -145,7 +182,7 @@ describe("extension product bindings", { timeout: 20_000 }, () => {
   });
 
   it("retains original delivery origin, stable admission id and durable preparation receipt", async () => {
-    const admit = vi.fn(async () => ({ shouldEnqueue: true, onDeferred: deferred }));
+    const admit = vi.fn(async (_request: unknown) => ({ shouldEnqueue: true, onDeferred: deferred }));
     const deferred = vi.fn();
     const manager = { admitDurableTurn: admit, findDurableRunByIngress: vi.fn(async () => ({ state: "succeeded" })) };
     const continuation = createExtensionContinuation({ manager: manager as never, communication: { invoke: vi.fn() }, deviceId: "target" });

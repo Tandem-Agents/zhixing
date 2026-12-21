@@ -4,7 +4,8 @@ import type { MeshServiceRegistry } from "@zhixing-ai/mesh/service-registry";
 import type { RunInputPort } from "@zhixing-ai/core/types";
 import { isProtocolIdentifier, validateMessages } from "@zhixing-ai/core/protocol";
 import { validateConversationCommunicationRequest } from "@zhixing-ai/core/conversation/application";
-import type { ConversationCommunicationTransport } from "./conversation-tools.js";
+import { communicationRejected, type ConversationCommunicationTransport } from "./conversation-tools.js";
+import { OperationNotSubmitted, preflight } from "./operation-receipt.js";
 
 import { retryDurableObligation } from "./durable-obligation-retry.js";
 import { isRetryableMeshFailure } from "./remote-obligation-failure.js";
@@ -92,6 +93,7 @@ export function registerConversationCommunicationMesh(input: {
         return encode({
           v: 1,
           ok: false,
+          ...(communicationRejected(error) && { notSubmitted: true }),
           error: error instanceof Error ? error.message : "对话通信失败",
         });
       }
@@ -103,8 +105,8 @@ export function createMeshConversationCommunication(
   client: () => MeshServiceClient,
 ): ConversationCommunicationTransport {
   return Object.freeze<ConversationCommunicationTransport>({
-    invoke: (sourceConversationId, request) =>
-      requestMesh(client(), { v: 1, kind: "communication", sourceConversationId, request }),
+    invoke: async (sourceConversationId, request) =>
+      requestMesh(preflight(client), { v: 1, kind: "communication", sourceConversationId, request }),
   });
 }
 
@@ -133,6 +135,9 @@ export async function createMeshRunInput(
 async function requestMesh(client: MeshServiceClient, command: unknown, signal?: AbortSignal): Promise<unknown> {
   const response = decode(await client.request(SERVICE, encode(command), signal));
   if (response?.v !== 1 || typeof response.ok !== "boolean") throw new TypeError("通信响应无效");
-  if (!response.ok) throw new Error(response.error);
+  if (!response.ok) {
+    if (response.notSubmitted === true) throw new OperationNotSubmitted(response.error);
+    throw new Error(response.error);
+  }
   return response.result;
 }

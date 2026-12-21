@@ -12,6 +12,7 @@ export {
   PreCommitReceiptUnavailableError,
   canGuaranteeFileCasForTarget,
   computeFileResourceVersion,
+  fileWriteOptions,
   reconcileDurableWriteReceipt,
   resolveCasTargetAndLockPaths,
   writeFileWithCas,

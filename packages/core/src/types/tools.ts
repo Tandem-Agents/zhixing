@@ -745,11 +745,21 @@ export interface ToolDefinition {
    * - `"external"`: 外部命令、网络写入或效果边界不明。
    */
   readonly effectClass?: "pure_read" | "stateful_local" | "external";
+  /** Exact, trusted branches of one tool. All other inputs retain its declared ceiling. */
+  readonly operations?: {
+    readonly argument: string;
+    readonly pureReads?: readonly string[];
+    /** The effect owner serializes these commands. They hold no local data resource while waiting. */
+    readonly ownerSerialized?: readonly string[];
+  };
 
   /**
    * 静态冲突域标识（缺省 `"*"`）；无本地工作区写权的外围工具声明独立域以免阻塞本地工作区。
    */
   readonly conflictDomain?: string;
+
+  /** 由可信实现申明在文件落地时消费派发许可和写入回执，不能根据工具名称推定。 */
+  readonly fileCommit?: "write" | "edit" | "materialize" | "create";
 
   /**
    * 可信资源身份解析器：将当次入参解析为规范底层资源键集合（如 `fs:id:<dev>:<ino>`）。
@@ -758,6 +768,12 @@ export interface ToolDefinition {
     input: Record<string, unknown>,
     workingDirectory: string,
   ) => Promise<readonly string[]> | readonly string[];
+
+  /** 按原调用与目标只读核实已提交回执。缺失或无法验证时不得发起新写入。 */
+  readonly readReceipt?: (
+    input: Readonly<Record<string, unknown>>,
+    context: Pick<ToolExecutionContext, "toolCallId" | "turnId">,
+  ) => Promise<string | undefined>;
 
   /**
    * 执行工具

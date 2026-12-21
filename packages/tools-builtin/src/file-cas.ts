@@ -133,6 +133,7 @@ export interface WriteFileWithCasInput {
   readonly abortSignal?: AbortSignal;
   readonly targetResources?: readonly string[];
   readonly filePath: string;
+  readonly creationMode?: number;
   readonly content: string | Buffer;
   readonly expectedResourceVersion?: string;
   /**
@@ -538,7 +539,7 @@ export async function writeFileWithCas(
           signal?.throwIfAborted();
           let wxHandle: fs.FileHandle;
           try {
-            wxHandle = await fs.open(realWriteTarget, "wx");
+            wxHandle = await fs.open(realWriteTarget, "wx", input.creationMode);
           } catch (err) {
             if ((err as NodeJS.ErrnoException).code === "EEXIST") {
               await cleanupGuaranteedPreEffect();
@@ -770,6 +771,7 @@ export async function writeFileWithCas(
 export async function reconcileDurableWriteReceipt(
   durableReceiptDir: string,
   callKeyOrEffectKey: string,
+  issued?: Parameters<import("@zhixing-ai/agent-engine/contracts").ReadEffectReceipt>[0],
 ): Promise<ReconcileResult> {
   try {
     let receipt = await readReceiptEvidence(durableReceiptDir, callKeyOrEffectKey, true);
@@ -783,7 +785,11 @@ export async function reconcileDurableWriteReceipt(
             completed.resourceVersionAfter === link.expectedResourceVersionAfter) receipt = completed;
       }
     }
-    if (receipt && receipt.committed) {
+    if (receipt && receipt.committed && (!issued || (
+      issued.effectClass === "stateful_local" && issued.dispatchPermit !== undefined &&
+      receipt.dispatchPermit === issued.dispatchPermit && receipt.writerEpoch === issued.writerEpoch &&
+      receipt.callKey === issued.callKey && receipt.effectIdempotencyKey === issued.effectIdempotencyKey
+    ))) {
       return {
         state: "committed",
         writerStopped: true,

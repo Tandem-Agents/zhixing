@@ -14,6 +14,7 @@ import type {
   SkillMode,
 } from "@zhixing-ai/core/skills/catalog";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import { UnconfirmedAssignmentMutationError } from "@zhixing-ai/core/contracts";
 import {
   skillDenied,
   buildSkillAdmissionTool,
@@ -90,6 +91,7 @@ export function createLoadSkillTool(
         });
         return { content: `# ${name}\n\n${body}`, isError: false };
       } catch (e) {
+        if (e instanceof UnconfirmedAssignmentMutationError) throw e;
         return {
           content: `加载技能 "${id}" 失败:${
             e instanceof Error ? e.message : String(e)
@@ -176,6 +178,7 @@ export function createSaveSkillTool(
         }
         return { content: lines.join("\n"), isError: false };
       } catch (e) {
+        if (e instanceof UnconfirmedAssignmentMutationError) throw e;
         if (e instanceof Error && "code" in e && e.code === "unattended-skill-mutation-forbidden") return skillDenied(e.message);
         return {
           content: `保存技能失败:${e instanceof Error ? e.message : String(e)}`,

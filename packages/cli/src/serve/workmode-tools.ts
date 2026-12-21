@@ -33,7 +33,8 @@ import {
   type WorksceneManagementToolName,
 } from "@zhixing-ai/core/workscene";
 import { type JsonSchema, type ToolDefinition } from "@zhixing-ai/core";
-import type { WorksceneDto } from "@zhixing-ai/core/contracts";
+import { UnconfirmedAssignmentMutationError, type WorksceneDto } from "@zhixing-ai/core/contracts";
+import { preflight } from "./operation-receipt.js";
 import type { WorksceneAssignmentToolApplication, WorksceneRunToolApplication } from "@zhixing-ai/core/workscene/application";
 import {
   emitPostTurnControlIntent,
@@ -66,6 +67,7 @@ export const WORKSCENE_PRODUCT_TOOL_IDS = Object.freeze({
 export function createWorksceneTaskTools(application: WorksceneRunToolApplication): ToolDefinition[] {
   return [{
     name: WORKSCENE_PRODUCT_TOOL_IDS.taskList,
+    effectClass: "pure_read", conflictDomain: "workscene-tasks",
     description: "查看当前对话尚未交付的场景委托及其停止引用；这里只列本轮开始时的事实快照。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     isReadOnly: true, isParallelSafe: true,
@@ -73,6 +75,7 @@ export function createWorksceneTaskTools(application: WorksceneRunToolApplicatio
     async call() { return ok(JSON.stringify(application.tasks())); },
   }, {
     name: WORKSCENE_PRODUCT_TOOL_IDS.taskStop,
+    effectClass: "stateful_local", conflictDomain: "turn-control",
     description: "用户明确撤销或替换场景委托时，按 workscene_task_list 的原委托引用请求停止。进度询问、补充约束或另开话题不等于撤销；含糊时先澄清。停止请求随本轮成功提交，不撤销已发生的动作。",
     inputSchema: { type: "object", properties: { conversationId: { type: "string" }, runId: { type: "string" } }, required: ["conversationId", "runId"], additionalProperties: false },
     isReadOnly: false, isParallelSafe: false,
@@ -210,6 +213,7 @@ export function createWorkmodeEnterTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.enter,
+    effectClass: "stateful_local", conflictDomain: "workscenes",
     description:
       "在工作场景的独立上下文、授权工作区与 power 模型中处理任务。" +
       (options.hasWorksceneList === false ? "" : "未知场景 id 时先调 workscene_list；禁止索要或编造宿主机物理路径。") +
@@ -225,7 +229,7 @@ export function createWorkmodeEnterTool(
     async call(input) {
       const sceneId = String(input.sceneId ?? "").trim();
       if (!sceneId) return fail("workmode_enter 需要 sceneId");
-      const handoff = runApplication.handoff(input.handoff);
+      const handoff = preflight(() => runApplication.handoff(input.handoff));
       const unsupported = handoff?.remaining.length ? undefined : assertPostTurnControlSupported("workmode_enter");
       if (unsupported) return unsupported;
       const scene = await application.get(sceneId);
@@ -254,6 +258,7 @@ export function createWorkmodeExitTool(runApplication: WorksceneRunToolApplicati
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.exit,
+    effectClass: "stateful_local", conflictDomain: "turn-control",
     description:
       "结束当前工作场景、返回主对话。当本场景的工作已告一段落时调用。" +
       "仍有原任务需要主对话能力时提供 handoff；沿原来源交接，没有来源则由隔离的主对话承接并把结果带回当前场景。只交接获准材料；单纯退出省略 handoff。成功提交后生效，调用后结束本轮。",
@@ -265,7 +270,7 @@ export function createWorkmodeExitTool(runApplication: WorksceneRunToolApplicati
       worksceneToolRequiresExplicitConfirmation("workmode_exit"),
     boundaries: getWorksceneToolBoundaries("workmode_exit"),
     async call(input) {
-      const handoff = runApplication.handoff(input.handoff);
+      const handoff = preflight(() => runApplication.handoff(input.handoff));
       if (handoff && !runApplication.canReturnToMain())
         return fail("只有当前工作场景可以交接到主对话。");
       const unsupported = handoff?.remaining.length ? undefined : assertPostTurnControlSupported("workmode_exit");
@@ -320,6 +325,7 @@ export function createWorksceneChangeApproveTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.change,
+    effectClass: "stateful_local", conflictDomain: "workscenes",
     description:
       "增删改工作场景注册表（add/remove/rename/set_workdir/clear_workdir）。远程只按展示名 (deviceName, workspaceName) 选择并交用户确认，禁止索要宿主机物理路径。" +
       workspaceHint,
@@ -401,6 +407,7 @@ export function createWorksceneChangeApproveTool(
             return fail(`未知 action: ${action}`);
         }
       } catch (err) {
+        if (err instanceof UnconfirmedAssignmentMutationError) throw err;
         return fail(
           `工作场景变更失败：${err instanceof Error ? err.message : String(err)}`,
         );
@@ -422,6 +429,7 @@ export function createWorksceneListTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.list,
+    effectClass: "pure_read", conflictDomain: "workscenes",
     description:
       "只读列出工作场景管理元数据（id、名称、设备工作区、最近使用时间），用于选择目标场景或查看工作区绑定。",
     inputSchema,
@@ -481,6 +489,7 @@ export function createWorksceneRenameCurrentTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.renameCurrent,
+    effectClass: "stateful_local", conflictDomain: "workscenes",
     description:
       "重命名当前工作场景。只改当前场景登记名，不退出、不重进；当前窗口里的旧称呼可到下次窗口或重进时自然更新。",
     inputSchema,
@@ -543,6 +552,7 @@ export function createWorksceneSetWorkdirCurrentTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.setWorkdirCurrent,
+    effectClass: "stateful_local", conflictDomain: "workscenes",
     description:
       "按展示名 (deviceName, workspaceName) 更换当前工作场景的设备工作区，禁止索要宿主机物理路径。本轮成功提交后生效；需要在新环境继续原任务时提供 handoff 四元组（goal/constraints/completed/remaining），随后结束本轮。" +
       workspaceHint,
@@ -555,7 +565,7 @@ export function createWorksceneSetWorkdirCurrentTool(
     boundaries: getWorksceneToolBoundaries("workscene_set_workdir_current"),
     confirmationDisplayContext: currentDisplayContext(scene),
     async call(input, context) {
-      const handoff = runApplication.handoff(input.handoff);
+      const handoff = preflight(() => runApplication.handoff(input.handoff));
       const selected = await selectWorkspace(workscenes, input);
       if ("error" in selected) return fail(selected.error);
       const changed = await application.setWorkspace({
@@ -584,6 +594,7 @@ export function createWorksceneClearWorkdirCurrentTool(
   };
   return {
     name: WORKSCENE_PRODUCT_TOOL_IDS.clearWorkdirCurrent,
+    effectClass: "stateful_local", conflictDomain: "workscenes",
     description:
       "解除当前工作场景的设备工作区绑定。本轮成功提交后生效；需要在无工作区环境继续原任务时提供 handoff，随后结束本轮。",
     inputSchema,
@@ -595,7 +606,7 @@ export function createWorksceneClearWorkdirCurrentTool(
     boundaries: getWorksceneToolBoundaries("workscene_clear_workdir_current"),
     confirmationDisplayContext: currentDisplayContext(scene),
     async call(input, context) {
-      const handoff = runApplication.handoff(input.handoff);
+      const handoff = preflight(() => runApplication.handoff(input.handoff));
       const changed = await application.setWorkspace({
         sceneId: scene.sceneId,
         workspace: null,

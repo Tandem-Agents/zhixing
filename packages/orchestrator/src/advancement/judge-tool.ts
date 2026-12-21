@@ -52,6 +52,7 @@ export function createAdvancementJudgeTool(
 
   const tool: ToolDefinition = {
     name: ADVANCEMENT_SUBMIT_REVIEW_TOOL,
+    effectClass: "stateful_local", conflictDomain: "advancement-review",
     description:
       "提交推进侧对本轮执行结果的验收结论。必须对每条通过标准给出逐条判定；证据以 id 引用已收集列表（证据事实由取证层持有，不接受改写），不得编造。",
     inputSchema: buildReviewInputSchema(input.rubric),

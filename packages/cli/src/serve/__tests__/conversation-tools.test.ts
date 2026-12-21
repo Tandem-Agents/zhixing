@@ -7,6 +7,7 @@ import { builtinIndexEntries } from "../../../../core/src/skills/builtin.js";
 import { skillNameToId } from "@zhixing-ai/core/skills/id";
 import { BUILTIN_TOOL_FACTORIES } from "@zhixing-ai/tools-builtin";
 import { createConversationTool } from "../conversation-tools.js";
+import { conversationMessageId, type ConversationCommunicationRequest } from "@zhixing-ai/core/conversation/application";
 import { discoverConversations } from "../conversation-communication-binding.js";
 
 describe("conversation model entry", () => {
@@ -24,10 +25,10 @@ describe("conversation model entry", () => {
     const id = skillNameToId("对话通信");
     expect(
       builtinIndexEntries(mode, new Set()).find((entry) => entry.id === id)?.description,
-    ).toContain("联系其他对话");
+    ).toMatch(/联系其他(?:知行)?对话/u);
     const readContent = vi.fn();
     const stageUsage = vi.fn();
-    const load = BUILTIN_TOOL_FACTORIES.load_skill({
+    const load = BUILTIN_TOOL_FACTORIES.load_skill!({
       skillCatalogLoad: new SkillCatalogLoadApplicationService({
         readScope: async () => ({ kind: "builtin-only" }),
         readContent,
@@ -36,17 +37,20 @@ describe("conversation model entry", () => {
     } as never);
     const result = await load.call({ id }, context);
     expect(result.isError).toBe(false);
-    for (const action of ["discover", "read", "send", "observe"])
+    for (const action of ["discover", "new", "read", "send", "observe"])
       expect(result.content).toContain(action);
-    expect(result.content).toContain("不必轮询等待");
+    expect(result.content).toContain("不靠轮询死等");
+    expect(result.content).toContain("耐久接纳");
     expect(readContent).not.toHaveBeenCalled();
     expect(stageUsage).not.toHaveBeenCalled();
   });
 
   it("binds source/retry identity to execution, defaults read to self and preserves receipts", async () => {
-    const invoke = vi.fn(async () => ({
+    const invoke = vi.fn(async (source: string, command: ConversationCommunicationRequest) => ({
       accepted: true,
-      messageId: "m",
+      messageId: command.action === "send" ? conversationMessageId(
+        { kind: "conversation", conversationId: source }, "conversation:" + source, command.conversationId, command.operationId,
+      ) : undefined,
       runId: "b-run",
       conversationId: "b",
     }));
@@ -60,7 +64,7 @@ describe("conversation model entry", () => {
     const first = await inConversation(() => tool.call(request, context));
     expect(first.isError).toBe(false);
     const original = invoke.mock.calls.at(-1);
-    expect(JSON.parse(first.content)).toMatchObject({ accepted: true, messageId: "m" });
+    expect(JSON.parse(first.content)).toMatchObject({ accepted: true, messageId: expect.stringMatching(/^message-sha256:/u) });
     await inConversation(() => tool.call(request, context));
     expect(invoke.mock.calls.at(-1)).toEqual(original);
     await inConversation(() => tool.call(request, { ...context, toolCallId: "next" }));
@@ -96,7 +100,7 @@ describe("conversation model entry", () => {
   });
 
   it("does not claim success or auto retry when the target is unavailable", async () => {
-    const invoke = vi.fn(async () => {
+    const invoke = vi.fn(async (_source: string, _request: { action: string }) => {
       throw new Error("目标设备离线");
     });
     const result = await inConversation(() =>
@@ -105,8 +109,9 @@ describe("conversation model entry", () => {
         context,
       ),
     );
-    expect(result).toEqual({ content: "目标设备离线", isError: true });
-    expect(invoke).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ content: "目标设备离线", isError: true,
+      executionEvidence: { writerStopped: false, effectFailedCleanly: false } });
+    expect(invoke.mock.calls.map(([, request]) => request.action)).toEqual(["send", "observe"]);
   });
 
   it("merges available owner directories without losing summaries or hiding partial discovery", async () => {

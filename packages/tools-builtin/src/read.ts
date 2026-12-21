@@ -112,26 +112,20 @@ export function createReadTool(): ToolDefinition {
             }
           }
 
-          let content = meta.length > 0 ? `${meta.join(" | ")}\n\n${numbered}` : numbered;
-          const effectiveMaxInlineBytes = Math.max(
-            1024,
-            Math.floor(context.maxInlineOutputBytes ?? MAX_RESULT_CHARS * 4),
-          );
-          let displayExceededInlineCap = false;
-          if (Buffer.byteLength(content, "utf8") > effectiveMaxInlineBytes) {
-            displayExceededInlineCap = true;
-            const trimBudget = Math.max(256, effectiveMaxInlineBytes - 256);
-            content = decodeUtf8BoundarySafe(
-              Buffer.from(content, "utf8").subarray(0, trimBudget),
-              true,
-            );
-          }
-
-          const isTruncated = streamed.outputTruncated || displayExceededInlineCap;
-          if (isTruncated) {
-            content += `\n\n[output_truncated: file size ${stat.size} bytes exceeded bounded read window; pass offset and limit to read further lines]`;
-          }
-
+          const header = meta.length ? meta.join(" | ") + "\n\n" : "";
+          const display = header + numbered;
+          const cap = Math.max(0, Math.floor(context.maxInlineOutputBytes ?? MAX_RESULT_CHARS * 4));
+          const isTruncated = streamed.outputTruncated || display.length > MAX_RESULT_CHARS ||
+            Buffer.byteLength(display) > cap;
+          const marker = isTruncated
+            ? ("\n\n[output_truncated: file size " + stat.size + " bytes exceeded bounded read window; pass offset and limit to read further lines]").slice(0, cap)
+            : "";
+          // Leave room for the adapter's digest and paging reference only on the spill path.
+          const reserve = isTruncated && context.spillPort ? 256 : 0;
+          const preview = !isTruncated ? display : decodeUtf8BoundarySafe(
+            Buffer.from(display.slice(0, MAX_RESULT_CHARS - marker.length - reserve).replace(/[\uD800-\uDBFF]$/u, ""))
+              .subarray(0, Math.max(0, cap - marker.length - reserve)), true);
+          const content = preview + marker;
           const isFullFileRead = offset <= 1 && limit === undefined;
           let spillRef: ToolArtifactSpillRef | undefined;
           let spillStatus: ToolArtifactSpillStatus | undefined;
@@ -150,7 +144,8 @@ export function createReadTool(): ToolDefinition {
               limit,
               expectedSha256: streamed.rawSourceSha256,
               expectedBytes: streamed.rawSourceBytes,
-              inlineBytes: Buffer.byteLength(content, "utf8"),
+              // Count the represented source prefix, excluding line labels and display metadata.
+              inlineBytes: rawPrefixBytes(preview.slice(header.length), streamed.rawSourceBytes),
               spillPort: context.spillPort,
               maxBatchSpillBytes:
                 context.maxSpillCaptureBytes !== undefined
@@ -386,7 +381,7 @@ async function spillSelectedRawRangeFromHandle(input: {
       };
     }
     return {
-      spillRef: candidate,
+      spillRef: { ...candidate, inlineBytes },
       spillStatus: "spilled",
     };
   } catch (err) {
@@ -396,6 +391,16 @@ async function spillSelectedRawRangeFromHandle(input: {
       spillError: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+function rawPrefixBytes(numbered: string, total: number): number {
+  // Malformed UTF-8 cannot be mapped back to its exact byte span. Page from byte zero.
+  if (numbered.includes("\uFFFD")) return 0;
+  const source = numbered.split("\n").map(line => {
+    const label = line.indexOf("|");
+    return label < 0 ? "" : line.slice(label + 1);
+  }).join("\n");
+  return Math.min(total, Buffer.byteLength(source));
 }
 
 async function readBoundedLinesFromHandle(

@@ -2,6 +2,7 @@
 
 import type { TaskItem, TaskListState } from "@zhixing-ai/core/conversation";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import { UnconfirmedAssignmentMutationError } from "@zhixing-ai/core/contracts";
 import {
   ConversationApplicationError,
   type ConversationTaskListToolApplication,
@@ -90,6 +91,7 @@ export function createTaskListTool(
             content: `${renderSummary(result.taskList)}\nThis update will take effect when the current turn completes successfully.`,
           };
         } catch (err) {
+          if (err instanceof UnconfirmedAssignmentMutationError) throw err;
           if (
             err instanceof ConversationApplicationError &&
             (err.reason === "task-list-operation-required" ||

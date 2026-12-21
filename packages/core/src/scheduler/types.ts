@@ -177,6 +177,8 @@ export interface AgentTurnParams {
 }
 
 export interface AgentTurnResult {
+  /** The accepted job may still have effects, including after a scheduler restart. */
+  uncertain?: true;
   /** Present only for committed jobs with retained tool output. */
   toolOutput?: {
     run: import("../contracts/authorization.js").ExecutionRefFor<"job">;

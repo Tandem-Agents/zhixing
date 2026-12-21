@@ -94,6 +94,7 @@ import type { ConversationRevealIntent, TaskItem, TaskListState } from "./types.
 import { parseConversationId } from "./scope-id.js";
 export {
   ConversationCommunicationApplicationService,
+  conversationMessageId,
   type ConversationMessageStatus,
   type ConversationMessageProjectionPort,
   type ConversationMessageExecutionRequest,

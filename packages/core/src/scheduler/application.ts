@@ -426,6 +426,8 @@ export class ScheduleManagementApplicationError extends Error {
   constructor(
     readonly code: ScheduleManagementApplicationErrorCode,
     message: string,
+    /** A diagnostic mapped after submission does not prove rejection before the effect. */
+    readonly beforeSubmission = true,
   ) {
     super(message);
     this.name = "ScheduleManagementApplicationError";
@@ -890,14 +892,14 @@ function mapRepositoryError(error: unknown): unknown {
   if (error instanceof ScheduleManagementApplicationError) return error;
   if (!(error instanceof Error)) return error;
   if (error.message.startsWith("Task not found")) {
-    return new ScheduleManagementApplicationError("not-found", error.message);
+    return new ScheduleManagementApplicationError("not-found", error.message, false);
   }
   if (error.message.startsWith("Cannot modify system task") ||
       error.message.startsWith("Cannot delete system task")) {
-    return new ScheduleManagementApplicationError("system-task", error.message);
+    return new ScheduleManagementApplicationError("system-task", error.message, false);
   }
   if (/revision conflict|expected revision|conflicting payload/i.test(error.message)) {
-    return new ScheduleManagementApplicationError("conflict", error.message);
+    return new ScheduleManagementApplicationError("conflict", error.message, false);
   }
   return error;
 }

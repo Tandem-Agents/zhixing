@@ -22,6 +22,7 @@ import {
   type SkillVisibility,
 } from "@zhixing-ai/core/skills/catalog";
 import type { ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import { UnconfirmedAssignmentMutationError } from "@zhixing-ai/core/contracts";
 import { cancelledFileWrite } from "./file-cas.js";
 import { resolveCanonicalFileResourceKeys } from "./file-identity.js";
 import {
@@ -139,6 +140,7 @@ export function createSkillReadTool(
         if (err instanceof SkillPackageReadError) {
           return boundedErrorResult(err.code, err.message);
         }
+        if (err instanceof UnconfirmedAssignmentMutationError) throw err;
         return boundedErrorResult("read-failed", err instanceof Error ? err.message : String(err));
       }
     },
@@ -252,6 +254,7 @@ export function createSkillSaveTool(
         }
         return { content: lines.join("\n"), isError: false };
       } catch (err) {
+        if (err instanceof UnconfirmedAssignmentMutationError) throw err;
         return formatSkillSaveError(err);
       }
     },
@@ -342,6 +345,7 @@ export function buildSkillAdmissionTool(
         });
         return renderAdmissionOutcome(outcome, toolName);
       } catch (error) {
+        if (error instanceof UnconfirmedAssignmentMutationError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof Error && error.name === "SecurityBlockError") return skillDenied(message);
         return {
@@ -365,6 +369,7 @@ export function createSkillMaterializeTool(
 ): ToolDefinition {
   return {
     name: "skill_materialize",
+    fileCommit: "materialize",
     description:
       "Write one non-root resource from a skill package into an authorized workspace file. " +
       "Requires exact expectedVersion from skill_read; checks skill enabled status and version match before touching disk.",

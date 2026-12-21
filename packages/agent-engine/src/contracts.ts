@@ -900,6 +900,11 @@ export type ToolExecutionOutcome =
   | ToolDelegateOutcome
   | ToolNestedBatchOutcome;
 
+/** Original receipt authority for recovery without an executable tool catalog. */
+export type ReadEffectReceipt = (issued: Readonly<Pick<JournalDispatchState,
+  "callKey" | "effectIdempotencyKey" | "writerEpoch" | "dispatchPermit" | "toolName" | "effectClass" | "conflictDomain"
+>>) => Promise<ReconcileResult>;
+
 export interface ReconcileResult {
   readonly state: "committed" | "running" | "not_started" | "unknown";
   readonly jobId?: string;

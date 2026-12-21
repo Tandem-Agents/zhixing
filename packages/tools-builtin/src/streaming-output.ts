@@ -237,7 +237,8 @@ export class BoundedStreamCollector {
     const outputTruncated = this.totalBytes > this.maxInlineBytes;
     const rawInline = Buffer.concat(this.inlineChunks, this.inlineBytes);
     const text = decodeUtf8BoundarySafe(rawInline, outputTruncated);
-    const decodedInlineBytes = Buffer.byteLength(text, "utf8");
+    const decodedInlineBytes = text.includes("\uFFFD") && !Buffer.from(text).equals(rawInline)
+      ? 0 : Buffer.byteLength(text, "utf8");
 
     let spillRef: ArtifactSpillRef | undefined;
     let spillIncomplete = false;

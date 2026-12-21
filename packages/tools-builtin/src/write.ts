@@ -60,6 +60,7 @@ export function createWriteTool(): ToolDefinition {
     needsPermission: true,
     effectClass: "stateful_local",
     conflictDomain: "workspace",
+    fileCommit: "write",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
     resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),

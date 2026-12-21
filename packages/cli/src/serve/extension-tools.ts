@@ -1,4 +1,7 @@
-import { lstat, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import {
+  ABSENT_FILE_VERSION, fileWriteOptions, PostCommitReceiptPersistenceError, resolveCanonicalFileResourceKeys, writeFileWithCas,
+} from "@zhixing-ai/tools-builtin";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ToolDefinition, ToolExecutionContext } from "@zhixing-ai/core";
 import { protocolDigest } from "@zhixing-ai/core/protocol";
@@ -7,8 +10,19 @@ import { validateExtensionCandidate } from "@zhixing-ai/core/extensions/candidat
 import { getBuiltinSkill } from "@zhixing-ai/core/skills/catalog";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
 import { validateCandidatePayload } from "../runtime/extensions/validate-candidate.js";
+import { OperationNotSubmitted, unconfirmedOperation } from "./operation-receipt.js";
 
 const MAX_CANDIDATE_BYTES = 24 * 1024 * 1024;
+const EXTENSIONS = "domain:extensions:*";
+
+// These operations span the extension authority and one real directory entry.
+function candidateResources(key: string): ToolDefinition["resolveResourceKeys"] {
+  return async (input, cwd) => {
+    const path = input[key];
+    return [EXTENSIONS, ...(typeof path === "string" && path.trim()
+      ? await resolveCanonicalFileResourceKeys(path, cwd) : ["domain:workspace:*"])];
+  };
+}
 
 function sanitizeReturnAddress(origin: unknown): Record<string, unknown> {
   const cloned = JSON.parse(JSON.stringify(origin)) as Record<string, unknown>;
@@ -70,23 +84,79 @@ function renderExtensionGuide(run: ReturnType<typeof runContextStorage.getStore>
   };
 }
 
+type ExtensionReply = { snapshot: ExtensionPublicSnapshot; targetDeviceId: string };
 export interface ExtensionManagementTransport {
-  invoke(request: ExtensionManagementRequest): Promise<{ snapshot: ExtensionPublicSnapshot; targetDeviceId: string }>;
+  /** Unlike the legacy status command, a receipt read must never drive pending operations. */
+  snapshot?(): Promise<ExtensionReply>;
+  invoke(request: ExtensionManagementRequest, context?: Pick<ToolExecutionContext, "abortSignal" | "atStart">): Promise<ExtensionReply>;
+}
+
+function checkReply(result: ExtensionReply) {
+  if (!result?.targetDeviceId || !Array.isArray(result.snapshot?.instances)) throw new Error("扩展管理回执无效");
+  return result;
 }
 export function createExtensionManagementHandle() {
   let target: ExtensionManagementTransport | undefined;
   return {
-    port: Object.freeze<ExtensionManagementTransport>({ invoke: request => {
-      if (!target) throw new Error("扩展管理尚未就绪");
-      return target.invoke(request);
-    } }),
+    port: Object.freeze<ExtensionManagementTransport>({
+      snapshot() {
+        if (!target?.snapshot) throw new OperationNotSubmitted("扩展只读目录尚未就绪");
+        return target.snapshot();
+      },
+      invoke(request, context) {
+        if (!target) throw new OperationNotSubmitted("扩展管理尚未就绪");
+        return target.invoke(request, context);
+      },
+    }),
     bind(value: ExtensionManagementTransport) { if (target) throw new Error("扩展管理不能重复装配"); target = value; },
   };
 }
 
 export function createExtensionTools(transport: ExtensionManagementTransport): ToolDefinition[] {
+  function requestId(context: Pick<ToolExecutionContext, "turnId" | "toolCallId">, lineage: string) {
+    return "extension-" + protocolDigest("ExtensionRequest", 1, {
+      turn: context.turnId, call: context.toolCallId, lineage,
+    }).slice("sha256:".length);
+  }
+  const lookup = async (id: string, instanceId: string, action: string) => {
+    if (!transport.snapshot) return;
+    const result = checkReply(await transport.snapshot());
+    const operation = result.snapshot.operations?.find(item => item.id === id);
+    if (operation?.instanceId === instanceId && (operation.purpose ?? "prepare") === action)
+      return JSON.stringify(result);
+  };
+  async function submit(request: ExtensionManagementRequest, context: ToolExecutionContext) {
+    if (request.action === "status") {
+      const result = transport.snapshot ? await transport.snapshot() : await transport.invoke(request);
+      return { content: JSON.stringify(checkReply(result)) };
+    }
+    context.abortSignal?.throwIfAborted();
+    const invoke = async () => {
+      try {
+        const reply = request.action === "connect" ? await transport.invoke(request, context) : await transport.invoke(request);
+        return { content: JSON.stringify(checkReply(reply)) };
+      } catch (error) {
+        if (error instanceof OperationNotSubmitted) return { content: error.message, isError: true };
+        if (request.action === "prepare" || request.action === "update" || request.action === "repair") {
+          const content = await lookup(request.id, request.instanceId, request.action).catch(() => undefined);
+          if (content) return { content };
+        }
+        return unconfirmedOperation(error);
+      }
+    };
+    return context.atStart ? context.atStart(invoke) : invoke();
+  }
   return [{
     name: "extension",
+    effectClass: "external", conflictDomain: "extensions",
+    operations: { argument: "action", pureReads: transport.snapshot ? ["guide", "status"] : ["guide"] },
+    async readReceipt(input, context) {
+      const run = runContextStorage.getStore();
+      const { action, instanceId } = input;
+      if (!run?.conversationId || !context.turnId || !context.toolCallId || typeof instanceId !== "string" ||
+          (action !== "prepare" && action !== "update" && action !== "repair")) return;
+      return lookup(requestId(context, run.lineage), instanceId, action);
+    },
     description: "接入、更新、修复、查询、取消或停用外部连接。先加载“外部能力接入”技能。更新须来自用户要求；修复只恢复原有能力。",
     inputSchema: { type: "object", properties: {
       action: { type: "string", enum: ["guide", "prepare", "update", "repair", "status", "cancel", "disable"] },
@@ -104,7 +174,7 @@ export function createExtensionTools(transport: ExtensionManagementTransport): T
         let request: ExtensionManagementRequest;
         if (input.action === "prepare" || input.action === "update" || input.action === "repair") {
           if (!context.turnId || !context.toolCallId || !context.userIntent || typeof input.instanceId !== "string") throw new Error("准备需要原始请求、稳定调用身份和连接标识");
-          request = { action: input.action, id: `extension-${protocolDigest("ExtensionRequest", 1, { turn: context.turnId, call: context.toolCallId, lineage: run.lineage }).slice("sha256:".length)}`,
+          request = { action: input.action, id: requestId(context, run.lineage),
             instanceId: input.instanceId, source: { conversationId: run.conversationId, request: context.userIntent,
               // Preserve the wire representation without propagating an ingress messageIdentity.
               ...(context.turnOrigin ? { returnAddress: sanitizeReturnAddress(context.turnOrigin) } : {}) } };
@@ -116,11 +186,13 @@ export function createExtensionTools(transport: ExtensionManagementTransport): T
           request = { action: "disable", instanceId: input.instanceId };
         } else if (input.action === "status") request = { action: "status" };
         else throw new Error("无效动作");
-        return { content: JSON.stringify(await transport.invoke(request)) };
+        return await submit(request, context);
       } catch (error) { return { content: error instanceof Error ? error.message : "扩展管理失败", isError: true }; }
     },
   }, {
     name: "extension_connect",
+    effectClass: "external", conflictDomain: "*",
+    resolveResourceKeys: candidateResources("candidatePath"),
     description: "为已接纳的接入、更新或修复操作提交固定版本候选。安全确认后由系统切换和验证；失败回退原绑定。不能直接覆盖生效文件。",
     inputSchema: { type: "object", properties: {
       operationId: { type: "string" }, expectedRevision: { type: "integer" },
@@ -144,12 +216,14 @@ export function createExtensionTools(transport: ExtensionManagementTransport): T
         const candidate: ExtensionCandidate = validateExtensionCandidate(rawCandidate);
         if (candidate.manifest.digest !== input.digest) throw new Error("候选已变化，请重新检查并确认");
         context.abortSignal?.throwIfAborted();
-        return { content: JSON.stringify(await transport.invoke({ action: "connect", id: input.operationId,
-          expectedRevision: input.expectedRevision as number, candidate })) };
+        return await submit({ action: "connect", id: input.operationId,
+          expectedRevision: input.expectedRevision as number, candidate }, context);
       } catch (error) { return { content: error instanceof Error ? error.message : "接入失败", isError: true }; }
     },
   }, {
     name: "extension_source",
+    effectClass: "stateful_local", conflictDomain: "*", fileCommit: "create",
+    resolveResourceKeys: candidateResources("path"),
     description: "把操作的原版本或未验证候选源码与构建资料保存到工作目录内的新文件，供诊断和修正；不导出配置或凭据。",
     inputSchema: { type: "object", properties: { operationId: { type: "string" }, path: { type: "string" } }, required: ["operationId", "path"], additionalProperties: false },
     isReadOnly: false, isParallelSafe: false, permissionArgumentKey: "path",
@@ -164,16 +238,37 @@ export function createExtensionTools(transport: ExtensionManagementTransport): T
         const parent = await realpath(dirname(output));
         const within = relative(root, parent);
         if (isAbsolute(within) || within.startsWith("..")) throw new Error("输出必须位于当前工作目录");
-        const result = await transport.invoke({ action: "candidate", id: input.operationId });
-        if (!result.snapshot.candidate) throw new Error("原版本源码不可用");
-        const candidate = validateExtensionCandidate(result.snapshot.candidate);
+        const { snapshot } = await transport.invoke({ action: "candidate", id: input.operationId });
+        if (!snapshot.candidate) throw new Error("原版本源码不可用");
+        const candidate = validateExtensionCandidate(snapshot.candidate);
         context.abortSignal?.throwIfAborted();
-        await writeFile(resolve(parent, basename(output)), JSON.stringify(candidate, null, 2), { flag: "wx", mode: 0o600 });
-        return { content: JSON.stringify({ path: output, digest: candidate.manifest.digest }) };
-      } catch (error) { return { content: error instanceof Error ? error.message : "源码导出失败", isError: true }; }
+        const filePath = resolve(parent, basename(output));
+        if (context.expectedResourceVersion !== undefined && context.expectedResourceVersion !== ABSENT_FILE_VERSION)
+          throw new Error("只允许导出到新文件");
+        const summary = JSON.stringify({ path: output, digest: candidate.manifest.digest });
+        const result = await writeFileWithCas({
+          ...fileWriteOptions(context), filePath, content: JSON.stringify(candidate, null, 2), contentSummary: summary,
+          expectedResourceVersion: ABSENT_FILE_VERSION, creationMode: 0o600,
+          targetResources: context.targetResources?.filter(key => key !== EXTENSIONS),
+          async checkReplacement(actual) {
+            if (relative(filePath, actual) || relative(parent, await realpath(dirname(filePath))))
+              throw new Error("输出位置已变更");
+          },
+        });
+        if (!result.ok) return { content: "目标已存在，未覆盖", isError: true, writeReceipt: { committed: false, target: filePath } };
+        return { content: summary, writeReceipt: { committed: true, target: result.target,
+          resourceVersionBefore: result.resourceVersionBefore, resourceVersionAfter: result.resourceVersionAfter,
+          effectIdempotencyKey: result.effectIdempotencyKey } };
+      } catch (error) {
+        if ((error as { code?: string })?.code === "stale_writer_epoch") throw error;
+        if (error instanceof PostCommitReceiptPersistenceError) return { content: error.message, isError: true,
+          executionEvidence: { writerStopped: error.writerStopped, effectFailedCleanly: false, noExternalJob: true } };
+        return { content: error instanceof Error ? error.message : "源码导出失败", isError: true };
+      }
     },
   }, {
     name: "extension_validate",
+    effectClass: "pure_read", conflictDomain: "workspace",
     description: "在已授权工作区内离线静态校验候选文件（manifest、通道声明与 ESM 语法，不执行代码）并返回摘要。",
     inputSchema: { type: "object", properties: {
       candidatePath: { type: "string", description: "当前工作目录内的 candidate.json" },

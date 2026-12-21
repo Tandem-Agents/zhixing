@@ -18,7 +18,9 @@
  */
 
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from "@zhixing-ai/core";
+import { UnconfirmedAssignmentMutationError } from "@zhixing-ai/core/contracts";
 import type { SchedulerFacade, ScheduledTask, TaskSchedule } from "@zhixing-ai/core/scheduler";
+import { ScheduleManagementApplicationError } from "@zhixing-ai/core/scheduler/application";
 
 const SCHEDULE_SYSTEM_PROMPT_HINTS: readonly string[] = [
   "- Use `schedule` to create, list, update, delete, or run scheduled tasks",
@@ -58,6 +60,10 @@ export function createScheduleTool(
 ): ToolDefinition {
   return {
     name: "schedule",
+    effectClass: "external", conflictDomain: "schedule",
+    // The scheduler journals manual admission and runs the job under its own resource claims.
+    // Holding a catalog or workspace lock until completion would block the very job we await.
+    operations: { argument: "action", pureReads: ["list"], ownerSerialized: ["run"] },
     description:
       "Manage scheduled tasks on once, interval, or cron schedules (`create` / `list` / `update` / `delete` / `run`). " +
       "Examples: '0 8 * * *' = daily 8am, '*/30 * * * *' = every 30 min, '0 9 * * 1' = Mon 9am.",
@@ -145,8 +151,13 @@ export function createScheduleTool(
       const action = input.action as string;
       console.log(`[tool:schedule] action=${action}${input.name ? ` name="${input.name}"` : ""}${input.schedule_kind ? ` kind=${input.schedule_kind}` : ""}`);
 
+      let facade: SchedulerFacade;
       try {
-        const facade = getFacade();
+        facade = getFacade();
+      } catch (error) {
+        return { content: String(error), isError: true };
+      }
+      try {
         switch (action) {
           case "create":
             return await handleCreate(facade, input, context);
@@ -162,8 +173,13 @@ export function createScheduleTool(
             return { content: `Unknown action: ${action}`, isError: true };
         }
       } catch (err: unknown) {
+        if (err instanceof UnconfirmedAssignmentMutationError) throw err;
         const message = err instanceof Error ? err.message : String(err);
-        return { content: `Error: ${message}`, isError: true };
+        return { content: `Error: ${message}`, isError: true,
+          ...(action !== "list" && !(err instanceof ScheduleManagementApplicationError && err.beforeSubmission) && {
+            executionEvidence: { writerStopped: false, effectFailedCleanly: false },
+          }),
+        };
       }
     },
   };
@@ -262,6 +278,8 @@ async function handleRun(
   if (!id) return { content: "Missing required parameter: id", isError: true };
 
   const result = await facade.run(id, scheduleMutationContext(context));
+  if (result.uncertain) return { content: result.error ?? "Job outcome unconfirmed.", isError: true,
+    executionEvidence: { writerStopped: false, effectFailedCleanly: false } };
   return {
     content: `Task executed: ${result.status}\nDuration: ${result.durationMs}ms${result.output ? `\nOutput: ${result.output}` : ""}${result.error ? `\nError: ${result.error}` : ""}`,
   };

@@ -1,6 +1,10 @@
-import type { ToolDefinition } from "@zhixing-ai/core";
-import { protocolDigest } from "@zhixing-ai/core/protocol";
+import type { ToolDefinition, ToolExecutionContext } from "@zhixing-ai/core";
+import { OperationNotSubmitted, unconfirmedOperation } from "./operation-receipt.js";
+import { isProtocolIdentifier, protocolDigest } from "@zhixing-ai/core/protocol";
 import {
+  ConversationApplicationError,
+  conversationMessageId,
+  type ConversationMessageStatus,
   validateConversationCommunicationRequest,
   type ConversationCommunicationRequest,
 } from "@zhixing-ai/core/conversation/application";
@@ -11,11 +15,48 @@ export interface ConversationCommunicationTransport {
   invoke(sourceConversationId: string, request: ConversationCommunicationRequest): Promise<unknown>;
 }
 
+export function communicationRejected(error: unknown) {
+  return error instanceof OperationNotSubmitted || (error instanceof ConversationApplicationError && (
+    error.reason === "turn-conversation-not-found" || error.reason === "turn-queue-full" ||
+    error.reason === "turn-lifecycle-busy" || error.reason === "turn-identity-invalid"
+  ));
+}
+
+const expectedMessage = (source: string, target: string, operationId: string) =>
+  conversationMessageId({ kind: "conversation", conversationId: source }, "conversation:" + source, target, operationId);
+
 export function createConversationTool(
   transport: ConversationCommunicationTransport,
 ): ToolDefinition {
+  const operation = (context: Pick<ToolExecutionContext, "turnId" | "toolCallId">, lineage: string) => {
+    const { toolCallId, turnId } = context;
+    if (!toolCallId || !turnId) throw new Error("对话写操作缺少稳定的运行与工具调用身份");
+    return protocolDigest("ConversationTool", 1, { turnId, lineage, toolCallId });
+  };
+  const receipt = async (source: string, target: string, operationId: string, input: string) => {
+    const messageId = expectedMessage(source, target, operationId);
+    const status = await transport.invoke(source, { action: "observe", conversationId: target, messageId }) as ConversationMessageStatus | null;
+    const identity = status?.message?.inputIdentity;
+    if (identity?.id !== messageId || identity.source.kind !== "conversation" || identity.source.conversationId !== source ||
+        !isProtocolIdentifier(status?.runId) || status.message.role !== "user" || status.message.content.length !== 1 ||
+        status.message.content[0]?.type !== "text" || status.message.content[0].text !== input) return;
+    return JSON.stringify({ conversationId: target, messageId, runId: status.runId, accepted: true });
+  };
   return {
     name: "conversation",
+    effectClass: "external", conflictDomain: "conversations",
+    operations: { argument: "action", pureReads: ["discover", "read", "observe"] },
+    resolveResourceKeys(input) {
+      const target = input.conversationId ?? (input.action === "read" ? runContextStorage.getStore()?.conversationId : undefined);
+      return typeof target === "string" && target && (input.action === "send" || input.action === "read" || input.action === "observe")
+        ? ["conversations:" + encodeURIComponent(target)] : ["domain:conversations:*"];
+    },
+    async readReceipt(input, context) {
+      const run = runContextStorage.getStore();
+      if (!run?.conversationId || input.action !== "send" || typeof input.input !== "string" ||
+          typeof input.conversationId !== "string" || !context.turnId || !context.toolCallId) return;
+      return receipt(run.conversationId, input.conversationId, operation(context, run.lineage), input.input);
+    },
     description:
       "发现、读取其他对话，发送消息或查询接纳与处理状态。使用前可加载“对话通信”技能；发送不会切换当前对话，回信仍用发送。",
     inputSchema: {
@@ -53,6 +94,7 @@ export function createConversationTool(
       const run = runContextStorage.getStore();
       if (!run?.conversationId)
         return { content: "当前运行没有对话身份，无法使用对话通信。", isError: true };
+      let request: ConversationCommunicationRequest | undefined;
       try {
         if (
           Object.keys(input).some(
@@ -75,27 +117,35 @@ export function createConversationTool(
           throw new Error("对话通信不接受额外参数或自报身份");
         // 发送与新建身份来自本轮工具调用，模型不能自行填写来源或重试标识。
         const { action, ...parameters } = input;
-        if ((action === "send" || action === "new") && (!context.toolCallId || !context.turnId))
-          throw new Error("对话写操作缺少稳定的运行与工具调用身份");
-        const request = validateConversationCommunicationRequest({
+        context.abortSignal?.throwIfAborted();
+        request = validateConversationCommunicationRequest({
           action,
           ...parameters,
           ...(action === "read" && parameters.conversationId === undefined
             ? { conversationId: run.conversationId }
             : {}),
           ...(action === "send" || action === "new"
-            ? {
-                operationId: protocolDigest("ConversationTool", 1, {
-                  turnId: context.turnId,
-                  lineage: run.lineage,
-                  toolCallId: context.toolCallId,
-                }),
-              }
+            ? { operationId: operation(context, run.lineage) }
             : {}),
         });
-        const result = await transport.invoke(run.conversationId, request);
+        const result = await transport.invoke(run.conversationId, request) as Record<string, unknown> | null;
+        if (request.action === "send" && (result?.accepted !== true || result.conversationId !== request.conversationId ||
+            result.messageId !== expectedMessage(run.conversationId, request.conversationId, request.operationId) ||
+            !isProtocolIdentifier(result.runId)))
+          throw new Error("对话接纳回执无效");
+        if (request.action === "new" && (!isProtocolIdentifier(result?.conversationId) ||
+            result.scope !== (request.sceneId ? "workscene" : "main") || result.sceneId !== request.sceneId ||
+            typeof result.created !== "boolean")) throw new Error("新建对话回执无效");
         return { content: JSON.stringify(result ?? null), isError: false };
       } catch (error) {
+        if (!communicationRejected(error) && (request?.action === "send" || request?.action === "new")) {
+          if (request.action === "send" && typeof request.input === "string") {
+            const content = await receipt(run.conversationId, request.conversationId, request.operationId, request.input)
+              .catch(() => undefined);
+            if (content) return { content, isError: false };
+          }
+          return unconfirmedOperation(error);
+        }
         return { content: error instanceof Error ? error.message : "对话通信失败", isError: true };
       }
     },
@@ -108,7 +158,7 @@ export function createConversationCommunicationAssemblyHandle() {
   return {
     port: Object.freeze({
       invoke: (source: string, request: ConversationCommunicationRequest) => {
-        if (!target) throw new Error("对话通信尚未就绪");
+        if (!target) throw new OperationNotSubmitted("对话通信尚未就绪");
         return target.invoke(source, request);
       },
     }),

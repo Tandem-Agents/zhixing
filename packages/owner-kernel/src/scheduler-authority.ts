@@ -1278,6 +1278,7 @@ export class AnchorScheduler {
     if (state) {
       return {
         status: "error",
+        ...(state === "uncertain" && { uncertain: true }),
         error: occurrence?.outcome?.summary ?? `Scheduled job ended as ${state}.`,
         ...published,
         durationMs: Math.max(0, this.#now().getTime() - startedAt),
@@ -1285,6 +1286,7 @@ export class AnchorScheduler {
     }
     return {
       status: "error",
+      uncertain: true,
       error: "Scheduler stopped while the job remained durable for recovery.",
       durationMs: Math.max(0, this.#now().getTime() - startedAt),
     };

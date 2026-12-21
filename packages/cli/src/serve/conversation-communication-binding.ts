@@ -8,6 +8,7 @@ import {
 import { projectSessionTurn } from "@zhixing-ai/rpc/session-turn-stream";
 import type { ConversationManager } from "@zhixing-ai/owner-kernel/conversation-manager";
 import type { ConversationCommunicationTransport } from "./conversation-tools.js";
+import { OperationNotSubmitted } from "./operation-receipt.js";
 import type { LocalConversationOwnerPort } from "./local-conversation-owner.js";
 import { createLocalConversationDirectoryApplication } from "./local-conversation-directory-application.js";
 import { assertLocalConversationIdForDevice, isLocalConversationId } from "@zhixing-ai/core/conversation";
@@ -27,15 +28,15 @@ export async function routeAddressedConversationCommunication(input: {
     try { assertLocalConversationIdForDevice(request.conversationId, id); return true; } catch { return false; }
   });
   if (device === input.deviceId) {
-    if (!input.local) throw new Error("目标本机对话不可用");
+    if (!input.local) throw new OperationNotSubmitted("目标本机对话不可用");
     const authority = await input.local.owner.currentAuthority(request.conversationId);
-    if (authority.state === "frozen" || authority.state === "importing") throw new Error("目标对话正在接管中，请稍后重试");
+    if (authority.state === "frozen" || authority.state === "importing") throw new OperationNotSubmitted("目标对话正在接管中，请稍后重试");
     if (authority.state === 'fenced' && authority.deviceId === input.deviceId) return anchor().invoke(source, request);
     return (authority.deviceId === device ? input.local.communication : input.remote(authority.deviceId)).invoke(source, request);
   }
   if (!input.anchor) return anchor().invoke(source, request);
   if (await input.anchor.owns(request.conversationId)) return input.anchor.communication.invoke(source, request);
-  if (!device) throw new Error("目标对话的设备不可达");
+  if (!device) throw new OperationNotSubmitted("目标对话的设备不可达");
   return input.remote(device).invoke(source, request);
 }
 

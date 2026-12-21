@@ -153,6 +153,13 @@ export type AssignmentMutationRequest =
       readonly operationId: string;
     };
 
+/** The local transaction has ended, but its authority could not confirm whether it committed. */
+export class UnconfirmedAssignmentMutationError extends Error {
+  readonly effectFailedCleanly = false;
+  readonly writerStopped = true;
+  readonly noExternalJob = true;
+}
+
 export interface AssignmentMutationOverlayRecord {
   readonly recordSeq: number;
   readonly domain: "session" | "global";

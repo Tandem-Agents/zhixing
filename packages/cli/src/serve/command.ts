@@ -36,6 +36,7 @@ import { MCP_LOG_SOURCE } from "../runtime/mcp-runtime-adapter.js";
 import { createRuntimeLogTools } from "../logging/tools.js";
 import { LOG_PRODUCT_API_EXACT_SET } from "@zhixing-ai/core/logging/application";
 import { createExtensionContinuation, createExtensionNotificationHandle, createExtensionStatusObserver } from "./extension-continuation.js";
+import { OperationNotSubmitted } from "./operation-receipt.js";
 import { createConversationCommunicationBinding, createLocalConversationCommunicationBinding, discoverConversations } from "./conversation-communication-binding.js";
 import { CONVERSATION_COMMUNICATION_PRODUCT_API_EXACT_SET, createConversationCommunicationProductApiContribution } from "@zhixing-ai/core/conversation/application";
 import { McpManagementApplication, MCP_MANAGEMENT_PRODUCT_API_EXACT_SET, createMcpManagementProductApiContribution } from "@zhixing-ai/core/mcp-management";
@@ -105,7 +106,7 @@ import {
   ProductApiDispatcher,
   PRODUCT_API_LOG_SOURCE,
 } from "@zhixing-ai/core/product-api";
-import { EXTENSION_PRODUCT_API_EXACT_SET, extensionManage } from "@zhixing-ai/core/extensions/application";
+import { EXTENSION_PRODUCT_API_EXACT_SET, extensionList, extensionManage } from "@zhixing-ai/core/extensions/application";
 import { ChannelConfiguration } from "../runtime/extensions/channel-configuration.js";
 import { createChannelExtensionReadiness } from "../runtime/extensions/channel-readiness.js";
 import {
@@ -3629,7 +3630,7 @@ async function runServerProcess(
       }
       if (request.action === "discover") return discoverConversations(ownedCommunication, source);
       const anchorStatus = await boundConversationProtocol.conversationAdoptionStatus(request.conversationId);
-      if (anchorStatus.unavailableTransfer) throw new Error("目标对话正在接管中，请稍后重试");
+      if (anchorStatus.unavailableTransfer) throw new OperationNotSubmitted("目标对话正在接管中，请稍后重试");
       if (anchorStatus.adopted) return conversationCommunication.invoke(source, request);
       if (localCommunication && (await localExecutor!.owner.port().listConversations()).includes(request.conversationId)) return localCommunication.invoke(source, request);
       return conversationCommunication.invoke(source, request);
@@ -3646,10 +3647,13 @@ async function runServerProcess(
       return boundChannelStatuses().some(status => status.channelId === channelId && status.state === "connected");
     },
   }));
-  const localExtensionManagement: import("./extension-tools.js").ExtensionManagementTransport = { invoke: async request => ({
-    snapshot: (await productApi.command(extensionManage, request)).result,
-    targetDeviceId: bootstrap.mesh.deviceKey.deviceId,
-  }) };
+  const localExtensionManagement: import("./extension-tools.js").ExtensionManagementTransport = {
+    snapshot: async () => ({ snapshot: await productApi.query(extensionList, undefined), targetDeviceId: bootstrap.mesh.deviceKey.deviceId }),
+    invoke: async request => ({
+      snapshot: (await productApi.command(extensionManage, request)).result,
+      targetDeviceId: bootstrap.mesh.deviceKey.deviceId,
+    }),
+  };
   extensionHandle.bind(meshRuntime ? meshRuntime.extensionManagementForAnchor(localExtensionManagement) : localExtensionManagement);
   if (meshRuntime) meshRuntime.bindExtensionManagement(localExtensionManagement,
     createExtensionArtifactReceiver({ home: zhixingHome, artifacts: authorityRuntime.artifacts }));

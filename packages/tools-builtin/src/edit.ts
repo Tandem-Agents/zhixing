@@ -85,6 +85,7 @@ export function createEditTool(): ToolDefinition {
     needsPermission: true,
     effectClass: "stateful_local",
     conflictDomain: "workspace",
+    fileCommit: "edit",
     permissionArgumentKey: "path",
     filePathArgumentKeys: ["path"],
     resolveResourceKeys: (input, cwd) => resolvePathArgResourceKeys(input, cwd, "path"),

@@ -199,6 +199,11 @@ export function createConversationCommunicationProductApiContribution(invoke: (s
   ], factEvents: [] });
 }
 
+/** Admission and read-only receipt lookup share the same source-bound message identity. */
+export function conversationMessageId(source: MessageInputIdentity["source"], principal: string, target: string, operationId: string) {
+  return `message-${protocolDigest("ConversationMessage", 1, { source, principal, target, operationId })}`;
+}
+
 /** 来源由装配时的真实调用上下文绑定，发送参数只包含目标、内容和操作 ID。 */
 export class ConversationCommunicationApplicationService {
   readonly #source: MessageInputIdentity["source"];
@@ -248,7 +253,7 @@ export class ConversationCommunicationApplicationService {
     const content = structuredClone(normalizeUserTurnInput(input.input));
     if (!isNonEmptyUserTurnInput(content)) throw new ConversationApplicationError("invalid-input", "Conversation message requires non-empty input");
     await this.#assertExists(input.conversationId);
-    const messageId = `message-${protocolDigest("ConversationMessage", 1, { source: this.#source, principal: this.ports.caller.surfacePrincipal, target: input.conversationId, operationId: input.operationId })}`;
+    const messageId = conversationMessageId(this.#source, this.ports.caller.surfacePrincipal, input.conversationId, input.operationId);
     const identity: MessageInputIdentity = { id: messageId, source: this.#source };
     const turnOrigin: TurnOrigin = { channel: "rpc", messageIdentity: identity };
     const turnIdentity = this.ports.directory.prepareAgentTurnIdentity({
@@ -273,7 +278,7 @@ export class ConversationCommunicationApplicationService {
   async #assertExists(conversationId: string) {
     assertId(conversationId);
     const result = await this.ports.directory.queryIdentityExists({ kind: "identity-exists", conversationId });
-    if (!result.exists) throw new ConversationApplicationError("not-found", `Conversation not found: ${conversationId}`);
+    if (!result.exists) throw new ConversationApplicationError("not-found", `Conversation not found: ${conversationId}`, "turn-conversation-not-found");
   }
 }
 

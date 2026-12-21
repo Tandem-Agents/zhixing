@@ -22,10 +22,18 @@ async function fixture() {
     validate() {}, configuration: async () => undefined, discard: async () => {}, changed: async () => {}, notify: async () => {}, isActive: () => true,
   });
   let service!: MeshServiceDefinition;
+  let loseReply = false;
   const registry = { register: (_id: string, value: MeshServiceDefinition) => { service = value; return () => {}; } } as MeshServiceRegistry;
   const register = () => registerExtensionManagementMesh({ registry, artifacts,
     receiver: createExtensionArtifactReceiver({ artifacts, home: root }),
-    authorizePeer: id => id === "executor", management: { invoke: async request => ({ snapshot: extensionPublicSnapshot(await manager.manage(request)), targetDeviceId: "anchor" }) },
+    authorizePeer: id => id === "executor", management: {
+      snapshot: async () => ({ snapshot: extensionPublicSnapshot(await application.list()), targetDeviceId: "anchor" }),
+      invoke: async request => {
+        const snapshot = extensionPublicSnapshot(await manager.manage(request));
+        if (loseReply) throw Error("lost result");
+        return { snapshot, targetDeviceId: "anchor" };
+      },
+    },
   });
   register();
   let calls = 0; let failAfter = Infinity; let largest = 0; const offsets: number[] = [];
@@ -44,11 +52,33 @@ async function fixture() {
     provenance: { url: "https://example.com/official", kind: "authored", revision: "v1" }, sources: { "adapter.mjs": code }, build: "Node 24" };
   await remote.invoke({ action: "prepare", id: "op", instanceId: "app", source: { conversationId: "scene", request: "接入" } });
   return { remote, application, archive, candidate, offsets, register, service: () => service,
+    failManagementReply: () => { loseReply = true; },
     failIn: (n: number) => { failAfter = calls + n; }, largest: () => largest };
 }
 
 // Multi-MiB durable prefix fsync is real I/O, not an in-memory transport mock.
 describe("extension candidate mesh transport", { timeout: 20_000 }, () => {
+  it("checks the original operation without driving management and never connects after transfer cancellation", async () => {
+    const f = await fixture();
+    const before = await f.application.operation("op");
+    expect((await f.remote.snapshot!()).snapshot.operations).toMatchObject([{ id: "op", phase: "preparing" }]);
+    expect(await f.application.operation("op")).toEqual(before);
+    const signal = new AbortController();
+    await expect(f.remote.invoke({ action: "connect", id: "op", expectedRevision: 1, candidate: f.candidate }, {
+      abortSignal: signal.signal, atStart: async begin => { signal.abort(); return begin(); },
+    })).rejects.toMatchObject({ effectNotStarted: true, writerStopped: true });
+    expect(f.offsets.length).toBeGreaterThan(0);
+    expect(await f.application.operation("op")).toEqual(before);
+  });
+
+  it("does not encode an exception after management entry as a pre-dispatch rejection", async () => {
+    const f = await fixture();
+    f.failManagementReply();
+    await expect(f.remote.invoke({ action: "cancel", id: "op", expectedRevision: 1 }))
+      .rejects.toThrow("操作结果尚未确认");
+    expect((await f.application.operation("op"))?.phase).toBe("cancelled");
+  });
+
   it("exports a pinned multi-MiB repair source through bounded response chunks", async () => {
     const f = await fixture();
     await f.archive.save(f.candidate);
