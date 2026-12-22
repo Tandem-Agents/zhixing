@@ -60,6 +60,7 @@ export interface ExecutorDataPlaneRuntimeOptions {
 
 /** Finite assignment authority required by the executor data-plane mechanism. */
 export interface ExecutorDataPlaneAssignmentAuthorityPort {
+  readonly interactionStreamEvents?: import("@zhixing-ai/executor").ConversationAssignmentLedger["interactionStreamEvents"];
   readonly dataPlaneBindings?: DataPlaneAssignmentBindingResolver["dataPlaneBindings"];
   dataPlaneBinding(
     assignmentId: string,
@@ -163,6 +164,9 @@ export class ExecutorDataPlaneRuntime {
       {
         clock,
         storageMaintenance: options.storageMaintenance,
+        ...(assignmentAuthority.interactionStreamEvents && {
+          interactionStreamEvents: (id, after) => assignmentAuthority.interactionStreamEvents!(id, after),
+        }),
         runReadStep: artifactReadCapacity(options.deviceCapacity),
         runProjectionReadStep: projectionReadCapacity(options.deviceCapacity),
         ...(options.authority.storageRecords ? { records: options.authority.storageRecords } : {}),
@@ -548,6 +552,11 @@ class ExecutorDataPlaneAssignmentComposition<Assignment>
     use?: DataPlaneTicketUse,
   ): Promise<DataPlaneAssignmentBinding | undefined> {
     return this.#authority.dataPlaneBinding(assignmentId, use);
+  }
+
+  async interactionStreamEvents(assignmentId: string, after?: number) {
+    if (!this.#authority.interactionStreamEvents) throw new Error("Missing original assignment interaction source");
+    return this.#authority.interactionStreamEvents(assignmentId, after);
   }
 
   async dataPlaneBindings(requests: Parameters<NonNullable<DataPlaneAssignmentBindingResolver["dataPlaneBindings"]>>[0]) {

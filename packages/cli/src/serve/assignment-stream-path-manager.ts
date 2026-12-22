@@ -22,6 +22,7 @@ import {
   StreamHistoryUnavailableError,
 } from "@zhixing-ai/executor/assignment-stream-spool";
 import type { AssignmentStreamClient } from "./assignment-stream-mesh.js";
+import { abortableOperation } from "./durable-obligation-retry.js";
 
 export type AssignmentStreamPath = "direct" | "relay";
 
@@ -123,7 +124,7 @@ export class AssignmentStreamPathManager {
   #nextPath: AssignmentStreamPath = "direct";
   #polling = false;
   #verifier: StreamFrameVerifier;
-  #closedReason: Error | undefined;
+  readonly #closed = new AbortController();
 
   constructor(options: AssignmentStreamPathManagerOptions) {
     const request = validateStreamSubscribe({
@@ -188,7 +189,7 @@ export class AssignmentStreamPathManager {
     let accepted = 0;
     try {
       while (failures.length < this.#maxPathAttempts) {
-        if (this.#closedReason) throw this.#closedReason;
+        this.#closed.signal.throwIfAborted();
         signal.throwIfAborted();
         let attempted: ActivePath | undefined;
         try {
@@ -226,7 +227,9 @@ export class AssignmentStreamPathManager {
             const after = this.#verifier.checkpoint();
             if (disposition === "accepted") {
               try {
-                await this.#adoptFrame(frame, after, signal, () => {
+                // A display may itself be waiting for this turn to settle. Only
+                // permanent close abandons adoption. A path switch still waits.
+                await abortableOperation(async () => this.#adoptFrame(frame, after, signal, () => {
                   if (frame.payload.kind === 'provisional-final') throw new TypeError('Final frame has no display payload');
                   // The frame's bytes belong to the executor spool, not the
                   // owner's global artifact store. Retain the consumer ticket
@@ -235,7 +238,7 @@ export class AssignmentStreamPathManager {
                     get: ref => this.#readArtifact(ref, signal),
                     readRange: async (ref, offset, limit) => (await this.#readArtifact(ref, signal)).subarray(offset, offset + limit),
                   });
-                });
+                }), this.#closed.signal);
               } catch (error) {
                 this.#verifier = new StreamFrameVerifier(before);
                 // 尽力确认此前成功采纳的前缀；没确认上的由下一次订阅前补上，原错误照旧抛出。
@@ -255,7 +258,7 @@ export class AssignmentStreamPathManager {
             checkpoint: this.#verifier.checkpoint(),
           };
         } catch (error) {
-          if (this.#closedReason) throw this.#closedReason;
+          this.#closed.signal.throwIfAborted();
           if (signal.aborted) throw signal.reason;
           if (error instanceof SupersededAssignmentStreamPathError) continue;
           if (attempted !== undefined && !this.#isCurrent(attempted)) {
@@ -327,7 +330,7 @@ export class AssignmentStreamPathManager {
   }
 
   async close(reason = new Error("Assignment stream path manager closed")): Promise<void> {
-    this.#closedReason = reason;
+    this.#closed.abort(reason);
     await this.#invalidate(reason);
   }
 
@@ -340,6 +343,7 @@ export class AssignmentStreamPathManager {
     path: AssignmentStreamPath,
     signal: AbortSignal,
   ): Promise<ActivePath> {
+    this.#closed.signal.throwIfAborted();
     const connector = this.#connectors[path];
     if (!connector) {
       throw new AssignmentStreamPathUnavailableError(

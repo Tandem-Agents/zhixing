@@ -98,30 +98,6 @@ describe("AdvancementRuntime", () => {
     expect(direct.collect).not.toHaveBeenCalled();
   });
 
-  it("rejects duplicate or requirement-mismatched canonical evidence before prompting", async () => {
-    const provider = new MockLLMProvider([]);
-    const runtime = createAdvancementRuntime({
-      provider,
-      model: "mock-model",
-      now: () => NOW,
-    });
-    const bad = {
-      id: "duplicate",
-      kind: "log" as const,
-      requirementId: "tests",
-      source: "independent" as const,
-      summary: "错绑证据",
-      passed: true,
-    };
-    const outcome = await runtime.review({
-      ...baseInput(),
-      canonicalEvidence: [bad, bad],
-    }, TEST_LEASE, ABORT_SIGNAL);
-
-    expect(outcome).toMatchObject({ kind: "deferred", cause: "infrastructure" });
-    expect(provider.callCount).toBe(0);
-  });
-
   it("通过专用裁判工具提交通过结论", async () => {
     const provider = new MockLLMProvider([
       {
@@ -157,7 +133,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-1",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review).toMatchObject({
       id: "review-1",
@@ -207,13 +183,13 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-usage",
     });
 
-    const { review } = await runtime.review({
+    const { review } = await expectReviewed(runtime, {
       ...baseInput(),
       runRecord: {
         ...runRecord("我已经修改完成。"),
         usage: { inputTokens: 120, outputTokens: 40 },
       },
-    }, TEST_LEASE, ABORT_SIGNAL);
+    });
 
     expect(review.usage?.run).toEqual({ inputTokens: 120, outputTokens: 40 });
     expect(review.usage?.judge).toBeDefined();
@@ -251,7 +227,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-gap",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("capability-gap");
@@ -282,7 +258,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-dup",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -311,7 +287,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-partial-criteria",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -341,7 +317,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-derived",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("failed");
     expect(review.unmetCriteria).toEqual(["相关测试通过"]);
@@ -357,7 +333,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-text",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -402,7 +378,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-missing-evidence",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -432,7 +408,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-failed-without-handler",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -461,7 +437,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-fake-evidence",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -500,99 +476,42 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-conflicting-evidence",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
   });
 
-  it("不允许裁判把未绑定 requirement 的证据临时挂到必需证据上", async () => {
-    const provider = new MockLLMProvider([
-      {
-        toolCalls: [
-          {
-            id: "judge-1",
-            name: ADVANCEMENT_SUBMIT_REVIEW_TOOL,
-            input: {
-              decision: "passed",
-              evidenceIds: ["unbound-test-output"],
-              criteria: MET_CRITERIA,
-            },
-          },
-        ],
-      },
-    ]);
-    const runtime = createProductionAdvancementRuntime({
-      provider,
-      model: "mock-model",
-      now: () => NOW,
-      idGenerator: () => "review-rebound-evidence",
+  const evidence = {
+    id: "tests-green", kind: "test-result", source: "independent",
+    summary: "pnpm test passed", passed: true,
+  } as const;
+  const valid = { ...evidence, requirementId: "tests" };
+  it.each([
+    ["未绑定要求", [evidence], "must bind a requirement"],
+    ["证据类型不符", [{ ...valid, kind: "log" }], "bound to another requirement"],
+    ["重复证据编号", [valid, valid], "non-empty and unique"],
+  ] as const)("取证时拒绝%s，修正后由同一裁判完成评审", async (_label, invalid, reason) => {
+    const provider = new MockLLMProvider([{
+      toolCalls: [{
+        id: "judge-1",
+        name: ADVANCEMENT_SUBMIT_REVIEW_TOOL,
+        input: { decision: "passed", evidenceIds: [evidence.id], criteria: MET_CRITERIA },
+      }],
+    }]);
+    const runtime = createAdvancementRuntime({ provider, model: "mock-model", now: () => NOW });
+    const review = (canonicalEvidence: readonly ReviewEvidence[]) =>
+      runtime.review({ ...baseInput(), canonicalEvidence }, TEST_LEASE, ABORT_SIGNAL);
+
+    const outcome = await review(invalid);
+    expect(outcome).toMatchObject({
+      kind: "deferred",
+      cause: "infrastructure",
+      reason: expect.stringContaining(reason),
     });
-
-    const outcome = await runtime.review(
-      {
-        ...baseInput(),
-        canonicalEvidence: [
-          {
-            id: "unbound-test-output",
-            kind: "test-result",
-            source: "independent",
-            summary: "测试输出存在，但未绑定到 Rubric 要求。",
-            passed: true,
-          },
-        ],
-      },
-      TEST_LEASE,
-      ABORT_SIGNAL,
-    );
-
-    expect(outcome).toMatchObject({ kind: "deferred", cause: "infrastructure" });
     expect(provider.calls).toHaveLength(0);
-  });
-
-  it("不同类型的独立证据不能满足必需客观证据", async () => {
-    const provider = new MockLLMProvider([
-      {
-        toolCalls: [
-          {
-            id: "judge-1",
-            name: ADVANCEMENT_SUBMIT_REVIEW_TOOL,
-            input: {
-              decision: "passed",
-              evidenceIds: ["log-ok"],
-              criteria: MET_CRITERIA,
-            },
-          },
-        ],
-      },
-    ]);
-    const runtime = createProductionAdvancementRuntime({
-      provider,
-      model: "mock-model",
-      now: () => NOW,
-      idGenerator: () => "review-wrong-kind",
-    });
-
-    const outcome = await runtime.review(
-      {
-        ...baseInput(),
-        canonicalEvidence: [
-          {
-            id: "log-ok",
-            kind: "log",
-            requirementId: "tests",
-            source: "independent",
-            summary: "日志中出现 ok。",
-            passed: true,
-          },
-        ],
-      },
-      TEST_LEASE,
-      ABORT_SIGNAL,
-    );
-
-    expect(outcome).toMatchObject({ kind: "deferred", cause: "infrastructure" });
-    expect(provider.calls).toHaveLength(0);
+    await expect(review([valid])).resolves.toMatchObject({ kind: "reviewed", review: { decision: "passed" } });
+    expect(provider.calls).toHaveLength(1);
   });
 
   it("拒绝非法的证据引用形态", async () => {
@@ -627,7 +546,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-invalid-schema",
     });
 
-    const { review } = await runtime.review(baseInput(), TEST_LEASE, ABORT_SIGNAL);
+    const { review } = await expectReviewed(runtime);
 
     expect(review.decision).toBe("exit");
     expect(review.exitReason).toBe("system-error");
@@ -658,7 +577,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-failed",
     });
 
-    const { review } = await runtime.review(
+    const { review } = await expectReviewed(runtime,
       {
         ...baseInput(),
         canonicalEvidence: [
@@ -672,8 +591,6 @@ describe("AdvancementRuntime", () => {
           },
         ],
       },
-      TEST_LEASE,
-      ABORT_SIGNAL,
     );
     const prompt = provider.calls[0]?.messages[0]?.content[0];
 
@@ -770,14 +687,14 @@ describe("AdvancementRuntime", () => {
       },
     });
 
-    const result = await runtime.review({
+    const result = await expectReviewed(runtime, {
       ...baseInput(),
       priorReviews: [
         priorReview("previous-1", 0),
         priorReview("previous-2", 1),
         priorReview("previous-3", 2),
       ],
-    }, TEST_LEASE, ABORT_SIGNAL);
+    });
     const { review } = result;
     const prompt = provider.calls[0]?.messages[0]?.content[0];
     const text = prompt && "text" in prompt ? prompt.text : "";
@@ -935,7 +852,7 @@ describe("AdvancementRuntime", () => {
       idGenerator: () => "review-window-resume",
     });
 
-    const result = await runtime.review({
+    const result = await expectReviewed(runtime, {
       ...baseInput(),
       runIndex: 4,
       priorReviews: [
@@ -945,7 +862,7 @@ describe("AdvancementRuntime", () => {
         priorReview("previous-4", 3),
       ],
       advancementWindow: persistedWindow(),
-    }, TEST_LEASE, ABORT_SIGNAL);
+    });
     const prompt = provider.calls[0]?.messages[0]?.content[0];
     const text = prompt && "text" in prompt ? prompt.text : "";
 
@@ -1026,7 +943,7 @@ describe("AdvancementRuntime", () => {
     await runtime.review({
       ...baseInput(),
       priorReviews: [priorReview("prior-1", 1)],
-    });
+    }, TEST_LEASE, ABORT_SIGNAL);
 
     expect(extractRequestText(provider.calls[0]!)).not.toContain("跨轮僵持信号");
   });
@@ -1124,6 +1041,15 @@ describe("AdvancementRuntime", () => {
     expect(outcome.review.exitReason).toBe("system-error");
   });
 });
+
+async function expectReviewed(
+  runtime: ReturnType<typeof createAdvancementRuntime>,
+  input: Parameters<typeof runtime.review>[0] = baseInput(),
+) {
+  const outcome = await runtime.review(input, TEST_LEASE, ABORT_SIGNAL);
+  if (outcome.kind !== "reviewed") throw new Error(outcome.reason);
+  return outcome;
+}
 
 function baseInput() {
   return {

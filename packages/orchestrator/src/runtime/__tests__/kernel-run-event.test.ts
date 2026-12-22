@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { projectAgentYieldToKernelRunEvent } from "../kernel-run-event.js";
 
 const LOOP_EVENT_EXACT_SET: readonly AgentYield[] = [
+  { type: "progress_gap" },
   { type: "text_delta", text: "hello" },
   { type: "thinking_block_start" },
   { type: "thinking_delta", thinking: "reason" },
@@ -55,6 +56,19 @@ describe("KernelRunEvent", () => {
     expect(Object.isFrozen(toolStart?.input)).toBe(true);
     expect(Object.isFrozen(toolEnd?.result)).toBe(true);
     expect(Object.isFrozen(turnComplete?.usage)).toBe(true);
+  });
+
+  it("preserves complete reply positions and rejects an unpaired coordinate", () => {
+    const delta = { type: "text_delta", text: "same", reply: 1, offset: 4 };
+    expect(projectAgentYieldToKernelRunEvent(delta)).toEqual(delta);
+    const assistant = { type: "assistant_message", message: { role: "assistant", content: [] }, reply: 0 };
+    expect(projectAgentYieldToKernelRunEvent(assistant)).toEqual(assistant);
+    expect(() => projectAgentYieldToKernelRunEvent({ ...assistant, reply: -1 })).toThrow();
+    expect(() => projectAgentYieldToKernelRunEvent({ type: "progress_gap", reply: 0 })).toThrow();
+    for (const field of ["offset", "reply"]) {
+      const bad = { ...delta, [field]: undefined };
+      expect(() => projectAgentYieldToKernelRunEvent(bad)).toThrow();
+    }
   });
 
   it("fails closed for unknown, incomplete, or widened loop events", () => {

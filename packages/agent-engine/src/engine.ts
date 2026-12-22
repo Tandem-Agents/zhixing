@@ -1,6 +1,6 @@
 import { driverAdmission } from "./start-admission.js";
 import { effectiveLimits, narrowLimits, RUN_LIMITS, scheduleDeadline } from "./run-limits.js";
-import { releaseForeground } from "./foreground.js";
+import { delegateIds, releaseForeground } from "./foreground.js";
 import { recordedVisibility, restoreVisibility, textActionBinding } from "./strategy-binding.js";
 import {
   acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeCatalog,
@@ -524,9 +524,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         cancelAccepted: ctx.cancelAccepted,
         nominalStatus: effectiveParams.nominalStatus,
       });
-      // A delegate hands back its final answer. A tool preamble is only
-      // partial output, not an answer when the closing assistant is empty.
-      const answer = ctx.spec.foregroundScope && status === "completed"
+      // All completed runs hand back the closing reply. Earlier text can
+      // only serve as partial output when the run did not complete.
+      const answer = status === "completed"
         ? ctx.items.findLast(item => item.kind === "assistant_turn") : undefined;
       terminalSeq = ctx.commitChannel.nextSeq();
       draftTerminal = {
@@ -708,10 +708,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     throw lastErr;
   };
 
-  const delegateIds = (parent: string, callKey: string) => {
-    const digest = sha256Hex(JSON.stringify([parent, callKey]));
-    return { runId: `subrun-${digest}`, inputId: `input-${digest}` };
-  };
   const foregroundTerminal = (child: JournalRunSnapshot, terminal: RunTerminal) => {
     const opened = child.facts.find(f => f.type === "run_opened")?.openedAtMs;
     const sealed = child.facts.findLast(f => f.type === "run_terminal")?.sealedAtMs;
@@ -1210,7 +1206,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       let opened = bound && !activeRuns.has(runId) ? bound : await verifyOpen();
       const existing = activeRuns.get(runId);
       if (!opened.created && existing && ownedMemoryJournal) return activeHandle(existing);
-      let stored = !opened.created || (opened.version > 0 && !opened.initialEntriesCommitted) ||
+      // A child opening incorporates controls decided by the joint transaction,
+      // not by the parent handle before or after that transaction.
+      let stored = bound || !opened.created || (opened.version > 0 && !opened.initialEntriesCommitted) ||
         (sharedJournal && !bound && opened.authorityId === undefined) ? await journal.snapshot(runId) : undefined;
       if (sharedJournal) {
         bindAuthority(opened.authorityId ?? stored?.authorityId);
@@ -1333,8 +1331,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         consumedApprovalIds: new Set(),
         approvalWaiters: new Map(),
         ...driverControl(journal, commitChannel, () => ctx),
-        revokedTools: new Set(parentNow?.revokedTools),
-        allToolsRevoked: parentNow?.allToolsRevoked ?? false,
+        revokedTools: new Set(),
+        allToolsRevoked: false,
         currentStep: 0,
         cancelAccepted: false,
         deadlineExceeded: false,
@@ -1979,8 +1977,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
             getVersionAndEpoch: () => ({
               version: p.commitChannel.version,
               writerEpoch: p.commitChannel.writerEpoch,
-              closed: p.commitChannel.closed,
-              cancelAccepted: p.cancelAccepted,
             }),
             nextSeq: () => p.commitChannel.nextSeq(),
             syncCommittedVersion: (newVersion: number, fact: FactEvent) => {
@@ -2001,7 +1997,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
             getVersionAndEpoch: () => ({
               version: c.commitChannel.version,
               writerEpoch: c.commitChannel.writerEpoch,
-              closed: c.commitChannel.closed,
             }),
             nextSeq: () => c.commitChannel.nextSeq(),
             syncCommittedVersion: (newVersion, fact, committed) => {
@@ -2088,8 +2083,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         getVersionAndEpoch: () => ({
           version: parent.commitChannel.version,
           writerEpoch: parent.commitChannel.writerEpoch,
-          closed: parent.commitChannel.closed,
-          cancelAccepted: parent.cancelAccepted,
         }),
         nextSeq: () => parent.commitChannel.nextSeq(),
         syncCommittedVersion: (newVersion: number, fact: FactEvent) =>

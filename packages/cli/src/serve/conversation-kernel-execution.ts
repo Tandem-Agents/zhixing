@@ -3,6 +3,7 @@ import type { SessionRuntime } from "@zhixing-ai/owner-kernel/types";
 /** Process-local execution lifetime, distinct from owner commit/cancellation. */
 export class ConversationKernelExecution {
   readonly #abort = new AbortController();
+  readonly signal: AbortSignal = this.#abort.signal;
   #running = false;
   #started = false;
 

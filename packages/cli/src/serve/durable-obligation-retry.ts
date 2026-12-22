@@ -28,7 +28,7 @@ export async function retryDurableObligation<T>(
   throw signal.reason ?? new Error("Durable obligation was aborted");
 }
 
-function abortableOperation<T>(
+export function abortableOperation<T>(
   operation: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -43,7 +43,7 @@ function abortableOperation<T>(
       reject(signal.reason ?? new Error("Durable obligation was aborted"));
     signal.addEventListener("abort", onAbort, { once: true });
     Promise.resolve()
-      .then(operation)
+      .then(() => { signal.throwIfAborted(); return operation(); })
       .then(resolve, reject)
       .finally(() => {
         signal.removeEventListener("abort", onAbort);

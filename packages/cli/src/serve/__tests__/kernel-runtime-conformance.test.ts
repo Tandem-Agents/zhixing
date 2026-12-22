@@ -15,15 +15,9 @@ import { createOwnerRuntimeAdapter } from "@zhixing-ai/runtime-host/session-adap
 import { describe, expect, it, vi } from "vitest";
 import { createAgentJobRuntimePort } from "../agent-job-runtime.js";
 
-const EVENTS: readonly KernelRunEvent[] = [
-  { type: "text_delta", text: "first" },
-  { type: "text_delta", text: "second" },
-  {
-    type: "turn_complete",
-    turnCount: 1,
-    usage: { inputTokens: 2, outputTokens: 3 },
-  },
-];
+import { KERNEL_EVENT_EXACT_SET } from "./kernel-run-events.js";
+
+const EVENTS: readonly KernelRunEvent[] = KERNEL_EVENT_EXACT_SET;
 const USAGE = { inputTokens: 2, outputTokens: 3 } as const;
 const ABORT_REASON: AbortReason = {
   kind: "external",
@@ -128,8 +122,7 @@ function createKernelProbe(): KernelProbe {
         return completion(terminal);
       }
 
-      await envelope.observation.onEvent?.(EVENTS[1]!);
-      await envelope.observation.onEvent?.(EVENTS[2]!);
+      for (const event of EVENTS.slice(1)) await envelope.observation.onEvent?.(event);
       const terminal: KernelTerminal = {
         reason: "completed",
         message: {

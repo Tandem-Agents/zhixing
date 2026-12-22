@@ -85,7 +85,7 @@ export interface RecoverySchedulerHost {
     runId: string;
   }): Promise<boolean>;
   run(input: DurableConversationTurnInput): AsyncGenerator<AgentYield, RunResult>;
-  resumeStarted: import("./turn-execution.js").TurnExecution["resumeStarted"];
+  planStarted: import("./turn-execution.js").TurnExecution["planStarted"];
   installCommittedConversationTransfer(input: {
     readonly manifest: ConversationTransferPublication["manifest"];
     readonly source: ConversationTransferPublication["source"];
@@ -766,11 +766,17 @@ export class RecoveryScheduler {
         if (this.#shutdownDraining || candidate.state==="uncertain" || candidate.state==="committed") continue;
         if (snapshot.execution && (candidate.state==="cancel-requested" || candidate.state==="dispatched")) continue;
         if (candidate.state === "running") {
-          const outcome = await this.#host.resumeStarted(journal, candidate.dispatch, scopeState);
-          if (outcome !== "missing") {
-            if (outcome === "resumed") reconciled += 1;
+          const plan = await this.#host.planStarted(journal, candidate.dispatch, scopeState);
+          if (typeof plan !== "string") {
+            if (this.#shutdownDraining || this.#recoveryStopped || !this.#scope.isCurrent(scopeState)) return reconciled;
+            const { conversationId, runId } = candidate.dispatch.envelope.work;
+            if (plan.terminal) await plan.execute();
+            else await this.#scheduleRecovered(conversationId, runId, plan.source, scopeState,
+              (_manager, _managed, signal) => plan.execute(signal));
+            reconciled++;
             continue;
           }
+          if (plan !== "missing") continue;
         }
         await journal.markAssignmentUncertain(
           candidate.assignmentId,
@@ -812,80 +818,60 @@ export class RecoveryScheduler {
     ) {
       return;
     }
-    if (!this.#scope.isCurrent(scopeState)) return;
-    if (scopeState.schedulingRuns.has(pending.runId)) {
-      throw new Error(
-        `Conversation run ${pending.runId} is still entering the scheduler`,
-      );
-    }
+    await this.#scheduleRecovered(conversationId, pending.runId, pending.invocation.source, scopeState,
+      (manager, managed, signal) => this.#executePendingInput(conversationId, pending, manager, managed, scopeState, signal));
+  }
+
+  /** The scan admits work. The manager owns the task through completion, cancellation and shutdown. */
+  async #scheduleRecovered(
+    conversationId: string,
+    runId: string,
+    source: ConversationInvocation["source"],
+    scopeState: AuthorityScopeState,
+    execute: (manager: ConversationManager, managed: ManagedSession, signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    if (this.#shutdownDraining || !this.#scope.isCurrent(scopeState) || scopeState.scheduledRuns.has(runId)) return;
+    if (scopeState.schedulingRuns.has(runId)) throw new Error(`Conversation run ${runId} is still entering the scheduler`);
     const manager = this.#requiredManager();
-    const options = runOptionsForPending(pending);
-    const retryAbort = new AbortController();
-    const claimToken = Symbol(pending.runId);
-    scopeState.schedulingRuns.set(pending.runId, claimToken);
+    const controller = new AbortController();
+    const token = Symbol(runId);
+    scopeState.schedulingRuns.set(runId, token);
+    const release = () => this.#scope.clearRunClaimsInScope(scopeState, runId, token);
     try {
       const admission = await manager.admitTurn({
-        conversationId,
-        source: options.source,
-        capacityReserved: true,
+        conversationId, source, capacityReserved: true,
         makeTask: (managed) => ({
-          source: options.source,
-          durableRunId: pending.runId,
+          source, durableRunId: runId,
           execute: async () => {
             try {
-              await this.#executePendingInput(
-                conversationId,
-                pending,
-                manager,
-                managed,
-                scopeState,
-                retryAbort.signal,
-              );
+              await execute(manager, managed, controller.signal);
             } catch (error) {
               this.#scope.markRecoveryInScope(scopeState, conversationId);
-              throw error;
+              this.#observeFailure(error, { phase: "recovery", conversationId, runId });
             } finally {
-              manager.setBusy(conversationId, false);
+              try { release(); } finally { manager.setBusy(conversationId, false); }
             }
           },
-          cancel: () => {},
-          cancelLocally: () => {},
-          cancelDurably: () =>
-            this.#host.cancelAdmitted(conversationId, pending.runId),
-          abort: (reason) => {
-            const newlyAborted = !retryAbort.signal.aborted;
-            if (newlyAborted) retryAbort.abort(reason);
-            return managed.runtime.abort(reason) || newlyAborted;
+          cancel: release,
+          cancelLocally: release,
+          cancelDurably: () => this.#host.cancelAdmitted(conversationId, runId),
+          abort: reason => {
+            const fresh = !controller.signal.aborted;
+            if (fresh) controller.abort(reason);
+            return managed.runtime.abort(reason) || fresh;
           },
         }),
       });
-      if (admission.status === "immediate") {
-        if (scopeState.schedulingRuns.get(pending.runId) === claimToken) {
-          scopeState.schedulingRuns.delete(pending.runId);
-        }
-        scopeState.scheduledRuns.set(pending.runId, claimToken);
-        void admission.task.execute().catch(() => {});
-      } else if (admission.status === "queued") {
-        if (scopeState.schedulingRuns.get(pending.runId) === claimToken) {
-          scopeState.schedulingRuns.delete(pending.runId);
-        }
-        scopeState.scheduledRuns.set(pending.runId, claimToken);
-      } else if (
-        admission.status === "full" ||
-        admission.status === "not-found"
-      ) {
-        throw new Error(
-          `Recovered conversation run ${pending.runId} could not enter the scheduler`,
-        );
-      } else {
-        throw new Error(
-          `Recovered conversation run ${pending.runId} did not acquire a scheduler slot`,
-        );
+      if (admission.status !== "queued" && admission.status !== "immediate")
+        throw new Error(`Recovered conversation run ${runId} could not enter the scheduler`);
+      if (scopeState.schedulingRuns.get(runId) === token) {
+        scopeState.schedulingRuns.delete(runId);
+        scopeState.scheduledRuns.set(runId, token);
       }
+      if (admission.status === "immediate") void admission.task.execute().catch(error =>
+        this.#observeFailure(error, { phase: "recovery", conversationId, runId }));
     } catch (error) {
-      if (scopeState.schedulingRuns.get(pending.runId) === claimToken) {
-        scopeState.schedulingRuns.delete(pending.runId);
-      }
+      release();
       this.#scope.markRecoveryInScope(scopeState, conversationId);
       throw error;
     }

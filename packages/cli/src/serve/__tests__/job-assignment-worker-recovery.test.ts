@@ -4,6 +4,7 @@ import type {
   InteractionSettlementStreamProof,
 } from "@zhixing-ai/core/contracts";
 import type { ConversationAssignmentLedger } from "@zhixing-ai/executor";
+import { StreamReclaimedError } from "@zhixing-ai/executor/assignment-stream-spool";
 import { currentDeviceCapacityStep, currentMaintenanceUrgency, emptyDeviceCapacityBudget,
   isHoldingMaintenanceExclusion, runHoldingMaintenanceExclusion, runInMaintenanceContext,
   withDeviceCapacityStep } from "@zhixing-ai/core/resources";
@@ -59,7 +60,9 @@ const envelope = {
 } as unknown as Extract<DispatchEnvelope, { execution: "job" }>;
 
 describe("job assignment audit-only recovery", () => {
-  it.each([false, true])("retires only after owner acceptance and the matching local record are durable (stream format %s)", async versioned => {
+  it.each([false, true, "reclaimed"] as const)("retires only after owner acceptance and the matching local record are durable (stream format %s)", async mode => {
+    const reclaimed = mode === "reclaimed";
+    const versioned = mode !== false;
     const request = versioned ? { settlementVersion: 2, streamProof } : { settlementVersion: 1 };
     const markAccepted = vi.fn(async () => true);
     const ledger = {
@@ -79,8 +82,8 @@ describe("job assignment audit-only recovery", () => {
       continueTicketCancellation: vi.fn(async () => undefined),
       interactionStreamProjectionEnabled: vi.fn(async () => versioned),
       interactionSettlementRequest: vi.fn(async () => request),
-      interactionStreamProjectedUpTo: vi.fn(async () => versioned ? 0 : undefined),
-      interactionStreamEvents: vi.fn(async () => [{ recordSeq: 3, payload: { kind: "interaction" } }]),
+      interactionStreamProjectedUpTo: vi.fn(async () => reclaimed ? 3 : versioned ? 0 : undefined),
+      interactionStreamEvents: vi.fn(async () => reclaimed ? [] : [{ recordSeq: 3, payload: { kind: "interaction" } }]),
       markInteractionStreamProjected: vi.fn(async () => undefined),
       markInteractionSettlementOwnerAccepted: markAccepted,
       openExecutionScope: () => ({ close() {} }),
@@ -114,14 +117,17 @@ describe("job assignment audit-only recovery", () => {
         upToUsageSeq: 0,
       })),
       InProcessAssignmentSubmission: Submission as never,
-      createStream: vi.fn(async () => stream),
+      createStream: vi.fn(async () => {
+        if (reclaimed) throw new StreamReclaimedError();
+        return stream;
+      }),
     });
 
     await worker.recover();
     await worker.drain();
 
-    expect(appendInteractionProjection).toHaveBeenCalledTimes(1);
-    expect(ledger.markInteractionStreamProjected).toHaveBeenCalledTimes(versioned ? 1 : 0);
+    expect(appendInteractionProjection).toHaveBeenCalledTimes(reclaimed ? 0 : 1);
+    expect(ledger.markInteractionStreamProjected).toHaveBeenCalledTimes(versioned && !reclaimed ? 1 : 0);
     expect(completeInteractionSettlement).toHaveBeenCalledWith(
       assignmentId,
       versioned ? streamProof : undefined,
@@ -129,7 +135,7 @@ describe("job assignment audit-only recovery", () => {
         requestId: `submission:${assignmentId}`,
       }),
     );
-    expect(markTerminal).toHaveBeenCalledTimes(1);
+    expect(markTerminal).toHaveBeenCalledTimes(reclaimed ? 0 : 1);
     expect(markAccepted).toHaveBeenCalledWith(assignmentId, request);
     expect(createRuntime).not.toHaveBeenCalled();
     await worker.close();

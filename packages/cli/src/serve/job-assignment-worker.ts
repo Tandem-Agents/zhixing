@@ -30,7 +30,9 @@ import type {
 import {
   asError,
   assignmentSubmissionContext,
-  closeCancelledOutput,
+  closeAssignmentOutput,
+  interruptedOutput,
+  withRetainedOutput,
   resumeSealedSubmission,
   retryRemoteObligation,
   submitBundleUntilAcknowledged,
@@ -219,6 +221,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     const task = runDetachedDeviceCapacity(() => runDetachedMaintenanceContext("background",
       () => this.#execute(envelope, executionAbort.signal)))
       .catch((error) => {
+        if (executionAbort.signal.aborted && error === executionAbort.signal.reason) return;
         if (!this.#recoveryStopped || !executionAbort.signal.aborted) {
           this.options.onError?.(envelope.assignmentId, asError(error));
         }
@@ -441,16 +444,8 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     const claimed = await claimWorkerExecution(envelope, this.options.ledger,
       this.options.runtime.engineAuthority, this.options.currentExecutionDigest);
     if (!claimed) {
-      const phase =
-        await this.options.ledger.jobAssignmentPhaseForRecovery(assignmentId);
-      if (phase === "sealed") {
-        const stream = await this.options.createStream({
-          assignmentId,
-          ref: jobStreamRef(envelope),
-        });
-        await this.#markStreamTerminal(stream);
-      }
-      await resumeSealedSubmission({
+      const submitted = await resumeSealedSubmission({
+        reopenOutput: async () => this.options.createStream({ assignmentId, ref: jobStreamRef(envelope) }),
         assignmentId,
         ledger: this.options.ledger,
         owner,
@@ -458,7 +453,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
         signal: this.#recoveryAbort.signal,
         rejectionPrefix: COMMIT_REJECTION_PREFIX,
       });
-      this.#notifyExecutionTerminal(assignmentId);
+      if (submitted) this.#notifyExecutionTerminal(assignmentId);
       return;
     }
     this.#executionStages.set(assignmentId, "started");
@@ -605,7 +600,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
         executionError ??= asError(error);
       }
     }
-    const cancelled = () => closeCancelledOutput(
+    const output = interruptedOutput(
       this.options.ledger, assignmentId, stream,
       async () => {
         if (interactionBinding) await this.#interactions.drainAssignment({
@@ -614,64 +609,29 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       },
       this.#recoveryAbort.signal,
     );
-    if (await cancelled()) return;
+    if (await output.closeIfCancelled()) return;
+    if (!outcome) executionError ??= new Error("Job runtime ended without an outcome");
     if (claimed.engineRun && executionError) throw executionError;
+    const unresolved = claimed.engineRun && await output.closeIfUncertain(outcome?.engineTerminal?.uncertain);
     const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope, abortSignal);
-    if (await cancelled()) return;
-    if (claimed.engineRun && (outcome?.engineTerminal?.uncertain || await this.options.ledger.hasOpenSideEffects(assignmentId))) {
-      if (stream) await this.#markStreamTerminal(stream);
-      return;
+    if (await output.closeIfCancelled() || unresolved) return;
+    let streamFinal: Awaited<ReturnType<JobRunStream["final"]>> | undefined;
+    try {
+      await this.#prepareRunEndUntilAvailable(assignmentId, durableSubmission, context, interactionBinding, abortSignal);
+      streamFinal = await stream?.final(streamMeta, executionError ? undefined : abortSignal);
+    } catch (error) {
+      if (claimed.engineRun) throw error;
+      executionError = asError(error);
     }
-    if (executionError || !outcome) {
-      executionError ??= new Error("Job runtime ended without an outcome");
-      try {
-        await this.#prepareRunEndUntilAvailable(
-          assignmentId,
-          durableSubmission,
-          context,
-          interactionBinding,
-          abortSignal,
-        );
-        await stream?.final(streamMeta);
-      } catch (error) {
-        executionError = asError(error);
-      }
+    if (executionError) {
       if (stream) await this.#markStreamTerminal(stream, abortSignal);
-      await this.options.ledger.failExecution(assignmentId, {
-        reason: executionError.message,
-        usageFinal,
-      });
+      await this.options.ledger.failExecution(assignmentId, { reason: executionError.message, usageFinal });
       this.#notifyExecutionTerminal(assignmentId);
       throw executionError;
     }
-    if (!stream) {
-      throw new TypeError("Job runtime completed without a stream");
-    }
-    if (!interactionBinding) {
-      throw new TypeError("Job runtime completed without interaction binding");
-    }
-    let streamFinal: Awaited<ReturnType<JobRunStream["final"]>>;
-    try {
-      await this.#prepareRunEndUntilAvailable(
-        assignmentId,
-        durableSubmission,
-        context,
-        interactionBinding,
-        abortSignal,
-      );
-      streamFinal = await stream.final(streamMeta, abortSignal);
-    } catch (error) {
-      const failure = asError(error);
-      await this.#markStreamTerminal(stream, abortSignal);
-      await this.options.ledger.failExecution(assignmentId, {
-        reason: failure.message,
-        usageFinal,
-      });
-      this.#notifyExecutionTerminal(assignmentId);
-      throw failure;
-    }
-    // 业务失败(status: "failed")也是合法终态,同样封包提交给 owner 裁决;
-    // 只有执行器自身异常才走上面的 failExecution 路径。
+    if (!outcome || !stream || !streamFinal || !interactionBinding)
+      throw new TypeError("Missing job output binding");
+    // An attested business failure is itself a deliverable job outcome.
     const bundle = await this.options.ledger.sealJobBundle(assignmentId, {
       fence: envelope.work.fence,
       outcome: {
@@ -801,14 +761,12 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
       owner,
     });
     const activeBinding = this.#activeInteractionBindings.get(assignmentId);
-    const stream =
-      activeBinding?.stream ??
-      await this.options.createStream({
-        assignmentId,
-        ref: jobStreamRef(envelope),
-      });
-    const binding: ActiveJobInteractionBinding =
-      activeBinding ?? {
+    // Retention can expire after the producer closes and before the owner
+    // confirms cancellation. The original proof or mirror still needs delivery.
+    const stream = activeBinding?.stream ?? await withRetainedOutput(async () =>
+      this.options.createStream({ assignmentId, ref: jobStreamRef(envelope) }));
+    const binding: ActiveJobInteractionBinding | undefined =
+      activeBinding ? { ...activeBinding, signal: this.#recoveryAbort.signal } : stream && {
         assignmentId,
         ledger: this.options.ledger,
         submission,
@@ -846,9 +804,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
         if (proof) {
           try {
             await owner.submitCancelProof(assignmentId, proof, context);
-            if (stream.markTerminal) {
-              await stream.markTerminal();
-            }
+            await closeAssignmentOutput(async () => stream);
             await this.options.ledger
               .markTicketCancellationProofOwnerAccepted(assignmentId);
           } catch (error) {
@@ -872,9 +828,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
               streamProof,
               context,
             );
-            if (stream.markTerminal) {
-              await stream.markTerminal();
-            }
+            await closeAssignmentOutput(async () => stream);
             await this.options.ledger
               .markInteractionSettlementOwnerAccepted(
                 assignmentId,
@@ -994,7 +948,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
     readonly assignmentId: string;
     readonly submission: InProcessAssignmentSubmission;
     readonly context: AuthorityCallContext;
-    readonly binding: DurableJobInteractionBinding;
+    readonly binding: DurableJobInteractionBinding | undefined;
   }): Promise<
     Awaited<ReturnType<ConversationAssignmentLedger["recoverInteractions"]>>
   > {
@@ -1006,7 +960,7 @@ export class JobAssignmentWorker implements JobInteractionAnswerPort {
         input.assignmentId,
         input.context,
       ),
-      this.#interactions.drainAssignment(input.binding),
+      input.binding && this.#interactions.drainAssignment(input.binding),
     ]);
     const failures = branches
       .filter(

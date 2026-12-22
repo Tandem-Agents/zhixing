@@ -26,6 +26,7 @@ import type {
   DispatchEnvelope,
   DispatchResult,
   ExecutionManifest,
+  ExecutionRef,
   GlobalStagedMutation,
   InteractionDisplay,
   InteractionMirrorBatch,
@@ -145,6 +146,8 @@ export interface SurfaceAbortInput {
 }
 
 export interface AssignmentLedgerOptions {
+  /** Drain and close a started producer after the abort fence and before retiring its cancellation. */
+  readonly closeCancelledOutput?: (assignmentId: string, ref: ExecutionRef) => Promise<void>;
   readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   readonly log: AuthorityCommitLog;
   readonly artifacts: ArtifactStore;
@@ -325,6 +328,17 @@ export interface InteractionStreamProjectionReceipt {
   readonly sourceId: string;
   readonly frame: StreamFrame;
   readonly checkpoint: StreamVerifierCheckpoint;
+}
+
+export function interactionRecordSeqFromSource(sourceId: string): number {
+  const match = /^interaction:(\d+)$/u.exec(sourceId);
+  const recordSeq = match ? Number(match[1]) : Number.NaN;
+  if (!Number.isSafeInteger(recordSeq) || recordSeq <= 0) {
+    throw new TypeError(
+      "Interaction stream source identity is not a positive record sequence",
+    );
+  }
+  return recordSeq;
 }
 
 export interface AssignmentInteractionStreamSourcePort {

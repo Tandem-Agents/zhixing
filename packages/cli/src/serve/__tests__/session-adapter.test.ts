@@ -1,3 +1,4 @@
+import { KERNEL_EVENT_EXACT_SET } from "./kernel-run-events.js";
 import { getEventListeners } from "node:events";
 /**
  * SessionRuntime 适配器测试 — 用 mock AgentRuntime 验证 callback → AsyncGenerator 桥接。
@@ -25,33 +26,8 @@ import type { RunResult } from "@zhixing-ai/core/types";
 import type {
   AgentRuntime,
   KernelRunEnvelope,
-  KernelRunEvent,
   KernelRunCompletion,
 } from "@zhixing-ai/orchestrator/runtime";
-
-const KERNEL_EVENT_EXACT_SET: readonly KernelRunEvent[] = [
-  { type: "text_delta", text: "hello" },
-  { type: "thinking_block_start" },
-  { type: "thinking_delta", thinking: "reason" },
-  { type: "thinking_block_end" },
-  {
-    type: "assistant_message",
-    message: { role: "assistant", content: [{ type: "text", text: "done" }] },
-  },
-  { type: "tool_start", id: "t1", name: "read", input: { path: "a" } },
-  {
-    type: "tool_end",
-    id: "t1",
-    name: "read",
-    result: { content: "ok" },
-    duration: 1,
-  },
-  {
-    type: "turn_complete",
-    turnCount: 1,
-    usage: { inputTokens: 1, outputTokens: 1 },
-  },
-];
 
 /** 本轮用户消息构造——run 输入由调用方组装(此处模拟 runTurnWithCommit 的构造) */
 function um(text: string): Message {
@@ -701,7 +677,9 @@ describe("createOwnerRuntimeAdapter", () => {
         const next = await run.next();
         if (next.done) break;
         const frame = await writer.append({ kind: "agent-yield", yield: next.value });
-        if (frame.payload.kind === "agent-yield") persisted.push(frame.payload.yield);
+        if (frame.payload.kind !== "agent-yield" || "ref" in frame.payload.yield)
+          throw new Error("Expected a small inline yield");
+        persisted.push(frame.payload.yield);
       }
       const final = await writer.final();
       await writer.markTerminal();

@@ -182,6 +182,29 @@ describe("LosslessDataPlaneRuntime first-party surface sessions", () => {
     expect(restored.subscriptions[0]).toMatchObject({ afterSeq: 1 });
   });
 
+  it("releases a closing session without acknowledging a frame still held by its display", async () => {
+    const client = scriptedClient({ frames: [frame(1, 1, "waiting")] });
+    const { runtime } = createRuntime({ clients: [client] });
+    let entered!: () => void, release!: () => void;
+    const displaying = new Promise<void>(resolve => { entered = resolve; });
+    const settled = new Promise<void>(resolve => { release = resolve; });
+    const session = await runtime.openFirstPartySurfaceSession({
+      executorId: "exec-local", assignmentId: ASSIGNMENT, ref, ticket, surfacePrincipal: SURFACE_PRINCIPAL,
+      async adoptFrame() { entered(); await settled; },
+    });
+    session.start();
+    await displaying;
+    try {
+      await session.close();
+      expect(session.checkpoint().lastSeq).toBe(0);
+      expect(client.acknowledgments).toEqual([]);
+    } finally {
+      release();
+      await runtime.close();
+    }
+    expect(client.acknowledgments).toEqual([]);
+  });
+
   it("does not report a terminal watermark before its ACK is durable", async () => {
     let releaseAck: (() => void) | undefined;
     const acked = new Promise<void>((resolve) => {

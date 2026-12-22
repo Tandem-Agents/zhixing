@@ -52,6 +52,7 @@ import type {
   DurableInteractionBinding,
 } from "./durable-conversation-interactions.js";
 import { isRetryableMeshFailure } from "./remote-obligation-failure.js";
+import { closeAssignmentOutput, conversationStreamRef } from "./assignment-worker-obligations.js";
 import { ConversationKernelExecution } from "./conversation-kernel-execution.js";
 
 const CONTROL_RENEWAL_INTERVAL_MS = Math.floor(MAX_CONTROL_LEASE_TTL_MS / 3);
@@ -153,11 +154,16 @@ type ConversationEnvelope = Extract<DispatchEnvelope, { execution: "conversation
 
 export type RecoveredConversationExecution =
   | "missing" | "active" | "unavailable"
-  | { readonly binding: AssignmentEngineBinding; readonly terminal: boolean; readonly effect: ConversationExecutorExecutionEffect; dispose(): Promise<void> };
+  | {
+      readonly binding: AssignmentEngineBinding;
+      readonly terminal: boolean;
+      prepare(): Promise<{ readonly effect: ConversationExecutorExecutionEffect; dispose(): Promise<void> }>;
+    };
 
 export interface ConversationExecutorExecutionEffect {
   readonly runtime: SessionRuntime;
   runKernel: SessionRuntime["run"];
+  readonly executionSignal: AbortSignal;
   /** 本执行帧对该分配的执行作用域：startAndReport 之前打开，帧的最终出口关闭。 */
   openExecutionScope(): { close(): void };
   startAndReport(context: AuthorityCallContext, envelope: ConversationEnvelope): Promise<AssignmentEngineBinding | undefined>;
@@ -192,6 +198,7 @@ export interface ConversationExecutorExecutionEffect {
       DispatchEnvelope,
       { readonly execution: "conversation" }
     >["permissionLease"],
+    retain?: (check: () => void) => void,
   ): Promise<readonly import("@zhixing-ai/core/security").PermissionRule[]>;
   hasOpenSideEffects(): Promise<boolean>;
   failExecution(input: {
@@ -228,7 +235,7 @@ export interface ConversationExecutorExecutionEffect {
     };
   }): Promise<SealedBundle>;
   prepareForRunEnd(context: AuthorityCallContext): Promise<void>;
-  submitSealedBundle(context: AuthorityCallContext): ReturnType<
+  submitSealedBundle(context: AuthorityCallContext, stream: ConversationExecutorAssignmentRunStream): ReturnType<
     InProcessBundleSubmission["submitSealedBundle"]
   >;
 }
@@ -328,6 +335,7 @@ export interface ConversationExecutorHostBoundaryOptions {
 }
 
 interface LocalConversationExecutorMechanism {
+  readonly engineAuthority: RuntimeFactory["engineAuthority"];
   lookupRun(envelope: ConversationEnvelope): Promise<AssignmentEngineBinding | "active" | undefined>;
   reconcileReceipts(): Promise<number>;
   readonly executor: RunExecutorPort;
@@ -390,6 +398,7 @@ interface LocalConversationSubmission {
     submitSealedBundle(
       assignmentId: string,
       context: AuthorityCallContext,
+      stream?: ConversationExecutorAssignmentRunStream,
     ): ReturnType<InProcessBundleSubmission["submitSealedBundle"]>;
   };
 }
@@ -534,24 +543,26 @@ class DefaultConversationExecutorDispatchApplication
     };
     const failure = await this.#authority.validateConversationRuntimeBinding({ assignmentId, manifest, binding });
     if (failure) return failure.retryable ? "unavailable" : "missing";
-    const execution = await local.prepare({ conversationId: work.conversationId, assignmentId, manifest, binding });
-    const dispose = () => execution.dispose("assignment-dispose");
-    try {
-      const state = await execution.runtime.engineAuthority?.inspect(address);
-      if (!state || state === "missing" || state === "active") {
-        await dispose();
-        return state ?? "missing";
-      }
-      execution.bindRuntime(binding);
-      return {
-        binding: address, terminal: state !== "recoverable",
-        effect: execution.effect({ assignmentId, journal, contexts, submission: local.createSubmission(journal) }),
-        dispose,
-      };
-    } catch (error) {
-      await dispose();
-      throw error;
-    }
+    const state = await local.engineAuthority?.inspect(address);
+    if (!state) return "unavailable";
+    if (state === "missing" || state === "active") return state;
+    return {
+      binding: address, terminal: state !== "recoverable",
+      async prepare() {
+        const execution = await local.prepare({ conversationId: work.conversationId, assignmentId, manifest, binding });
+        const dispose = () => execution.dispose("assignment-dispose");
+        try {
+          execution.bindRuntime(binding);
+          return {
+            effect: execution.effect({ assignmentId, journal, contexts, submission: local.createSubmission(journal) }),
+            dispose,
+          };
+        } catch (error) {
+          await dispose();
+          throw error;
+        }
+      },
+    };
   }
 
   async plan(
@@ -845,6 +856,7 @@ class PlannedConversationExecutorDispatch implements ConversationExecutorDispatc
         );
         if (state === "failed" || state === "cancelled" || state === "uncertain") {
           input.onRemoteSettled();
+          if (state === "cancelled") throw new DOMException("Conversation assignment cancelled", "AbortError");
           throw new Error(`Remote conversation run terminated in state ${state}`);
         }
         // 远端已开始运行：模型与工具在执行设备上，宿主这边只是等待，让出前台
@@ -892,6 +904,7 @@ function createLocalConversationExecutorMechanism(
   }
   const ledger = local.ledger ?? createConversationExecutorLedger({
     engineAuthority:local.runtimeFactory.engineAuthority,
+    createStream: local.createStream,
     Constructor: local.ConversationAssignmentLedger,
     authority: executorAuthority!,
     assignmentRecordV2Writes: ASSIGNMENT_RECORD_V2_WRITES_ENABLED,
@@ -926,6 +939,7 @@ function createLocalConversationExecutorMechanism(
   return {
     ledger,
     mechanism: {
+      get engineAuthority() { return local.runtimeFactory.engineAuthority; },
       lookupRun: async envelope => {
         if (executions.has(envelope.assignmentId)) return "active";
         const prior = await ledger.executionForHandoff(envelope);
@@ -997,8 +1011,15 @@ function createLocalConversationExecutorMechanism(
             },
           },
           bundle: {
-            submitSealedBundle: (assignmentId, context) =>
-              implementation.submitSealedBundle(assignmentId, context),
+            async submitSealedBundle(assignmentId, context, stream) {
+              if (stream) await stream.markTerminal?.();
+              else if (local.createStream) await closeAssignmentOutput(async () => {
+                const envelope = await ledger.conversationAssignmentForRecovery(assignmentId);
+                if (!envelope) throw new TypeError("Missing sealed conversation identity");
+                return local.createStream!({ assignmentId, ref: conversationStreamRef(envelope) });
+              });
+              return implementation.submitSealedBundle(assignmentId, context);
+            },
           },
         };
       },
@@ -1059,6 +1080,7 @@ function createLocalConversationExecutorMechanism(
             return {
               runtime: runtime!,
               runKernel: (...args) => execution.run(...args),
+              executionSignal: execution.signal,
               openExecutionScope: () => ledger.openExecutionScope(input.assignmentId),
               startAndReport: async (context, envelope) => {
                 const engine = runtime!.engineAuthority;
@@ -1103,8 +1125,8 @@ function createLocalConversationExecutorMechanism(
                     : {}),
                 });
               },
-              authorizeToolExecution: (lease) =>
-                ledger.authorizeToolExecution(effectInput.assignmentId, lease),
+              authorizeToolExecution: (lease, retain) =>
+                ledger.authorizeToolExecution(effectInput.assignmentId, lease, retain),
               hasOpenSideEffects: () =>
                 ledger.hasOpenSideEffects(effectInput.assignmentId),
               failExecution: (failure) =>
@@ -1114,8 +1136,8 @@ function createLocalConversationExecutorMechanism(
               prepareForRunEnd: async (context) => {
                 await submission.prepareForRunEnd(effectInput.assignmentId, context);
               },
-              submitSealedBundle: (context) =>
-                submission.bundle.submitSealedBundle(effectInput.assignmentId, context),
+              submitSealedBundle: (context, stream) =>
+                submission.bundle.submitSealedBundle(effectInput.assignmentId, context, stream),
             };
           },
           async dispose(reason) {

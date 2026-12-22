@@ -1,7 +1,7 @@
 import { zhixingProfile } from "./zhixing-agent-profile.js";
 import type { ToolDefinition } from "@zhixing-ai/core";
 import type { JobExecutionInstruction } from "@zhixing-ai/core/contracts";
-import type { AgentRoleProfile } from "@zhixing-ai/orchestrator/profile";
+import { type AgentRoleProfile, taskChildToolNames } from "@zhixing-ai/orchestrator/profile";
 import { LEGACY_COMPAT_BUILTIN_TOOLS } from "@zhixing-ai/tools-builtin";
 import {
   createRuntimeToolProjection,
@@ -11,7 +11,6 @@ import {
 export interface JobRuntimeToolSelection {
   readonly profile: Readonly<AgentRoleProfile>;
   readonly runtimeTools: RuntimeToolProjection;
-  readonly modelOverride?: string;
 }
 
 export type JobRuntimeCapabilities = Pick<
@@ -19,14 +18,39 @@ export type JobRuntimeCapabilities = Pick<
   "tools" | "mcpServers"
 >;
 
-/**
- * 装配已签发 Job 的冻结能力；实时目录只能提供实现，不能扩张签发范围。
- */
-export function jobProfile(
+/** Both hosts derive the environment, tool ceiling and model from the same assignment. */
+export function projectJobAssignment(
   agentIdentity: NonNullable<Parameters<typeof zhixingProfile>[0]>["agentIdentity"],
-  workspace?: import("@zhixing-ai/core/contracts").EnvironmentRequirement["workspace"] | null,
+  instruction: JobExecutionInstruction,
+  workspace: import("@zhixing-ai/core/contracts").EnvironmentRequirement["workspace"] | null,
+  selection = instruction.modelSelection,
 ) {
-  return zhixingProfile({ agentIdentity, hasWorkspace: !!workspace });
+  const hasWorkspace = !!workspace;
+  const baseProfile = zhixingProfile({ agentIdentity, hasWorkspace });
+  const overrides = {
+    ...(selection?.params && { params: selection.params }),
+    ...(selection?.maxOutputPreference !== undefined && { maxOutputPreference: selection.maxOutputPreference }),
+  };
+  if (selection?.mode === "connection") {
+    return {
+      baseProfile, hasWorkspace, primaryRole: "main" as const,
+      modelSelection: Object.freeze({
+        mode: "override" as const, connectionId: selection.connectionId, model: selection.model, ...overrides,
+      }),
+    };
+  }
+  return {
+    baseProfile, hasWorkspace, primaryRole: selection?.role ?? "main" as const,
+    ...(Object.keys(overrides).length > 0 && { primaryRoleOverrides: Object.freeze(overrides) }),
+    ...(instruction.model && { modelOverride: instruction.model }),
+  };
+}
+
+/** Sign and mount the same requested set. A Job has no conversation log scope. */
+export function unavailableJobTools(requested: ReadonlySet<string>, available: readonly string[]) {
+  const inventory = new Set(available);
+  if (!taskChildToolNames(requested, false).length) inventory.delete("Task");
+  return [...requested].filter(name => !inventory.has(name));
 }
 
 export function selectJobRuntimeTools(
@@ -48,19 +72,9 @@ export function selectJobRuntimeTools(
     throw new TypeError(
       "Job instruction tools differ from its frozen manifest",
     );
-  {
-    const available = new Set([
-      ...input.baseProfile.enabledTools,
-      ...LEGACY_COMPAT_BUILTIN_TOOLS,
-      ...input.extraTools.map((tool) => tool.name),
-    ]);
-    const unknown = [...requested].filter((tool) => !available.has(tool));
-    if (unknown.length > 0) {
-      throw new TypeError(
-        `Job requested unavailable tools: ${unknown.sort().join(", ")}`,
-      );
-    }
-  }
+  const eligibleProfileTools = [...new Set([...input.baseProfile.enabledTools, ...LEGACY_COMPAT_BUILTIN_TOOLS])];
+  const unknown = unavailableJobTools(requested, [...eligibleProfileTools, ...input.extraTools.map(tool => tool.name)]);
+  if (unknown.length) throw new TypeError(`Job requested unavailable tools: ${unknown.sort().join(", ")}`);
   const unavailableServers = input.capabilities.mcpServers.filter(
     (server) => !input.executionMcpServers.includes(server),
   );
@@ -69,10 +83,6 @@ export function selectJobRuntimeTools(
       `Job requested unavailable MCP servers: ${unavailableServers.join(", ")}`,
     );
   }
-  const eligibleProfileTools = [...new Set([
-    ...input.baseProfile.enabledTools,
-    ...LEGACY_COMPAT_BUILTIN_TOOLS,
-  ])];
   const profile = Object.freeze({
     ...input.baseProfile,
     constraints: Object.freeze([...input.baseProfile.constraints]),
@@ -90,8 +100,5 @@ export function selectJobRuntimeTools(
       executionMcpServers: [...input.capabilities.mcpServers],
       implementation: input.implementation,
     }),
-    ...(input.instruction.model
-      ? { modelOverride: input.instruction.model }
-      : {}),
   });
 }

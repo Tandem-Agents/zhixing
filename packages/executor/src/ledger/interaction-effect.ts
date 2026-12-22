@@ -60,6 +60,7 @@ import {
   type ChannelInteractionAnswerPreparation,
   type DeepReadonly,
   type DurableInteractionStreamEvent,
+  interactionRecordSeqFromSource,
   type FinishedInteraction,
   type InteractionOutcome,
   type InteractionRecoveryResult,
@@ -1149,18 +1150,6 @@ export function interactionMirrorRecordCapacityBytes(input: {
     },
   } as InteractionMirrorBatch);
 }
-
-function interactionRecordSeqFromSource(sourceId: string): number {
-  const match = /^interaction:(\d+)$/u.exec(sourceId);
-  const recordSeq = match ? Number(match[1]) : Number.NaN;
-  if (!Number.isSafeInteger(recordSeq) || recordSeq <= 0) {
-    throw new TypeError(
-      "Interaction stream source identity is not a positive record sequence",
-    );
-  }
-  return recordSeq;
-}
-
 
 function assertAnsweredInteractionAuthority(
   authority: Extract<

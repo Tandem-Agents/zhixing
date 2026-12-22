@@ -1,3 +1,4 @@
+import { type AssignmentInteractionStreamSourcePort, interactionRecordSeqFromSource } from "./ledger/contracts.js";
 import { open, opendir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import type { Dir } from "node:fs";
 import path from "node:path";
@@ -65,7 +66,12 @@ const STREAM = "assignment:stream";
 const TOMBSTONE_VERSION = 1;
 const IDENTITY_VERSION = 1;
 
+type ReadInteractions = (after: number) => ReturnType<AssignmentInteractionStreamSourcePort["interactionStreamEvents"]>;
+
 export interface AssignmentStreamSpoolOptions {
+  /** Rebind the original ledger on cold open to replay interaction frames
+   * whose bytes could not fit alongside the unacknowledged prefix. */
+  readonly interactionStreamEvents?: AssignmentInteractionStreamSourcePort["interactionStreamEvents"];
   readonly runReadStep?: FileArtifactStoreOptions['runReadStep'];
   readonly runProjectionReadStep?: FileAuthorityCommitLogOptions['runProjectionReadStep'];
   readonly capacityBytes?: number;
@@ -272,6 +278,7 @@ export class AssignmentStreamWriter implements StreamFrameProducer {
     meta: StreamFrameMeta,
     signal: AbortSignal | undefined,
     sourceId: string,
+    readSource?: ReadInteractions,
   ): Promise<DurableInteractionProjectionReceipt> {
     return this.#spool.appendInteractionProjection({
       assignmentId: this.#assignmentId,
@@ -280,20 +287,27 @@ export class AssignmentStreamWriter implements StreamFrameProducer {
       meta,
       signal,
       sourceId,
-    });
+    }, readSource);
   }
 
-  async markTerminal(): Promise<StreamSpoolSnapshot> {
+  async markTerminal(meta: StreamFrameMeta = {}): Promise<StreamSpoolSnapshot> {
     // final 帧在消费者全部确认后可能已被物理回收;终态序号的事实源是
     // 耐久校验链,不重读帧本体,避免"回收后不可重放"的假失败。
     const snapshot = await this.#spool.snapshot(this.#assignmentId);
     const finalSeq =
-      snapshot.finalSeq ?? (await this.final()).finalSeq;
+      snapshot.finalSeq ?? (await this.final(meta)).finalSeq;
     return this.#spool.markTerminal(this.#assignmentId, finalSeq);
   }
 }
 
+/** A full stream can index a final by its own digest chain or a committed
+ * interaction by its immutable ledger identity without duplicating the bytes. */
+type FrameSource =
+  | { readonly kind: "final"; readonly meta: StreamFrameMeta }
+  | { readonly kind: "interaction"; readonly meta: StreamFrameMeta; readonly recordSeq: number };
+
 interface StoredFrame {
+  readonly source?: FrameSource;
   readonly seq: number;
   readonly ref: ArtifactRef;
   readonly logicalDigest: string;
@@ -354,6 +368,7 @@ type SpoolRecord =
       readonly t: "frame";
       readonly seq: number;
       readonly frame: StoredArtifactIdentity;
+      readonly source?: FrameSource;
       readonly logicalDigest: string;
       readonly contentRefs: readonly StoredArtifactIdentity[];
       readonly verifier: StreamVerifierCheckpoint;
@@ -430,6 +445,7 @@ interface AssignmentHandle {
   readonly log: FileAuthorityCommitLog;
   readonly queue: SerialTaskQueue;
   readonly waiters: Set<() => void>;
+  readInteractions?: ReadInteractions;
   deferredConsumers?: { ref: ExecutionRef; consumers: Map<string, ConsumerQualification> };
   restoringConsumers?: boolean;
   cache?: CachedProjection;
@@ -482,6 +498,13 @@ export class StreamHistoryUnavailableError extends Error {
   }
 }
 
+export class StreamReclaimedError extends TypeError {
+  constructor() {
+    super("Assignment stream spool was permanently reclaimed");
+    this.name = "StreamReclaimedError";
+  }
+}
+
 export class StreamConsumerDegradedError extends Error {
   constructor(readonly consumerKey: string) {
     super(
@@ -499,6 +522,7 @@ export class AssignmentStreamSpool {
   readonly #rootDir: string;
   readonly #sourceArtifacts: ArtifactStore;
   readonly #capacityBytes: number;
+  readonly #interactionStreamEvents: AssignmentStreamSpoolOptions["interactionStreamEvents"];
   readonly #clock: () => IsoTime;
   readonly #reclaimDelayMs: number;
   readonly #storageMaintenance: StorageMaintenanceGovernorPort | undefined;
@@ -523,6 +547,7 @@ export class AssignmentStreamSpool {
     assertPositiveInteger(this.#maintenancePressureWindowMs, "Stream maintenance pressure window");
     this.#rootDir = path.resolve(rootDir);
     this.#sourceArtifacts = sourceArtifacts;
+    this.#interactionStreamEvents = options.interactionStreamEvents;
     this.#capacityBytes =
       options.capacityBytes ?? DEFAULT_ASSIGNMENT_STREAM_SPOOL_BYTES;
     this.#clock = options.clock ?? (() => new Date().toISOString());
@@ -551,14 +576,14 @@ export class AssignmentStreamSpool {
   async #openUnlocked(handle: AssignmentHandle, ref: ExecutionRef): Promise<SpoolProjection> {
       const assignmentId = handle.assignmentId;
       if (await this.#isTombstoned(handle)) {
-        throw new TypeError("Assignment stream spool was permanently reclaimed");
+        throw new StreamReclaimedError();
       }
       const current = await this.#select(handle);
-      if (current.reclaimed) throw new TypeError("Assignment stream spool was permanently reclaimed");
+      if (current.reclaimed) throw new StreamReclaimedError();
       if (current.ref !== undefined) assertSameExecution(current, ref);
       const opened = current.ref !== undefined ? { state: current } : await this.#transact(handle, (state) => {
         if (state.reclaimed) {
-          throw new TypeError("Assignment stream spool was permanently reclaimed");
+          throw new StreamReclaimedError();
         }
         if (state.ref !== undefined) {
           assertSameExecution(state, ref);
@@ -741,31 +766,27 @@ export class AssignmentStreamSpool {
   }
 
   async append(input: AppendStreamFrameInput): Promise<StreamFrame> {
+    return (await this.#produce(input, { payload: input.payload })).frame;
+  }
+
+  async #produce(
+    input: Omit<AppendStreamFrameInput, "payload">,
+    data?: { payload: StreamDataFramePayload; recordSeq?: number },
+  ): Promise<Extract<AppendAttempt, { kind: "appended" }>> {
     await this.open(input.assignmentId, input.ref);
     const handle = this.#handle(input.assignmentId);
     return this.#withProducer(handle, async () => {
-      let prepared = await prepareStreamDataPayload(
-        input.payload,
-        this.#sourceArtifacts,
-        handle.frames,
-      );
-      const reprepare = async () => {
-        prepared = await prepareStreamDataPayload(
-          input.payload,
-          this.#sourceArtifacts,
-          handle.frames,
-        );
-        return prepared;
-      };
+      const target = data?.recordSeq === undefined ? handle.frames : this.#sourceArtifacts;
+      const prepare = data && (() => prepareStreamDataPayload(data.payload, this.#sourceArtifacts, target));
+      const prepared = prepare ? await prepare() : null;
       const pressure: { since?: number } = {};
       for (;;) {
         throwIfAborted(input.signal);
         const attempt = await this.#queuedAttempt(handle, () =>
-          this.#tryAppend(handle, input, prepared, reprepare),
+          this.#tryAppend(handle, input, prepared, prepare, data?.recordSeq),
         input.signal, pressure);
-        if (attempt.kind === "appended") return attempt.frame;
-        if (attempt.kind === "retry") continue;
-        await this.#waitForCapacity(handle, input.signal);
+        if (attempt.kind === "appended") return attempt;
+        if (attempt.kind === "full") await this.#waitForCapacity(handle, input.signal);
       }
     });
   }
@@ -810,40 +831,16 @@ export class AssignmentStreamSpool {
 
   async appendInteractionProjection(
     input: AppendStreamFrameInput & { readonly sourceId: string },
+    readSource?: ReadInteractions,
   ): Promise<DurableInteractionProjectionReceipt> {
-    await this.open(input.assignmentId, input.ref);
+    // The composed executor supplies the source at cold open. An embedded
+    // projector can instead bind its ledger when attaching to this assignment.
     const handle = this.#handle(input.assignmentId);
-    return this.#withProducer(handle, async () => {
-      let prepared = await prepareStreamDataPayload(
-        input.payload,
-        this.#sourceArtifacts,
-        handle.frames,
-      );
-      const reprepare = async () => {
-        prepared = await prepareStreamDataPayload(
-          input.payload,
-          this.#sourceArtifacts,
-          handle.frames,
-        );
-        return prepared;
-      };
-      const pressure: { since?: number } = {};
-      for (;;) {
-        throwIfAborted(input.signal);
-        const attempt = await this.#queuedAttempt(handle, () =>
-          this.#tryAppend(handle, input, prepared, reprepare),
-        input.signal, pressure);
-        if (attempt.kind === "appended") {
-          return {
-            sourceId: input.sourceId,
-            frame: attempt.frame,
-            checkpoint: attempt.checkpoint,
-          };
-        }
-        if (attempt.kind === "retry") continue;
-        await this.#waitForCapacity(handle, input.signal);
-      }
-    });
+    handle.readInteractions ??= readSource;
+    const recordSeq = handle.readInteractions && input.payload.kind === "interaction"
+      ? interactionRecordSeqFromSource(input.sourceId) : undefined;
+    const { frame, checkpoint } = await this.#produce(input, { payload: input.payload, recordSeq });
+    return { sourceId: input.sourceId, frame, checkpoint };
   }
 
   async finalize(input: {
@@ -852,51 +849,7 @@ export class AssignmentStreamSpool {
     readonly meta?: StreamFrameMeta;
     readonly signal?: AbortSignal;
   }): Promise<StreamFrame> {
-    await this.open(input.assignmentId, input.ref);
-    const handle = this.#handle(input.assignmentId);
-    const pressure: { since?: number } = {};
-    try {
-      for (;;) {
-        throwIfAborted(input.signal);
-        const state = await handle.queue.run(() => this.#select(handle));
-        assertOpen(state);
-        if (state.verifier!.finalSeq !== undefined) {
-          return this.#readFrame(
-            handle,
-            state.frames.get(state.verifier!.finalSeq)!,
-            state.verifier!.streamEpoch,
-          );
-        }
-        const chain = new StreamDigestChain(input.assignmentId, state.verifier);
-        const final = chain.final();
-        const attempt = await this.#queuedAttempt(handle, () =>
-          this.#tryAppend(handle, {
-            ...input,
-            payload: {
-              kind: "provisional-final",
-              finalSeq: final.finalSeq,
-              streamDigest: final.streamDigest,
-            } as never,
-          }, {
-            payload: {
-              kind: "provisional-final",
-              finalSeq: final.finalSeq,
-              streamDigest: final.streamDigest,
-            } as never,
-            references: [],
-          }),
-        input.signal, pressure);
-        if (attempt.kind === "appended") return attempt.frame;
-        if (attempt.kind === "retry") continue;
-        await this.#waitForCapacity(handle, input.signal);
-      }
-    } catch (error) {
-      await handle.queue.run(async () => {
-        const state = await this.#select(handle);
-        await this.#cleanupOrphanFrames(handle, state, true);
-      });
-      throw error;
-    }
+    return (await this.#produce(input)).frame;
   }
 
   async finalizeProduced(input: {
@@ -991,8 +944,15 @@ export class AssignmentStreamSpool {
       });
 
       const frames: StreamFrame[] = [];
+      const requested = selected.value.find(frame => frame.source?.kind === "interaction")?.source;
+      const interactions = new Map<number, StreamDataFramePayload>();
+      if (requested?.kind === "interaction") {
+        if (!handle.readInteractions) throw new Error("Missing original assignment interaction source");
+        const events = await handle.readInteractions(requested.recordSeq - 1);
+        for (const event of events) interactions.set(event.recordSeq, event.payload);
+      }
       for (const stored of selected.value) {
-        frames.push(await this.#readFrame(handle, stored, input.streamEpoch));
+        frames.push(await this.#readFrame(handle, stored, input.streamEpoch, selected.state.verifier!, interactions));
       }
       return frames;
     });
@@ -1290,46 +1250,49 @@ export class AssignmentStreamSpool {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const state = await this.#select(handle);
-      const retained = collectArtifactRefs(
-        [...state.frames.values()].map((frame) => frame.contentRefs),
-      );
-      if (
-        !retained.some(
-          (candidate) =>
-            candidate.digest === ref.digest &&
-            candidate.bytes === ref.bytes,
-        )
-      ) {
-        throw new TypeError(
-          "Stream content artifact is not retained by this assignment",
-        );
+      for (const frame of state.frames.values()) {
+        if (frame.contentRefs.some(candidate => candidate.digest === ref.digest && candidate.bytes === ref.bytes))
+          return (frame.source ? this.#sourceArtifacts : handle.frames).get(ref);
       }
-      return handle.frames.get(ref);
+      throw new TypeError("Stream content artifact is not retained by this assignment");
     });
   }
 
   async #tryAppend(
     handle: AssignmentHandle,
-    input:
-      | AppendStreamFrameInput
-      | (Omit<AppendStreamFrameInput, "payload"> & {
-          readonly payload: StreamFrame["payload"];
-        }),
+    input: Omit<AppendStreamFrameInput, "payload">,
     initialPrepared: {
       readonly payload: StreamFrame["payload"];
       readonly references: readonly ArtifactRef[];
-    },
+    } | null,
     reprepare?: () => Promise<{
-      readonly payload: StreamFrame["payload"];
+      readonly payload: StreamDataFramePayload;
       readonly references: readonly ArtifactRef[];
     }>,
+    recordSeq?: number,
   ): Promise<AppendAttempt> {
     // 同一队列操作里最后一次已验状态作追加的候选；下面的追加事务照常重核开放、lastSeq 与容量，变了就重驱
     const state = await this.#reconcileRetention(handle);
     assertOpen(state);
     assertSameExecution(state, input.ref);
     let prepared = initialPrepared;
-    if (reprepare !== undefined) {
+    if (!prepared) {
+      // Sealing and cancellation can finish the same producer concurrently.
+      // Derive or recover its final inside the queued append, even after ACK pruning.
+      const checkpoint = state.verifier!;
+      const payload = { kind: "provisional-final" as const, ...new StreamDigestChain(input.assignmentId, checkpoint).final() };
+      if (checkpoint.finalSeq !== undefined) {
+        const frame = validateStreamFrame({
+          v: 1, ref: clone(input.ref), assignmentId: input.assignmentId, streamEpoch: checkpoint.streamEpoch,
+          seq: checkpoint.finalSeq, payload, meta: clone(input.meta ?? {}),
+        });
+        if (streamLogicalFrameDigest(frame) !== checkpoint.lastLogicalDigest)
+          throw new TypeError("Stream final conflicts with the committed frame");
+        return { kind: "appended", frame, checkpoint: clone(checkpoint) };
+      }
+      prepared = { payload, references: [] };
+    }
+    if (reprepare && recordSeq === undefined) {
       for (const ref of collectArtifactRefs(prepared.references)) {
         if (!(await handle.frames.has(ref))) {
           prepared = await reprepare();
@@ -1378,15 +1341,10 @@ export class AssignmentStreamSpool {
       payload: clone(prepared.payload),
       meta: clone(input.meta ?? {}),
     });
-    if (
-      frame.payload.kind === "provisional-final" &&
-      frame.payload.finalSeq !== seq
-    ) {
-      return { kind: "retry" };
-    }
     const contentRefs = collectArtifactRefs(prepared.references);
+    const replayable = frame.payload.kind === "provisional-final" || recordSeq !== undefined;
     for (const ref of contentRefs) {
-      if (!(await handle.frames.has(ref))) {
+      if (!(await (replayable ? this.#sourceArtifacts : handle.frames).has(ref))) {
         throw new TypeError(
           `Stream frame references an unavailable artifact: ${ref.digest}`,
         );
@@ -1400,19 +1358,24 @@ export class AssignmentStreamSpool {
         MAX_ASSIGNMENT_STREAM_FRAME_BYTES,
       );
     }
-    const storedRef = await handle.frames.put(bytes);
-    const retainedRefs = collectArtifactRefs([storedRef, ...contentRefs]);
-    const requiredBytes = additionalRetainedBytes(state, retainedRefs);
-    if (requiredBytes > state.capacityBytes!) {
-      throw new StreamSpoolCapacityError(
-        requiredBytes,
-        state.capacityBytes!,
-      );
-    }
+    const storedRef = replayable ? { digest: byteDigest(bytes), bytes: bytes.byteLength } : await handle.frames.put(bytes);
+    const frameRefs = collectArtifactRefs([storedRef, ...contentRefs]);
+    const requiredBytes = additionalRetainedBytes(state, frameRefs);
+    let source: FrameSource | undefined;
     if (state.retainedBytes + requiredBytes > state.capacityBytes!) {
-      return { kind: "full" };
+      // A cancelled relay cannot ACK more data. Only facts already owned by a
+      // durable source can finish without reserving more spool space.
+      if (frame.payload.kind === "provisional-final") source = { kind: "final", meta: frame.meta };
+      else if (recordSeq !== undefined) source = { kind: "interaction", meta: frame.meta, recordSeq };
+      else if (requiredBytes > state.capacityBytes!) throw new StreamSpoolCapacityError(requiredBytes, state.capacityBytes!);
+      else return { kind: "full" };
+    } else if (replayable) {
+      // Keep an ordinary, independently replayable copy whenever it fits.
+      if (frame.payload.kind === "interaction" && contentRefs.length)
+        await prepareStreamDataPayload(frame.payload, this.#sourceArtifacts, handle.frames);
+      await handle.frames.put(bytes);
     }
-
+    const retainedRefs = source ? [] : frameRefs;
     const logicalDigest = streamLogicalFrameDigest(frame);
     const verifier = advanceVerifier(state.verifier!, frame);
     const result = await this.#transact(handle, (current) => {
@@ -1422,6 +1385,7 @@ export class AssignmentStreamSpool {
       ) {
         return { kind: "return", value: false };
       }
+      throwIfAborted(input.signal);
       const currentRequired = additionalRetainedBytes(current, retainedRefs);
       if (current.retainedBytes + currentRequired > current.capacityBytes!) {
         return { kind: "return", value: false };
@@ -1431,6 +1395,7 @@ export class AssignmentStreamSpool {
           t: "frame",
           seq,
           frame: storedArtifactIdentity(storedRef),
+          ...(source && { source }),
           logicalDigest,
           contentRefs: contentRefs.map(storedArtifactIdentity),
           verifier,
@@ -1447,19 +1412,20 @@ export class AssignmentStreamSpool {
             : {}),
         }),
       ];
-      for (const consumer of slowSurfaceConsumers(current, retainedRefs)) {
+      for (const consumer of slowSurfaceConsumers(current, frameRefs)) {
         entries.push(record({ t: "degraded", key: consumer.key }));
       }
       return { kind: "append", entries, value: true };
     }, retainedRefs);
     if (
-      !result.value &&
+      !source && !result.value &&
       ![...result.state.frames.values()].some(
         (stored) => stored.ref.digest === storedRef.digest,
       )
     ) {
       await rm(handle.frames.pathFor(storedRef), { force: true });
     }
+    if (result.value && verifier.finalSeq !== undefined) this.#notifyCapacity(handle);
     return result.value
       ? {
           kind: "appended",
@@ -1520,7 +1486,24 @@ export class AssignmentStreamSpool {
     handle: AssignmentHandle,
     stored: StoredFrame,
     streamEpoch: number,
+    checkpoint: StreamVerifierCheckpoint,
+    interactions: ReadonlyMap<number, StreamDataFramePayload>,
   ): Promise<StreamFrame> {
+    if (stored.source) {
+      const payload = stored.source.kind === "final"
+        ? { kind: "provisional-final", ...new StreamDigestChain(handle.assignmentId, checkpoint).final() }
+        : interactions.get(stored.source.recordSeq);
+      const frame = validateStreamFrame({
+        v: 1, ref: checkpoint.ref, assignmentId: handle.assignmentId, streamEpoch: checkpoint.streamEpoch,
+        seq: stored.seq, payload, meta: stored.source.meta,
+      });
+      const bytes = Buffer.from(canonicalize(frame), "utf8");
+      if (bytes.length !== stored.ref.bytes || byteDigest(bytes) !== stored.ref.digest ||
+          streamLogicalFrameDigest(frame) !== stored.logicalDigest)
+        throw corruptSpool("Stream projection differs from its committed source");
+      if (frame.payload.kind === "interaction") await materializeStreamDataPayload(frame.payload, this.#sourceArtifacts);
+      return validateStreamFrame({ ...frame, streamEpoch });
+    }
     const bytes = await handle.frames.get(stored.ref);
     let parsed: unknown;
     try {
@@ -1606,6 +1589,7 @@ export class AssignmentStreamSpool {
       }),
       queue: new SerialTaskQueue(),
       waiters: new Set(),
+      readInteractions: this.#interactionStreamEvents?.bind(undefined, assignmentId),
       cleanupComplete: false,
       producers: 0,
     };
@@ -1618,7 +1602,7 @@ export class AssignmentStreamSpool {
       (await this.#isTombstoned(handle)) ||
       (await this.#select(handle)).reclaimed
     ) {
-      throw new TypeError("Assignment stream spool was permanently reclaimed");
+      throw new StreamReclaimedError();
     }
   }
 
@@ -1683,7 +1667,7 @@ export class AssignmentStreamSpool {
   async #withProducer<T>(handle: AssignmentHandle, operation: () => Promise<T>): Promise<T> {
     await handle.queue.run(async () => {
       if (this.#handles.get(handle.assignmentId) !== handle || handle.cache?.state.reclaimed) {
-        throw new TypeError("Assignment stream spool was permanently reclaimed");
+        throw new StreamReclaimedError();
       }
       handle.producers++;
     });
@@ -1735,6 +1719,7 @@ export class AssignmentStreamSpool {
     handle: AssignmentHandle,
     signal?: AbortSignal,
   ): Promise<void> {
+    signal = signal ? AbortSignal.any([signal, this.#stopped.signal]) : this.#stopped.signal;
     throwIfAborted(signal);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -1954,7 +1939,12 @@ function reduceSpoolRecord(
         body.contentRefs,
         "Stored stream content references",
       );
+      if (body.source && (body.source.kind === "final"
+        ? body.verifier.finalSeq !== body.seq || !!body.interaction || contentRefs.length > 0
+        : !body.interaction || body.verifier.finalSeq !== undefined || body.sourceId !== "interaction:" + body.source.recordSeq))
+        throw corruptSpool("Stream frame source does not match its projection");
       state.frames.set(body.seq, {
+        ...(body.source && { source: body.source }),
         seq: body.seq,
         ref: frameRef,
         logicalDigest: body.logicalDigest,
@@ -1970,12 +1960,7 @@ function reduceSpoolRecord(
           logicalDigest: body.logicalDigest,
         });
       }
-      for (const ref of collectArtifactRefs([
-        frameRef,
-        ...contentRefs,
-      ])) {
-        retainArtifact(state, ref);
-      }
+      if (!body.source) for (const ref of collectArtifactRefs([frameRef, ...contentRefs])) retainArtifact(state, ref);
       if (body.interaction?.t === "requested") {
         if (state.pendingInteractions.has(body.interaction.requestId)) {
           throw corruptSpool("Interaction request is duplicated in the stream");
@@ -2083,9 +2068,7 @@ function reduceSpoolRecord(
       for (const [seq, frame] of state.frames) {
         if (seq > body.throughSeq) continue;
         state.frames.delete(seq);
-        for (const ref of collectArtifactRefs([frame.ref, ...frame.contentRefs])) {
-          releaseArtifact(state, ref);
-        }
+        if (!frame.source) for (const ref of collectArtifactRefs([frame.ref, ...frame.contentRefs])) releaseArtifact(state, ref);
       }
       for (const ref of recordedArtifacts) {
         state.pendingDeletes.set(ref.digest, ref);
@@ -2177,6 +2160,7 @@ function validateSpoolRecord(value: unknown): SpoolRecord {
           "logicalDigest",
           "seq",
           ...(Object.hasOwn(value, "sourceId") ? ["sourceId"] : []),
+          ...(Object.hasOwn(value, "source") ? ["source"] : []),
           "t",
           "verifier",
         ],
@@ -2192,6 +2176,16 @@ function validateSpoolRecord(value: unknown): SpoolRecord {
       validateVerifierCheckpoint(value.verifier, "Stored stream checkpoint");
       if (value.sourceId !== undefined) {
         assertIdentifier(value.sourceId, "Stream source identity");
+      }
+      if (value.source !== undefined) {
+        const source = value.source;
+        assertPlainObject(source, "Stored frame source");
+        if (source.kind === "final") assertExactKeys(source, ["kind", "meta"], "Stored final source");
+        else if (source.kind === "interaction") {
+          assertExactKeys(source, ["kind", "meta", "recordSeq"], "Stored interaction source");
+          assertPositiveInteger(source.recordSeq, "Interaction source sequence");
+        } else throw corruptSpool("Unknown stream source");
+        assertPlainObject(source.meta, "Stored projection metadata");
       }
       if (value.interaction !== undefined) {
         validateStoredInteraction(value.interaction);
@@ -2618,6 +2612,7 @@ function artifactsReleasedByFrames(
   const decrements = new Map<string, number>();
   const refs = new Map<string, ArtifactRef>();
   for (const frame of frames) {
+    if (frame.source) continue;
     for (const ref of collectArtifactRefs([frame.ref, ...frame.contentRefs])) {
       refs.set(ref.digest, ref);
       decrements.set(ref.digest, (decrements.get(ref.digest) ?? 0) + 1);

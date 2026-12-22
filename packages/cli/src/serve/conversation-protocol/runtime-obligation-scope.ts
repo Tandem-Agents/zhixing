@@ -778,7 +778,7 @@ export function executionFailureReason(error: unknown): string {
 }
 
 export function cancelledRunResult(result: RunResult): RunResult {
-  if (result.agentResult.reason === "aborted") return result;
+  if (result.agentResult.reason === "aborted" || result.engineTerminal?.uncertain) return result;
   return {
     ...result,
     agentResult: {

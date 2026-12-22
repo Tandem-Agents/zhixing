@@ -14,7 +14,9 @@ import { projectSessionTurn } from "@zhixing-ai/rpc";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { resolve } from "node:path";
 import { describe, expect, it, vi, onTestFinished } from "vitest";
-import { ConversationProtocolRuntime, DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
+import { deferredSignal } from "./engine-issuance.js";
+import { FirstPartyFinalitySession } from "../first-party-finality-session.js";
+import { DurableConversationInteractionObserver } from "../conversation-protocol-runtime.js";
 import { TEST_DURABLE_IO_TIMEOUT_MS, TEST_ANCHOR_LOSSLESS_DATA_PLANE, TEST_LOCAL_EXECUTOR, TEST_RUNTIME_AUTHORITY_FACTS, setupAuthorityRuntime, createProtocol, registerActiveConversation, getOrCreateActiveConversation, expectSettled, MemorySecretStore } from "./conversation-protocol-runtime-fixture.js";
 
 describe("ConversationProtocolRuntime", () => {
@@ -540,7 +542,7 @@ describe("ConversationProtocolRuntime", () => {
     const originalCancel = ConversationRunJournal.prototype.cancelRun;
     const responseLoss = vi
       .spyOn(ConversationRunJournal.prototype, "cancelRun")
-      .mockImplementationOnce(async function (...args) {
+      .mockImplementationOnce(async function (this: ConversationRunJournal, ...args) {
         await originalCancel.apply(this, args);
         throw new Error("cancellation response lost after fsync");
       });
@@ -556,7 +558,7 @@ describe("ConversationProtocolRuntime", () => {
   it("stops the local kernel once cancellation is durable without waiting for the executor cancellation chain", async () => {
     const home = await createTempDir("conversation-local-stop");
     const authority = await setupAuthorityRuntime({ zhixingHome: home, secretStore: new MemorySecretStore() });
-    const started = Promise.withResolvers<void>(), aborted = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+    const started = deferredSignal(), aborted = deferredSignal(), gate = deferredSignal();
     const projection: SessionRuntime = { ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: "local-stop",
       async *run() { throw new Error("projection runtime must not execute"); }, abort: vi.fn(() => false), async dispose() {} };
     const execution: SessionRuntime = { ...projection, abort: vi.fn(() => true),
@@ -574,7 +576,7 @@ describe("ConversationProtocolRuntime", () => {
     manager = new ConversationManager({ create: async () => projection }, undefined, { durableTurnExecutor: protocol, onTurnCommitted: () => {} });
     // 执行器侧的取消开始被阻塞：本机止损不能依赖它。
     const originalBegin = ConversationAssignmentLedger.prototype.beginOwnerCancellation;
-    const begin = vi.spyOn(ConversationAssignmentLedger.prototype, "beginOwnerCancellation").mockImplementation(async function (...args) {
+    const begin = vi.spyOn(ConversationAssignmentLedger.prototype, "beginOwnerCancellation").mockImplementation(async function (this: ConversationAssignmentLedger, ...args) {
       await gate.promise;
       return originalBegin.apply(this, args);
     });
@@ -591,7 +593,7 @@ describe("ConversationProtocolRuntime", () => {
         const records = new Map((await authority.authorityLog.readAll()).flatMap(commit => commit.entries)
           .map(entry => entry.body as { t?: string; runId?: string; state?: string; statusRevision?: number; assignmentId?: string })
           .filter(body => body.t === "state" && body.runId === runId).map(body => [body.statusRevision!, body] as const));
-        const history = (await protocol.statusHistory([{ conversationId: "local-stop", runId, afterStatusRevision: 0 }])).notices as Array<{ state: string; statusRevision: number; assignmentId?: string }>;
+        const history = (await protocol.statusHistory([{ conversationId: "local-stop", runId, afterStatusRevision: 0 }])).notices as ReadonlyArray<{ state: string; statusRevision: number; assignmentId?: string }>;
         expect(history.length).toBeGreaterThan(0);
         for (const notice of history) {
           const record = records.get(notice.statusRevision)!;
@@ -625,23 +627,39 @@ describe("ConversationProtocolRuntime", () => {
     }
   }, TEST_DURABLE_IO_TIMEOUT_MS);
 
-  it.each(["absent", "available"] as const)("drains the $0 first-party stream boundary after durable cancellation", async topology => {
+  it.each(["absent", "available", "full"] as const)("drains the $0 first-party stream boundary after durable cancellation", async topology => {
     const home = await createTempDir("conversation-cancel-stream-tail");
     const authority = await setupAuthorityRuntime({ zhixingHome: home, secretStore: new MemorySecretStore() });
-    const reached = Promise.withResolvers<void>(), stopped = Promise.withResolvers<void>();
-    const tail = Promise.withResolvers<void>();
+    const reached = deferredSignal(), stopped = deferredSignal();
+    const tail = deferredSignal();
     const close = vi.fn(async () => {});
     const waitForSeq = vi.fn(async (_seq: number, signal?: AbortSignal) => {
       expect(signal).toBeDefined();
       await tail.promise;
     });
     const streamEnd = vi.fn();
-    const spool = new AssignmentStreamSpool(resolve(home, "tail-spool"), new FileArtifactStore(resolve(home, "tail-artifacts")));
+    const full = topology === "full";
+    const spool = new AssignmentStreamSpool(resolve(home, "tail-spool"), new FileArtifactStore(resolve(home, "tail-artifacts")),
+      full ? { capacityBytes: 1024 } : {});
+    const append = spool.append.bind(spool);
+    let writes = 0;
+    if (full) vi.spyOn(spool, "append").mockImplementation(async input => {
+      if (++writes === 2) {
+        const committed = await spool.snapshot(input.assignmentId);
+        expect(committed.lastSeq).toBe(1);
+        expect(1024 - committed.retainedBytes).toBeLessThan(500);
+        expect(input.signal?.aborted).toBe(false);
+        reached.resolve();
+      }
+      return append(input);
+    });
     onTestFinished(() => spool.stopStorageMaintenance());
     const runtime: SessionRuntime = { ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: "cancel-stream",
       async *run(): AsyncGenerator<AgentYield, RunResult> {
-        yield { type: "text_delta", text: "verified prefix" };
-        reached.resolve(); await stopped.promise;
+        yield { type: "text_delta", text: full ? "a".repeat(500) : "verified prefix" };
+        if (full) yield { type: "text_delta", text: "b".repeat(500) };
+        else reached.resolve();
+        await stopped.promise;
         throw Object.assign(new Error("cancelled test execution"), { name: "AbortError" });
       },
       abort: () => { stopped.resolve(); return true; }, async dispose() {} };
@@ -651,7 +669,7 @@ describe("ConversationProtocolRuntime", () => {
       onFirstPartyFrame: async () => {}, onFirstPartyStreamEnd: streamEnd,
       localExecutor: { ...TEST_LOCAL_EXECUTOR, runtimeFactory: { create: async () => runtime },
         createStream: input => AssignmentStreamWriter.open(spool, input.assignmentId, input.ref) },
-      losslessDataPlane: topology === "absent" ? { kind: "absent", reason: "executor-only" } : { kind: "available", port: {
+      losslessDataPlane: topology !== "available" ? { kind: "absent", reason: "executor-only" } : { kind: "available", port: {
         ...TEST_ANCHOR_LOSSLESS_DATA_PLANE.port,
         openFirstPartySurfaceSession: async () => ({
           ...await TEST_ANCHOR_LOSSLESS_DATA_PLANE.port.openFirstPartySurfaceSession(), waitForSeq, close,
@@ -670,7 +688,7 @@ describe("ConversationProtocolRuntime", () => {
     if (topology === "available") applyLocal.mockReturnValueOnce({ abortedInFlight: true, cancelledPending: 2 });
     const pending = ConversationRunJournal.prototype.pendingCancellations;
     let continuationPressured = false;
-    const pendingSpy = vi.spyOn(ConversationRunJournal.prototype, "pendingCancellations").mockImplementation(async function (...args) {
+    const pendingSpy = vi.spyOn(ConversationRunJournal.prototype, "pendingCancellations").mockImplementation(async function (this: ConversationRunJournal, ...args) {
       if (topology === "available" && applyLocal.mock.calls.length > 0 && !continuationPressured) {
         continuationPressured = true;
         throw new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "readBytes", retryAfterMs: 1 });
@@ -685,7 +703,13 @@ describe("ConversationProtocolRuntime", () => {
       const cancellation = await protocol.cancel({ conversationId, runId: admitted.runId, requestId: "cancel:stream-tail",
         principal: { surfacePrincipal: "rpc:owner", deviceId: authority.deviceId, connectionId: "desktop" } });
       stopped.resolve(); await running;
-      if (topology === "absent") {
+      if (full) {
+        const ids = await spool.assignmentIds();
+        expect(ids).toHaveLength(1);
+        expect(await spool.snapshot(ids[0]!)).toMatchObject({ lastSeq: 2, finalSeq: 2, terminal: true });
+        expect(writes).toBe(2);
+      }
+      if (topology !== "available") {
         expect(streamEnd).toHaveBeenCalledWith(expect.objectContaining({ conversationId, runId: admitted.runId, finalSeq: expect.any(Number) }));
       } else {
         expect(continuationPressured).toBe(true);
@@ -702,7 +726,7 @@ describe("ConversationProtocolRuntime", () => {
     const home = await createTempDir("conversation-surface-retry-cancel");
     const authority = await setupAuthorityRuntime({ zhixingHome: home, secretStore: new MemorySecretStore() });
     let accepts = 0;
-    const pressured = Promise.withResolvers<void>();
+    const pressured = deferredSignal();
     const runtime: SessionRuntime = { ...TEST_RUNTIME_AUTHORITY_FACTS, sessionId: "surface-retry-cancel",
       async *run(): AsyncGenerator<AgentYield, RunResult> { throw new Error("kernel must not start before the surface opens"); },
       abort: () => true, async dispose() {} };
@@ -744,8 +768,8 @@ describe("ConversationProtocolRuntime", () => {
   }, TEST_DURABLE_IO_TIMEOUT_MS);
 
   function cancellableStreamFixture(name: string) {
-    const reached = Promise.withResolvers<void>(), stopped = Promise.withResolvers<void>();
-    const tail = Promise.withResolvers<void>();
+    const reached = deferredSignal(), stopped = deferredSignal();
+    const tail = deferredSignal();
     const close = vi.fn(async () => {});
     const waitForSeq = vi.fn(async () => { await tail.promise; });
     const streamEnd = vi.fn();
@@ -809,7 +833,7 @@ describe("ConversationProtocolRuntime", () => {
     const run = await startCancellableRun(topology, `cancel-settle-pressure-${topology}`);
     const runState = ConversationRunJournal.prototype.runState;
     let armed = false, pressured = 0;
-    const stateSpy = vi.spyOn(ConversationRunJournal.prototype, "runState").mockImplementation(async function (...args) {
+    const stateSpy = vi.spyOn(ConversationRunJournal.prototype, "runState").mockImplementation(async function (this: ConversationRunJournal, ...args) {
       if (armed && pressured === 0) {
         pressured += 1;
         throw new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "readBytes", retryAfterMs: 1 });
@@ -865,7 +889,7 @@ describe("ConversationProtocolRuntime", () => {
     const { AnchorResourceGovernor, ResourceCandidateStaleError } = await import("@zhixing-ai/owner-kernel/resource-governor");
     const activate = AnchorResourceGovernor.prototype.prepareActivation;
     let rejected = false;
-    const spy = vi.spyOn(AnchorResourceGovernor.prototype, "prepareActivation").mockImplementation(function (lease) {
+    const spy = vi.spyOn(AnchorResourceGovernor.prototype, "prepareActivation").mockImplementation(function (this: InstanceType<typeof AnchorResourceGovernor>, lease) {
       if (!rejected) { rejected = true; throw new ResourceCandidateStaleError(lease.reservationId, "expired"); }
       return activate.call(this, lease);
     });
@@ -964,7 +988,7 @@ describe("ConversationProtocolRuntime", () => {
     const finalize = authority.executorResourceGovernor.flushAssignment.bind(authority.executorResourceGovernor);
     const seal = ConversationAssignmentLedger.prototype.sealConversationBundle;
     let pressured = 0;
-    const spy = phase === "retirement" ? vi.spyOn(ConversationRunJournal.prototype, "assignmentsAwaitingRecovery").mockImplementation(async function (...args) {
+    const spy = phase === "retirement" ? vi.spyOn(ConversationRunJournal.prototype, "assignmentsAwaitingRecovery").mockImplementation(async function (this: ConversationRunJournal, ...args) {
       const committed = (await authority.authorityLog.readAll()).flatMap(commit => commit.entries)
         .some(entry => (entry.body as { t?: string }).t === "committed");
       if (executions > 0 && committed && pressured === 0) {
@@ -978,7 +1002,7 @@ describe("ConversationProtocolRuntime", () => {
         throw new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "readBytes", retryAfterMs: 1 });
       }
       return finalize(...args);
-    }) : vi.spyOn(ConversationAssignmentLedger.prototype, "sealConversationBundle").mockImplementation(async function (...args) {
+    }) : vi.spyOn(ConversationAssignmentLedger.prototype, "sealConversationBundle").mockImplementation(async function (this: ConversationAssignmentLedger, ...args) {
       const bundle = await seal.apply(this, args);
       if (pressured === 0) {
         pressured += 1;
@@ -1001,13 +1025,14 @@ describe("ConversationProtocolRuntime", () => {
     const records = (await authority.authorityLog.readAll()).flatMap(commit => commit.entries);
     expect(records.some(entry => (entry.body as { state?: string }).state === "uncertain")).toBe(false);
   }, TEST_DURABLE_IO_TIMEOUT_MS);
-  it("releases the execution plan when an earlier session close fails and keeps the run's first error", async () => {
+  it.each(["handoff", "unresolved"])("releases the execution plan and keeps the first error on %s", async mode => {
     const home = await createTempDir("conversation-cleanup-close-failure");
     const authority = await setupAuthorityRuntime({ zhixingHome: home, secretStore: new MemorySecretStore() });
     let disposed = 0;
     const runtime: SessionRuntime = {
       ...TEST_RUNTIME_AUTHORITY_FACTS,
       sessionId: "runtime-cleanup-close-failure",
+      ...(mode === "handoff" && { engineAuthority: { id: "bound", inspect: async () => "recoverable" as const } }),
       async *run(): AsyncGenerator<AgentYield, RunResult> {
         throw new Error("model failed");
       },
@@ -1015,7 +1040,9 @@ describe("ConversationProtocolRuntime", () => {
       async dispose() { disposed += 1; },
     };
     let manager!: ConversationManager;
+    const reported: unknown[] = [];
     const protocol = createProtocol({ authority, manager: () => manager, interactions: new DurableConversationInteractionObserver(),
+      onFailure: (error) => { reported.push(error); },
       losslessDataPlane: { kind: "available", port: {
         ...TEST_ANCHOR_LOSSLESS_DATA_PLANE.port,
         openFirstPartySurfaceSession: async () => ({
@@ -1028,8 +1055,8 @@ describe("ConversationProtocolRuntime", () => {
     });
     const conversationId = "conversation-cleanup-close-failure";
     await getOrCreateActiveConversation(authority, manager, conversationId);
-    // An open side effect leaves the run uncertain without a stream final, so the
-    // surface remains for the generic release path instead of the tail drain.
+    // A handoff keeps the producer open. A confirmed unresolved result ends
+    // the stream, so the tail drain owns the surface and reports its failure.
     const openEffects = vi.spyOn(ConversationAssignmentLedger.prototype, "hasOpenSideEffects").mockResolvedValue(true);
     const execution = protocol.run({ conversationId, input: "check", messages: [{ role: "user", content: [{ type: "text", text: "check" }] }], baseRevision: 0,
       runtime, invocation: { kind: "agent", source: "interactive" }, options: { turnContext: { turnId: "rpc:cleanup-close-failure" }, source: "interactive" } });
@@ -1038,10 +1065,15 @@ describe("ConversationProtocolRuntime", () => {
       catch (error) { return error; }
       finally { openEffects.mockRestore(); }
     })();
-    expect(failure).toBeInstanceOf(AggregateError);
-    const errors = (failure as AggregateError).errors.map(error => (error as Error).message);
-    expect(errors[0]).toContain("model failed");
-    expect(errors).toContain("surface close failed");
+    if (mode === "handoff") {
+      expect(failure).toBeInstanceOf(AggregateError);
+      const errors = (failure as AggregateError).errors.map(error => (error as Error).message);
+      expect(errors[0]).toContain("model failed");
+      expect(errors).toContain("surface close failed");
+    } else {
+      expect(failure).toMatchObject({ message: "model failed" });
+      await vi.waitFor(() => expect(reported).toContainEqual(expect.objectContaining({ message: "surface close failed" })));
+    }
     expect(disposed).toBe(1);
   }, TEST_DURABLE_IO_TIMEOUT_MS);
 
@@ -1074,21 +1106,22 @@ describe("ConversationProtocolRuntime", () => {
       onFailure: (error, context) => {
         observedFailures.push({ error, phase: context.phase });
       },
-      createFirstPartyFinality: () => ({
-        start: async () => {},
-        acceptProvisionalFinal: async () => {},
-        confirmConversationFinal: async () => {},
-        close: () => {
-          finalityCloses += 1;
-          throw new Error("synthetic unsubscribe failure");
+      createFirstPartyFinality: input => new FirstPartyFinalitySession({
+        ...input,
+        sources: {
+          statusHistory: async cursors => ({ notices: [], next: cursors }),
+          subscribe: () => () => {
+            finalityCloses += 1;
+            throw new Error("synthetic unsubscribe failure");
+          },
         },
       }),
       losslessDataPlane: {
         kind: "available",
         port: {
           ...TEST_ANCHOR_LOSSLESS_DATA_PLANE.port,
-          openFirstPartySurfaceSession: async (...args) => {
-            const base = await TEST_ANCHOR_LOSSLESS_DATA_PLANE.port.openFirstPartySurfaceSession(...args);
+          openFirstPartySurfaceSession: async () => {
+            const base = await TEST_ANCHOR_LOSSLESS_DATA_PLANE.port.openFirstPartySurfaceSession();
             return {
               ...base,
               close: async () => {
@@ -1215,7 +1248,7 @@ describe("ConversationProtocolRuntime", () => {
     await getOrCreateActiveConversation(authority, manager, conversationId);
     const originalSeal = ConversationAssignmentLedger.prototype.sealConversationBundle;
     const lostAck = fault === "lost-seal-ack" ? vi.spyOn(ConversationAssignmentLedger.prototype, "sealConversationBundle")
-      .mockImplementationOnce(async function (...args) {
+      .mockImplementationOnce(async function (this: ConversationAssignmentLedger, ...args) {
         await originalSeal.apply(this, args);
         throw new Error("seal acknowledgement lost");
       }) : undefined;

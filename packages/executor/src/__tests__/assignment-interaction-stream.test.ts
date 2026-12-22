@@ -99,6 +99,21 @@ describe("projectAssignmentInteractionStream", { timeout: 30_000 }, () => {
       writer,
       meta,
     })).resolves.toMatchObject({ projected: 2, lastRecordSeq: 3 });
-    expect((await spool.snapshot("assignment-fixed")).lastSeq).toBe(2);
+    const assignmentId = "assignment-fixed";
+    expect((await spool.snapshot(assignmentId)).lastSeq).toBe(2);
+    // A normal embedded spool remains independently replayable after restart.
+    const consumer = { kind: "surface-ticket" as const, ticketId: "surface:reader" };
+    const expiresAt = "2026-07-23T00:01:00.000Z";
+    await spool.qualifyConsumer({ assignmentId, ref, consumer, expiresAt });
+    await spool.stopStorageMaintenance();
+    const cold = new AssignmentStreamSpool(path.join(root, "spool"), artifacts);
+    try {
+      const streamEpoch = await cold.beginConnection(assignmentId, ref, consumer);
+      const frames = await cold.subscribe({
+        request: { v: 1, ref, assignmentId, consumer, afterSeq: 0 }, streamEpoch, expiresAt,
+      });
+      expect(frames.map(frame => frame.payload)).toEqual((await ledger.interactionStreamEvents()).map(e => e.payload));
+      expect(frames.map(frame => frame.meta)).toEqual([meta, meta]);
+    } finally { await cold.stopStorageMaintenance(); }
   });
 });

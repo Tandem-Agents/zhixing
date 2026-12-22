@@ -136,6 +136,7 @@ import {
 } from "./serve/surface-asset-authority.js";
 import { openHomeAuthoritySources, type HomeAuthoritySourcesLease } from "./serve/home-authority-sources.js";
 import { beginLogPhase, logFailureEvidence, observeLogPhase } from "@zhixing-ai/core/logging";
+import { unavailableJobTools } from "./serve/job-runtime-tool-selection.js";
 import { SchedulerCapabilityGapError } from "./serve/scheduler-capability-gap.js";
 import { CredentialExposureAuthority } from "./serve/credential-exposure-authority.js";
 import {
@@ -1841,6 +1842,7 @@ export async function setupAuthorityRuntime(
       const requestedTools = input.instruction.tools
         ? [...new Set(input.instruction.tools)].sort()
         : [...new Set(input.capabilities.tools)].sort();
+      const unavailable = unavailableJobTools(new Set(requestedTools), input.capabilities.tools);
       const requestedMcpServers = [...new Set(input.capabilities.mcpServers)].sort();
       // job 清单不带工作区要求：快照规则与写入清单的环境按同一份要求推导
       const workspaceRequirement: Pick<EnvironmentRequirement, "workspace"> = {};
@@ -1888,7 +1890,7 @@ export async function setupAuthorityRuntime(
             input.allowLegacyV1FollowRole,
           );
           return (
-            requestedTools.every((tool) => input.capabilities.tools.includes(tool)) &&
+            unavailable.length === 0 &&
             requestedTools.every((tool) => candidate.descriptor.tools.includes(tool)) &&
             requestedMcpServers.every((server) =>
               candidate.descriptor.mcpServers.includes(server),

@@ -25,6 +25,7 @@ import type {
   TrustRuleSnapshot,
 } from "@zhixing-ai/core/contracts";
 import {
+  canonicalize,
   createAuthorityPrincipalMethodGuard,
   createJobCommitFence,
   createSignedCapabilityDescriptor,
@@ -68,6 +69,7 @@ import {
 } from "@zhixing-ai/owner-kernel/job-assignment";
 import { projectSessionTurn } from "@zhixing-ai/rpc";
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { assignmentSubmissionContext, finishCancelledOutput, type OpenAssignmentStream } from "../assignment-worker-obligations.js";
 import { readCommittedToolOutput } from "../committed-tool-output.js";
 import { checkPublishedPages } from "./tool-output-proof.js";
 import { assignedNote, deferredSignal, expectClosedAssignmentStreams, noteTool, type Cut } from "./engine-issuance.js";
@@ -435,10 +437,14 @@ function createExecutorLedger(input: {
   readonly artifacts: FileArtifactStore;
   readonly snapshotFor: (executorId: string) => ExecutorCapabilitySnapshot | undefined;
   readonly permissionSnapshotFor: ConstructorParameters<typeof ConversationAssignmentLedger>[0]["permissionSnapshotFor"];
+  readonly usageFinal: NonNullable<ConstructorParameters<typeof ConversationAssignmentLedger>[0]["usageFinal"]>;
+  readonly createStream: OpenAssignmentStream;
   readonly tickets: Pick<DataPlaneTicketRegistry, "authorize">;
 }): ConversationAssignmentLedger {
-  return new ConversationAssignmentLedger({
+  const ledger: ConversationAssignmentLedger = new ConversationAssignmentLedger({
+    closeCancelledOutput: (id, ref) => finishCancelledOutput(ledger, input.createStream, id, ref),
     engineAuthority:input.engineAuthority,
+    usageFinal: input.usageFinal,
     log: input.log,
     artifacts: input.artifacts,
     executorId: input.executorId,
@@ -458,6 +464,7 @@ function createExecutorLedger(input: {
     assignmentRecordV2Writes: ASSIGNMENT_RECORD_V2_WRITES_ENABLED,
     clock: () => new Date().toISOString(),
   });
+  return ledger;
 }
 
 interface RemoteExecutorHarness {
@@ -474,11 +481,13 @@ interface RemoteExecutorHarness {
   replayMirror(call: Parameters<MeshRunSubmissionPort["mirrorInteractions"]>): ReturnType<MeshRunSubmissionPort["mirrorInteractions"]>;
   /** 执行端已同步的冻结权限快照。 */
   restart(): Promise<void>;
+  waitForUsageReceipt(): Promise<void>;
   permissionSnapshot(digest: string): TrustRuleSnapshot | undefined;
   close(): Promise<void>;
 }
 
 async function createRemoteConversationExecutor(input: {
+  readonly holdUsageReceipt?: boolean;
   readonly home: string;
   readonly authority: AuthorityRuntimeStack;
   readonly protocol: ConversationProtocolRuntime;
@@ -569,11 +578,13 @@ async function createRemoteConversationExecutor(input: {
       const ledger = createExecutorLedger({
         authority: executorAuthority,
         engineAuthority:input.runtimeFactory.engineAuthority,
+        usageFinal: id => flushUsage(id),
         executorId,
         log,
         artifacts,
         snapshotFor: (candidate) => candidate === executorId ? snapshot : undefined,
         permissionSnapshotFor: (digest) => permissions.get(digest),
+        createStream: dataPlane.createStream,
         tickets: dataPlane.assignmentTickets,
       });
       return Object.freeze({ assignment: ledger, authority: ledger });
@@ -658,6 +669,18 @@ async function createRemoteConversationExecutor(input: {
   );
   const usageIntake = new MeshResourceUsageIntake({ client: executorToOwner });
   const workerErrors: Error[] = [];
+  const releaseReceipt = deferredSignal();
+  let heldReceipt = false;
+  const waitForUsageReceipt = async () => {
+    await vi.waitFor(() => expect(heldReceipt).toBe(true), { timeout: 16000 });
+  };
+  const flushUsage = (assignmentId: string) => remoteResourceGovernor.flushAssignment(
+    assignmentId, usageIntake, report => ({
+      principal: { kind: "usage-reporter", executorId: report.reporterId },
+      requestId: "usage-report:" + report.digest,
+      deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  );
   const worker = new ConversationAssignmentWorker({
     ...(port && { currentExecutionDigest: () => protocolDigest("ExecutorRuntimeBinding", 1, snapshot) }),
     inputFor: (envelope, sealed) => createMeshRunInput(() => executorToOwner, { conversationId: envelope.work.conversationId, runId: envelope.work.runId, assignmentId: envelope.assignmentId }, sealed),
@@ -665,16 +688,14 @@ async function createRemoteConversationExecutor(input: {
     runtimeFactory: input.runtimeFactory,
     artifacts,
     submissionFor: () => submission,
-    finalizeUsage: ({ assignmentId }) =>
-      remoteResourceGovernor.flushAssignment(
-        assignmentId,
-        usageIntake,
-        (report) => ({
-          principal: { kind: "usage-reporter", executorId: report.reporterId },
-          requestId: `usage-report:${report.digest}`,
-          deadlineAt: new Date(Date.now() + 60_000).toISOString(),
-        }),
-      ),
+    finalizeUsage: async ({ assignmentId }) => {
+      const receipt = await flushUsage(assignmentId);
+      if (input.holdUsageReceipt) {
+        heldReceipt = true;
+        await releaseReceipt.promise;
+      }
+      return receipt;
+    },
     resources: remoteResourceGovernor,
     InProcessAssignmentSubmission,
     interactions: input.interactions,
@@ -772,6 +793,7 @@ async function createRemoteConversationExecutor(input: {
     directory,
     mesh: remoteDataPlane,
     workerErrors,
+    waitForUsageReceipt,
     async restart() {
       await worker.drain();
       await worker.recoverAcceptedWorkForLifecycle();
@@ -781,16 +803,57 @@ async function createRemoteConversationExecutor(input: {
     replayMirror: (call) => mirrorInteractions(...call),
     permissionSnapshot: (digest) => permissions.get(digest),
     async close() {
-      await worker.close();
-      await dataPlane.close();
+      try {
+        if (input.holdUsageReceipt) await waitForUsageReceipt();
+      } finally {
+        await worker.close();
+        releaseReceipt.resolve();
+        await dataPlane.close();
+      }
     },
   };
+}
+
+type DeliveryCut = "prepare" | "final" | "seal" | "seal-ack";
+type ScenarioCut = Cut | DeliveryCut | "uninterrupted";
+
+function deliveryCut(cut?: ScenarioCut): cut is DeliveryCut {
+  return cut === "prepare" || cut === "final" || cut === "seal" || cut === "seal-ack";
+}
+
+function interruptDelivery(
+  cut: DeliveryCut, ledger: ConversationAssignmentLedger, dataPlane: ExecutorDataPlaneRuntime,
+) {
+  const busy = Object.assign(Error("injected owner handoff"), { code: "EBUSY" });
+  if (cut === "prepare") {
+    // A non-retryable preparation error exits the worker, leaving its durable binding intact.
+    vi.spyOn(ledger, "closePendingInteractionsForRunEnd").mockRejectedValueOnce(new TypeError(busy.message));
+  } else if (cut === "final") {
+    const open = dataPlane.createStream.bind(dataPlane);
+    vi.spyOn(dataPlane, "createStream").mockImplementationOnce(async input => {
+      const stream = await open(input);
+      vi.spyOn(stream, "final").mockRejectedValueOnce(busy);
+      return stream;
+    });
+  } else {
+    const sealConversation = ledger.sealConversationBundle.bind(ledger);
+    const sealJob = ledger.sealJobBundle.bind(ledger);
+    vi.spyOn(ledger, "sealConversationBundle").mockImplementationOnce(async (...args) => {
+      if (cut === "seal-ack") await sealConversation(...args);
+      throw busy;
+    });
+    vi.spyOn(ledger, "sealJobBundle").mockImplementationOnce(async (...args) => {
+      if (cut === "seal-ack") await sealJob(...args);
+      throw busy;
+    });
+  }
 }
 
 async function runConversationScenario(
   surface: ConversationSurface,
   topology: ExecutionTopology,
-  cut?: Cut,
+  cut?: ScenarioCut,
+  cancelAtHandoff = false,
 ) {
   refreshScenarioClock();
   const home = await createTempDir(`s6-${surface}-${topology}`);
@@ -836,7 +899,8 @@ async function runConversationScenario(
     expect(await port.receive({ boundary: 2, closing: true })).toEqual([]);
     return received;
   } : undefined);
-  const note = cut && assignedNote(home, cut, interactions);
+  const note = cut && assignedNote(home, deliveryCut(cut) ? "uninterrupted" : cut, interactions);
+  const duringUsage = cancelAtHandoff && cut === "uninterrupted";
   const runtimeFactory: RuntimeFactory = note?.conversation ?? { create: async () => runtime };
   const statuses: ExecutionStatusNotice[] = [];
   const finals: Array<{
@@ -966,6 +1030,7 @@ async function runConversationScenario(
       protocol,
       runtimeFactory,
       interactions,
+      holdUsageReceipt: cut === "writer" || duringUsage,
       executorKey: remoteExecutorKey!,
     });
   }
@@ -1041,6 +1106,7 @@ async function runConversationScenario(
     }),
   });
   const managed = await manager.getOrCreate(conversationId);
+  if (remote && deliveryCut(cut)) interruptDelivery(cut, remote.ledger, remote.dataPlane);
   const turn = projectSessionTurn({
     manager,
     managed,
@@ -1100,19 +1166,29 @@ async function runConversationScenario(
     });
     await protocol.recover();
   }
-  if (note && remote && (cut==="approval"||cut==="terminal")) {
+  if (note && remote && (duringUsage || cut === "approval" || cut === "terminal" || deliveryCut(cut))) {
     const worker = remote;
     await Promise.race([
-      vi.waitFor(async () => {
+      duringUsage ? worker.waitForUsageReceipt() : vi.waitFor(async () => {
         const error = worker.workerErrors[0];
         if (!error) throw Error("Expected handoff: "+JSON.stringify({status:statuses.at(-1),progress:await note.progress()}));
         if (error.message !== "injected owner handoff") throw error;
       },{timeout:16000,interval:350}),
       turn.then(result=>{throw result.kind==="error"?result.error:Error("Turn ended before handoff: "+result.kind)}),
     ]);
+    if (deliveryCut(cut) || duringUsage) expect((await note.observation()).terminal?.status).toBe("completed");
+    if (cancelAtHandoff) {
+      const running = statuses.at(-1);
+      if (!running || running.ref.execution !== "conversation") throw Error("Missing conversation assignment");
+      await protocol.cancel({
+        conversationId, runId: running.ref.runId, requestId: "stop-during-handoff",
+        principal: { surfacePrincipal: "surface:rpc:owner", deviceId: authority.deviceId, connectionId: "connection:stop" },
+      });
+      await protocol.recover();
+    }
     await worker.restart();
     if (worker.workerErrors[1]) throw worker.workerErrors[1];
-    expect(worker.workerErrors).toHaveLength(1);
+    expect(worker.workerErrors).toHaveLength(duringUsage ? 0 : 1);
   }
   const settled = await Promise.race([
     turn.finally(() => delayed?.resolve()),
@@ -1159,19 +1235,23 @@ async function runConversationScenario(
     const artifacts = remote ? new FileArtifactStore(path.join(dir, "artifacts")) : authority.artifacts;
     await expectClosedAssignmentStreams(dir, artifacts, 1);
   };
-    if(note && cut==="cancel-pending"){
-      try{
+    if (note && (cancelAtHandoff || cut === "cancel-pending")) {
+      try {
         await protocol.recover();
-        expect(await note.progress()).toMatchObject({calls:1,writes:0,confirmations:1});
-        const observed=await note.observation();
-        expect(observed.terminal?.status,JSON.stringify({statuses:statuses.map(s=>s.state),errors:remote?.workerErrors.map(e=>e.message),settled:settled.kind})).toBe("cancelled");
+        const observed = await note.observation();
+        const pending = cut === "approval" || cut === "cancel-pending";
+        expect(observed.terminal?.status).toBe(pending ? "cancelled" : "completed");
         expect(observed.held).toHaveLength(0);
-        const states=statuses.map(n=>n.state);
-        expect(states,JSON.stringify({states,errors:remote?.workerErrors.map(e=>e.message)})).not.toContain("uncertain");
-        expect(states).toContain("cancelled");
+        expect(statuses.at(-1)?.state).toBe("cancelled");
+        expect(statuses.map(n => n.state)).not.toContain("uncertain");
+        expect(settled).toMatchObject({ kind: "settled", runResult: { agentResult: { reason: "aborted" } } });
+        expect(committed.size).toBe(0);
         expect(finals).toEqual([]);
-        return {assignmentId:observed.terminal!.runId,statuses,finals,frames:firstPartyFrames,foregroundLog};
-      }finally{await closeConversation();}
+        expect(await note.progress()).toMatchObject(pending
+          ? { calls: 1, writes: 0, ...(cut === "cancel-pending" && { confirmations: 1 }) }
+          : { calls: 2, writes: 1, confirmations: 1 });
+        return { assignmentId: observed.terminal!.runId, statuses, finals, frames: firstPartyFrames, foregroundLog };
+      } finally { await closeConversation(); }
     }
     if (note && (cut==="writer"||cut==="cancel-inflight")) {
       try {
@@ -1179,7 +1259,13 @@ async function runConversationScenario(
             (!(settled.error instanceof Error) || !settled.error.message.includes("uncertain"))) throw settled.error;
         const before=await note.observation();
         expect(before.terminal?.status).toBe("uncertain");
-        if(cut==="cancel-inflight")expect(before.terminal?.cancelAccepted).toBe(true);
+        if (cut === "cancel-inflight") {
+          expect(before.terminal?.cancelAccepted).toBe(true);
+          if (settled.kind === "settled") expect(settled.runResult).toMatchObject({
+            agentResult: { reason: "error" }, engineTerminal: { uncertain: true },
+          });
+          else expect(settled).toMatchObject({ kind: "error", error: { message: expect.stringMatching(/uncertain|未确认/) } });
+        }
         expect(before.held).toHaveLength(1);
         expect(before.proofs).toHaveLength(0);
         await protocol.recover();
@@ -1267,7 +1353,7 @@ async function runConversationScenario(
     if (ref.execution !== "conversation") throw Error("Missing committed conversation");
     await checkPublishedPages(ref, request => protocol.readToolOutput(request), note.expire);
   }
-  if (note) expect(await note.inspect()).toEqual({writes:1,cutCount:1,confirmations:1,models:2,note:"checked"});
+  if (note) expect(await note.inspect()).toEqual({writes:1,cutCount:deliveryCut(cut)?0:1,confirmations:1,models:2,note:"checked"});
   await closeConversation();
   return {
     assignmentId: assigned!.assignmentId!,
@@ -1779,8 +1865,9 @@ async function runJobScenario(
   topology: ExecutionTopology,
   interactive: boolean,
   probeCrossDomain = false,
-  cut?: Cut | "uninterrupted",
+  cut?: ScenarioCut,
   loseAnswerReceipt = false,
+  cancelAtHandoff = false,
 ) {
   refreshScenarioClock();
   const home = await createTempDir(`s6-job-${topology}-${interactive}`);
@@ -1795,15 +1882,30 @@ async function runJobScenario(
     authority.signer,
   );
   await authority.installPermissionSnapshot(permissionSnapshot);
-  const note = cut && assignedNote(home, cut);
+  const note = cut && assignedNote(home, deliveryCut(cut) ? "uninterrupted" : cut);
+  const flushUsage = (assignmentId: string) => authority.executorResourceGovernor.flushAssignment(
+    assignmentId, authority.resourceGovernor, report => ({
+      principal: { kind: "usage-reporter", executorId: report.reporterId },
+      requestId: "usage:" + report.digest, deadlineAt: EXPIRY,
+    }),
+  );
   let controlTime: string | undefined;
   const snapshot = await authority.currentExecutorSnapshot();
+  const full = cancelAtHandoff && cut === "cancel-pending";
+  const capacityBytes = 16 * 1024;
+  let bounded!: AssignmentStreamSpool;
+  class BoundedSpool extends AssignmentStreamSpool {
+    constructor(...[root, artifacts, options]: ConstructorParameters<typeof AssignmentStreamSpool>) {
+      super(root, artifacts, { ...options, capacityBytes });
+      bounded = this;
+    }
+  }
   const pair = createExecutorDataPlaneAssignmentPair(
     {
       zhixingHome: home,
       authority,
       module: {
-        AssignmentStreamSpool,
+        AssignmentStreamSpool: full ? BoundedSpool : AssignmentStreamSpool,
         AssignmentStreamWriter,
         DataPlaneTicketRegistry,
       },
@@ -1813,6 +1915,7 @@ async function runJobScenario(
       const ledger = createExecutorLedger({
         authority,
         engineAuthority:note?.job.engineAuthority,
+        usageFinal: flushUsage,
         controlClock: () => controlTime ?? new Date().toISOString(),
         executorId: authority.executorId,
         log: authority.executorLog,
@@ -1820,6 +1923,7 @@ async function runJobScenario(
         snapshotFor: (candidate) =>
           candidate === authority.executorId ? snapshot : undefined,
         permissionSnapshotFor: authority.permissionSnapshotFor,
+        createStream: dataPlane.createStream,
         tickets: dataPlane.assignmentTickets,
       });
       return Object.freeze({ assignment: ledger, authority: ledger });
@@ -1977,15 +2081,40 @@ async function runJobScenario(
   let mesh: AssignmentDataPlaneRemoteDirectory | undefined;
   let ackInterrupted = false;
   const workerErrors: Error[] = [];
+  const usageReady = deferredSignal(), releaseUsage = deferredSignal();
+  let delayedFinish = false;
+  if (note && cut === "writer") {
+    const open = dataPlane.createStream.bind(dataPlane);
+    vi.spyOn(dataPlane, "createStream").mockImplementationOnce(async input => {
+      const writer = await open(input);
+      const append = writer.appendInteractionProjection.bind(writer);
+      vi.spyOn(writer, "appendInteractionProjection").mockImplementation(async (...args) => {
+        const [payload] = args;
+        if (!delayedFinish && payload.kind === "interaction" && payload.event.t === "finished") {
+          // The durable answer has already released the tool. Let the actual
+          // write become uncertain while its result is still being projected.
+          delayedFinish = true;
+          await vi.waitFor(async () => expect((await note.observation()).terminal?.status).toBe("uncertain"),
+            { timeout: 12000, interval: 100 });
+        }
+        return append(...args);
+      });
+      return writer;
+    });
+  }
   const jobOwnerAssembly = new ExecutorJobOwnerAssembly({
     ledger,
     ...(note && {currentExecutionDigest:authority.currentExecutionDigest}),
     runtime: note?.job ?? jobRuntime,
     submissionFor: () => ownerSubmission,
-    finalizeUsage: note ? ({assignmentId}) => authority.executorResourceGovernor.flushAssignment(
-      assignmentId, authority.resourceGovernor, report => ({
-      principal:{kind:"usage-reporter",executorId:report.reporterId},requestId:"usage:"+report.digest, deadlineAt: EXPIRY,
-    })) : async () => ({
+    finalizeUsage: note ? async ({ assignmentId }) => {
+      const receipt = await flushUsage(assignmentId);
+      if (cancelAtHandoff && cut === "uninterrupted") {
+        usageReady.resolve();
+        await releaseUsage.promise;
+      }
+      return receipt;
+    } : async () => ({
       reportDigest: DIGEST,
       upToUsageSeq: 0,
     }),
@@ -2123,15 +2252,12 @@ async function runJobScenario(
     mesh = remoteDataPlaneDirectory(authority.executorId, ownerToExecutor);
   }
 
+  const contexts = jobDispatchContexts({ signer: authority.signer, ownerDeviceId: authority.deviceId, envelope: unsigned });
   const dispatcher = new InProcessJobDispatcher({
     enabled: true,
     journal,
     executor: executorPort,
-    contexts: jobDispatchContexts({
-      signer: authority.signer,
-      ownerDeviceId: authority.deviceId,
-      envelope: unsigned,
-    }),
+    contexts,
     ...(topology === "local"
       ? {
           onDispatchAccepted: (envelope) => jobOwner.accept(envelope),
@@ -2140,7 +2266,17 @@ async function runJobScenario(
         }
       : {}),
     cancellationSubmission: {
-      submitCancellation: async () => false,
+      submitCancellation: async id => {
+        const context = assignmentSubmissionContext(dispatch.envelope);
+        if (topology === "local")
+          return new InProcessAssignmentSubmission({ ledger, owner: journal }).submitCancellation(id, context);
+        const state = await executorPort.queryLedger(id, contexts.create(id, "executor.queryLedger", {
+          requestId: "ledger:" + id + ":cancel-proof", body: { range: null },
+        }));
+        if (!("phase" in state) || !state.cancelProof) return false;
+        await journal.submitCancelProof(id, state.cancelProof, context);
+        return true;
+      },
     },
     bundleSubmission: {
       submitSealedBundle: async () => {
@@ -2226,6 +2362,7 @@ async function runJobScenario(
       throw Error("injected lost unattended receipt");
     });
   }
+  if (deliveryCut(cut)) interruptDelivery(cut, ledger, dataPlane);
   await dispatcher.dispatchPending();
 
   // job owner 的生产登记接缝:义务跟随已被 executor 接收的 assignment
@@ -2296,29 +2433,102 @@ async function runJobScenario(
         }),
       ).rejects.toThrow(/active job obligation/u);
     }
-    const finish = ledger.finishInteraction.bind(ledger);
-    let lost = false;
-    if (loseAnswerReceipt) {
-      vi.spyOn(ledger, "finishInteraction").mockImplementationOnce(async (...args) => {
-        await finish(...args);
-        lost = true;
-        throw Error("injected lost job answer receipt");
+    if (!full) {
+      const finish = ledger.finishInteraction.bind(ledger);
+      let lost = false;
+      if (loseAnswerReceipt) {
+        vi.spyOn(ledger, "finishInteraction").mockImplementationOnce(async (...args) => {
+          await finish(...args);
+          lost = true;
+          throw Error("injected lost job answer receipt");
+        });
+      }
+      await composition.coordinator.handleChallengeAction({
+        token: current.token,
+        responder,
+        decision: { allowed: true },
       });
+      expect(lost).toBe(loseAnswerReceipt);
     }
-    await composition.coordinator.handleChallengeAction({
-      token: current.token,
-      responder,
-      decision: { allowed: true },
-    });
-    expect(lost).toBe(loseAnswerReceipt);
   } else {
     expect(sendChallenge).not.toHaveBeenCalled();
   }
 
-  if (cut === "terminal") await restart();
+  if (note && cancelAtHandoff) {
+    try {
+      if (full) {
+        // Interrupt the relay at the delivered approval. No ACK is possible
+        // for the remaining output or its pending cancellation record.
+        await relay.close();
+        const ref = dispatch.activation.ref;
+        const writer = await dataPlane.createStream({ assignmentId, ref });
+        const state = await bounded.snapshot(assignmentId);
+        const empty = { v: 1, assignmentId, ref, seq: state.lastSeq + 1, streamEpoch: 1, meta: {},
+          payload: { kind: "agent-yield", yield: { type: "text_delta", text: "" } } };
+        const size = capacityBytes - state.retainedBytes - Buffer.byteLength(canonicalize(empty)) - 1;
+        await writer.appendYield({ type: "text_delta", text: "a".repeat(size) });
+        const before = await bounded.snapshot(assignmentId);
+        expect(before.retainedBytes).toBe(capacityBytes - 1);
+        expect(before.consumers.find(c => c.kind === "owner-relay")?.ackSeq).toBeLessThan(before.lastSeq);
+        expect(await ledger.pendingInteractionRequests(assignmentId)).toHaveLength(1);
+        expect(await ledger.dataPlaneBinding(assignmentId)).toBeDefined();
+      } else if (cut === "uninterrupted") {
+        await Promise.race([usageReady.promise, new Promise<never>((_, reject) =>
+          setTimeout(() => reject(Error("Missing usage receipt")), 15000).unref())]);
+      } else {
+        await jobOwnerAssembly.drain();
+        expect(workerErrors.map(e => e.message)).toEqual(["injected owner handoff"]);
+      }
+      if (!full) expect((await note.observation()).terminal?.status).toBe("completed");
+      expect(await ledger.jobAssignmentPhaseForRecovery(assignmentId)).toBe("started");
+      await dispatcher.cancel({ jobRunId: "job-run-s6", requestId: "cancel-handoff",
+        context: { ...surfaceContext, requestId: "cancel-handoff" } });
+      releaseUsage.resolve();
+      await jobOwnerAssembly.drain();
+      if (full) {
+        // Both initial proof requests may precede the active driver's exit.
+        // Observe the normal owner recovery tick after its first 50ms backoff.
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      await dispatcher.recoverAssignments();
+      await dispatcher.recoverCancellations();
+      jobOwnerAssembly.pauseAccepting();
+      await jobOwnerAssembly.recoverAcceptedWorkForLifecycle();
+      jobOwnerAssembly.resumeAccepting();
+      await jobOwnerAssembly.drain();
+      expect(await ledger.jobAssignmentPhaseForRecovery(assignmentId)).toBe("halted");
+      expect(await journal.pendingCancellations()).toHaveLength(0);
+      expect(workerErrors.map(e => e.message)).toEqual(full || cut === "uninterrupted" ? [] : ["injected owner handoff"]);
+      if (full) {
+        expect(await ledger.dataPlaneBinding(assignmentId)).toBeUndefined();
+        const events = await ledger.interactionStreamEvents(assignmentId);
+        expect(events.map(e => e.payload.event)).toMatchObject([{ t: "requested" }, { t: "finished", outcome: "cancelled" }]);
+        expect(await ledger.interactionStreamProjectedUpTo(assignmentId)).toBe(events[1]!.recordSeq);
+        expect(await bounded.snapshot(assignmentId)).toMatchObject({ terminal: true, retainedBytes: capacityBytes - 1 });
+        expect((await note.observation()).terminal?.status).toBe("cancelled");
+      }
+      expect(await note.progress()).toMatchObject({ calls: full ? 1 : 2, confirmations: 1, writes: full ? 0 : 1 });
+      const deliveries = await authority.authority.pendingItems();
+      expect(deliveries.filter(d => d.keyBody.kind === "job-result-delivery")).toHaveLength(0);
+      return { statuses: [], deliveries };
+    } finally {
+      releaseUsage.resolve();
+      await relay.close();
+      await composition.close();
+      await jobOwnerAssembly.close();
+      await dataPlane.close();
+      await authority.stopStorageMaintenance();
+      await expectClosedAssignmentStreams(home, authority.artifacts, 1);
+    }
+  }
+  if (cut === "terminal" || deliveryCut(cut)) await restart();
   await jobOwnerAssembly.drain();
   if(note && cut==="writer"){
     try {
+      expect(delayedFinish).toBe(true);
+      const projected = await ledger.interactionStreamEvents(assignmentId);
+      expect(projected.map(e => e.payload.event.t)).toEqual(["requested", "finished"]);
+      expect(await ledger.interactionStreamProjectedUpTo(assignmentId)).toBe(projected[1]!.recordSeq);
       expect(workerErrors).toEqual([]);
       expect((await note.observation()).terminal?.status).toBe("uncertain");
       await dispatcher.recoverAssignments();
@@ -2327,8 +2537,8 @@ async function runJobScenario(
       expect(open).toMatchObject({cause:"ledger-unknown"});
       const prior = await note.observation();
       expect(prior.held).toHaveLength(1);
-      const {assignmentId,executorId} = await journal.unresolvedWriter(runId,open!.openFactDigest);
-      expect(executorId).toBe(authority.executorId);
+      expect(await journal.unresolvedWriter(runId, open!.openFactDigest))
+        .toMatchObject({ assignmentId, executorId: authority.executorId });
       const contexts=jobDispatchContexts({signer:authority.signer,ownerDeviceId:authority.deviceId,envelope:unsigned});
       const proof={runId,openFactDigest:open!.openFactDigest};
       const ctx = contexts.create(assignmentId,"executor.verifyWriterStop",{requestId:"verify-job",body:proof});
@@ -2362,7 +2572,14 @@ async function runJobScenario(
     expect(terminal?.settlements).toHaveLength(1);
     expect(terminal?.settlements[0]?.status).toBe("denied");
     expect(terminal?.settlements[0]?.executionStarted).not.toBe(true);
-  } else if (note) expect(await note.inspect()).toEqual({writes:1,cutCount:1,confirmations:1,models:2,note:"checked"});
+  } else if (note) {
+    expect(await note.inspect()).toEqual({writes:1,cutCount:deliveryCut(cut)?0:1,confirmations:1,models:2,note:"checked"});
+    if (deliveryCut(cut)) {
+      expect(workerErrors).toHaveLength(1);
+      expect((await note.observation()).terminal?.status).toBe("completed");
+      expect(await ledger.jobAssignmentPhaseForRecovery(unsigned.assignmentId)).toBe("acked");
+    }
+  }
   await expect(
     ledger.interactionStreamProjectionEnabled(unsigned.assignmentId),
   ).resolves.toBe(true);
@@ -2440,6 +2657,21 @@ async function runJobScenario(
 }
 
 describe("S6 production-composition conformance", () => {
+  it.each(["approval", "prepare", "seal", "uninterrupted"] as const)(
+    "closes a paired conversation cancelled at handoff or before the usage acknowledgement (%s)", async cut => {
+      await runConversationScenario("first-party", "remote", cut, true);
+    }, DURABLE_IO_TEST_TIMEOUT_MS,
+  );
+  it.each(["local", "remote"] as const)(
+    "closes the %s job with unacknowledged output and an outstanding approval", async topology => {
+      await runJobScenario(topology, true, false, "cancel-pending", false, true);
+    }, DURABLE_IO_TEST_TIMEOUT_MS,
+  );
+  it.each([["local", "terminal"], ["local", "prepare"], ["remote", "seal"], ["local", "uninterrupted"]] as const)(
+    "closes a %s job cancelled at handoff or before the usage acknowledgement (%s)", async (topology, cut) => {
+      await runJobScenario(topology, true, false, cut, false, true);
+    }, DURABLE_IO_TEST_TIMEOUT_MS,
+  );
   it.each([["local","cancel-pending"],["remote","cancel-pending"],["local","cancel-inflight"],["remote","cancel-inflight"]] as const)(
     "cancels the %s bound assignment at %s without confusing a stopped writer with an unknown effect",async (topology,cut)=>{
       await runConversationScenario("first-party",topology,cut);
@@ -2461,12 +2693,15 @@ describe("S6 production-composition conformance", () => {
   it("relays an unconfirmed job effect without publishing a successful delivery",async()=>{
     await runJobScenario("remote",true,false,"writer");
   },DURABLE_IO_TEST_TIMEOUT_MS);
-  it.each(["approval","terminal"] as const)(
+  it.each(["approval", "terminal", "prepare", "final", "seal", "seal-ack"] as const)(
     "recovers a paired conversation at %s and submits once", async cut => {
       await runConversationScenario("first-party","remote",cut);
     }, DURABLE_IO_TEST_TIMEOUT_MS,
   );
-  it.each([["local","approval"],["remote","approval"],["local","terminal"],["remote","terminal"]] as const)(
+  it.each([
+    ["local","approval"], ["remote","approval"], ["local","terminal"], ["remote","terminal"],
+    ["local","prepare"], ["remote","final"], ["local","seal"], ["remote","seal-ack"],
+  ] as const)(
     "recovers a %s job at %s and delivers once", async (topology,cut) => {
       await runJobScenario(topology,true,false,cut);
     }, DURABLE_IO_TEST_TIMEOUT_MS,

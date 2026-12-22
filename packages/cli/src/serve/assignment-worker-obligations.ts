@@ -1,17 +1,23 @@
+import { StreamReclaimedError } from "@zhixing-ai/executor/assignment-stream-spool";
 import { AuthorityStorageError } from "@zhixing-ai/core/authority";
+import { isProgramOrigin } from "@zhixing-ai/core/conversation";
+import { AssignmentInteractionProjector } from "./assignment-interaction-projection.js";
 import type {
   AuthorityCallContext,
   DispatchEnvelope,
+  ExecutionRef,
   SealedBundle,
 } from "@zhixing-ai/core/contracts";
 import {
   assertPrincipalAllowsAuthorityMethod,
   validateAuthorityCapability,
   type ProtocolSignatureVerifier,
+  type StreamFrameAppender,
+  type StreamFrameMeta,
 } from "@zhixing-ai/core/protocol";
 import type { AssignmentSubmissionAuthorizer } from "@zhixing-ai/owner-kernel/conversation-assignment";
 import type { ConversationAssignmentLedger } from "@zhixing-ai/executor";
-import { retryDurableObligation } from "./durable-obligation-retry.js";
+import { abortableOperation, retryDurableObligation } from "./durable-obligation-retry.js";
 import { shouldRetryRemoteObligation } from "./remote-obligation-failure.js";
 
 /**
@@ -20,20 +26,43 @@ import { shouldRetryRemoteObligation } from "./remote-obligation-failure.js";
  * 属于各域 worker/runtime,不进入本文件。
  */
 
-/** A cancelled producer can close its output independently of effect verification.
- * Use the worker lifetime for the drain. Its execution signal has already stopped. */
-export async function closeCancelledOutput(
-  ledger: Pick<ConversationAssignmentLedger, "hasPendingTicketCancellation" | "hasPendingOwnerCancellation">,
+/** Neither cancellation nor an unknown effect has a bundle to seal. Drain
+ * the committed interactions on the worker lifetime before ending the stream.
+ * Usage delivery and evidence of writer exit have their own obligations. */
+export function interruptedOutput(
+  ledger: Pick<ConversationAssignmentLedger, "hasPendingTicketCancellation" | "hasPendingOwnerCancellation" | "hasOpenSideEffects">,
   assignmentId: string,
-  stream: { markTerminal?(): Promise<unknown> } | undefined,
+  stream: TerminalOutput | undefined,
   drain: () => Promise<void>,
   lifetime: AbortSignal,
-): Promise<boolean> {
-  if (!await ledger.hasPendingTicketCancellation(assignmentId) &&
-      !await ledger.hasPendingOwnerCancellation(assignmentId)) return false;
-  await retryDurableObligation(drain, lifetime);
-  if (stream?.markTerminal) await retryDurableObligation(() => stream.markTerminal!(), lifetime);
-  return true;
+  meta?: StreamFrameMeta,
+) {
+  const close = () => retryDurableObligation(() => closeAssignmentOutput(async () => {
+    await drain();
+    return stream;
+  }, meta), lifetime);
+  return {
+    async closeIfCancelled() {
+      if (!await ledger.hasPendingTicketCancellation(assignmentId) &&
+          !await ledger.hasPendingOwnerCancellation(assignmentId)) return false;
+      await close();
+      return true;
+    },
+    async closeIfUncertain(uncertain?: boolean) {
+      if (!uncertain && !await ledger.hasOpenSideEffects(assignmentId)) return false;
+      if (stream?.markTerminal) await close();
+      return true;
+    },
+  };
+}
+
+export function conversationStreamRef({ work }: Extract<DispatchEnvelope, { execution: "conversation" }>): ExecutionRef {
+  return {
+    execution: "conversation",
+    conversationId: work.conversationId,
+    runId: work.runId,
+    ownerEpoch: work.ownerEpoch,
+  };
 }
 
 export function assignmentSubmissionContext(
@@ -143,23 +172,6 @@ export async function retryRemoteObligation<T>(
   throw asError(signal.reason);
 }
 
-async function abortableOperation<T>(
-  operation: () => Promise<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  if (signal.aborted) throw asError(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(asError(signal.reason));
-    signal.addEventListener("abort", onAbort, { once: true });
-    Promise.resolve()
-      .then(operation)
-      .then(resolve, reject)
-      .finally(() => {
-        signal.removeEventListener("abort", onAbort);
-      });
-  });
-}
-
 export interface BundleAcknowledgementLedger {
   acknowledge(assignmentId: string, commitRevision: number): Promise<unknown>;
 }
@@ -226,6 +238,45 @@ export async function submitBundleUntilAcknowledged(input: {
   throw asError(input.signal.reason);
 }
 
+type TerminalOutput = { markTerminal?(meta?: StreamFrameMeta): Promise<unknown> };
+type ReopenOutput = () => Promise<TerminalOutput | undefined>;
+export type OpenAssignmentStream = (input: {
+  readonly assignmentId: string; readonly ref: ExecutionRef;
+}) => Promise<StreamFrameAppender & TerminalOutput>;
+
+/** The abort may outlive its worker. Project from the accepted assignment even
+ * when no execution scope survives. Durable source identities absorb repeats. */
+export async function finishCancelledOutput(
+  ledger: ConversationAssignmentLedger, open: OpenAssignmentStream, assignmentId: string, ref: ExecutionRef,
+): Promise<void> {
+  const envelope = ref.execution === "conversation" ? await ledger.conversationAssignmentForRecovery(assignmentId) : undefined;
+  if (ref.execution === "conversation" && !envelope) throw new TypeError("Missing cancelled conversation identity");
+  const ingress = envelope?.work.ingress;
+  const streamMeta = ingress?.turnOrigin ? { turnOrigin: ingress.turnOrigin } : {};
+  await closeAssignmentOutput(async () => {
+    const stream = await open({ assignmentId, ref });
+    if (stream.markTerminal && (!ingress || !isProgramOrigin(ingress))) {
+      await new AssignmentInteractionProjector().drainAssignment({
+        projectionDomain: ref.execution, assignmentId, ledger, stream, streamMeta,
+      });
+    }
+    return stream;
+  }, streamMeta);
+}
+
+/** Only permanent reclamation proves a missing stream was already closed. */
+export async function withRetainedOutput<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (!(error instanceof StreamReclaimedError)) throw error;
+  }
+}
+
+export async function closeAssignmentOutput(open: ReopenOutput, meta?: StreamFrameMeta): Promise<void> {
+  await withRetainedOutput(async () => (await open())?.markTerminal?.(meta));
+}
+
 export interface SealedBundleRecoveryLedger extends BundleAcknowledgementLedger {
   sealedBundleForRecovery(
     assignmentId: string,
@@ -242,6 +293,7 @@ export interface SealedBundleRecoveryLedger extends BundleAcknowledgementLedger 
 export async function resumeSealedSubmission(input: {
   readonly assignmentId: string;
   readonly ledger: SealedBundleRecoveryLedger;
+  readonly reopenOutput: ReopenOutput;
   readonly owner: BundleSubmissionOwner;
   readonly context: AuthorityCallContext;
   readonly signal: AbortSignal;
@@ -253,6 +305,7 @@ export async function resumeSealedSubmission(input: {
     (error) => error instanceof AuthorityStorageError,
   );
   if (recovered.kind === "not-sealed") return false;
+  await retryDurableObligation(() => closeAssignmentOutput(input.reopenOutput), input.signal);
   await submitBundleUntilAcknowledged({
     bundle: recovered.bundle,
     owner: input.owner,

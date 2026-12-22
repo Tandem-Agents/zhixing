@@ -51,6 +51,8 @@ type TurnContextProvidersOption = NonNullable<
 >;
 
 export interface JobAgentRuntimeOptions {
+  /** Only a workspace-bound job may use the executor's configured workspace. */
+  readonly hasWorkspace?: boolean;
   readonly confirmationBroker: IConfirmationBroker;
   readonly profile: NonNullable<SessionServicesOptions["profile"]>;
   readonly runtimeTools: RuntimeToolProjection;
@@ -179,6 +181,7 @@ export class RuntimeHost {
       ...(conversation && Object.hasOwn(conversation, "workspace")
         ? { workspace: conversation.workspace }
         : {}),
+      ...(job && !job.hasWorkspace && { workspace: null }),
     });
     const turnContextProviders = this.opts.turnContextProviders?.();
     return assembleSession({

@@ -4,6 +4,7 @@ import {
   type ProjectionTransactionContext,
   type ProjectionTransactionDecision,
 } from "@zhixing-ai/core/authority";
+import { bindLeaseMeter } from "@zhixing-ai/core/contracts";
 import type {
   ArtifactRef,
   AssignmentActivationProof,
@@ -102,6 +103,7 @@ const NO_EXECUTION_SCOPE: ExecutorExecutionScope = Object.freeze({ close() {} })
 
 export interface LedgerExecutionControlOptions {
   readonly engineAuthority?: AssignmentLedgerOptions["engineAuthority"];
+  readonly closeCancelledOutput?: AssignmentLedgerOptions["closeCancelledOutput"];
   readonly store: LedgerProjectionHistoryStore;
   readonly artifacts: ArtifactStore;
   readonly executorId: string;
@@ -125,6 +127,7 @@ export class LedgerExecutionControl {
   readonly #store: LedgerProjectionHistoryStore;
   readonly #artifacts: ArtifactStore;
   readonly #engine:AssignmentLedgerOptions["engineAuthority"];
+  readonly #closeCancelledOutput: AssignmentLedgerOptions["closeCancelledOutput"];
   readonly #executorId: string;
   readonly #signer: ProtocolSigner;
   readonly #verifier: ProtocolSignatureVerifier;
@@ -147,6 +150,7 @@ export class LedgerExecutionControl {
     this.#store = options.store;
     this.#artifacts = options.artifacts;
     this.#engine=options.engineAuthority;
+    this.#closeCancelledOutput = options.closeCancelledOutput;
     this.#executorId = options.executorId;
     this.#signer = options.signer;
     this.#verifier = options.verifier;
@@ -1172,12 +1176,12 @@ export class LedgerExecutionControl {
   ): Promise<CancelProofBody | undefined> {
     const prefix = await this.#store.transactExecutionControl<{
       readonly proof?: CancelProofBody;
-      readonly ready: boolean;
+      readonly accepted: boolean;
     }>(assignmentId, (facts) => {
       if (facts.halted) {
         return {
           kind: "return",
-          value: { proof: facts.halted, ready: false },
+          value: { proof: facts.halted, accepted: false },
         };
       }
       if (
@@ -1185,10 +1189,10 @@ export class LedgerExecutionControl {
         facts.phase === "sealed" ||
         facts.phase === "acked"
       ) {
-        return { kind: "return", value: { ready: false } };
+        return { kind: "return", value: { accepted: false } };
       }
       if (facts.phase === "dispatch-rejected" || facts.supersedeFence) {
-        return { kind: "return", value: { ready: false } };
+        return { kind: "return", value: { accepted: false } };
       }
       assertAbortAuthority(facts, cause);
 
@@ -1242,31 +1246,12 @@ export class LedgerExecutionControl {
           },
         });
       }
-      if (facts.hasOpenSideEffects || facts.hasPendingInteractionObligations) {
-        if (entries.length === 0) {
-          return { kind: "return", value: { ready: false } };
-        }
-        return {
-          kind: "append",
-          entries: entries.map((entry) =>
-            assignmentRecord(assignmentId, entry),
-          ),
-          value: { ready: false },
-        };
-      }
-      if (entries.length === 0) {
-        return { kind: "return", value: { ready: true } };
-      }
-      return {
-        kind: "append",
-        entries: entries.map((entry) =>
-          assignmentRecord(assignmentId, entry),
-        ),
-        value: { ready: true },
+      const value = { accepted: true };
+      return entries.length === 0 ? { kind: "return", value } : {
+        kind: "append", entries: entries.map(entry => assignmentRecord(assignmentId, entry)), value,
       };
     });
-    if (prefix.value.proof) return prefix.value.proof;
-    if (!complete || !prefix.value.ready) return undefined;
+    if (!complete || !prefix.value.accepted) return prefix.value.proof;
     return this.#completeAbort(assignmentId, cause);
   }
 
@@ -1274,13 +1259,44 @@ export class LedgerExecutionControl {
     assignmentId: string,
     cause: AbortCause,
   ): Promise<CancelProofBody | undefined> {
-    const {governed,binding}=await this.#store.selectExecutionControl(assignmentId,facts=>{
-      const lease=facts.received?.resourceLease;
-      return {governed:lease!==undefined && requiresFormalResourceCoordination(lease),binding:facts.started?.engine};
+    const { governed, binding, received, output, pending } = await this.#store.selectExecutionControl(assignmentId, facts => {
+      const lease = facts.received?.resourceLease;
+      return {
+        governed: lease !== undefined && requiresFormalResourceCoordination(lease),
+        binding: facts.started?.engine,
+        received: facts.received,
+        output: facts.started ? facts.received?.body.activation.ref : undefined,
+        pending: facts.hasOpenSideEffects || facts.hasPendingInteractionObligations,
+      };
     });
-    // The abort fence is already committed. Do not attest termination while the original
-    // execution is still active, unreachable or has an unresolved effect.
-    if (binding && !await this.#engine?.cancelAndCheck?.(binding)) return;
+    // Stop the original execution before waiting on a potentially slow consumer.
+    const stopped = !binding || await this.#engine?.cancelAndCheck?.(binding, async () => {
+      const record = received?.body;
+      const resources = this.#resources;
+      if (!record || !resources?.consume) throw new Error("Missing assignment payer");
+      const envelope = record.activation.ref.execution === "job"
+        ? await this.#store.loadJobEnvelope(assignmentId, record.envelope.ref)
+        : await this.#store.loadConversationEnvelope(assignmentId, record.envelope.ref);
+      if (!envelope || dispatchEnvelopeDigest(envelope) !== binding.inputDigest)
+        throw new Error("Cannot collect charges from a different assignment");
+      const { resourceLease: lease } = envelope;
+      const capabilities = envelope.capabilities.filter(c => c.assignmentId === assignmentId &&
+        c.scope.execution === envelope.execution && c.methods.includes("reservation.consume"));
+      const capability = capabilities[0];
+      if (capabilities.length !== 1 || !capability) throw new Error("No unique capability for assignment settlement");
+      const modelCallResourceMeter = bindLeaseMeter(lease, assignmentId + ":model", (method, usage) => {
+        if (method !== "consume") throw new Error("Reconciliation cannot authorize a new reservation");
+        return resources.consume!(lease, usage, {
+          principal: { kind: "assignment", capability }, requestId: usage.usageId,
+          deadlineAt: Date.parse(lease.expiry) < Date.parse(capability.expiry) ? lease.expiry : capability.expiry,
+        });
+      }).meter;
+      return { assignmentId, modelCallResourceMeter };
+    });
+    // The durable abort closed all interactions. Stream completion is independent
+    // of effect certainty and cannot attest writer exit.
+    if (output) await this.#closeCancelledOutput?.(assignmentId, output);
+    if (!stopped || pending) return;
     if (
       governed &&
       (await (this.#runExecutionResourceRetired

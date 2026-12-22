@@ -9,6 +9,7 @@ import type {
 } from "@zhixing-ai/executor";
 import type { ConversationOwnerRuntimeStack } from "./conversation-owner-runtime.js";
 import { createOwnerControlAuthorizer } from "./owner-control-authorizer.js";
+import { finishCancelledOutput, type OpenAssignmentStream } from "./assignment-worker-obligations.js";
 
 /** The production cutover is shared by every local executor composition root. */
 export const ASSIGNMENT_RECORD_V2_WRITES_ENABLED = true;
@@ -20,6 +21,7 @@ export interface ConversationAssignmentLedgerConstructor {
 
 export interface ConversationExecutorLedgerOptions {
   readonly Constructor: ConversationAssignmentLedgerConstructor;
+  readonly createStream?: OpenAssignmentStream;
   readonly engineAuthority?: import("@zhixing-ai/core/contracts").AssignmentEngineAuthority;
   readonly authority: Omit<
     Pick<
@@ -63,7 +65,11 @@ export function createConversationExecutorLedger(
   options: ConversationExecutorLedgerOptions,
 ): ConversationAssignmentLedger {
   const clock = options.clock ?? (() => new Date().toISOString());
-  return new options.Constructor({
+  const { createStream } = options;
+  const ledger: ConversationAssignmentLedger = new options.Constructor({
+    ...(createStream && {
+      closeCancelledOutput: (id, ref) => finishCancelledOutput(ledger, createStream, id, ref),
+    }),
     engineAuthority:options.engineAuthority,
     log: options.authority.executorLog,
     artifacts: options.authority.artifacts,
@@ -100,4 +106,5 @@ export function createConversationExecutorLedger(
       ? {}
       : { assignmentRecordV2Writes: options.assignmentRecordV2Writes }),
   });
+  return ledger;
 }

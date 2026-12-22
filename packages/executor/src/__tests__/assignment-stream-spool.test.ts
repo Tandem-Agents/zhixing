@@ -11,11 +11,13 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import {
   StreamFrameVerifier,
+  prepareInteractionDisplay,
   byteDigest,
   canonicalize,
   streamLogicalFrameDigest,
 } from "@zhixing-ai/core/protocol";
 import {
+  emptyDeviceCapacityBudget,
   StorageMaintenanceAdmissionError,
   type DeviceCapacityAdmission,
   type DeviceCapacityDimension,
@@ -28,6 +30,7 @@ import {
   AssignmentStreamSpool,
   AssignmentStreamWriter,
   StreamConsumerDegradedError,
+  StreamReclaimedError,
   StreamSpoolCapacityError,
 } from "../assignment-stream-spool.js";
 
@@ -397,7 +400,7 @@ describe(
 
   it("recovers the chain, replays after ACK loss and rewraps connection epochs", async () => {
     const fixture = await createFixture();
-    const epoch = await qualifyAndConnect(
+    await qualifyAndConnect(
       fixture.spool,
       "assignment-fixed",
       ref,
@@ -526,6 +529,42 @@ describe(
     ).rejects.toThrow("Stream consumer is not durably qualified");
   });
 
+  it("serializes a live final and a simultaneous cancellation drain on the original stream", async () => {
+    const fixture = await createFixture();
+    const id = "assignment-fixed";
+    const writer = await AssignmentStreamWriter.open(fixture.spool, id, ref);
+    const resumed = await AssignmentStreamWriter.open(fixture.spool, id, ref);
+    const meta = { lineage: "original" };
+    await writer.appendYield({ type: "text_delta", text: "one" });
+    const [first, other] = await Promise.all([writer.final(meta), resumed.final(meta)]);
+    expect(other).toEqual(first);
+    expect(first.finalSeq).toBe(2);
+    await Promise.all([writer.markTerminal(meta), resumed.markTerminal(meta)]);
+    await expect(fixture.spool.snapshot(id)).resolves.toMatchObject({ terminal: true, lastSeq: 2, finalSeq: 2 });
+    await expect(resumed.final({ lineage: "different" })).rejects.toThrow(/conflicts/);
+    await expect(writer.appendYield({ type: "text_delta", text: "late" })).rejects.toThrow(/after the provisional final/);
+  });
+
+  it("recovers the original sealing receipt even if the consumer already acknowledged and pruned the final", async () => {
+    const fixture = await createFixture();
+    const id = "assignment-fixed";
+    const epoch = await qualifyAndConnect(fixture.spool, id, ref, surface, SURFACE_EXPIRY);
+    const writer = await AssignmentStreamWriter.open(fixture.spool, id, ref);
+    await writer.appendYield({ type: "text_delta", text: "hello" });
+    const receipt = await writer.final();
+    expect(receipt.finalSeq).toBe(2);
+    await fixture.spool.subscribe({ request: subscribe(surface, 0), streamEpoch: epoch, expiresAt: SURFACE_EXPIRY });
+    const saved = await fixture.spool.acknowledge({ v: 1, assignmentId: id, consumer: surface, ackSeq: 2 }, epoch);
+    expect(saved).toMatchObject({ terminal: false, prunedThrough: 2, retainedBytes: 0 });
+    const restarted = fixture.resources.spool(new AssignmentStreamSpool(
+      fixture.spoolRoot, fixture.artifacts, { clock: fixture.clock },
+    ));
+    const attached = await AssignmentStreamWriter.open(restarted, id, ref);
+    await expect(attached.final({ lineage: "different" })).rejects.toThrow(/conflicts/);
+    await expect(attached.final()).resolves.toEqual(receipt);
+    await expect(attached.markTerminal()).resolves.toMatchObject({ terminal: true, lastSeq: 2, retainedBytes: 0 });
+  });
+
   it("persists cumulative ACK before reclamation and never resurrects reclaimed streams", async () => {
     const fixture = await createFixture();
     const epoch = await qualifyAndConnect(
@@ -584,7 +623,7 @@ describe(
     ).resolves.toBe(true);
     await expect(
       restarted.open("assignment-fixed", ref),
-    ).rejects.toThrow(/permanently reclaimed/);
+    ).rejects.toBeInstanceOf(StreamReclaimedError);
   });
 
   it("discovers durable assignments through bounded governed pages", async () => {
@@ -865,7 +904,7 @@ describe(
 
   it("rejects one frame that can never fit instead of waiting forever", async () => {
     const fixture = await createFixture(256);
-    const epoch = await qualifyAndConnect(
+    await qualifyAndConnect(
       fixture.spool,
       "assignment-fixed",
       ref,
@@ -911,7 +950,98 @@ describe(
     expect((await fixture.spool.snapshot("assignment-fixed")).lastSeq).toBe(1);
   });
 
-  it("cleans an uncommitted final frame when capacity waiting is cancelled", async () => {
+  it.each(["empty", "requested", "undelivered"] as const)(
+    "closes an unacknowledged job without consuming its retained output budget (%s)", async cut => {
+      const fixture = await createFixture(700);
+      const id = "assignment-fixed";
+      const writer = await AssignmentStreamWriter.open(fixture.spool, id, jobRef);
+      await qualifyAndConnect(fixture.spool, id, jobRef, ownerRelay);
+      const { display } = await prepareInteractionDisplay({
+        title: "Save?", lines: ["detail".repeat(cut === "undelivered" ? 2000 : 22)],
+      }, fixture.artifacts);
+      const request = { kind: "interaction", event: {
+        t: "requested", requestId: "request-fixed", toolName: "save", display,
+        issuedAt: "2026-07-23T00:00:00.000Z", ttlMs: 60000, expiresAt: "2026-07-23T00:01:00.000Z",
+      } } as const;
+      const finished = { kind: "interaction", event: {
+        t: "finished", requestId: request.event.requestId, outcome: "cancelled",
+      } } as const;
+      let wrongSource = false;
+      const reopen = () => fixture.resources.spool(new AssignmentStreamSpool(fixture.spoolRoot, fixture.artifacts, {
+        clock: fixture.clock,
+        async interactionStreamEvents(assignmentId) {
+          expect(assignmentId).toBe(id);
+          return [{ recordSeq: 3, payload: request }, { recordSeq: 5,
+            payload: wrongSource ? { ...finished, event: { ...finished.event, outcome: "allowed" as const } } : finished }];
+        },
+      }));
+      const first = cut === "requested" ? (await writer.appendInteractionProjection(request, {}, undefined, "interaction:3")).frame :
+        await writer.appendYield({ type: "text_delta", text: "a".repeat(260) });
+      const saved = await fixture.spool.snapshot(id);
+      expect(saved.retainedBytes).toBeLessThanOrEqual(700);
+      expect(saved.lastSeq).toBe(1);
+      const frames = [first];
+      const attached = await AssignmentStreamWriter.open(reopen(), id, jobRef);
+      if (cut !== "empty") {
+        const start = await attached.appendInteractionProjection(request, {}, undefined, "interaction:3");
+        if (cut === "undelivered") frames.push(start.frame);
+        else expect(start.frame).toEqual(first);
+        const last = await attached.appendInteractionProjection(finished, {}, undefined, "interaction:5");
+        frames.push(last.frame);
+      }
+      const [receipt, end] = await Promise.all([attached.final(), attached.markTerminal()]);
+      expect(end).toMatchObject({
+        terminal: true, lastSeq: frames.length + 1, finalSeq: frames.length + 1, prunedThrough: 0,
+        consumers: [{ ackSeq: 0 }], reclaimAfter: expect.any(String),
+      });
+      expect(end.retainedBytes).toBe(saved.retainedBytes);
+      const reopened = reopen();
+      const again = await AssignmentStreamWriter.open(reopened, id, jobRef);
+      expect(await again.final()).toEqual(receipt);
+      const streamEpoch = await reopened.beginConnection(id, jobRef, ownerRelay);
+      const read = () => reopened.subscribe({
+        request: { v: 1, assignmentId: id, ref: jobRef, afterSeq: 0, consumer: ownerRelay }, streamEpoch,
+      });
+      if (cut !== "empty") {
+        wrongSource = true;
+        await expect(read()).rejects.toThrow(/differs from its committed source/);
+        wrongSource = false;
+      }
+      const offered = await read();
+      if (cut === "undelivered") {
+        if (!("ref" in display)) throw Error("Missing externalized interaction");
+        expect(await reopened.readRetainedArtifact(id, display.ref)).toEqual(await fixture.artifacts.get(display.ref));
+      }
+      expect(offered.slice(0, -1)).toEqual(frames.map(frame => ({ ...frame, streamEpoch })));
+      expect(offered.at(-1)).toMatchObject({ seq: frames.length + 1, payload: { kind: "provisional-final", ...receipt } });
+      const ack = await reopened.acknowledge({ v: 1, assignmentId: id, consumer: ownerRelay, ackSeq: receipt.finalSeq }, streamEpoch);
+      expect(ack).toMatchObject({ retainedBytes: 0, prunedThrough: receipt.finalSeq });
+      if ("ref" in display) {
+        await expect(reopened.readRetainedArtifact(id, display.ref)).rejects.toThrow(/not retained/);
+        expect(await fixture.artifacts.has(display.ref)).toBe(true);
+      }
+    }, 5000,
+  );
+
+  it.each(["stopped", "closed"] as const)("releases a capacity waiter when the stream is %s", async cut => {
+    const fixture = await createFixture(700);
+    const id = "assignment-fixed";
+    const writer = await AssignmentStreamWriter.open(fixture.spool, id, jobRef);
+    await writer.appendYield({ type: "text_delta", text: "a".repeat(260) });
+    const controller = new AbortController();
+    const before = await storedArtifactFiles(fixture.spoolRoot);
+    const blocked = writer.appendYield({ type: "text_delta", text: "b".repeat(260) }, {}, controller.signal);
+    const result = expect(blocked).rejects.toThrow(cut === "closed" ? /after the provisional final/ : /maintenance stopped/);
+    try {
+      await vi.waitFor(async () => expect((await storedArtifactFiles(fixture.spoolRoot)).length).toBeGreaterThan(before.length));
+      if (cut === "closed") await writer.markTerminal();
+      else await fixture.spool.stopStorageMaintenance();
+      await result;
+      expect((await fixture.spool.snapshot(id)).lastSeq).toBe(cut === "closed" ? 2 : 1);
+    } finally { controller.abort(); }
+  }, 5000);
+
+  it("keeps the prefix intact when a final is cancelled before admission", async () => {
     const fixture = await createFixture(700);
     await fixture.spool.append({
       assignmentId: "assignment-fixed",
@@ -937,7 +1067,7 @@ describe(
 
   it("externalizes a large item before enforcing the bounded transport envelope", async () => {
     const fixture = await createFixture();
-    const epoch = await qualifyAndConnect(
+    await qualifyAndConnect(
       fixture.spool,
       "assignment-fixed",
       ref,
@@ -987,18 +1117,9 @@ describe(
       }),
       "utf8",
     );
-    const sourceRef = { digest: byteDigest(bytes), bytes: bytes.byteLength };
-    const spool = resources.spool(
-      new AssignmentStreamSpool(
-        path.join(root, "spool"),
-        {
-          put: async () => sourceRef,
-          get: async () => bytes,
-          has: async () => true,
-          withPresentReferences: async (_refs, operation) => operation(),
-        },
-      ),
-    );
+    const artifacts = new FileArtifactStore(path.join(root, "artifacts"));
+    const sourceRef = await artifacts.put(bytes);
+    const spool = resources.spool(new AssignmentStreamSpool(path.join(root, "spool"), artifacts));
 
     await expect(
       spool.append({
@@ -1514,7 +1635,7 @@ describe(
 
   it("starts the bounded job fallback window only after interactions are closed", async () => {
     const fixture = await createFixture();
-    const epoch = await qualifyAndConnect(
+    await qualifyAndConnect(
       fixture.spool,
       "assignment-job",
       jobRef,
@@ -1565,7 +1686,6 @@ describe(
     await closed.append({
       assignmentId: "assignment-job-closed",
       ref: jobRef,
-      streamEpoch: closedEpoch,
       payload: {
         kind: "interaction",
         event: {
@@ -1582,7 +1702,6 @@ describe(
     await closed.append({
       assignmentId: "assignment-job-closed",
       ref: jobRef,
-      streamEpoch: closedEpoch,
       payload: {
         kind: "interaction",
         event: {
@@ -1595,7 +1714,6 @@ describe(
     const closedFinal = await closed.finalize({
       assignmentId: "assignment-job-closed",
       ref: jobRef,
-      streamEpoch: closedEpoch,
     });
     await closed.subscribe({
       request: {
@@ -1619,7 +1737,7 @@ describe(
 
   it("rejects frames that reference content absent from the source artifact store", async () => {
     const fixture = await createFixture();
-    const epoch = await qualifyAndConnect(
+    await qualifyAndConnect(
       fixture.spool,
       "assignment-fixed",
       ref,
@@ -1776,7 +1894,13 @@ function recordingStorageGovernor(): {
         requests.push(request);
         return { kind: "granted", permit };
       },
-      snapshot: () => ({ queued: {}, inFlight: {} }),
+      snapshot: () => ({
+        queued: {}, inFlight: {}, estimatedDebt: emptyDeviceCapacityBudget(),
+        capacity: {
+          occupancyCapacity: permit.granted.occupancy, occupancyInUse: emptyDeviceCapacityBudget().occupancy,
+          quantumAvailable: permit.granted.quantum, devicePressure: null, queued: {},
+        },
+      }),
     },
   };
 }

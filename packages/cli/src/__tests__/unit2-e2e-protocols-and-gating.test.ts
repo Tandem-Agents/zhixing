@@ -1,6 +1,8 @@
 import { bindHostExecution } from "../runtime/engine-adapters.js";
 import { mainProfile } from "@zhixing-ai/orchestrator/profile";
 import { createConversationRuntimeProjection, createRuntimeToolProjection } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
+import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
+import { createAgentJobRuntimePort } from "../serve/agent-job-runtime.js";
 import { createSessionHost } from "../serve/session-host.js";
 import { DurableConversationInteractionObserver } from "../serve/durable-conversation-interactions.js";
 import { executionTurnContext } from "../serve/execution-turn-context.js";
@@ -124,7 +126,7 @@ function createTestWindowPrompt(): KernelWindowPromptProjectionPort {
 
 function createTestToolImplementation(): KernelToolImplementationPort {
   return Object.freeze({
-    create({ requestedToolNames }) {
+    create({ requestedToolNames }: Parameters<KernelToolImplementationPort["create"]>[0]) {
       return Object.freeze({
         tools: Object.freeze(
           requestedToolNames.map(
@@ -144,7 +146,7 @@ function createTestToolImplementation(): KernelToolImplementationPort {
 
 function createTestSecurityExecution(): KernelSecurityExecutionFactory {
   return Object.freeze({
-    create(request) {
+    create(request: Parameters<KernelSecurityExecutionFactory["create"]>[0]) {
       const store = new PermissionStore({
         rootDir: null,
         extractArgument: request.extractArgument,
@@ -165,7 +167,7 @@ function createTestSecurityExecution(): KernelSecurityExecutionFactory {
         trustContext: Object.freeze({ kind: "global" as const }),
         permissionRuleSource: bindPermissionRuleExecutionSource(store, contextId),
         persistentApprovals: true,
-        recordApproval() {
+        async recordApproval() {
           return Object.freeze({ kind: "recorded" as const });
         },
         securitySnapshot() {
@@ -185,7 +187,7 @@ function createTestSecurityExecution(): KernelSecurityExecutionFactory {
 }
 
 describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore + /config + error chain", () => {
-  it.each(["replay", "anchor", "executor"] as const)("drives a real 2-call OpenAI Responses roundtrip with %s host projection, live tasks and honest window reset", async mode => {
+  it.each(["replay", "anchor", "executor"] as const)("drives a real 2-call OpenAI Responses roundtrip with %s host projection, live tasks, honest window reset and isolated job input", async mode => {
     const server = await startServer((_req, res, idx) => {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (idx === 0) {
@@ -239,12 +241,16 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       modelSecrets: { openai: { v: 2, kind: "api-key", value: "sk-e2e-openai-123456" } },
     };
 
+    const zhixingHome = makeTempDir("zhixing-unit2-env-");
+    const ambient = path.join(zhixingHome, "ambient-workspace");
+    const projected = projectRuntimeConfiguration({ ...config, workspace: { root: ambient } });
     const port = new ModelRuntimePort({
-      modelConfiguration: config,
+      modelConfiguration: projected.model,
       providerCredentials: credentials,
-      exposureCredentials: { providers: {}, channels: {}, mcp: {} },
+      exposureCredentials: {},
       credentialGeneration: "gen-1",
     });
+    cleanups.push(() => port.dispose());
 
     // Readiness advertises openai-responses adapter
     expect(port.readiness().modelConnections).toMatchObject([
@@ -291,9 +297,8 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       },
     };
 
-    const zhixingHome = makeTempDir("zhixing-unit2-env-");
     const capacity = createDeviceCapacityRuntime(zhixingHome);
-    const projected = projectRuntimeConfiguration(config);
+    let liveReads = 0;
     const host = createSessionHost({
       zhixingHome,
       modelConfiguration: projected.model, kernelEnvironmentConfiguration: projected.kernelEnvironment,
@@ -305,20 +310,27 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       },
     }, mode === "executor" ? undefined : {
       taskListService: service,
-      getSchedulerStatus: () => ({ active: [], recentlyCompleted: [], recentlyFailed: [] }),
+      getSchedulerStatus: () => {
+        liveReads++;
+        return {
+          active: mode === "anchor" ? [{ name: "主控本机日程", schedule: "daily" }] : [],
+          recentlyCompleted: [], recentlyFailed: [],
+        };
+      },
     });
-    const runtime = await host.createConversationRuntime(createConversationRuntimeProjection({
+    const projection = createConversationRuntimeProjection({
       workspace: null, primaryRole: "main",
       profile: { ...mainProfile({ hasWorkspace: false }), enabledTools: [] },
       runtimeTools: createRuntimeToolProjection({
         implementation: createTestToolImplementation(), extraTools: [markDoneTool], executionMcpServers: [],
       }),
       securityExecution: createTestSecurityExecution(), windowPrompt: createTestWindowPrompt(),
-    }));
-    cleanups.push(() => runtime.dispose("shutdown"));
+    });
+    const runtime = await host.createConversationRuntime(projection);
+    cleanups.push(() => runtime.dispose("session-dispose"));
 
     const completion = await runtime.run({
-      identity: { conversationId, turnIndex: 0, source: "terminal", turnContext },
+      identity: { conversationId, turnIndex: 0, source: "interactive", turnContext },
       modelInput: { messages: [userMessage("执行检查")] },
       control: {},
       correctness: mode === "replay" ? {} : { assignmentMutations },
@@ -358,6 +370,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       expect(JSON.stringify(req2Input)).not.toMatch(/enc_e2e_xyz|执行检查/);
       expect(JSON.stringify(req1Input)).toContain("验收条件-本轮");
       expect(JSON.stringify(req1Input.at(-1))).toContain("调度-本轮");
+      expect(liveReads).toBe(0);
     }
 
     // 5. 权威转录记录中绝不含 <turn-context>，但完整保真 protocolState
@@ -367,7 +380,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
     // 6. 窗口换代（压缩/重建）后，诚实开启新前缀代际并省略已失效的旧 encrypted_content
     await runtime.onAttentionWindowChange("compact");
     await runtime.run({
-      identity: { conversationId: "conv-resp-e2e", turnIndex: 1, source: "terminal" },
+      identity: { conversationId: "conv-resp-e2e", turnIndex: 1, source: "interactive" },
       modelInput: {
         messages: [...completion.artifacts.runRecord.messages, userMessage("压缩后的下一轮")],
       },
@@ -378,6 +391,50 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
     const req3Input = server.requests[2]!.body.input as Array<Record<string, unknown>>;
     expect(server.requests[2]!.body.previous_response_id).toBeUndefined();
     expect(JSON.stringify(req3Input)).not.toContain("enc_e2e_xyz");
+    if (mode === "anchor") expect(JSON.stringify(req3Input)).toContain("主控本机日程");
+
+    // The same host can serve an unassigned local read and an assigned job.
+    const readsBeforeJob = liveReads;
+    const handle = await createAgentJobRuntimePort({
+      create: (_instruction, confirmationBroker) => host.createJobRuntime({
+        confirmationBroker, profile: projection.profile,
+        runtimeTools: createRuntimeToolProjection({ ...projection.runtimeTools, extraTools: [] }),
+        securityExecution: projection.securityExecution, windowPrompt: projection.windowPrompt,
+      }),
+    }).create({
+      confirmationBroker: new ConfirmationBroker(), capabilities: { tools: [], mcpServers: [] },
+      jobRunId: "job-1", taskId: "task-1",
+    });
+    const assignmentId = "job-assignment";
+    try {
+      const job = handle.run({ kind: "agent-turn", prompt: "仅执行指定作业", tools: [] }, {
+        runId: "job-1", assignmentId, abortSignal: new AbortController().signal,
+        onProtocolEvent: async () => {}, authorizeToolExecution: async () => [],
+        toolSideEffectObserver: { async start() { throw Error("unexpected tool"); }, async finish() {} },
+        assignmentMutations: { assignmentId, execution: "job", async readOverlay() { return []; },
+          async stage() { throw Error("unexpected job mutation"); } },
+        assignmentIssuedAt: new Date().toISOString(),
+        modelCallResourceMeter: { async reserve() { return { usageId: "metered" }; }, async consume() {} },
+        engineRun: {
+          mode: "open", async readApproval() { return undefined; }, async authorize() {},
+          binding: { v: 1, runId: "job-engine", authorityId: host.engineAuthority!.id,
+            deviceDigest: "device", inputDigest: "input", providerIds: [] },
+        },
+      });
+      let item = await job.next();
+      while (!item.done) item = await job.next();
+      expect(item.value.status).toBe("completed");
+    } finally {
+      await handle.dispose();
+    }
+    expect(server.requests).toHaveLength(4);
+    const sent = JSON.stringify(server.requests[3]!.body.input);
+    expect(sent).toContain("仅执行指定作业");
+    expect(sent).toContain("当前时间");
+    expect(sent).toContain("当前没有授权工作区");
+    expect(sent).not.toMatch(/主控本机日程|调度-本轮|检查日志|验收条件-本轮|ambient-workspace/);
+    expect(liveReads).toBe(readsBeforeJob);
+    expect(fs.existsSync(ambient)).toBe(false);
   });
 
   it("persists Google Interactions multi-thought protocolState in TranscriptShardStore, restores cleanly, replays on same source, and strips on cross-source switch", async () => {
@@ -444,7 +501,7 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
     };
 
     const googleFactory = createHostKernelModelProviderFactory({
-      configuration: config,
+      configuration: projectRuntimeConfiguration(config).model,
       credentials,
     });
     const runtime = await assembleSession({ execution: bindHostExecution(),
@@ -460,10 +517,10 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       securityExecution: createTestSecurityExecution(),
       windowPrompt: createTestWindowPrompt(),
     });
-    cleanups.push(() => runtime.dispose("shutdown"));
+    cleanups.push(() => runtime.dispose("session-dispose"));
 
     const run1 = await runtime.run({
-      identity: { conversationId: "conv-google-durable", turnIndex: 0, source: "terminal" },
+      identity: { conversationId: "conv-google-durable", turnIndex: 0, source: "interactive" },
       modelInput: { messages: [userMessage("你好")] },
       control: {},
       correctness: {},
@@ -739,11 +796,12 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
       },
     };
     const port = new ModelRuntimePort({
-      modelConfiguration: config,
+      modelConfiguration: projectRuntimeConfiguration(config).model,
       providerCredentials: {},
-      exposureCredentials: { providers: {}, channels: {}, mcp: {} },
+      exposureCredentials: {},
       credentialGeneration: null,
     });
+    cleanups.push(() => port.dispose());
 
     const imageWindow: Message[] = [
       {

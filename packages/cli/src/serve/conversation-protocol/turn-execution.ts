@@ -58,7 +58,7 @@ import {
   createAssignmentGlobalQueryPort,
 } from "../assignment-global-state-ports.js";
 import { retryControlAdmission } from "../conversation-admission-retry.js";
-import { assignmentModelMeter } from "../assignment-execution.js";
+import { assignmentAuthorization, assignmentModelMeter } from "../assignment-execution.js";
 import type {
   ConversationAssignmentArtifactAuthorityIndex,
   ConversationExecutorDispatchApplication,
@@ -818,9 +818,13 @@ export class TurnExecution {
           ["cancel-requested", "cancelled"].includes(
             (await journal.runState(runId)) ?? "",
           ));
-      if (cancelledPreparation) {
+      // An interrupted kernel has no business result to publish. The owner
+      // distinguishes a confirmed cancellation from an outstanding effect.
+      const interrupted = (error as { name?: unknown } | null)?.name === "AbortError"
+        ? await journal.runState(runId).catch(() => undefined) : undefined;
+      if (cancelledPreparation || interrupted === "cancelled") {
         this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
-        await this.#settlement.drivePendingCancellations(journal, capturedScope);
+        if (cancelledPreparation) await this.#settlement.drivePendingCancellations(journal, capturedScope);
         this.#settlement.kickDelivery();
         runFailed = false;
         const usage = { inputTokens: 0, outputTokens: 0 };
@@ -831,21 +835,15 @@ export class TurnExecution {
           durationMs: 0,
         };
       }
-      const userCancelled =
-        (error as { name?: unknown } | null)?.name === "AbortError" &&
-        (await journal
-          .runState(runId)
-          .then(
-            (state) => state === "cancel-requested" || state === "cancelled",
-            () => false,
-          ));
-      if (!userCancelled) {
-        this.#observeFailure(error, {
-          phase: "run",
-          conversationId: input.conversationId,
-          runId,
-        });
+      if (interrupted === "cancel-requested" || interrupted === "uncertain") {
+        this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
+        throw new Error("取消后执行结果尚未确认。", { cause: error });
       }
+      this.#observeFailure(error, {
+        phase: "run",
+        conversationId: input.conversationId,
+        runId,
+      });
       this.#scope.markRecoveryInScope(capturedScope, input.conversationId);
       throw error;
     } finally {
@@ -869,43 +867,50 @@ export class TurnExecution {
     }
   }
 
-  /** Recover only the execution named by the original signed assignment. */
-  async resumeStarted(
+  /** Resolve the signed execution without activating a session or holding its resources in a queue. */
+  async planStarted(
     journal: ConversationRunJournal,
     dispatch: Awaited<ReturnType<ConversationRunJournal["assign"]>>,
     capturedScope: AuthorityScopeState,
-  ): Promise<"missing" | "active" | "unavailable" | "resumed"> {
+  ) {
     const { envelope, assignmentId } = dispatch;
     const { conversationId, runId, ingress } = envelope.work;
     const invocation = await journal.assignedInvocation(runId, assignmentId);
-    if (invocation?.kind !== "agent") return "missing";
-    const claim = Symbol(assignmentId);
-    this.#scope.claimAssignmentInScope(capturedScope, assignmentId, runId, claim);
-    try {
-      const recovery = await this.#executorDispatch.recoverStarted({
-        envelope, journal, contexts: this.#access.capturedAssignmentRouting(capturedScope).contexts,
-      });
-      if (typeof recovery === "string") return recovery;
-      let scope: { close(): void } | undefined;
-      try {
-        scope = recovery.effect.openExecutionScope();
-        if (!this.#scope.isCurrent(capturedScope) || (await journal.runState(runId)) !== "running") return "unavailable";
-        const executionMessages = await loadWindowMessages(envelope, this.#authority.artifacts);
-        const options = runOptionsForPending({ ingress, invocation }, undefined, true);
-        const stream = this.#executeLocal(recovery.effect, {
-          input: { conversationId, invocation, options }, executionMessages,
-          capturedScope, journal, dispatch, recovered: recovery,
-          attemptForeground: NO_FOREGROUND_OBLIGATION,
-        });
-        for await (const _ of stream) { /* The durable stream is published by the same executor. */ }
-        return "resumed";
-      } finally {
-        scope?.close();
-        await recovery.dispose();
-      }
-    } finally {
-      this.#scope.releaseAssignmentClaimInScope(capturedScope, assignmentId, claim);
-    }
+    if (invocation?.kind !== "agent") return "missing" as const;
+    const recovery = await this.#executorDispatch.recoverStarted({
+      envelope, journal, contexts: this.#access.capturedAssignmentRouting(capturedScope).contexts,
+    });
+    if (typeof recovery === "string") return recovery;
+    return {
+      terminal: recovery.terminal,
+      source: invocation.source,
+      execute: async (signal?: AbortSignal) => {
+        if (!this.#scope.isCurrent(capturedScope) || signal?.aborted || await journal.runState(runId) !== "running") return;
+        const claim = Symbol(assignmentId);
+        this.#scope.claimAssignmentInScope(capturedScope, assignmentId, runId, claim);
+        try {
+          const execution = await recovery.prepare();
+          let scope: { close(): void } | undefined;
+          try {
+            scope = execution.effect.openExecutionScope();
+            if (!this.#scope.isCurrent(capturedScope) || signal?.aborted || await journal.runState(runId) !== "running") return;
+            const executionMessages = await loadWindowMessages(envelope, this.#authority.artifacts);
+            const options = runOptionsForPending({ ingress, invocation }, signal, true);
+            const stream = this.#executeLocal(execution.effect, {
+              input: { conversationId, invocation, options }, executionMessages,
+              capturedScope, journal, dispatch, recovered: recovery,
+              attemptForeground: NO_FOREGROUND_OBLIGATION,
+            });
+            for await (const _ of stream) { /* Publication is owned by the original executor. */ }
+          } finally {
+            try { scope?.close(); } finally { await execution.dispose(); }
+          }
+        } finally {
+          this.#scope.releaseAssignmentClaimInScope(capturedScope, assignmentId, claim);
+          this.#scope.markRecoveryInScope(capturedScope, conversationId);
+        }
+      },
+    };
   }
 
   async *#executeLocal(
@@ -944,11 +949,15 @@ export class TurnExecution {
       effect.createStream({ assignmentId, ref: streamRef }),
     );
     let beforeFirstModelCall = true;
+    // Stop an uncommitted progress frame with its producer. The interaction
+    // ledger and the terminal frame still own their independent close.
+    const outputSignal = input.options?.abortSignal
+      ? AbortSignal.any([effect.executionSignal, input.options.abortSignal]) : effect.executionSignal;
     const appendObservedFrame = async (
-      ...args: Parameters<typeof stream.append>
+      payload: Parameters<typeof stream.append>[0], meta: Parameters<typeof stream.append>[1],
     ) => {
       this.#foreground?.pulse();
-      const frame = await stream.append(...args);
+      const frame = await stream.append(payload, meta, outputSignal);
       if (
         executionIngress.kind === "first-party" &&
         this.#losslessDataPlane.kind === "absent" &&
@@ -1098,10 +1107,8 @@ export class TurnExecution {
     let inputPort: RunInputPort | undefined;
     let releaseConfirmation: (() => void) | undefined;
     try {
-      releaseConfirmation = this.#requiredManager().bindExecutionConfirmation(
-        input.conversationId,
-        executionRuntime,
-      );
+      if (!recovered?.terminal)
+        releaseConfirmation = this.#requiredManager().bindExecutionConfirmation(input.conversationId, executionRuntime);
       inputPort =
         input.invocation.kind !== "agent" ? undefined : recovered
           ? { receive: boundary => journal.receiveRunInput(runId, assignmentId, boundary), close: () => journal.closeRunInput(runId, assignmentId) }
@@ -1112,7 +1119,7 @@ export class TurnExecution {
         runId, assignmentId, surfacePrincipal: executionIngress.surfacePrincipal,
         ...(binding ? {
           engineRun: { binding, mode: recovered?.terminal ? "deliver" : recovered ? "resume" : "open", readApproval: effect.readApproval,
-            authorize: async () => { await effect.authorizeToolExecution(envelope.permissionLease); } },
+            authorize: assignmentAuthorization(retain => effect.authorizeToolExecution(envelope.permissionLease, retain)) },
         } : {}),
         inputPort,
         turnContext: executionTurnContext(
@@ -1301,7 +1308,7 @@ export class TurnExecution {
         },
         usageFinal,
       });
-      const committed = await effect.submitSealedBundle(submissionContext);
+      const committed = await effect.submitSealedBundle(submissionContext, stream);
       if (!committed.committed) {
         const error = new Error(
           `Conversation commit rejected: ${committed.error.message}`,
@@ -1309,7 +1316,6 @@ export class TurnExecution {
         input.hooks?.onCommitFailure?.(error, runResult);
         throw error;
       }
-      await stream.markTerminal?.();
       return { kind: "committed" as const, bundle, committed };
     }).catch(settleFailure);
 

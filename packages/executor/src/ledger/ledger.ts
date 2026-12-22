@@ -154,6 +154,7 @@ export class ConversationAssignmentLedger
     });
 
     this.#receiptRecovery = new LedgerReceiptRecovery({
+      engineAuthority: options.engineAuthority,
       store: this.#store,
       log: options.log,
       executorId: options.executorId,
@@ -168,6 +169,7 @@ export class ConversationAssignmentLedger
     });
 
     this.#executionControl = new LedgerExecutionControl({
+      closeCancelledOutput: options.closeCancelledOutput,
       engineAuthority:options.engineAuthority,
       store: this.#store,
       artifacts: options.artifacts,

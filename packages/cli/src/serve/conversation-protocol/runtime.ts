@@ -363,7 +363,7 @@ export class ConversationProtocolRuntime
         isWorksceneContinuationCurrent: (source) =>
           this.isWorksceneContinuationCurrent(source),
         run: (input) => this.run(input),
-        resumeStarted: (journal, dispatch, scope) => this.#execution.resumeStarted(journal, dispatch, scope),
+        planStarted: (journal, dispatch, scope) => this.#execution.planStarted(journal, dispatch, scope),
         installCommittedConversationTransfer: (input) =>
           this.installCommittedConversationTransfer(input),
       },

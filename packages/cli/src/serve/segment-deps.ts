@@ -1,7 +1,7 @@
 import type { SegmentPersistence, TaskListReader } from "@zhixing-ai/core/context";
 import type { TaskListService } from "@zhixing-ai/core/conversation/application";
 import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
-import { stagedTasks } from "../runtime/turn-context-providers.js";
+import { canReadLiveContext, stagedTasks } from "../runtime/turn-context-providers.js";
 
 /** Only a conversation assignment can publish a segment through its mutation batch. */
 export function createSessionSegmentDeps(input?: {
@@ -33,8 +33,7 @@ export function createTaskListReaderFromService(
       if (run?.conversationId && run.conversationId !== conversationId) return false;
       const items = await stagedTasks();
       if (items) return items.some(item => item.status === "in_progress");
-      const snapshot = run?.ownerContext;
-      if (snapshot || !service) return snapshot?.inProgress ?? false;
+      if (!service || !canReadLiveContext(run)) return run?.ownerContext?.inProgress ?? false;
       await service.prime(conversationId);
       return service.getInProgressTasks(conversationId).length > 0;
     },

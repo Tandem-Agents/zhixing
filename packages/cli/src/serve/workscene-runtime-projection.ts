@@ -30,9 +30,8 @@ import {
   createRuntimeToolProjection,
   type ConversationRuntimeProjection,
   type RuntimeProductProjection,
-  type RuntimeToolProjection,
 } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
-import { jobProfile, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
+import { projectJobAssignment, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
 import {
   createWorkmodeEnterTool,
   createWorksceneTaskTools,
@@ -153,16 +152,7 @@ export interface AnchorRuntimeProjectionAssembly {
     capabilities: JobRuntimeCapabilities,
     workspaceBinding?: RuntimeWorkspaceBinding | null,
     modelSelection?: import("@zhixing-ai/core/contracts").CrossDeviceModelSelectionIntent,
-  ): {
-    readonly profile: ConversationRuntimeProjection["profile"];
-    readonly runtimeTools: RuntimeToolProjection;
-    readonly windowPrompt: RuntimeProductProjection["windowPrompt"];
-    readonly securityExecution: RuntimeProductProjection["securityExecution"];
-    readonly primaryRole?: "main" | "light" | "power";
-    readonly modelSelection?: import("@zhixing-ai/core/types").SessionModelSelection;
-    readonly primaryRoleOverrides?: import("@zhixing-ai/orchestrator/runtime").KernelPrimaryRoleOverrides;
-    readonly modelOverride?: string;
-  };
+  ): Omit<import("@zhixing-ai/runtime-host").JobAgentRuntimeOptions, "confirmationBroker">;
   capabilityCatalog(): {
     readonly tools: readonly string[];
     readonly mcpServers: readonly string[];
@@ -394,7 +384,7 @@ export function createAnchorRuntimeProjectionAssembly(input: {
     const available = runtimeProduct("main");
     return {
       tools: [...new Set([
-        ...jobProfile(input.agentIdentity).enabledTools.filter((name) => !JOB_EXCLUDED_SKILL_TOOLS.has(name)),
+        ...zhixingProfile({ agentIdentity: input.agentIdentity, hasWorkspace: false }).enabledTools.filter((name) => !JOB_EXCLUDED_SKILL_TOOLS.has(name)),
         ...available.runtimeTools.extraTools
           .filter(tool => tool.name !== "task_list" && tool.name !== "mcp_delegate")
           .map(tool => tool.name),
@@ -420,51 +410,20 @@ export function createAnchorRuntimeProjectionAssembly(input: {
         ...(workspaceBinding ? { includeWorkspaceJobTools: true } : {}),
       },
     );
+    const { baseProfile, ...assignment } = projectJobAssignment(
+      input.agentIdentity, instruction, workspaceBinding, manifestModelSelection,
+    );
     const selection = selectJobRuntimeTools({
-      instruction,
-      capabilities,
-      baseProfile: jobProfile(input.agentIdentity, workspaceBinding),
+      instruction, capabilities, baseProfile,
       extraTools: available.runtimeTools.extraTools,
       executionMcpServers: available.runtimeTools.executionMcpServers,
       implementation: available.runtimeTools.implementation,
     });
-    const effectiveSelection = manifestModelSelection ?? instruction.modelSelection;
-    const primaryRole: "main" | "light" | "power" =
-      effectiveSelection?.mode === "follow-role" ? effectiveSelection.role : "main";
-    const resolvedModelSelection: import("@zhixing-ai/core/types").SessionModelSelection | undefined =
-      effectiveSelection?.mode === "connection"
-        ? {
-            mode: "override",
-            connectionId: effectiveSelection.connectionId,
-            model: effectiveSelection.model,
-            ...(effectiveSelection.params ? { params: effectiveSelection.params } : {}),
-            ...(effectiveSelection.maxOutputPreference !== undefined
-              ? { maxOutputPreference: effectiveSelection.maxOutputPreference }
-              : {}),
-          }
-        : undefined;
-    const primaryRoleOverrides: import("@zhixing-ai/orchestrator/runtime").KernelPrimaryRoleOverrides | undefined =
-      effectiveSelection?.mode === "follow-role" &&
-      (effectiveSelection.params !== undefined ||
-        effectiveSelection.maxOutputPreference !== undefined)
-        ? Object.freeze({
-            ...(effectiveSelection.params ? { params: effectiveSelection.params } : {}),
-            ...(effectiveSelection.maxOutputPreference !== undefined
-              ? { maxOutputPreference: effectiveSelection.maxOutputPreference }
-              : {}),
-          })
-        : undefined;
-    const modelOverride =
-      resolvedModelSelection ? undefined : selection.modelOverride;
     return Object.freeze({
-      profile: selection.profile,
-      runtimeTools: selection.runtimeTools,
+      ...assignment,
+      ...selection,
       windowPrompt: available.windowPrompt,
       securityExecution: available.securityExecution,
-      primaryRole,
-      ...(resolvedModelSelection ? { modelSelection: resolvedModelSelection } : {}),
-      ...(primaryRoleOverrides ? { primaryRoleOverrides } : {}),
-      ...(modelOverride === undefined ? {} : { modelOverride }),
     });
   };
 

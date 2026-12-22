@@ -134,6 +134,32 @@ describe("createCliTurnContextProviders — 装配契约", () => {
     expect(messages).toEqual([userMessage("update")]);
   });
 
+  it("never borrows live schedule or task state when an assignment has no owner sections", async () => {
+    const conversationId = "same-id";
+    const service = new TaskListService(new InMemoryTaskListStore());
+    await service.set(conversationId, [{ id: "a", content: "host task", status: "in_progress" }]);
+    const getSchedulerStatus = vi.fn(() => ({
+      ...EMPTY_TASK_STATUS_SUMMARY, active: [{ name: "host schedule", schedule: "daily" }],
+    }));
+    const injector = createCliTurnContextProviders(makeDeps({ taskListService: service, getSchedulerStatus }))
+      .reduce((result, provider) => result.register(provider), new TurnContextInjector());
+    const reader = createTaskListReaderFromService(service);
+    const scope = { conversationId, lineage: "main", bus: createEventBus<AgentEventMap>() };
+    const assignmentMutations: AssignmentMutationPort = {
+      execution: "conversation", assignmentId: "empty",
+      async readOverlay() { return []; }, async stage() { throw Error("unexpected mutation"); },
+    };
+    const inspect = async () => [await injector.capture(), await reader.hasInProgress(conversationId)];
+    const [missing, empty, local] = await Promise.all([
+      runContextStorage.run({ ...scope, assignmentMutations }, inspect),
+      runContextStorage.run({ ...scope, assignmentMutations, ownerContext: { inProgress: false } }, inspect),
+      runContextStorage.run(scope, inspect),
+    ]);
+    expect(missing).toEqual([null, false]);
+    expect(empty).toEqual([null, false]);
+    expect(local).toEqual([expect.stringMatching(/host schedule[\s\S]*host task/), true]);
+  });
+
   it("创建 frozen SchedulerProvider + TaskListProvider exact-set", () => {
     const providers = createCliTurnContextProviders(makeDeps());
 

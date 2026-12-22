@@ -1,6 +1,6 @@
 import { isRecord, hasExactKeys, isFiniteNumber, isTokenUsage, isMessage, cloneAndFreeze } from "./kernel-values.js";
-import type { AgentYield } from "@zhixing-ai/core/types";
 import {
+  type AgentYield,
   type Message,
   type TokenUsage,
   type ToolResult,
@@ -15,13 +15,19 @@ import {
  */
 export type KernelRunEvent =
   | { readonly type: "progress_gap" }
-  | { readonly type: "text_delta"; readonly text: string }
+  | {
+      readonly type: "text_delta";
+      readonly text: string;
+      readonly reply?: number;
+      readonly offset?: number;
+    }
   | { readonly type: "thinking_block_start" }
   | { readonly type: "thinking_delta"; readonly thinking: string }
   | { readonly type: "thinking_block_end" }
   | {
       readonly type: "assistant_message";
       readonly message: Readonly<Message>;
+      readonly reply?: number;
     }
   | {
       readonly type: "tool_start";
@@ -58,6 +64,10 @@ function isToolResult(value: unknown): value is ToolResult {
   );
 }
 
+function position(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function assertAgentYield(value: unknown): asserts value is AgentYield {
   if (!isRecord(value) || typeof value.type !== "string") {
     throw new TypeError("Kernel run event source is not an AgentYield object");
@@ -65,7 +75,9 @@ function assertAgentYield(value: unknown): asserts value is AgentYield {
   let valid = false;
   switch (value.type) {
     case "text_delta":
-      valid = hasExactKeys(value, ["type", "text"]) && typeof value.text === "string";
+      valid = typeof value.text === "string" && (value.reply === undefined
+        ? hasExactKeys(value, ["type", "text"])
+        : hasExactKeys(value, ["type", "text", "reply", "offset"]) && position(value.reply) && position(value.offset));
       break;
     case "progress_gap":
     case "thinking_block_start":
@@ -78,7 +90,9 @@ function assertAgentYield(value: unknown): asserts value is AgentYield {
         typeof value.thinking === "string";
       break;
     case "assistant_message":
-      valid = hasExactKeys(value, ["type", "message"]) && isMessage(value.message);
+      valid = isMessage(value.message) && (value.reply === undefined
+        ? hasExactKeys(value, ["type", "message"])
+        : hasExactKeys(value, ["type", "message", "reply"]) && position(value.reply));
       break;
     case "tool_start":
       valid =

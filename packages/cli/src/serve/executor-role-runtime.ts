@@ -162,7 +162,7 @@ import {
   throwExecutorRoleFailures,
 } from "./executor-role-lifecycle.js";
 import { ExecutorServerLifecycle } from "./executor-server-lifecycle.js";
-import { jobProfile, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
+import { projectJobAssignment, selectJobRuntimeTools, type JobRuntimeCapabilities } from "./job-runtime-tool-selection.js";
 import { createPermissionStorageInfrastructure } from "./permission-storage-infrastructure.js";
 
 export async function runExecutorRole(
@@ -606,6 +606,7 @@ async function runExecutorProcess(
           Constructor: executor.ConversationAssignmentLedger,
           authority: localOwnerRuntime,
           dataPlaneTickets: dataPlaneAssembly.assignmentTickets,
+          createStream: dataPlaneAssembly.createStream,
           assignmentRecordV2Writes: ASSIGNMENT_RECORD_V2_WRITES_ENABLED,
           usageFinal: async (assignmentId) => {
             const domain = await authority!.executorResourceGovernor.assignmentDomain(
@@ -1481,10 +1482,11 @@ export class ExecutorRuntimeSubstrate {
     const agentIdentity = resolveAgentIdentity(this.options.kernelEnvironmentConfiguration.agent);
     const isLegacyV1Job =
       capabilities.tools.includes("load_skill") && !capabilities.tools.includes("skill_read");
+    const { baseProfile, ...assignment } = projectJobAssignment(
+      agentIdentity, instruction, workspaceBinding, modelSelection,
+    );
     const selection = selectJobRuntimeTools({
-      instruction,
-      capabilities,
-      baseProfile: jobProfile(agentIdentity, workspaceBinding),
+      instruction, capabilities, baseProfile,
       extraTools: [
         ...(this.options.logTools ?? []),
         ...(this.options.mcpProductTools ?? []).filter((tool) => !["mcp_connect", "mcp_delegate"].includes(tool.name)),
@@ -1501,40 +1503,10 @@ export class ExecutorRuntimeSubstrate {
         artifacts: this.options.artifactStore(),
       })),
     });
-    const effectiveSelection = modelSelection ?? instruction.modelSelection;
-    const primaryRole = effectiveSelection?.mode === "follow-role" ? effectiveSelection.role : "main";
-    const primaryRoleOverrides: import("@zhixing-ai/orchestrator/runtime").KernelPrimaryRoleOverrides | undefined =
-      effectiveSelection?.mode === "follow-role" &&
-      (effectiveSelection.params !== undefined ||
-        effectiveSelection.maxOutputPreference !== undefined)
-        ? {
-            ...(effectiveSelection.params ? { params: effectiveSelection.params } : {}),
-            ...(effectiveSelection.maxOutputPreference !== undefined
-              ? { maxOutputPreference: effectiveSelection.maxOutputPreference }
-              : {}),
-          }
-        : undefined;
-    const sessionOverride: import("@zhixing-ai/core/types").SessionModelSelection | undefined =
-      effectiveSelection?.mode === "connection"
-        ? {
-            mode: "override",
-            connectionId: effectiveSelection.connectionId,
-            model: effectiveSelection.model,
-            ...(effectiveSelection.params ? { params: effectiveSelection.params } : {}),
-            ...(effectiveSelection.maxOutputPreference !== undefined
-              ? { maxOutputPreference: effectiveSelection.maxOutputPreference }
-              : {}),
-          }
-        : effectiveSelection?.mode === "follow-role"
-          ? { mode: "follow-default" }
-          : undefined;
     return (async () => {
       await this.options.modelRuntimePort?.ensureFreshBeforeAdmission();
       return this.#host.createJobRuntime({
-        primaryRole, modelSelection: sessionOverride, primaryRoleOverrides, confirmationBroker,
-        ...(effectiveSelection?.mode !== "connection" && selection.modelOverride !== undefined
-          ? { modelOverride: selection.modelOverride } : {}),
-        runtimeTools: selection.runtimeTools, profile: selection.profile,
+        ...assignment, ...selection, confirmationBroker,
         windowPrompt: createSkillCatalogWindowPromptProjection("main", isLegacyV1Job ? { legacyV1Only: true } : {}),
         securityExecution: this.options.permissionStorage.bind(jobRunTrustScopeInput({ workspace: workspaceBinding })),
       });

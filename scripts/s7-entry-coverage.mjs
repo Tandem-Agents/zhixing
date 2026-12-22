@@ -3351,11 +3351,12 @@ export function inspectKernelRunEventOwnership(records) {
   const runtimeIndex = required("packages/orchestrator/src/runtime/index.ts");
   const consumerPaths = ["packages/runtime-host/src/session-adapter.ts", "packages/cli/src/serve/agent-job-runtime.ts"];
   const expectedVariants = {
-    text_delta: ["type", "text"],
+    progress_gap: ["type"],
+    text_delta: ["type", "text", "reply?", "offset?"],
     thinking_block_start: ["type"],
     thinking_delta: ["type", "thinking"],
     thinking_block_end: ["type"],
-    assistant_message: ["type", "message"],
+    assistant_message: ["type", "message", "reply?"],
     tool_start: ["type", "id", "name", "input"],
     tool_end: ["type", "id", "name", "result", "duration"],
     turn_complete: ["type", "turnCount", "usage"],
@@ -3400,19 +3401,18 @@ export function inspectKernelRunEventOwnership(records) {
       }
       observed.set(
         identity,
-        properties.map((property) => property.name.getText(sourceFile)),
+        properties.map((property) => property.name.getText(sourceFile) + (property.questionToken ? "?" : "")),
       );
       if (
         member.members.some(
           (property) =>
             !ts.isPropertySignature(property) ||
-            property.questionToken ||
             !property.modifiers?.some(
               (modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword,
             ),
         )
       ) {
-        failures.push(`Kernel Run Event variant is not required and readonly: ${identity}`);
+        failures.push(`Kernel Run Event field is not readonly: ${identity}`);
       }
     }
     if (
@@ -4944,7 +4944,8 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
       'from "@zhixing-ai/core/workscene/application"',
     ) ||
     /runContextStorage|AssignmentMutation|GlobalStagedMutation|assignmentMutations\.stage/u.test(
-      worksceneTools,
+      // Propagating an unconfirmed outcome does not grant mutation access.
+      worksceneTools.replace(/\bUnconfirmedAssignmentMutationError\b/gu, ""),
     ) ||
     !worksceneAdapter.includes("createAnchorWorksceneAssignmentToolApplication(") ||
     !worksceneAdapter.includes("assignmentMutations.readOverlay()") ||
@@ -4988,7 +4989,7 @@ export function inspectKernelToolImplementationDependencyInversion(records) {
     failures.push("Task no longer reuses the parent controlled-effect chain");
   }
   function toolInvocationUsesParentAuthority(tools, foreground, task) {
-    return tools.includes("security!.inspect(") && tools.includes("entry.execute(ctx)") &&
+    return tools.includes("security!.inspect(") && tools.includes("entry.inspection.execute(ctx, refuse, authorize)") &&
       tools.includes("foregroundTool(spec, task,") && foreground.includes('executionMode: "foreground"') &&
       foreground.includes('kind: "delegate"') && task.includes("restrictLogQueryTools(") &&
       !/runChildAgent\(|new SecurityPipeline\(/u.test(task);

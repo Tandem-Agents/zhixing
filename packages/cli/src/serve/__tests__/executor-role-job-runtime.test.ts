@@ -313,15 +313,18 @@ describe("executor role job runtime production assembly", () => {
     await substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker, { tools: ["read", "mcp__alpha__tool"], mcpServers: ["alpha"] }, workspace);
     const issued = runtimeMocks.assembleSession.mock.lastCall![0];
     expect(issued.profile.enabledTools).toEqual(["read"]);
-    expect(issued.extraTools.map(t => t.name)).toEqual(["mcp__alpha__tool"]);
+    expect(issued.extraTools.map((t: import("@zhixing-ai/core").ToolDefinition) => t.name)).toEqual(["mcp__alpha__tool"]);
     expect(issued.executionMcpServers).toEqual(["alpha"]);
     expect(issued.securityExecution.context).toEqual({workspace});
+    expect(runtimeMocks.runtimeEnvironmentCreate).toHaveBeenLastCalledWith({});
     await substrate.createJobRuntime({kind:"agent-turn",prompt:"task"}, {} as IConfirmationBroker,
       { tools: ["mcp__alpha__tool"], mcpServers: ["alpha"] });
     expect(runtimeMocks.assembleSession.mock.lastCall![0].securityExecution.context).toEqual({});
+    expect(runtimeMocks.runtimeEnvironmentCreate).toHaveBeenLastCalledWith({ workspace: null });
     await substrate.createJobRuntime({ kind: "agent-turn", prompt: "task" }, {} as IConfirmationBroker,
       { tools: ["read"], mcpServers: [] }, workspace);
     expect(runtimeMocks.assembleSession.mock.lastCall![0].securityExecution.context).toEqual({ workspace });
+    expect(runtimeMocks.runtimeEnvironmentCreate).toHaveBeenLastCalledWith({});
   });
   it("provides a real remote-main support entry without any workscene and returns its result to the original goal", async () => {
     runtimeMocks.assembleSession.mockResolvedValue({} as AgentRuntime);
@@ -337,13 +340,13 @@ describe("executor role job runtime production assembly", () => {
     const profile = projectConversationCapabilitiesForDevice({ profile: { tools: [...mainProfile().enabledTools, "mcp_discover", "mcp_connect"], mcpServers: [], providerIds: [] }, ownerDeviceId: "anchor", executorDeviceId: "remote", capabilities: substrate.capabilityCatalog() });
     await substrate.createConversationRuntime("/remote-project", "remote-main", profile);
     const actual = runtimeMocks.assembleSession.mock.lastCall![0];
-    expect(actual.extraTools.map(t => t.name)).toEqual(["mcp_discover", "mcp_delegate"]);
+    expect(actual.extraTools.map((t: import("@zhixing-ai/core").ToolDefinition) => t.name)).toEqual(["mcp_discover", "mcp_delegate"]);
     const bus = createEventBus<AgentEventMap>({ lineage: "main" });
     let intent: PostTurnControlIntent | undefined;
     bus.on("post_turn_control:requested", value => { intent = value; });
     const handoff = { goal: "交付核实后的资料", constraints: ["不发布"], completed: ["已核实公开来源"], remaining: ["读取并核实资料"] };
     const candidate = { serverId: "lookup", source: "inferred", entry: { command: "node", args: ["public-server"] }, secretFields: [] };
-    await runContextStorage.run({ bus, lineage: "main", conversationId: "remote-main", assignmentMutations: { execution: "conversation" } as never }, () => actual.extraTools.find(t => t.name === "mcp_delegate")!.call({ candidate, handoff }, {} as never));
+    await runContextStorage.run({ bus, lineage: "main", conversationId: "remote-main", assignmentMutations: { execution: "conversation" } as never }, () => actual.extraTools.find((t: import("@zhixing-ai/core").ToolDefinition) => t.name === "mcp_delegate")!.call({ candidate, handoff }, {} as never));
     expect(intent?.kind).toBe("delegate_mcp");
     const sources: WorksceneContinuationSource[] = [{ conversationId: "remote-main", runId: "root", ingressId: "root-turn", state: "committed", current: true, result: "已交接", surfacePrincipal: "owner", control: { intent: intent! }, origin: { channel: "rpc" } }];
     const claims = new Set<string>();

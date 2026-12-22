@@ -28,6 +28,191 @@ function* calls(names: string[]): Iterable<ModelStreamFrame> {
   yield { type: "turn_end", stopReason: "tool_use" };
 }
 
+it.each(["cancel-first", "cancel-at-commit", "detach-first", "parent-detached"])(
+  "keeps the committed ancestor's cancellation boundary through a descendant transfer (%s)", async order => {
+    const rootDir = await createTempDir("cascade-transfer");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const reader = new FileTransactionalJournal({ rootDir });
+    const entered = new Map(["r", "p", "c"].map(id => [id, latch()]));
+    const cascade = latch(), proceed = latch(), finish = latch(), transferPending = latch(), commit = latch();
+    const write = vi.fn(async () => "written");
+    let requests = 0;
+    const modelPort: ModelPort = {
+      canContinue: () => false,
+      async *stream({ runId }) {
+        entered.get(runId)!.release();
+        if (runId === "c" && ++requests === 1) {
+          await finish.promise;
+          return yield* calls(["write"]);
+        }
+        await finish.promise;
+        yield { type: "text_delta", text: "done" };
+        yield { type: "turn_end", stopReason: "end_turn" };
+      },
+    };
+    const engine = createAgentEngine({ journal, modelPort });
+    const peer = createAgentEngine({ journal: reader, modelPort });
+    const root = await engine.open("r", { target, input: "root", tools: [
+      { name: "write", version: "1", effectClass: "external", schema: { type: "object" }, execute: write },
+    ] }, "r-in");
+    await entered.get("r")!.promise;
+    const parent = await engine.spawnSubRun!("r", { runId: "p", input: "parent" }, "p-in");
+    await entered.get("p")!.promise;
+    const child = await engine.spawnSubRun!("p", { runId: "c", input: "child" }, "c-in");
+    await entered.get("c")!.promise;
+    const apply = journal.commitMultiRun.bind(journal);
+    vi.spyOn(journal, "commitMultiRun").mockImplementation(async ops => {
+      if (ops.some(op => op.runId === "p" && op.entries.some(e => e.kind === "fact" && e.event.type === "cancel_accepted"))) {
+        cascade.release();
+        await proceed.promise;
+      }
+      return apply(ops);
+    });
+    const move = reader.commitMultiRun.bind(reader);
+    vi.spyOn(reader, "commitMultiRun").mockImplementation(async ops => {
+      if (order === "cancel-at-commit" && ops.some(op => op.runId === "c")) {
+        transferPending.release();
+        await commit.promise;
+      }
+      return move(ops);
+    });
+    if (order === "cancel-first") {
+      // The optional convenience field may be absent on a forwarding journal.
+      const read = reader.snapshot.bind(reader);
+      vi.spyOn(reader, "snapshot").mockImplementation(async (...args) => {
+        const snap = await read(...args);
+        return snap && { ...snap, parentRunId: undefined };
+      });
+    }
+    const survives = order === "detach-first" || order === "parent-detached";
+    try {
+      const prior = order === "detach-first" ? await peer.detachSubRun!(transfer) : undefined;
+      if (order === "parent-detached") expect((await peer.detachSubRun!({
+        ...transfer, parentRunId: "r", childRunId: "p", transferId: "earlier",
+      })).detached).toBe(true);
+      const pending = order === "cancel-at-commit" ? peer.detachSubRun!(transfer) : undefined;
+      if (pending) await transferPending.promise;
+      expect((await engine.submit(root, "stop", { type: "cancel" })).status).toBe("consumed");
+      if (!survives) await cascade.promise;
+      expect((await journal.snapshot("r"))?.cancelAccepted).toBe(true);
+      expect((await journal.snapshot("p"))?.cancelAccepted).toBe(false);
+      if (order === "cancel-first") {
+        await expect(engine.spawnSubRun!("p", { runId: "late", input: "late" }, "late-in")).rejects.toThrow(/foreground child/);
+        expect(await journal.snapshot("late")).toBeUndefined();
+      }
+      commit.release();
+      const result = await (pending ?? peer.detachSubRun!(transfer));
+      if (prior) expect(result).toEqual(prior);
+      expect(result).toMatchObject(survives ? { detached: true } : { detached: false, reason: "parent_cancelled" });
+    } finally {
+      proceed.release();
+      commit.release();
+      finish.release();
+      await Promise.all([root, parent, child].map(handle => handle.waitForTerminal()));
+    }
+    expect((await journal.snapshot("c"))?.facts.filter(f => f.type === "subrun_promoted_to_background"))
+      .toHaveLength(survives ? 1 : 0);
+    expect(write).toHaveBeenCalledTimes(survives ? 1 : 0);
+    expect(requests).toBe(survives ? 2 : 1);
+  }, 20000,
+);
+
+it.each([
+  ["before", "cold"], ["before", "hot"], ["during", "cold"], ["after", "cold"],
+  ["detached", "cold"], ["parent-detached", "cold"], ["before", "attached"], ["all", "cold"],
+] as const)("retains the committed permission intersection across promotion (%s, %s)", async (cut, driver) => {
+  const rootDir = await createTempDir("child-authority");
+  const journal = new FileTransactionalJournal({ rootDir });
+  const reader = new FileTransactionalJournal({ rootDir });
+  const finish = latch(), entered = latch(), parentReady = latch();
+  const ran: string[] = [];
+  const tools: EngineToolSpec[] = ["pause", "write"].map(name => ({
+    name, version: "1", effectClass: name === "pause" ? "pure_read" : "external", schema: { type: "object" },
+    async execute() { ran.push(name); return "ok"; },
+  }));
+  const policyGate = new DefaultPolicyGate({ allowedTools: ["pause", "write"], approvalRequiredTools: ["pause"] });
+  let step = 0;
+  const modelPort: ModelPort = {
+    canContinue: () => false,
+    async *stream({ runId }) {
+      if (runId !== "c") {
+        (runId === "r" ? entered : parentReady).release();
+        await finish.promise;
+      } else {
+        step++;
+        if (step === 1 && cut !== "all") return yield* calls(["pause"]);
+        if (step === (cut === "all" ? 1 : 2)) return yield* calls(["write"]);
+      }
+      yield { type: "text_delta", text: "done" };
+      yield { type: "turn_end", stopReason: "end_turn" };
+    },
+  };
+  const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  const peer = createAgentEngine({ journal: reader, modelPort, autoResumeParked: false });
+  const root = await engine.open("r", { target, input: "root", governance: { policyGate }, tools }, "r-in");
+  await entered.promise;
+  const revoke = async () => {
+    expect((await peer.submit("r", "withdraw", {
+      type: "revoke_permission", ...(cut === "all" ? {} : { toolName: "write" }),
+    })).status).toBe("consumed");
+  };
+  try {
+    if (cut === "before" || cut === "all") await revoke();
+    const parent = await engine.spawnSubRun!("r", { runId: "p", input: "parent" }, "p-in");
+    await parentReady.promise;
+    if (cut === "parent-detached") {
+      expect((await peer.detachSubRun!({
+        ...transfer, parentRunId: "r", childRunId: "p", transferId: "first",
+      })).detached).toBe(true);
+      await revoke();
+    }
+    const apply = journal.commitMultiRun.bind(journal);
+    let raced = false;
+    if (cut === "during") vi.spyOn(journal, "commitMultiRun").mockImplementation(async ops => {
+      if (!raced && ops.some(op => op.runId === "c" && op.create)) {
+        raced = true;
+        await revoke();
+      }
+      return apply(ops);
+    });
+    const child = await engine.spawnSubRun!("p", { runId: "c", input: "child" }, "c-in");
+    if (cut === "during") expect(raced).toBe(true);
+    if (cut === "all") {
+      const terminal = await child.waitForTerminal();
+      expect((await reader.snapshot("c"))?.allToolsRevoked).toBe(true);
+      expect(terminal.settlements).toMatchObject([{ status: "denied", notStartedReason: "permission_revoked" }]);
+      expect(ran).toEqual([]);
+    } else {
+      const requestId = await vi.waitFor(async () => {
+        const state = await reader.snapshot("c");
+        expect(state?.parked).toBe(true);
+        expect(engine.getActiveDriverCount!()).toBe(2);
+        const parked = state?.facts.find(f => f.type === "run_parked");
+        if (!parked) throw Error("Missing approval");
+        return parked.requestIdOrJobId;
+      }, { timeout: 5000 });
+      if (cut === "after") await revoke();
+      if (driver !== "attached") expect((await peer.detachSubRun!(transfer)).detached).toBe(true);
+      if (cut === "detached") await revoke();
+      const wake = driver === "hot" ? engine : peer;
+      await wake.submit("c", "approve", { type: "approval_decision", requestId, approved: true });
+      const result = await (await wake.resume("c", { tools })).waitForTerminal();
+      const allowed = cut === "detached" || cut === "parent-detached";
+      expect(result.status).toBe("completed");
+      expect(step).toBe(3);
+      expect(ran).toEqual(allowed ? ["pause", "write"] : ["pause"]);
+      expect(result.settlements).toMatchObject([{ status: "ok" }, allowed ? { status: "ok" }
+        : { status: "denied", notStartedReason: "permission_revoked" }]);
+      expect((await reader.snapshot("c"))?.revokedTools).toEqual(allowed ? [] : ["write"]);
+    }
+    finish.release();
+    await parent.waitForTerminal();
+  } finally {
+    finish.release();
+    await root.waitForTerminal();
+  }
+}, 20000);
+
 async function fixture(park: boolean) {
   const rootDir = await createTempDir("cascade");
   const journal = new FileTransactionalJournal({ rootDir });

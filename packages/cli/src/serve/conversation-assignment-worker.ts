@@ -33,7 +33,8 @@ import type {
 import {
   asError,
   assignmentSubmissionContext,
-  closeCancelledOutput,
+  interruptedOutput,
+  conversationStreamRef,
   resumeSealedSubmission,
   retryRemoteObligation,
   submitBundleUntilAcknowledged,
@@ -130,7 +131,10 @@ export class ConversationAssignmentWorker {
     // 执行帧的执行作用域：开始执行前打开，帧的最终出口（含失败、待确认与封包收尾之后）关闭
     const executionScope = this.options.ledger.openExecutionScope(envelope.assignmentId);
     const task = this.#execute(envelope, executionAbort.signal)
-      .catch((error) => this.options.onError?.(envelope.assignmentId, asError(error)))
+      .catch((error) => {
+        if (executionAbort.signal.aborted && error === executionAbort.signal.reason) return;
+        this.options.onError?.(envelope.assignmentId, asError(error));
+      })
       .finally(() => {
         executionScope.close();
         this.#running.delete(envelope.assignmentId);
@@ -268,11 +272,17 @@ export class ConversationAssignmentWorker {
       ledger: this.options.ledger,
       owner: submission,
     });
-    if (
-      await this.#resumeSealedSubmission(assignmentId, submission, context)
-    ) {
-      return;
-    }
+    const openStream = async () => this.options.createStream?.({ assignmentId, ref: conversationStreamRef(envelope) });
+    const resume = () => resumeSealedSubmission({
+      assignmentId,
+      ledger: this.options.ledger,
+      owner: submission,
+      context,
+      signal: this.#abort.signal,
+      rejectionPrefix: COMMIT_REJECTION_PREFIX,
+      reopenOutput: openStream,
+    });
+    if (await resume()) return;
     const environment = this.options.preflightEnvironment
       ? await this.options.preflightEnvironment(envelope.manifest, assignmentId)
       : { workspaceRoot: null };
@@ -285,7 +295,7 @@ export class ConversationAssignmentWorker {
     const claimed = await claimWorkerExecution(envelope, this.options.ledger,
       this.options.runtimeFactory.engineAuthority, this.options.currentExecutionDigest);
     if (!claimed) {
-      await this.#resumeSealedSubmission(assignmentId, submission, context);
+      await resume();
       return;
     }
     try {
@@ -294,12 +304,6 @@ export class ConversationAssignmentWorker {
       if (!shouldRetryRemoteObligation(error)) throw error;
     }
 
-    const streamRef: ExecutionRef = {
-      execution: "conversation",
-      conversationId: envelope.work.conversationId,
-      runId: envelope.work.runId,
-      ownerEpoch: envelope.work.ownerEpoch,
-    };
     const envelopeSupportsV2 =
       Boolean(
         envelope.work.ingress.turnOrigin?.messageIdentity &&
@@ -323,9 +327,7 @@ export class ConversationAssignmentWorker {
     let executionError: Error | undefined;
     let inputPort: import("@zhixing-ai/core/types").RunInputPort | undefined;
     try {
-      const activeStream = this.options.createStream
-        ? await this.options.createStream({ assignmentId, ref: streamRef })
-        : new StreamDigestChain(assignmentId);
+      const activeStream = await openStream() ?? new StreamDigestChain(assignmentId);
       stream = activeStream;
       const activeInteractionBinding: DurableInteractionBinding = {
         assignmentId,
@@ -518,123 +520,77 @@ export class ConversationAssignmentWorker {
         executionError ??= asError(error);
       }
     }
-    const cancelled = () => closeCancelledOutput(
+    const output = interruptedOutput(
       this.options.ledger, assignmentId, stream,
       async () => {
         if (interactionBinding) await this.options.interactions.drainAssignment(interactionBinding);
       },
-      this.#abort.signal,
+      this.#abort.signal, wireStreamMeta,
     );
-    if (claimed.engineRun && executionError) {
-      if (await cancelled()) return;
-      throw executionError;
-    }
-    const usageFinal = await this.#finalizeUsageUntilAvailable(assignmentId, envelope);
-    if (await cancelled()) return;
-    if (claimed.engineRun && (result?.engineTerminal?.uncertain || await this.options.ledger.hasOpenSideEffects(assignmentId))) {
-      await stream?.markTerminal?.();
-      return;
-    }
-    if (executionError || !result) {
-      executionError ??= new Error("Conversation runtime ended without a result");
-      try {
-        await this.#prepareRunEndUntilAvailable(
-          assignmentId,
-          durableSubmission,
-          context,
-          interactionBinding,
-        );
-        await stream?.final(wireStreamMeta);
-      } catch (error) {
-        executionError = asError(error);
-      }
-      await this.options.ledger.failExecution(assignmentId, {
-        reason: executionError.message,
-        usageFinal,
-      });
-      await stream?.markTerminal?.();
-      throw executionError;
-    }
+    if (!result) executionError ??= new Error("Conversation runtime ended without a result");
+    if (await output.closeIfCancelled()) return;
+    if (claimed.engineRun && executionError) throw executionError;
+    const unresolved = claimed.engineRun && await output.closeIfUncertain(result?.engineTerminal?.uncertain);
+    // A durable cancellation owns its own final usage. A stopped worker must
+    // not wait for an earlier delivery before releasing ticket recovery.
+    const deliverySignal = claimed.engineRun ? abortSignal : this.#abort.signal;
+    const usageFinal = await retryRemoteObligation(
+      () => this.options.finalizeUsage({ assignmentId, envelope }), deliverySignal,
+    );
+    if (await output.closeIfCancelled() || unresolved) return;
 
-    if (!stream) {
-      throw new TypeError("Conversation runtime completed without a stream");
-    }
-    if (result.agentResult.reason !== "completed") {
-      try {
-        await this.#prepareRunEndUntilAvailable(
-          assignmentId,
-          durableSubmission,
-          context,
-          interactionBinding,
-        );
-      } catch (error) {
-        const failure = asError(error);
-        await this.options.ledger.failExecution(assignmentId, {
-          reason: failure.message,
+    let bundle: SealedBundle | undefined;
+    try {
+      await retryDurableObligation(async () => {
+        await durableSubmission.prepareForRunEnd(assignmentId, context);
+        if (interactionBinding) await this.options.interactions.drainAssignment(interactionBinding);
+      }, deliverySignal);
+      const completed = !executionError && result?.agentResult.reason === "completed";
+      const streamFinal = await stream?.final(wireStreamMeta, completed ? abortSignal : undefined);
+      if (completed && result) {
+        if (!streamFinal || !interactionBinding) throw new TypeError("Missing conversation output binding");
+        const runRecord: TranscriptRunRecord = {
+          ...result.runRecord,
+          type: "run",
+          runId: envelope.work.runId,
+          runIndex: envelope.work.baseRevision,
+          ...(!supportsV2 && result.runRecord.messages && {
+            messages: stripV2OnlyInputIdentitiesForLegacyFullWindow(result.runRecord.messages),
+          }),
+        };
+        bundle = await this.options.ledger.sealConversationBundle(assignmentId, {
+          runRecord,
+          ...(result.windowCompact ? { windowCompact: result.windowCompact } : {}),
+          contentAssets: [...envelope.work.contentAssets],
+          streamFinal,
+          usage: {
+            inputTokens: getTotalInputTokens(result.agentResult.usage),
+            outputTokens: result.agentResult.usage.outputTokens,
+            toolCalls: result.engineTerminal?.toolCalls ?? toolCalls,
+          },
           usageFinal,
         });
-        throw failure;
       }
-      await stream.final(wireStreamMeta);
-      await this.options.ledger.failExecution(assignmentId, {
-        reason: runFailureReason(result),
-        usageFinal,
-      });
+    } catch (error) {
+      // Delivery cannot replace a bound result. Recovery reads its original
+      // terminal or the sealed bundle if the seal acknowledgement was lost.
+      if (claimed.engineRun) throw error;
+      executionError = asError(error);
+    }
+    if (executionError) {
+      const settled = await this.options.ledger.failExecution(assignmentId, { reason: executionError.message, usageFinal });
+      if (settled || !result) await stream?.markTerminal?.();
+      throw executionError;
+    }
+    if (!result || !stream) throw new TypeError("Missing conversation result");
+    if (result.agentResult.reason !== "completed") {
+      await this.options.ledger.failExecution(assignmentId, { reason: runFailureReason(result), usageFinal });
       await stream.markTerminal?.();
       return;
     }
-    const source = result.runRecord.source;
-    const advancement = result.runRecord.advancement;
-    const runRecord: TranscriptRunRecord = {
-      ...result.runRecord,
-      type: "run",
-      runId: envelope.work.runId,
-      runIndex: envelope.work.baseRevision,
-      ...(result.runRecord.messages
-        ? {
-            messages: supportsV2
-              ? result.runRecord.messages
-              : stripV2OnlyInputIdentitiesForLegacyFullWindow(result.runRecord.messages),
-          }
-        : {}),
-      ...(source ? { source } : {}),
-      ...(advancement ? { advancement } : {}),
-    };
-    let bundle: SealedBundle;
-    try {
-      if (!interactionBinding) {
-        throw new TypeError("Conversation runtime completed without interaction binding");
-      }
-      await this.#prepareRunEndUntilAvailable(
-        assignmentId,
-        durableSubmission,
-        context,
-        interactionBinding,
-      );
-      const streamFinal = await stream.final(wireStreamMeta, abortSignal);
-      bundle = await this.options.ledger.sealConversationBundle(assignmentId, {
-        runRecord,
-        ...(result.windowCompact ? { windowCompact: result.windowCompact } : {}),
-        contentAssets: [...envelope.work.contentAssets],
-        streamFinal,
-        usage: {
-          inputTokens: getTotalInputTokens(result.agentResult.usage),
-          outputTokens: result.agentResult.usage.outputTokens,
-          toolCalls: result.engineTerminal?.toolCalls ?? toolCalls,
-        },
-        usageFinal,
-      });
-    } catch (error) {
-      const failure = asError(error);
-      const settled = await this.options.ledger.failExecution(assignmentId, {
-        reason: failure.message,
-        usageFinal,
-      });
-      if (settled) await stream.markTerminal?.();
-      throw failure;
-    }
-    await this.#submitUntilAcknowledged(bundle, submission, context);
+    if (!bundle) throw new TypeError("Missing sealed conversation result");
     await stream.markTerminal?.();
+    await this.#submitUntilAcknowledged(bundle, submission, context);
   }
 
   #scheduleCancellation(envelope: ConversationEnvelope): void {
@@ -696,20 +652,6 @@ export class ConversationAssignmentWorker {
     this.#cancellations.set(envelope.assignmentId, task);
   }
 
-  async #resumeSealedSubmission(
-    assignmentId: string,
-    submission: RunSubmissionPort,
-    context: AuthorityCallContext,
-  ): Promise<boolean> {
-    return resumeSealedSubmission({
-      assignmentId,
-      ledger: this.options.ledger,
-      owner: submission,
-      context,
-      signal: this.#abort.signal,
-      rejectionPrefix: COMMIT_REJECTION_PREFIX,
-    });
-  }
 
   async #submitUntilAcknowledged(
     bundle: Awaited<ReturnType<ConversationAssignmentLedger["sealedBundle"]>>,
@@ -726,34 +668,6 @@ export class ConversationAssignmentWorker {
     });
   }
 
-  async #finalizeUsageUntilAvailable(
-    assignmentId: string,
-    envelope: ConversationEnvelope,
-  ): Promise<{ reportDigest: string; upToUsageSeq: number }> {
-    return retryRemoteObligation(
-      () => this.options.finalizeUsage({ assignmentId, envelope }),
-      this.#abort.signal,
-    );
-  }
-
-  async #prepareRunEndUntilAvailable(
-    assignmentId: string,
-    submission: InProcessAssignmentSubmission,
-    context: AuthorityCallContext,
-    interactionBinding:
-      | Parameters<DurableConversationInteractionObserver["drainAssignment"]>[0]
-      | undefined,
-  ): Promise<void> {
-    await retryDurableObligation(
-      async () => {
-        await submission.prepareForRunEnd(assignmentId, context);
-        if (interactionBinding) {
-          await this.options.interactions.drainAssignment(interactionBinding);
-        }
-      },
-      this.#abort.signal,
-    );
-  }
 }
 
 function assignmentContext(envelope: ConversationEnvelope): AuthorityCallContext {

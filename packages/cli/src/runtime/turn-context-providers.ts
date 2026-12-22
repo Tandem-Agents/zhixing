@@ -1,6 +1,6 @@
 import { SchedulerProvider, TaskListProvider, type TurnContextProvider } from "@zhixing-ai/core/context";
 import type { TaskStatusSummary } from "@zhixing-ai/core/scheduler";
-import { runContextStorage } from "@zhixing-ai/orchestrator/runtime";
+import { runContextStorage, type RunContext } from "@zhixing-ai/orchestrator/runtime";
 import type { TaskListService } from "@zhixing-ai/core/conversation/application";
 
 export const EMPTY_TASK_STATUS_SUMMARY: TaskStatusSummary = Object.freeze({
@@ -10,6 +10,11 @@ export const EMPTY_TASK_STATUS_SUMMARY: TaskStatusSummary = Object.freeze({
 export interface BuiltinTurnContextDeps {
   getSchedulerStatus: () => TaskStatusSummary;
   taskListService: TaskListService;
+}
+
+/** Assigned work only sees the owner's material and its own staged changes. */
+export function canReadLiveContext(run: RunContext | undefined): boolean {
+  return !run?.assignmentMutations && !run?.ownerContext;
 }
 
 /** A replacement belongs to this assignment, including a replacement with an empty list. */
@@ -25,8 +30,7 @@ export async function stagedTasks() {
 
 class SessionSchedule extends SchedulerProvider {
   override shouldInject() {
-    const snapshot = runContextStorage.getStore()?.ownerContext;
-    return snapshot ? !!snapshot.scheduler : super.shouldInject();
+    return !!runContextStorage.getStore()?.ownerContext?.scheduler || super.shouldInject();
   }
   override render() {
     return runContextStorage.getStore()?.ownerContext?.scheduler ?? super.render();
@@ -35,8 +39,7 @@ class SessionSchedule extends SchedulerProvider {
 
 class SessionTasks extends TaskListProvider {
   override shouldInject() {
-    const snapshot = runContextStorage.getStore()?.ownerContext;
-    return snapshot ? !!snapshot.tasks : super.shouldInject();
+    return !!runContextStorage.getStore()?.ownerContext?.tasks || super.shouldInject();
   }
   override render() {
     return runContextStorage.getStore()?.ownerContext?.tasks ?? super.render();
@@ -51,10 +54,12 @@ class SessionTasks extends TaskListProvider {
 
 export function createCliTurnContextProviders(deps?: BuiltinTurnContextDeps): readonly TurnContextProvider[] {
   return Object.freeze([
-    new SessionSchedule(() => deps?.getSchedulerStatus() ?? EMPTY_TASK_STATUS_SUMMARY),
+    new SessionSchedule(() => deps && canReadLiveContext(runContextStorage.getStore())
+      ? deps.getSchedulerStatus() : EMPTY_TASK_STATUS_SUMMARY),
     new SessionTasks(() => {
       const run = runContextStorage.getStore();
-      return run?.conversationId && deps ? deps.taskListService.getAllTasks(run.conversationId) : [];
+      return deps && run?.conversationId && canReadLiveContext(run)
+        ? deps.taskListService.getAllTasks(run.conversationId) : [];
     }),
   ]);
 }

@@ -1,10 +1,10 @@
+import { KERNEL_EVENT_EXACT_SET } from "./kernel-run-events.js";
 import type { AgentYield } from "@zhixing-ai/core/types";
 import type { IConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import type { ToolSideEffectObserver } from "@zhixing-ai/core";
 import type {
   AgentRuntime,
   KernelRunEnvelope,
-  KernelRunEvent,
   KernelTerminal,
 } from "@zhixing-ai/orchestrator/runtime";
 import { describe, expect, it, vi } from "vitest";
@@ -14,30 +14,6 @@ const instruction = {
   kind: "agent-turn",
   prompt: "perform scheduled work",
 } as const;
-
-const KERNEL_EVENT_EXACT_SET: readonly KernelRunEvent[] = [
-  { type: "text_delta", text: "hello" },
-  { type: "thinking_block_start" },
-  { type: "thinking_delta", thinking: "reason" },
-  { type: "thinking_block_end" },
-  {
-    type: "assistant_message",
-    message: { role: "assistant", content: [{ type: "text", text: "done" }] },
-  },
-  { type: "tool_start", id: "t1", name: "read", input: { path: "a" } },
-  {
-    type: "tool_end",
-    id: "t1",
-    name: "read",
-    result: { content: "ok" },
-    duration: 1,
-  },
-  {
-    type: "turn_complete",
-    turnCount: 1,
-    usage: { inputTokens: 1, outputTokens: 1 },
-  },
-];
 
 function completedRunResult(
   terminal: KernelTerminal = {

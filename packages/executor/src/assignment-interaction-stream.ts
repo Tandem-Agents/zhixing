@@ -14,6 +14,7 @@ export interface AssignmentInteractionProjectionWriter {
     meta: StreamFrameMeta,
     signal: AbortSignal | undefined,
     sourceId: string,
+    readSource?: (after: number) => ReturnType<AssignmentInteractionStreamSourcePort["interactionStreamEvents"]>,
   ): Promise<InteractionStreamProjectionReceipt>;
 }
 
@@ -42,10 +43,8 @@ export async function projectAssignmentInteractionStream(
     : undefined;
   const afterRecordSeq =
     durableAfterRecordSeq ?? options.afterRecordSeq ?? 0;
-  const events = await options.ledger.interactionStreamEvents(
-    options.assignmentId,
-    afterRecordSeq,
-  );
+  const readSource = options.ledger.interactionStreamEvents.bind(options.ledger, options.assignmentId);
+  const events = await readSource(afterRecordSeq);
   let projected = 0;
   let lastRecordSeq = afterRecordSeq;
   const receipts: InteractionStreamProjectionReceipt[] = [];
@@ -59,6 +58,7 @@ export async function projectAssignmentInteractionStream(
           options.meta,
           options.signal,
           sourceId,
+          readSource,
         ),
       );
     } else {
