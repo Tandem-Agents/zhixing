@@ -21,7 +21,7 @@
 
 1. Host 工具实现端口提供工具与 `permissionRuleSets`；Kernel 用 `ToolArgumentExtractor.fromTools(baseTools)` 和 `BoundaryRegistry.fromTools(baseTools)` 派生声明。Task 等后装配工具补充相应声明。
 2. Kernel 将参数提取函数与有限规则贡献交给 Host 的安全执行工厂。`permission-storage-infrastructure.ts` 创建运行体实例级 PermissionStore、注册 builtin，并绑定 Trust Administration 执行应用。
-3. SecurityPipeline 消费上下文绑定的只读规则来源和边界分类，不持有产品管理写入口；`secure-executor` 连接策略、研判、Broker 与有限 `recordApproval` 能力。
+3. `SecurityPipeline` 按当前上下文评估规则和边界。[宿主工具适配](../../../packages/runtime-host/src/host-tools.ts)将结果交给引擎的 `PolicyGate`，需要确认时按[确认流程](../confirmation/architecture.md)处理。若收到编辑后的参数，[引擎](../../../packages/agent-engine/src/tool-invocation-pipeline.ts)重新校验 Schema、效果类别、资源定位与策略。目标不变时保留原版本条件，目标改变时重新核定所需版本。效果类别改变、策略拒绝或需要票据范围之外的新批准时，均不启动。获锁后复验权限、期限和目标版本。
 4. 批准记录由 Trust 应用处理。Host 的管理侧使用独立的读取入口；不能把旧 `pipeline.getPermissionStore().create()` 或 Renderer 落库描述成当前架构。
 5. 存在 assignment 执行权威时，执行器在策略前和实际效果前检查授权；冻结权限快照与设备执行不允许被本地当前规则或工具声明绕过。拓扑合同归分布式运行架构，本篇不另建授权协议。
 
@@ -47,7 +47,7 @@ PermissionStore 当前用户池为 `session / context / global`，上下文以 P
 - 只存在内存，不通过用户 `create()` 或磁盘反序列化注入；`resetAll()` 清用户规则，不清 builtin。
 - 生命周期跟随 store 实例，当前没有独立卸载 API。工具集换代必须保持工具与权限贡献一致，不能把规则清理遗漏在另一个全局单例。
 
-当前 Host 提供 WebFetch 默认规则贡献，并非只在 `web_fetch` 被选中时才返回贡献；实际工具集合仍由运行档决定，规则存在本身不会创建工具。
+[宿主工具工厂](../../../packages/cli/src/runtime/kernel-tool-implementation.ts)仅在请求集合包含 `web_fetch` 时返回它的内置规则。[派发侧](../../../packages/cli/src/serve/command.ts)为默认会话权限显式请求该规则集，作业则按其工具清单取用。规则本身不授予工具使用资格。
 
 确认允许、研判允许与拒绝必须保留各自语义，不能把“发生过一次执行”当作用户永久授权。累计、作用域和规则撤销属于 Trust 领域；非交互执行也不能因为没有界面就跳过确认边界。
 
@@ -55,4 +55,4 @@ PermissionStore 当前用户池为 `session / context / global`，上下文以 P
 
 新增或变更工具时，核对实际生产集合、专项／通用分类路径、显式参数及 fallback、用户 deny 与 builtin allow 的冲突，以及批准到领域应用的消费链。只测试声明对象存在，不能证明管线接通。
 
-实现依据：[运行体装配](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)、[Host 权限基础设施](../../../packages/cli/src/serve/permission-storage-infrastructure.ts)、[安全执行](../../../packages/orchestrator/src/security/secure-executor.ts)、[分类器](../../../packages/core/src/security/classifier.ts)、[参数提取](../../../packages/core/src/security/tool-aware-extractor.ts)、[规则存储](../../../packages/core/src/security/permission-store.ts)。
+实现依据：[运行体装配](../../../packages/orchestrator/src/runtime/session-services.ts)、[Host 权限基础设施](../../../packages/cli/src/serve/permission-storage-infrastructure.ts)、[安全执行](../../../packages/orchestrator/src/security/secure-executor.ts)、[分类器](../../../packages/core/src/security/classifier.ts)、[参数提取](../../../packages/core/src/security/tool-aware-extractor.ts)、[规则存储](../../../packages/core/src/security/permission-store.ts)。

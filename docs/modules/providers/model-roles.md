@@ -39,4 +39,4 @@
 
 - [角色定义](../../../packages/providers/src/role-spec.ts)、[目录推荐读口](../../../packages/providers/src/catalog-port.ts)、[角色解析](../../../packages/providers/src/resolve.ts)、[实例工厂](../../../packages/providers/src/create-provider.ts)
 - [Kernel 宿主装配](../../../packages/cli/src/runtime/kernel-runtime-bindings.ts)、[推进装配](../../../packages/cli/src/runtime/advancement-model-provider.ts)、[统一生效投影](../../../packages/cli/src/runtime/model-display-projection.ts)
-- [交互 `/model`](../../../packages/cli/src/terminal/model-command.ts)、[运行体消费](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)
+- [交互 `/model`](../../../packages/cli/src/terminal/model-command.ts)、[运行体消费](../../../packages/orchestrator/src/runtime/session-services.ts)

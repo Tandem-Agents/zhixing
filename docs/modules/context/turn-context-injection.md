@@ -8,13 +8,13 @@
 时间／调度状态／会话任务列表
   → TurnContextProvider 按需提供段落
   → TurnContextInjector 按注册顺序组成 <turn-context>
-  → 最新 user 消息的首个文本块前部
+  → 当前请求尾部的普通 user 消息，与已锚定的早先材料一起投影
   → 模型调用的发送视图
 ```
 
-运行体创建时先注册 TimeProvider，再按宿主贡献的固定顺序注册 Provider；生产宿主统一贡献 SchedulerProvider 与 TaskListProvider。注入实际发生在模型循环每次构建发送视图时，不只是每个用户 run 入口执行一次。运行后不再通过旧 `registerTurnContextProvider` 入口随意变更装配。
+实例创建时先注册 TimeProvider，再按宿主贡献的固定顺序注册 SchedulerProvider 与 TaskListProvider。主控和独立执行器使用同一工厂。指派优先使用 owner 提供的上下文和本次暂存的任务更新，只有具备本地数据源且不受指派约束时才读实时视图。
 
-逐调用刷新使同一 run 内 `task_list.set` 的更新能被后续模型调用看到，不必等下一条用户消息；同样避免模型把启动时间或历史任务结果误当成当前状态。
+模型窗口在准备每一步时采集动态材料。同一次运行内的任务更新能进入后续请求，重试不必另建业务输入。
 
 Provider 负责读取所属领域的状态并形成标题和正文；Injector 只负责组合、标签与消息位置，不拥有调度器或任务列表的写权。
 
@@ -30,10 +30,9 @@ Provider 负责读取所属领域的状态并形成标题和正文；Injector �
 
 ## 注入合同
 
-- 按注册顺序输出，只渲染 `shouldInject()` 成立的 Provider；没有段落时不生成空标签。
-- 对消息数组和目标消息作副本替换，不修改原始输入；其他消息、非文本内容不由本机制重写。
-- 有新注入块时先移除目标文本中原有完整 `<turn-context>` 块，避免重复叠加；不遍历清洗全部历史。
-- 没有 user 消息时不创建伪用户输入；无新段落或 `skipTurnContext` 时返回消息副本，不执行剥离。该参数不等于清除旧块。
+- `capture()` 按注册顺序组合有内容的段落，没有材料时不追加空标签。
+- [模型窗口](../../../packages/core/src/context/model-window.ts)通过 `AppendOnlyTurnContextState` 在发送视图里保留已锚定的段落，追加本次动态尾段。收到响应再确认本次锚点，反复预估不会重复追加。不会改写会话原文，也不把工具结果和所属调用隔开。
+- 换窗重置前缀代次。冷开时不从历史正文猜测旧的动态段落。独立调用 Injector 的消息替换接口与这条模型请求路径分开。
 - 当前段摘要使用独立发送链，不再执行动态注入；不能把最新时间或任务段反复当作历史事实摘要。
 - Injector 当前没有逐 Provider 异常吞并机制，Provider 抛错会向调用方传播；不得将“单源故障自动跳过、其他源照常”写成现有保证。
 
@@ -45,5 +44,5 @@ Provider 负责读取所属领域的状态并形成标题和正文；Injector �
 
 ## 实现与验证入口
 
-- [Provider 与 Injector](../../../packages/core/src/context/turn-context.ts)、[宿主贡献集合](../../../packages/cli/src/runtime/turn-context-providers.ts)、[模型循环消费](../../../packages/core/src/loop/agent-loop.ts)。
+- [Provider 与 Injector](../../../packages/core/src/context/turn-context.ts)、[宿主贡献集合](../../../packages/cli/src/runtime/turn-context-providers.ts)、[追加式投影](../../../packages/core/src/context/prefix-projection.ts)。
 - [直接测试](../../../packages/core/src/context/__tests__/turn-context.test.ts)保护按需输出、顺序、消息副本、重复替换、任务状态和跳过语义；宿主接线需同时核对会话、场景与瞬态运行入口，不能仅证明测试夹具会调用 Injector。

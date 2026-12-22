@@ -1,42 +1,42 @@
 # Anthropic Messages 适配
 
-本适配器将知行消息和工具请求转换为 Anthropic Messages，并投影为共同 `StreamEvent`。保持协议必要语义，不承接产品角色、会话权威或业务恢复。
+适配器将知行消息和工具请求转换为 Anthropic Messages，并把原始流映射为 `StreamEvent`。接入引擎时使用 `createProviderModelPort`，由模型端口检查输入能力和来源，保留调用次序、停止原因与计量依据。
 
 ## 请求与内容
 
-通过 `@anthropic-ai/sdk` 的 `messages.create({ stream: true })` 消费原始事件流，而不是依赖高级部分 JSON 解析。model 原样传递，system 是顶层字段；`max_tokens` 使用请求值，未给时为 8,192；温度、停止序列和工具按请求传递，abortSignal 交给 SDK。
+通过 `@anthropic-ai/sdk` 的 `messages.create({ stream: true })` 消费原始事件流。`model` 原样传递，`system` 是顶层字段，`max_tokens` 使用请求值，未给时为 8,192。温度、停止序列、工具与工具选择按请求传递，取消信号交给 SDK。
 
-工具结果保留在 user 内容块，以 `tool_use_id` 关联工具调用，不改写为 OpenAI 的独立 tool 消息。工具定义转换为 input_schema。文本、工具调用、工具结果和 base64 图片按对应内容块转换；当前 URL 图片被转换为文本描述，不能宣称适配器完整支持所有图片来源。
+工具声明使用 `input_schema`。`tool_result` 保留在 `user` 消息中，以 `tool_use_id` 关联调用。文本、工具调用和 base64 图片使用原生内容块。经引擎发送图片须获目标模型支持，只有 URL 的图片在发送前拒绝。直接调用底层 `chat` 时，转换函数只把 URL 写成文本描述，不会读取图片。
 
 ## 流事件与工具参数
 
-- 请求开始发出内部 `message_start`；文本 delta 直接透传。
-- 工具块开始发 `tool_call_start`，参数片段发 `tool_call_delta`，块结束发 `tool_call_end`。最终参数解析由下游完成，适配器不在每个 delta 反复解析 JSON，避免对不断增长的参数做重复工作。
-- 思考块发 start/delta/end；signature 片段累积后随 end 交给消息组装。
-- 正常结束发 `message_end`，携带 stopReason 和 usage；异常发 error 后返回，不再伪造成功结束。未知内容块当前没有对应投影，不能当作已支持。
+- 请求开始发出内部 `message_start`，文本按块输出 `text_delta`。
+- `tool_call_start` 标记调用身份和源序，参数片段用 `tool_call_delta` 传递，块闭合时发 `tool_call_end`。没有片段时使用起始输入，若非空起始输入与片段冲突则报错。引擎校验完整参数。
+- 思考块按开始、增量和结束事件传递。签名片段累积到块末，随结束事件交付。未知内容块没有对应投影。
+- 收到 `message_stop` 且内容块全部闭合后，正常流以 `message_end` 结束。缺少终止事件或仍有开放块则报断流。模型端口请求 `includeStreamMetadata: true`，据 `rawStopReason` 区分正常结束、工具调用、截断、过滤及不完整响应。缺失或未知的停止原因按 `incomplete` 处理。
 
 ## 思考与签名
 
-请求侧已经接入 `ThinkingConfig`：按模型声明支持 budget（`{ type: "enabled", budget_tokens }`）、adaptive / effort（Claude 4.7 自适应与强度档位）及显式关闭（`off`）；仅有 `on` 而无预算时不臆造数值，不适用形态不发送。
+[思考控制](thinking-control.md)按模型能力限制可选设置。未配置或选 `off` 时不发送思考参数。`effort` 发送 `adaptive` 和 `output_config.effort`。对识别为自适应的 Claude 4.7 及以后型号，`on` 与 `budget` 都发送 `adaptive`。其他型号只在给出 `budget` 时发送 `enabled` 和 `budget_tokens`，单独的 `on` 不补造预算。
 
-历史思考块的重传严格受来源身份（`sourceConnectionId + sourceOriginKey`）约束：仅当同来源、同协议且携带合法 `signature` 时按原生思考块保真重传；跨连接、同连接改址/换适配、跨协议或来源不明旧记录默认不转发私有推理载荷，绝不伪造签名，也不把私有推理或加密载荷降级拼接为普通文本。接收思考事件、配置界面是否可选和请求是否启用是三个独立条件，参见[思考控制](thinking-control.md)。
+回传私有推理时，适配器核对协议、连接、来源端点和授权域，引擎还要求模型相同。普通 `thinking` 需带原签名，`redacted_thinking` 则从 `opaqueStep` 还原原生 `data`。跨源或来源不明时省略私有块，保留可见文本和原始历史，不拼接私有载荷。
 
 ## 缓存与用量
 
-当前在 system 文本块及最后一条 user 消息的最后内容块放置 ephemeral cache_control，使后续增量对话有机会复用稳定前缀。标记表达缓存意图，不保证命中；自适应断点、扩展 TTL 与非流式回退尚未实现。
+适配器在 `system` 文本块和最后一条 `user` 消息的末块标记 `cache_control: { type: "ephemeral" }`。能否命中取决于服务端。当前未提供自适应断点、扩展 TTL 或非流式回退。
 
-`extractUsage` 保留 `input_tokens` 为原始 `inputTokens`，并计算：
+`message_start` 和 `message_delta` 都可报告输入、缓存读、缓存写和输出。各字段是累计值，按字段更新，缺失或为 `null` 时保留此前读数。`extractUsage` 将未缓存输入 `input_tokens` 记入 `inputTokens`，缓存读写正值分别记入 `cacheReadTokens` 和 `cacheWriteTokens`。
 
 `totalInputTokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
 
-全量输入消费者经 `getTotalInputTokens` 读取；缓存读写正值分别投影，缺失不伪造命中。`message_start` 建立用量，当前 `message_delta` 只更新输出 token，不能写成所有用量字段都由最后事件整体覆盖。
+全量输入用 `getTotalInputTokens` 读取。中途读数可以提高预留，不能据此释放余额。计数无效、回退或缺少最终用量依据时按未确认处理。引擎根据终帧及用量可信度[结算本次尝试](../resilience/architecture.md)。
 
 ## 错误与保护边界
 
-适配器输出原错误对象；可恢复性分类、重试与流看门狗由外围调用保护处理，不在这里维护一张自行决定恢复策略的 HTTP 错误表。当前没有适配器业务重试或 failover 循环，但 SDK 内部重试默认未在此显式关闭。所有调用点的保护与终态必须沿真实消费者分别判断。
+SDK 设置 `maxRetries: 0`。适配器不自行重试或切换服务商。捕获的 SDK 和传输异常经[规范化与脱敏](../../../packages/providers/src/adapters/protocol-helpers.ts)后以新的错误对象交付，不挂接原始异常链。诊断时读取可用的状态码、安全错误码、重试等待时间及未送达或断流标记。模型端口负责分类，[引擎](../resilience/architecture.md)决定能否重试。
 
 ## 实现入口
 
 - [适配器与用量映射](../../../packages/providers/src/adapters/anthropic-messages.ts)
 - [思考参数转换](../../../packages/providers/src/adapters/thinking-params.ts)
-- [流消费者](../../../packages/core/src/loop/llm-call.ts)、[运行调用保护](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)
+- [模型端口](../../../packages/providers/src/model-port.ts)、[帧消费](../../../packages/agent-engine/src/stream-consumer.ts)、[请求尝试](../../../packages/agent-engine/src/attempt-actions.ts)

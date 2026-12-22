@@ -18,11 +18,12 @@
 
 | 位置 | 当前职责 |
 |---|---|
-| `packages/core` | 引擎、领域合同与基础能力；公开入口供其他包使用 |
+| `packages/agent-engine` | 可独立嵌入的模型与工具运行核心，零运行时包依赖。[独立接入](../../packages/agent-engine/README.md) · [宿主与迁移](../modules/agent-engine/README.md) |
+| `packages/core` | 领域合同、消息、窗口、安全、确认与持久化等共享能力 |
 | `packages/providers`、`tools-builtin`、`mcp`、`network`、`secrets` | 模型协议、工具、外部工具接入、网络出口及设备秘密等能力；Provider 并非按厂商各建一包 |
 | `packages/owner-kernel`、`owner-services` | owner 内核与领域服务 |
-| `packages/runtime-host`、`executor`、`mesh` | 运行装配、执行角色与设备网格 |
-| `packages/orchestrator` | 编排与子 Agent 相关能力 |
+| `packages/runtime-host`、`executor`、`mesh` | 引擎与宿主间的运行适配、执行角色与指派账本、设备组网 |
+| `packages/orchestrator` | 会话服务、生命周期、安全策略与确认、子任务及图编排 |
 | `packages/server`、`rpc`、`cli` | 宿主服务、RPC 投影，以及命令行入口与 `ApplicationHost` 组合根（包名 `zhixing`）；完整产品不依赖一个 `apps/agent` 目录 |
 | `packages/channels/feishu` | 飞书接入，包名为 `@zhixing-ai/channel-feishu`，不放在旧 extensions 蓝图中 |
 | `packages/terminal-ui`、`test-utils` | 独立终端界面与平台原生资源、跨包测试基础设施，均标记为 private，不作为公开独立包发布 |

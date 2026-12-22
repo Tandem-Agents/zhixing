@@ -50,15 +50,15 @@ Host 另持 lifecycle.connect/close；管理面只消费 status.snapshot。
 |---|---|---|
 | `name` | `mcp__<server>__<tool>` | server id 禁止 `__`、最长 40；动态 tool 名消毒、限长与同 server 去重，全名最长 64；调用仍使用原始 tool 名 |
 | `description` | server 描述，最多 2048 字符 | 限制工具描述体积，不代表内容可信 |
-| `inputSchema` | 顶层 object schema 原样使用，否则退为 `{type:"object"}` | 当前不是完整 schema 校验，也不是拒绝不合格 schema |
-| `isReadOnly` / `isParallelSafe` | 仅 `readOnlyHint === true` 时为 true | 缺省 false；远端 hint 不是副作用或并发安全证明 |
+| `inputSchema` | 顶层 object schema 原样使用，否则退为 `{type:"object"}` | 注册时校验引擎支持的 Schema，执行前按注册规则检查参数 |
+| `isReadOnly` / `isParallelSafe` | 仅 `readOnlyHint === true` 时为 true | 提示可参与权限分类，不能据此取得引擎 `pure_read` 早发资格。未声明 `effectClass` 的调用按 `external` 处理 |
 | `needsPermission` | true | 最终由共同安全策略裁决，不在 MCP 层直接放行 |
 | `requiresExplicitConfirmation` | 当该 `serverId` 配置 `requireExplicitConfirmation: true` 或 `explicitConfirmTools` 精确包含 MCP 原始工具名 `descriptor.name` 时设为 `true`，否则省略 | 只收紧策略：硬拦截仍最先阻断；命中后既有持久 `allow`、`AISecuritySteward` `safe` 与信任累计均不替代本人当次拍板，同名另一服务不误匹配 |
-| `boundaries` | `external-service`，未声明显式确认的只读工具为 `query`，非只读或声明显式确认的工具均为 `invoke`，`dynamic:false` | 进入共同边界分类，避免显式确认工具在 `auto-approve-safe` 超时降级中按 `observe` 被误放行 |
+| `boundaries` | `external-service`，未声明显式确认的只读工具为 `query`，非只读或声明显式确认的工具均为 `invoke`，`dynamic:false` | 参与共同安全分类。逐次确认工具必须取得有效批准，[票据到期](../confirmation/architecture.md#决定如何影响执行)后拒绝启动 |
 | `permissionArgumentKey` | 首个必填 string 参数（若有） | 用于共同权限参数匹配 |
 | `maxResultChars` | 100000 | 交共同工具结果管线处理超长结果及截断提示 |
-| `interruptBehavior` | stdio 为 `grace`，HTTP 为 `cancel` | 交共同中断管线处理，不等同于每次取消都关闭整个 hub |
-| `call` | server id + 原始 tool 名 + 参数 + AbortSignal | 普通失败转 `isError`；取消异常向上传递，保留共同中断语义 |
+| `interruptBehavior` | stdio 为 `grace`，HTTP 为 `cancel` | 工具元数据。取消通过调用信号传递，连接和进程由宿主管理 |
+| `call` | server id + 原始 tool 名 + 参数 + AbortSignal | 普通失败转 `isError`，取消异常向上传递。请求已发出且效果无法核实时，引擎保留未决结果 |
 
 当前不消费 `openWorldHint`、`destructiveHint`、`idempotentHint`，也未从 server 自动生成 `systemPromptHints`。不要把可选字段或未来设计写成现行映射。
 
@@ -68,7 +68,7 @@ Host 另持 lifecycle.connect/close；管理面只消费 status.snapshot。
 
 MCP 工具与内置工具共用边界注册、权限、信任及执行机制。`query/invoke` 是分类输入，不能简化成“只读必放行、其他必确认”：实际结果还取决于有效策略，且分类依赖 server 提供的 hint。
 
-stdio 使用 SDK 默认环境白名单，再过滤显式 env 中的解释器启动型危险变量；并非继承全部宿主环境。HTTP transport 注入 `@zhixing-ai/network` 的 safe fetch，使用统一代理与 SSRF 出站约束，不走 SDK 默认全局 fetch 旁路。这些保护不能把任意本地进程变成沙箱。
+[受管 stdio](../../../packages/mcp/src/owned-stdio.ts) 将进程生命周期交给 `spawnManagedStdio`，单条输入协议消息限 1 MiB。超限或断开造成回执缺失时不能据此推断服务端未执行。stdio 使用 SDK 默认环境白名单，再过滤显式 env 中的解释器启动型危险变量；并非继承全部宿主环境。HTTP transport 注入 `@zhixing-ai/network` 的 safe fetch，使用统一代理与 SSRF 出站约束，不走 SDK 默认全局 fetch 旁路。这些保护不能把任意本地进程变成沙箱。
 
 MCP 秘密留在设备 SecretStore，由组合根发放最小投影；stdio 注入 env，HTTP 注入 header。秘密文件族的保护属于共同安全边界，不能通过 MCP 工具绕过。一次性接入探测与常驻连接复用同一建链与 transport 安全逻辑；写入独立运行日志底座的观察事件会在落盘边界脱敏凭据与令牌（可通过 `log_search`/`log_read` 查询）；MCP 连接状态经 `mcp_discover(status/pending)` 查询，`runtime_inspect` 仅开放 `summary`、`workspaces`、`models`、`health` 四类无秘密有界窄自省（单次响应 `≤ 6,144` UTF-8 字节）。
 

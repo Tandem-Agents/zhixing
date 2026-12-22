@@ -20,7 +20,7 @@
 |---|---|
 | 定义内核 | `core/orchestration`：JSONC 解析、校验、归一化、拓扑计划与可信模板实例化，不运行 Agent |
 | 上下文资产 | 持有会话窗口的调用方捕获只读快照；runner 不依赖活窗口 |
-| 执行适配 | `orchestrator/orchestration`：DAG 调度、节点执行、输出检查、终态与事件；agent 节点复用 `runChildAgent`，不经过 Task 工具 |
+| 执行适配 | `orchestrator/orchestration`：DAG 调度、节点执行、输出检查、终态与事件；agent 节点经子工厂和 `executeChild` 使用宿主注入的 `RuntimeExecution`，不经过 Task 工具 |
 | 产品应用 | 会话多视角应用选择内置模板、准备参数并消费最终输出，不在通用层写业务特判 |
 | 正确性边界 | 父运行提供权限、计量及资源上下文，执行器不成为独立提交权威；产品结果由所属领域提交 |
 
@@ -60,7 +60,7 @@ runner 按依赖完成状态启动 ready 节点，受 maxParallel 约束；节�
 
 节点身份使用 `definitionId:runId:nodeId:1` 作为 child operation identity。存在父资源预留上下文时，子执行派生 child lease；模型计量、工具授权沿父调用上下文进入，结果返回父产品链，不建立第二提交源。共享执行机制见[子 Agent 架构](../subagents/architecture.md)，Task 的批次上限与文本 trailer 不作为编排节点协议。
 
-终态要求：所有终态都应先结算、释放子资源，再允许父节点终态推进。当前 `runChildAgent` 在子执行清理后结算、释放租约，并将结算或释放异常转为失败结果；但 runner 通过 `Promise.race` 可在中止或超时时提前返回，`drainRunning` 等待的也是该包装结果，而非底层执行清理完成。因此当前编排返回不能保证子资源已释放，也不能保证随后发生的清理失败进入编排结果；这是实现与终态要求的差异，不是放宽要求。
+节点结束时应先结算、释放子资源，再推进父节点终态。当前 子工厂 在子执行清理后结算、释放租约，并将结算或释放异常转为失败结果；但 runner 通过 `Promise.race` 可在中止或超时时提前返回，`drainRunning` 等待的也是该包装结果，而非底层执行清理完成。因此当前编排返回不能保证子资源已释放，也不能保证随后发生的清理失败进入编排结果；这是实现与终态要求的差异，不是放宽要求。
 
 本机工具执行的容量包装使用 `workload-orchestration`，不是整段等待时间占用设备许可；模型调用与工具执行各自受已有治理约束。资源细节沿子 Agent 实现维护，本层不另建租约或容量系统。
 
@@ -69,6 +69,6 @@ runner 按依赖完成状态启动 ready 节点，受 maxParallel 约束；节�
 复用 `AgentEventMap` / EventBus：validation_failed、run_start、node_start、node_end、run_end；run/definition/node 标识与 lineage 区分并发实例。子 Agent 事件仍走 child bus，不另起私有事件系统。上层只投影有产品意义的进度，不默认记录完整敏感 prompt。
 
 - [定义入口](../../../packages/core/src/orchestration/index.ts)、[装载](../../../packages/core/src/orchestration/loader.ts)、[模板](../../../packages/core/src/orchestration/template.ts)、[校验](../../../packages/core/src/orchestration/validation.ts)。
-- [runner](../../../packages/orchestrator/src/orchestration/runner.ts)、[agent 节点适配](../../../packages/orchestrator/src/orchestration/agent-node-executor.ts)、[子执行](../../../packages/orchestrator/src/subagent/factory.ts)、[工具容量接入](../../../packages/orchestrator/src/subagent/loop-runner.ts)。
+- [runner](../../../packages/orchestrator/src/orchestration/runner.ts)、[agent 节点适配](../../../packages/orchestrator/src/orchestration/agent-node-executor.ts)、[子执行](../../../packages/orchestrator/src/subagent/factory.ts)、[节点运行](../../../packages/orchestrator/src/subagent/child-run.ts)。
 
 维护时核对：非法定义零节点启动、快照策略与缓存隔离、串行/并发与依赖、权限子集、输出违约、fail-fast 不伤父运行、abort/超时及资源终态。直接测试为定义内核、runner、agent-node-executor 及真实消费者测试；模板可信或测试通过不能替代生产调用链验证。

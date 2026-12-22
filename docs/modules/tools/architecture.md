@@ -16,38 +16,40 @@
 
 ## 二、当前装配与责任
 
-`AgentRoleProfile.enabledTools → Kernel 请求工具名 → Host 工厂提供实现 → Kernel 合并附加工具并装配安全 → 模型循环调用`
+`AgentRoleProfile.enabledTools → 宿主提供工具实现 → assembleSession 合并工具和安全策略 → createBuiltinToolPort 绑定工具 → AgentEngine 调度`
 
 - `tools-builtin/src/factories.ts` 是 builtin 实现表；运行档决定启用集合。Host 的 `kernel-tool-implementation.ts` 查表并验证返回名称，注入技能领域端口和网络代理，返回工具及有限默认权限规则贡献。
-- `createAgentRuntime` 消费实现端口，合并 `extraTools`，派生权限参数提取器与边界快照；Task 在后续装配。MCP 接入职责见 [MCP 架构](../mcp/architecture.md)，不把其连接管理塞进工具工厂。
-- 委托不能扩大父级授权。当前 Task 的子工具集合由父级 `baseTools` 与 `SUB_AGENT_ENABLED_TOOLS` 取交集，不凭空增加父级没有的工具；这是工具可用集合的收窄，不等于已经获得这些工具每次操作的执行权限，实际调用仍须通过安全与执行权威检查。
+- `assembleSession` 消费实现端口，合并 `extraTools`，派生权限参数提取器与边界快照；Task 在后续装配。MCP 接入职责见 [MCP 架构](../mcp/architecture.md)，不把其连接管理塞进工具工厂。
+- Task 只允许委派受限工具。由受信的父级工具与子运行允许范围共同约束，每次实际操作仍须经过授权。详见[子 Agent 架构](../subagents/architecture.md)。
 - Kernel 负责智能执行；Host 持有具体基础设施。技能写入等业务工具通过领域应用处理事实，工具包装不成为第二业务 owner。
-- 工具集合变更走运行体 reload 重建，不是修改一个永久共享的可变工具注册中心。装配期补注册不代表运行期热插拔协议。
+- 产品在新运行装配时获取能力快照。独立引擎允许宿主为后续模型步更新目录，已冻结的调用仍要复核当前授权和工具版本。
 
-当前 builtin 工厂集合如下；这不是全部运行时工具的枚举。
+[内置工具工厂](../../../packages/tools-builtin/src/factories.ts)提供下列实现。[默认主运行](../../../packages/orchestrator/src/profile/default-profiles.ts)有授权工作区时选用除旧版兼容项外的全部内置工具。没有工作区时，从表中只选用 `web_fetch`、`skill_read` 和 `skill_save`。实际可用范围还受宿主装配与授权约束。
 
 | 工具 | 职责 | 安全接入特点 |
 |---|---|---|
 | `read / glob / grep` | 文件读取、路径查找、内容搜索 | 文件系统专项分类；只读不等于绕过受保护资源规则 |
 | `write / edit` | 全量写入、局部替换 | 文件系统专项分类，权限参数为 `path` |
 | `bash` | 命令执行 | Shell 专项分类，权限参数为 `command` |
-| `load_skill / save_skill / admit_skill` | 技能读取、保存与独立接入审查 | 绑定 Skill Catalog 应用；不能由 `needsPermission=false` 推导写入没有安全约束 |
-| `web_fetch` | 获取已知 URL，可选模型提炼 | network/egress 声明，权限参数为 `url` |
+| `skill_read / skill_save` | 分页读取技能包、保存技能 | 主运行的读取可能记录用户技能使用情况，两者均为 `stateful_local`。仅限系统技能的专用读取才声明 `pure_read` |
+| `skill_admit` | 从本地路径接入外部技能包 | 以 `path` 校验候选位置，独立审查与发布授权分别核对 |
+| `skill_materialize` | 把包内单个附属资源写入已授权工作区 | `stateful_local` 文件写入，以 `path` 验权。`expectedVersion` 取自 `skill_read` 返回的 `packageVersion`，默认不覆盖已有文件 |
+| `load_skill / save_skill / admit_skill` | 旧版兼容工厂 | 仍需绑定相应的技能目录应用，沿用工具安全检查 |
+| `web_fetch` | 获取已知 URL，可选模型提炼 | `network/egress` 声明，权限参数为 `url`。按 `external` 调度，不可流中早发 |
 
-`schedule`、`task_list` 有各自业务入口，不在上述工厂表中；Task 由编排器装配。任务列表合同见[会话任务列表](../conversation/task-list.md)，技能合同见[技能架构](../skills/architecture.md)。文件搜索专题见 [grep](grep.md)。
+技能的读取、暂存和提交见[技能架构](../skills/architecture.md)。`schedule`、[`task_list`](../conversation/task-list.md) 由业务侧提供，Task 由编排器装配。文件搜索见 [grep](grep.md)。
 
 ## 三、工具合同与执行
 
 `ToolDefinition` 承载名称、输入 schema、调用实现及元数据。`boundaries` 描述跨越资源边界，`permissionArgumentKey` 指定规则匹配参数，`systemPromptHints` 说明工具使用方式；提示词不是授权机制。接入规则见[权限集成](permission-integration.md)。
 
-保守声明约定为未标明只读、并行安全时不视作安全；实际准入以执行管线为准，不能把布尔字段解释成直接允许或每次必定弹窗。新增工具还需正确接入工厂、运行档或对应来源，不能宣称只加三个元数据字段就自动完成全部接线。
+[工具适配器](../../../packages/tools-builtin/src/tool-port.ts)将 `ToolDefinition` 转成 `EngineToolSpec`，绑定作用类型、冲突域、资源键和实际执行环境。未声明的效果按 `external` 处理，缺少冲突域时使用 `*`。只为无外部可见副作用的操作声明 `pure_read`。
 
-主循环的 `executeToolCalls` 规划调用并通过注入的执行器执行；安全包装器先检查执行权威，再进行策略评估、必要的研判／确认，应用执行约束，并在实际执行前再次核验权威。它不是旧文档中尚待建设的五阶段占位管线。
+引擎按模型源序占位。完整且通过 Schema 校验的无冲突纯读，在授权和宿主放行后可流中启动。变更及效果不明的操作等待完整响应。调度同时受在先冲突、可用执行槽与权限约束。确认等待释放普通槽和未启动调用的锁，获准后重新加锁验权。详见[权限集成](permission-integration.md)。
 
-- 批次至少两项、全部已注册且明确 `isParallelSafe=true` 才并行；否则串行。不能由工具名称或只读声明推断并行安全。
-- 普通异常与未注册工具形成错误结果反馈模型；工具自身也可返回 `ToolResult.isError`。不能要求所有实现绝不抛异常，或把取消当普通错误吞掉。
-- `maxResultChars` 在结果处理处约束模型可见内容；这与工具内部读取／抓取预算不同。
-- 已完成结果在中断后仍需保留；未执行调用由清理路径补结果。并发中断时已完成子集与补位子集不承诺原批次全序，按调用 ID 对应。
+- 文件操作按真实目标关联冲突。强版本前提须由效果端覆盖最终提交。默认设置下，已有文件在 POSIX 上缺少排他写入保证会拒绝强条件写。Windows 上也要满足目标支持、共享方式与版本检查。遇版本变化先重新读取并确认。
+- 结果完成后即可报告进展，模型按原调用顺序收到配对。未注册、参数错误、拒批和已知失败可反馈模型。写入后失去回执时按原身份查证，不能证明结果就保留未决，同批尚未开始的变更不再启动。
+- 模型内联结果有字节上限。截断提示、完整原件和已完成的效果是不同事实。只在原件确已保存、结果已提交且仍获授权时，才可[按页取回](../agent-engine/README.md#读取已提交的工具原件)。
 
 可选能力须有明确缺省语义：WebFetch 缺少提炼能力可以返回原文；技能应用等必要装配缺失则应拒绝构造，不能统一称为“缺什么都降级”。
 
@@ -59,7 +61,7 @@
 
 ## 五、实现入口
 
-- [协议与元数据](../../../packages/core/src/types/tools.ts)、[循环执行](../../../packages/core/src/loop/tool-executor.ts)
+- [协议与元数据](../../../packages/core/src/types/tools.ts)、[因果调度](../../../packages/agent-engine/src/scheduler.ts)、[效果执行](../../../packages/agent-engine/src/tool-invocation-pipeline.ts)
 - [builtin 工厂](../../../packages/tools-builtin/src/factories.ts)、[Host 实现选择](../../../packages/cli/src/runtime/kernel-tool-implementation.ts)
-- [运行体装配](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)、[安全执行包装](../../../packages/orchestrator/src/security/secure-executor.ts)
+- [运行体装配](../../../packages/orchestrator/src/runtime/session-services.ts)、[安全执行包装](../../../packages/orchestrator/src/security/secure-executor.ts)
 - [WebFetch](web-fetch.md)、[轻量工具循环](lightweight-tool-loop.md)：分别负责具体抓取工具与程序发起的小任务循环，不重复定义本合同。

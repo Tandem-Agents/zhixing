@@ -6,13 +6,13 @@
 
 事件总线负责运行观测，生命周期钩子负责在明确边界等待订阅者完成工作；两者互补，不能用“事件已发出”代替准备或清理已完成。
 
-`RuntimeHost` 接收已裁决的产品投影，统一装配 conversation 与 ephemeral 运行体；后者用于一次性任务等执行。订阅集合在装配时确定、实例存续期间不变，每个边界按注册顺序串行等待，不开放运行后的二次注册，也不假定订阅者之间存在逆序释放依赖。宿主贡献与会话专属贡献在同一装配点合并。
+`RuntimeHost` 经 `assembleSession` 为会话、指派与作业装配实例。主控还保留 `ephemeral` 实例为文本完成请求提供模型调用。宿主贡献与会话专属贡献在装配时合并，实例存续期间不变，每个边界按注册顺序串行等待。
 
 装配期固定订阅集合，是为了让每个订阅者都能参与首窗准备；运行后才注册会错过这一边界，留下生命周期语义缺口。
 
-运行体持有窗口级提示与钩子状态，不能跨不同对话共享这些可变状态。实例的使用方负责结束与释放，`RuntimeHost` 不代替会话 owner 或执行器管理产品生命周期。Task 派生子 Agent 直接走子执行循环，不经 `createAgentRuntime`，不携带本钩子；不能据此把所有非交互运行体都排除在外。
+运行体持有窗口级提示与钩子状态。每次耐久指派按自己的投影装配，用完由持有方销毁。会话 owner 保管已接受的窗口。Task 通过引擎前台委托运行，不另建一套会话钩子。
 
-`SessionRuntime` 适配器把 Kernel 回调流转换为可等待的迭代流。仅合并尚未交给消费者的相邻同类文本／思考增量，保留全部内容及语义边界；排队文本达到 4096 字符、事件达到 16 项，或到达工具／消息／轮次边界时，生产者等待消费者处理完当前产出后再推进。单个大增量完整保留并立即等待，不截断正文。耐久写与投影仍由原消费者负责。消费者提前关闭或实例销毁时，适配器取消生产者、释放消费等待并等待运行清理结束；正常取消仍依序交付部分输出与终态，不把丢弃迭代器当作运行已结束。
+会话与作业共用 [createRunStream](../../../packages/runtime-host/src/run-stream.ts) 将宿主回调流转为可等待的迭代流。仅合并尚未交给消费者的同一回复中位置连续的相邻文本或相邻思考增量，保留全部内容及语义边界；排队文本达到 4096 字符、事件达到 16 项，或到达工具／消息／轮次边界时，生产者等待消费者处理完当前产出后再推进。单个大增量完整保留并立即等待，不截断正文。耐久写与投影仍由原消费者负责。消费者提前关闭或实例销毁时，适配器取消生产者、释放消费等待并等待运行清理结束；正常取消仍依序交付部分输出与终态，不把丢弃迭代器当作运行已结束。
 
 ## 二、四个边界
 
@@ -23,7 +23,7 @@
 | `onAfterRun` | Kernel 正常返回本次 completion 后、Run 资源清理前 | 观测执行结果、总结经验与收尾；这是接入能力，不代表内置自动学习或 owner 已接受、提交 |
 | `onWindowClose` | 换窗前关闭旧窗；实例退场关闭末窗 | 收束旧窗口及实例资源 |
 
-换窗先对全部订阅者执行 close，再执行 open；Run 入口本身不是换窗。循环内的段切换由 `runTurnBegin`／`runTurnEnd` 在重构边界调用 `windowLifecycle.onChange`，保证下次模型调用使用新窗口；Run 外的 clear、resume、手动 compact 经运行体适配层调用 `onAttentionWindowChange`。
+换窗先对全部订阅者执行 close，再执行 open。运行中，宿主的 `prepareWindow` 计算切段候选，引擎采纳后才激活窗口变化并调用 `windowLifecycle.onChange`。运行外的 clear、resume、手动 compact 经适配层调用 `onAttentionWindowChange`。
 
 `onBeforeRun` 可按每次 Run、入口窗口的首个 Run（`isWindowFirstRun`），或订阅者自行维护的会话条件介入，不另开重复入口。历史装填归 owner 的窗口恢复路径，不借这个钩子加载历史，避免把窗口恢复绑到首条新输入的成败上。
 
@@ -77,9 +77,9 @@
 
 ## 七、实现定位与核查重点
 
-- [钩子合同](../../../packages/orchestrator/src/runtime/lifecycle.ts)、[运行体实现](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)：四边界、贡献隔离、窗口快照及失败语义。
+- [钩子合同](../../../packages/orchestrator/src/runtime/lifecycle.ts)、[运行体实现](../../../packages/orchestrator/src/runtime/session-services.ts)：四边界、贡献隔离、窗口快照及失败语义。
 - [RuntimeHost](../../../packages/runtime-host/src/runtime-host.ts)、[适配层](../../../packages/runtime-host/src/session-adapter.ts)：装配输入、窗口通知、等待实例销毁。
-- [循环窗口边界](../../../packages/core/src/loop/turn-end.ts)：重构后、下次请求前完成换窗。
+- [模型窗口](../../../packages/core/src/context/model-window.ts)、[引擎上下文适配](../../../packages/runtime-host/src/host-execution.ts)共同处理换窗。
 - [技能窗口投影](../../../packages/cli/src/runtime/skill-catalog-window-projection.ts)、[项目约定订阅者](../../../packages/cli/src/serve/zhixing-guidance-lifecycle.ts)：领域读取留在产品侧，不进入 Kernel。
 
 核查应覆盖首末窗、装配回滚、Run 内外换窗、before／after 非强配对、并发前缀隔离、过期 revision、异常诊断与原文不受注入污染；事件出现或钩子被调用，均不能单独证明权威提交和清理完成。

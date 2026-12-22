@@ -22,6 +22,7 @@ This page is an index only. Use the root README as the user quick-start authorit
 - [开发完成后的真实使用验收](engineering/user-workflow-acceptance.md)：整体交付前使用成品、发现并处理实际问题。
 - [路径解析与资源隔离](engineering/path-and-resource-isolation.md)
 - [仓库组织与包边界](engineering/repository-structure.md)
+- [独立运行引擎示例 / Embedding the engine](../packages/agent-engine/README.md)
 - [状态、重放与合同一致性的工程经验](engineering/state-replay-contract-lessons.md)
 - [Antigravity + Gemini 4 Carbon (High) 工作方法](engineering/antigravity-gemini-4-carbon-high-efficiency.md)
 - [架构概览 / Architecture overview](architecture/overview.md)
@@ -51,6 +52,7 @@ This page is an index only. Use the root README as the user quick-start authorit
 - [Reason Network与知行：产品、架构与通信判断](research/reason-network-and-zhixing.md)
 - [对话间通信：产品与架构设计](modules/conversation/collaboration.md)
 - [生命周期概念定义与规范](architecture/lifecycle-concepts.md)
+- [AgentEngine 与知行宿主](modules/agent-engine/README.md)
 - [运行体生命周期钩子](modules/conversation/runtime-lifecycle.md)
 - [对话持久化与注意力窗口架构](modules/conversation/persistence.md)
 - [上下文管理架构](modules/context/architecture.md)

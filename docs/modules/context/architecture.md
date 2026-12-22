@@ -39,7 +39,7 @@ run 原文与结果 → owner 接受／提交 → 原文投影 + 窗口推进
 
 窗口摘要以系统元信息标签标明它不是用户原话，并配套机制回执保持消息配对；模型应据此继续工作，不回应摘要本身。
 
-运行体在窗口生命周期内维护稳定的 system prompt（不再拆出 `CACHE_BOUNDARY` 哨兵标记）与单段恒定发送前缀，工具集由装配时的 profile 与实际工具绑定确定，不按每次模型调用进行 LRU 增删；动态逐轮信息仅留在当前轮发送视图。换窗、clear、resume 等边界按现有生命周期重新装填；“稳定”不等于整个进程永远不能更新。
+运行体固定当前窗口的 system prompt 与发送前缀。产品工具集按 profile 与实际绑定装配。逐轮材料作为普通用户消息附加到发送视图，当前前缀代内保留先前已锚定的材料，切段或重建窗口时重新装填。
 
 发送材料与可摘要内容必须区分：段评估计算 system、实际发送消息与 tools 的总量；摘要只消费可摘要工作消息，不把发送前缀反复蒸馏进摘要。动态注入不直接写入会话原文。持久工作约定的加载由 guidance 机制负责，本文不重复定义其文件作用域。
 
@@ -53,9 +53,9 @@ run 原文与结果 → owner 接受／提交 → 原文投影 + 窗口推进
 | optimal 至 risk 之间 | 有进行中任务则延后，否则切段 |
 | 达到 risk | 强制切段，不因任务仍进行而无限延后 |
 
-评估在循环的安全边界执行，不在流式输出中途重组消息；超限保护还覆盖发送前检查。任务状态只参与切段时机，不因切段被修改或清空。
+宿主在下一模型步前评估窗口。`SegmentManager` 给出摘要和覆盖范围，`ContextTransformPort` 将其转为带前缀依据的切段候选。引擎核对并采纳后，宿主才激活新窗口。任务状态只参与切段时机。
 
-自动切段与手动 `/compact` 共用 SegmentManager；手动路径把 optimal 置零并视为没有进行中任务，用户一要求就触发，风险线仍取主模型的真实值，因此只有真正达到风险线时摘要失败才会机械截断。当前摘要请求使用 `roles.light.model` 与 light thinking，并通过运行体的 Provider 调用适配、重试、watchdog 和校准链发送，不另建一套无保护的 LLM 出口。摘要与主会话的模型、输入前缀可能不同，不能以复用调用设施推定缓存共享或命中。
+自动切段与手动 `/compact` 共用 SegmentManager；手动路径把 optimal 置零并视为没有进行中任务，用户一要求就触发，风险线仍取主模型的真实值，因此只有真正达到风险线时摘要失败才会机械截断。当前摘要请求使用 `roles.light.model` 与 light thinking，由 SegmentManager 限制重试，运行体提供模型调用、watchdog 和校准。摘要与主会话的模型、输入前缀可能不同，不能以复用调用设施推定缓存共享或命中。
 
 摘要为 `facts / state / active` 三段：分别保留结论、未完成工作与用户期望、后续所需的路径／标识符／决策等锚点；语言跟随对话，模板要求简短输出。程序解析结构并拒绝全空摘要，但不能把结构可解析当作语义无损的证明。
 
@@ -89,6 +89,6 @@ run 原文与结果 → owner 接受／提交 → 原文投影 + 窗口推进
 ## 实现与验证入口
 
 - [注意力窗口](../../../packages/core/src/context/window/attention-window.ts)、[会话接受与恢复](../../../packages/owner-kernel/src/conversation-manager.ts)：窗口与原文分离、折叠、恢复与幂等投影。
-- [模型循环](../../../packages/core/src/loop/agent-loop.ts)、[运行体装配](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)：发送视图、生命周期、估算校准与手动／自动入口。
+- [请求投影](../../../packages/agent-engine/src/projector.ts)、[模型窗口](../../../packages/core/src/context/model-window.ts)、[运行体装配](../../../packages/orchestrator/src/runtime/session-services.ts)负责发送视图、生命周期、估算校准与手动／自动入口。
 - [段切换](../../../packages/core/src/context/segment/segment-manager.ts)、[段依赖适配](../../../packages/cli/src/serve/segment-deps.ts)：阈值、摘要、失败终态与提交交界。
-- 直接保护性测试见 [window](../../../packages/core/src/context/window/__tests__)、[segment](../../../packages/core/src/context/segment/__tests__) 与[循环切段测试](../../../packages/core/src/loop/__tests__/agent-loop-segment.test.ts)。验证需区分窗口变化、原文不变、失败降级与用户主动 clear，不能只检查摘要字符串。
+- 直接保护性测试见 [window](../../../packages/core/src/context/window/__tests__)、[segment](../../../packages/core/src/context/segment/__tests__) 与[宿主模型作用域测试](../../../packages/runtime-host/src/model-scope.test.ts)。验证需区分窗口变化、原文不变、失败降级与用户主动 clear，不能只检查摘要字符串。

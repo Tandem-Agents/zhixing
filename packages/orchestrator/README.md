@@ -1,6 +1,6 @@
 # @zhixing-ai/orchestrator
 
-Kernel runtime assembly and orchestration for Zhixing, including run-envelope handling, sub-agent lifecycle, task execution, and confirmation integration.
+Zhixing session services, lifecycle hooks, policy and confirmation, subtask orchestration and review. `assembleSession` from `@zhixing-ai/orchestrator/runtime` requires a host-supplied execution port. See [migration from `createAgentRuntime`](https://github.com/Tandem-Agents/zhixing/blob/main/docs/modules/agent-engine/README.md) for the new wiring.
 
 This is an internal runtime component consumed by Zhixing hosts. Its exported subpaths are part of the coordinated Zhixing package set, not a separate orchestration SDK promise.
 

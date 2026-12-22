@@ -13,10 +13,10 @@ ripgrep 路径旨在兼顾搜索性能，Node 路径保证缺少外部命令时�
 `createGrepTool → GrepQuery → createGrepSearchPlan → 执行器资格判断与搜索 → GrepSearchResult → formatGrepToolResult`
 
 - 工具入口规范化输入；计划负责路径检查和 `line-regexp` 编译，执行器不直接消费原始输入。
-- 目录候选统一由 `listGrepCandidateFiles()` 产生，避免两个执行器使用不同 glob 与忽略规则。单文件路径直接进入搜索。
+- 目录候选由 `listGrepCandidateFiles()` 统一生成。宿主提供文件授权检查时，目录候选和显式单文件都要逐个通过读取授权，受阻项跳过。
 - 默认先选 ripgrep，资格检查目前只检查 `rg --version` 是否成功；不可用才选择 Node。选中后的执行结果直接返回，执行失败不会再静默换执行器。
 - Node 直接将候选文件交给共享 `GrepResultCollector`。
-- ripgrep 将共同候选按路径参数分批交给 `rg --json --no-ignore --hidden --crlf --max-count 1`，从 match 事件取得文件路径；随后仍由共享收集器读取文件、解码、匹配并收集上下文，不直接采用 rg 的匹配行或统计作为最终搜索事实。
+- ripgrep 将候选按路径分批交给 `rg --files-with-matches --null --no-ignore --hidden --crlf --max-count 1`。子进程仅报告以 NUL 分隔的命中文件名，去重后交给共享收集器读取、匹配并收集上下文。
 - 收集器统一生成文件、匹配行、上下文、截断元数据和诊断；格式化器统一生成模型文本及结构化展示数据。执行器不返回自定格式的 `ToolResult`。
 
 资格判断的设计要求是“被选中的执行器满足本次查询契约”，不是“命令执行成功就意味着语义正确”。当前 ripgrep 的筛选与共享匹配必须共同接受合同测试，不能把共用收集器当作筛选不会漏项的证明。
@@ -47,9 +47,9 @@ grep 与 glob 应避免文件发现语义分裂，但当前文档不预建共享
 
 采集匹配时即执行结果预算，不先积累无限匹配再裁剪。行级裁剪保留 `truncated/omittedScalars`，与结果级 `truncated` 区分。估算预算不是最终格式化文本长度的精确保证。
 
-- 无匹配为成功空结果，不是错误；预算触发返回部分结果，不是执行失败。
+- 完整搜索无命中时返回成功空结果。预算耗尽时返回部分结果，即使还没有命中，文本和展示数据也标明截断。
 - 非法输入、非法正则、路径不存在、无可用执行器、超时和取消有各自错误分支；工具以 `isError` 返回错误文本。
-- 搜索检查 abort/timeout；ripgrep 使用流式子进程读取并在取消、超时或结束清理时终止子进程。不能将部分结果、超时、取消混为同一终态。
+- 取消和超时信号传给资格检查、候选遍历、授权等待与文件流。ripgrep 退出清理时关闭管道，必要时请求终止子进程并有界等待。
 
 ## 文本与展示分离
 
@@ -61,10 +61,9 @@ grep 与 glob 应避免文件发现语义分裂，但当前文档不预建共享
 
 ## 已核实的实现边界
 
-- 解码器无 BOM 时直接按 UTF-8 非严格解码，二进制判断只检查解码文本中的 NUL；尚不能保证所有合同外编码都被识别并拒绝。
-- 收集器仍整份 `readFile` 并拆分逻辑行，行展示与结果预算不等于单文件读取内存上限，也不是每一步都可立即取消。
-- 空结果格式化固定输出无匹配提示；若扫描预算已触发但尚未收集到命中，结果级截断仍在 artifact 中，却不会出现在该文本提示。有效要求仍是让模型知道结果不完整。
-- 候选共享、统一格式化与已收集结果排序已经落地；它们不自动证明所有跨平台输入、ripgrep 预筛选及异常分支均符合合同。
+- 收集器按块解码，保留有限的上下文行。无 BOM 时采用非严格 UTF-8 解码。发现 NUL 时丢弃该文件已收集的结果，即使 NUL 出现在最后一块。其他非文本编码未必能识别。
+- 单行缓冲阈值为 4,194,304 个 UTF-16 代码单元。普通短字面量可保留跨块重叠继续匹配超长行。需整行匹配的正则遇到超限行会记录诊断并标明搜索截断。
+- ripgrep 先筛文件，再由收集器复查。候选发现、预筛结果和截断位置都会影响最终命中集合。
 
 ## 实现与维护依据
 
@@ -73,4 +72,4 @@ grep 与 glob 应避免文件发现语义分裂，但当前文档不预建共享
 - [候选策略](../../../packages/tools-builtin/src/grep/candidate-files.ts)、[ripgrep 执行器](../../../packages/tools-builtin/src/grep/ripgrep-executor.ts)、[Node 执行器](../../../packages/tools-builtin/src/grep/node-executor.ts)。
 - [收集器](../../../packages/tools-builtin/src/grep/collector.ts)、[文本语义](../../../packages/tools-builtin/src/grep/text.ts)、[正则编译](../../../packages/tools-builtin/src/grep/line-regexp.ts)、[格式化器](../../../packages/tools-builtin/src/grep/format.ts)。
 
-回归应锁搜索合同而非 rg 人类可读输出：同一 fixture 检查两条执行路径、三种输出、路径/行/编码/正则/候选、预算及异常，并核对展示隔离。已有入口为 `grep-core.test.ts`、`grep-executors.test.ts`、`grep.test.ts`；验证 ripgrep 路径需确认测试进程实际可启动 rg，只有 fallback 通过不能替代该证据。历史绿灯不代表上述实现差异已经闭合。
+用 `grep-core.test.ts`、`grep-executors.test.ts` 和 `grep.test.ts` 核对两条执行路径、三种输出、路径、编码、正则、候选、预算、异常与展示隔离。验证 ripgrep 路径时确认测试进程能启动 `rg`，并以共同搜索合同判断结果。

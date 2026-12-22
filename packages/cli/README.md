@@ -191,6 +191,10 @@ zz logs policy
 
 **升级到新版本**：步骤相同，第 3 步改为安装选定的新版本 `npm install -g zhixing@<新版本号>`；要安装最新版本，可以用 `zhixing@latest`。不支持在已运行新版本后降级。
 
+**从旧运行核心升级时**，先等在途任务结束，再按上面的步骤逐台停机。配对设备都升级到同一版本后再恢复派发。保留原数据目录。未开始的旧任务要等原指派确认作废后才能重新分配。已封存的结果只补交，已提交的结果直接读取。执行设备暂时失联时，请先恢复连接，避免重复交办。
+
+如果对话提示“运行结果待确认”，先检查文件、命令或外部服务的实际结果，再在原对话输入 `/resolve`。结束本轮会保留已经发生的操作。只有确定旧操作无法再写入时，才选择核实写者已停，这只解除冲突保护，结果仍待核实。仅在能接受重复效果时选择重新执行。
+
 **卸载但保留数据**（数据保留在 `ZHIXING_HOME`，默认是 `~/.zhixing`）：
 
 1. 停用应用：
@@ -251,7 +255,7 @@ zz logs policy
 
 ## 从源码运行
 
-用户通过 npm 安装 `zhixing`。如需从源码构建和运行，请阅读[开发与贡献指南](https://github.com/Tandem-Agents/zhixing/blob/main/CONTRIBUTING.md)。其余 `@zhixing-ai/*` 包是内部组件，不承诺作为独立 SDK 保持稳定。
+用户通过 npm 安装 `zhixing`。如需从源码构建和运行，请阅读[开发与贡献指南](https://github.com/Tandem-Agents/zhixing/blob/main/CONTRIBUTING.md)。如需在自己的应用中驱动模型和工具，可以单独使用 [`@zhixing-ai/agent-engine`](https://github.com/Tandem-Agents/zhixing/blob/main/packages/agent-engine/README.md)。旧接口使用者请看[迁移指南](https://github.com/Tandem-Agents/zhixing/blob/main/docs/modules/agent-engine/README.md)。其余 `@zhixing-ai/*` 包随知行协同发布，不承诺作为独立 SDK 保持稳定。
 
 ## 相关文档
 

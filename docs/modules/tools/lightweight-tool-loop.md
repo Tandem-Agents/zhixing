@@ -2,7 +2,7 @@
 
 ## 定位与取舍
 
-轻量工具循环供程序发起的小型任务使用：调用方给定目标、工具和轮数上限，模型自主选择调用顺序，程序接收经过校验的结构化结果。它避免 MCP 接入、工作场景创建等场景各自实现一套决策循环。
+`runTextActions` 让程序用只提供文本完成的模型做有限步工具任务。宿主把每次 JSON 决定转换成 `AgentEngine` 的调用提议或最终答案。引擎统一处理 Schema、授权、调度、重试和取消。
 
 ### 与其他 LLM 使用形态的关系
 
@@ -19,13 +19,13 @@
 
 ## 合同与职责
 
-入口为 `@zhixing-ai/core/tool-loop` 的 `runToolLoop(spec, deps, signal)`，不依赖具体 Provider、MCP 或工作场景业务。
+从 `@zhixing-ai/runtime-host/text-actions` 导入 `runTextActions(spec, deps, signal?)`。下列类型从 `@zhixing-ai/core/types` 导入。业务包可依赖 `RunTextActions` 函数类型，由宿主注入实现。
 
 | 合同 | 责任 |
 |---|---|
-| `ToolLoopTool` | 名称、描述、输入 Schema 与 `run(input, signal)`；名称唯一由调用方保证 |
-| `ToolLoopSpec` | `goal`、工具集、`maxRounds` 和 `parseFinal`；目标只含模型完成任务需要的信息 |
-| `ToolLoopDeps.complete` | 注入文本完成能力；框架拼装多轮提示，不要求 Provider 原生工具调用 |
+| `TextAction` | 唯一名称、描述、输入 Schema 与 `run(input, signal)`。只有确实只读的操作才标记 `readOnly`，需要确认时提供 `confirm(input, signal)` |
+| `TextActionRequest<R>` | `goal`、`tools`、`maxRounds` 和 `parseFinal` |
+| `TextCompletion` | 注入 `complete` 或同时提供 `consumeComplete`，后者在受控调用内消费响应 |
 | `parseFinal` | 校验业务结果，返回通过或拒绝理由；拒绝回灌下一轮，不能把模型自行声明当作验证 |
 | `onProgress` | 报告轮次及 deciding/calling；文案由场景翻译，同步回调异常被忽略，不影响循环 |
 
@@ -35,34 +35,23 @@
 
 每轮请求由目标、工具描述及 Schema、JSON 决策格式和此前历史组成。模型输出 `{"call":{"tool":"名称","input":{}}}` 或 `{"final":...}`；框架用 core 的 `extractJsonObject` 提取 JSON。当前同时出现两者时优先 final，不是严格互斥校验。
 
-1. 无法解析时回灌格式提示；未知工具回灌可用名称，继续下一轮。
-2. 每轮至多执行一个工具，真实结果或工具抛出的错误回灌历史。工具失败不是框架 error；调用方负责验证参数，`inputSchema` 当前只进入提示词，框架不执行通用 Schema 校验。
-3. final 经 `parseFinal` 通过后返回 `done`，包含结果与轮次；拒绝则回灌原因，消耗一轮后重试。
-4. 达到 `maxRounds` 仍未通过时返回 `exhausted`；`complete` 抛错返回 `error`。调用方应提供有效有限轮数；轮数上限不等于单次调用或整次任务的时间上限。
-
-`done`、`exhausted`、`error` 是正常结果协议，不是所有异常都会被包装的保证：`parseFinal` 当前不在 try/catch 中，其抛错会直接拒绝 Promise，场景应按合同返回拒绝结果。
-
-历史保留本次循环的全部已积累条目；成功工具调用的输入和返回分别截断到 4,000 字符。当前没有“仅保留最近历史”、统一总 prompt 上限或历史摘要，错误及拒绝理由也不受该单条截断逻辑保护。不能把有限轮数说成完整 token 预算。
+1. 每次模型请求占用一轮，包括格式修正和最终结果被拒后的重试。每轮至多调用一个工具，只有形如对象的输入才形成提议。工具名和参数经引擎检查，错误可反馈给模型。
+2. 提供 `confirm` 的工具在参数校验后等待确认，票据限时五分钟，仅在当前进程有效。场景负责核对真实目标和保护单次写入。用户拒绝、超时或取消均不授权执行。
+3. `parseFinal` 通过后返回 `{ kind: "done", result, rounds }`。轮数耗尽返回 `exhausted`，调用故障返回 `error`。调用记录、结果和纠错信息逐条截取前 4,000 个字符，超长加截断标记。轮数不能代替整次任务的 token 和时长限制。
 
 ## 取消与副作用
 
-框架向 `complete` 与 `tool.run` 传递 signal，在轮首、完成模型请求后、执行工具前及工具成功返回后检查取消。它没有中止竞争或统一超时，不响应 signal 的在途依赖仍可能继续；不能承诺调用取消立即终止底层模型或工具。
-
-工具抛错后先回灌，下轮才检查取消；若恰在末轮，可能返回 exhausted。场景不能仅依赖结果 kind 判定用户取消。通用循环不会撤销已经发生的副作用。
-
-注入写工具时，场景须在执行前取得用户确认，提供单次性或幂等保护，并将取消作为明确结果处理；不得因模型重试而重复执行，也不得把取消变成另一条写入路径。通用循环不替代产品用例、权限、资源或持久化提交边界。
+外部 signal 经宿主转为取消命令，模型、确认和工具也接收关联信号。依赖可能仍在收尾，取消不撤销已发生的效果。变更工具抛错时停止后续尝试。检查 `TextActionOutcome<R>` 的 `error` 分支，若 `uncertain: true`，先到业务端核实，不能盲目再写。
 
 ## 当前消费者
 
 - **MCP 搜索引导**：CLI 配置命令将 main 角色的宿主 `llmComplete` 注入 `mcp-discovery`。场景工具维护真实搜索结果集合，`parseChoices` 拒绝不在集合中的包名及超过五项的候选；这不证明模型写出的摘要和推荐理由都正确。选择后的配置提取由另一阶段处理，不由通用循环完成。业务正文见 [MCP 接入与管理](../mcp/onboarding-and-management.md)。
 - **工作场景智能创建**：终端应用将 main 角色的宿主文本调用注入 `runWorksceneCreateAssist`。场景负责澄清、创建前确认、已创建结果保护及取消处理，真实写入走工作场景用例；不是另一个常驻 Agent。业务正文见[工作场景管理](../workscene/management.md)。
 
-两条路径通过管理接口调用宿主，不再由 CLI 直接持有旧 `AgentRuntime.callText` 接线。通用原语只要求文本完成端口；模型角色与连接规则由[模型角色](../providers/model-roles.md)负责。客户端停止等待、循环放弃结果与宿主取消请求是不同边界，不能仅凭 signal 参数存在就宣称贯通取消。
-
-当前提供串行工具调用、文本 JSON 决策、固定轮数与结构化步骤进度；没有并行工具、token 流、原生 tool_use 转换、置信度终止或历史摘要能力。
+模型角色与连接规则见[模型角色](../providers/model-roles.md)。
 
 ## 实现与核对入口
 
-- [循环实现](../../../packages/core/src/tool-loop/run.ts)、[合同类型](../../../packages/core/src/tool-loop/types.ts)、[JSON 提取](../../../packages/core/src/json.ts)、[直接测试](../../../packages/core/src/tool-loop/__tests__/run.test.ts)。核对多轮调用、真实结果回灌、final 拒绝纠正、轮数耗尽及工具错误与模型错误的区别。
+- [文本适配](../../../packages/runtime-host/src/text-actions.ts)、[合同](../../../packages/core/src/types/text-actions.ts)、[直接测试](../../../packages/runtime-host/src/text-actions.test.ts)
 - [MCP 场景](../../../packages/core/src/mcp-management/discovery.ts)、[配置命令接线](../../../packages/cli/src/runtime/configuration-application.ts)。
 - [工作场景创建](../../../packages/cli/src/runtime/workscene-create-assist.ts)、[终端接线](../../../packages/cli/src/terminal/application.ts)。场景测试另负责事实集合、确认、取消和已完成副作用的处理，不能只用循环 mock 证明业务安全。

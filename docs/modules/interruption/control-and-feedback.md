@@ -70,7 +70,7 @@ Host 停止不是用户取消的别名：当前 HostStopLifecycle 关闭准入�
 
 取消请求受理、执行停止、权威终态、消息送达是不同事实。取消反馈必须来自相应事实，不能提前回“成功”后丢弃 cleanup。完整消息日志与投递耐久性不由 formatter 保证。
 
-reason 语义保持一致，格式留在表面：主动取消表示用户控制；idle-timeout 表示流无新 chunk；parent-abort 展示可追溯根因；external 按已知 origin 解释、未知兜底。中文渠道 formatter 与英文 serializer 各自负责形式，不为少量分支构建通用国际化框架。serializer 的 message 可按根因解释，detail 保留原始嵌套结构。
+reason 语义保持一致，格式留在表面：主动取消表示用户控制；idle-timeout 表示流持续没有有效进展；parent-abort 展示可追溯根因；external 按已知 origin 解释、未知兜底。中文渠道 formatter 与英文 serializer 各自负责形式，不为少量分支构建通用国际化框架。serializer 的 message 可按根因解释，detail 保留原始嵌套结构。
 
 当前 [RPC 事件投影](../../../packages/rpc/src/session-events.ts)通过 session.event 转发 interrupt:warn／interrupt:fired；交互 N 的[过程投影](../../../packages/cli/src/terminal/process-projection.ts)消费对应主运行事件并更新有限状态，U 统一显示。文本入口的追加式结果由其输出适配负责。旧状态条倒计时和 render.ts 的 run 装配已退役，不能把它们的存在作为当前提示完整性的证明；及时预警、明确中止与真实终态反馈仍须沿新链核对。
 

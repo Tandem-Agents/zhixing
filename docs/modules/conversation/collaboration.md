@@ -109,7 +109,7 @@
 
 [Conversation 应用](../../../packages/core/src/conversation/application.ts)提供目录、历史和运行准入，[准入适配](../../../packages/owner-kernel/src/conversation-agent-turn-admission.ts)连接耐久接纳链。内部跨会话通信通过 `conversation` 工具与 `conversation.communication` 网格传输接入；外部本机程序通过原生 `zz conversation` 子命令、设备本地 RPC `conversation.program.{list,new,read,send,result}` 与每节点单例窄 Mesh 服务 `conversation.program`（`op: "entry"` 由当值主控协调、`op: "owned"` 由当值主控单跳派发至本机对话权威；纯表面节点仅对该五项窄切换，纯执行节点在主控离线时仍保有对本机已证 `current` `local-*` 对话的目录与读写自治）接入同一 `ProgramConversationApplication` 窄端口。
 
-实现贯通内置技能、工具绑定、外部原生 CLI 以及 Conversation／Owner 和[模型循环](../../../packages/core/src/loop/agent-loop.ts)之间的 Run 内追加输入、双向独立程序 Run 隔离及其记录、迁主基底收据对账与恢复。保持同一条生产处理链，不另建通信执行引擎或结果存储；现有实现不符合上述职责时在所属层修正，不在工具或命令层叠加旁路。
+实现贯通内置技能、工具绑定、外部原生 CLI 以及 Conversation／Owner 和[引擎输入适配](../../../packages/runtime-host/src/engine-input.ts)之间的 Run 内追加输入、双向独立程序 Run 隔离及其记录、迁主基底收据对账与恢复。保持同一条生产处理链，不另建通信执行引擎或结果存储；现有实现不符合上述职责时在所属层修正，不在工具或命令层叠加旁路。
 
 不将现有专用任务交接流程改名为通用通信，也不搬入其业务规则。其他模块可以消费通信能力，但通信层不依赖它们；本设计不要求重写或淘汰这些模块。是否合作、如何合作与何时完成，始终留在通信层之外。
 

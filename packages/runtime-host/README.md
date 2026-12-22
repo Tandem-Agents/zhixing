@@ -1,6 +1,8 @@
 # @zhixing-ai/runtime-host
 
-Generic AgentRuntime assembly for Zhixing, with frozen runtime projections and adapters between Kernel runs and conversation ownership.
+Bind the model, tools and execution authority with `createRuntimeExecution`. `RuntimeHost` assembles Zhixing sessions from frozen projections. Its adapters map engine events and terminals to the owning conversation or job.
+
+Import `runTextActions` from `@zhixing-ai/runtime-host/text-actions` for bounded JSON decisions. See [host integration and migration](https://github.com/Tandem-Agents/zhixing/blob/main/docs/modules/agent-engine/README.md) for the shared engine and recovery boundary.
 
 This is an internal host component used by Zhixing's production runtime shapes. It is not a standalone application host or an independently supported SDK.
 

@@ -17,7 +17,7 @@
 | `openai-compatible` · DeepSeek | `off/on` 写 `thinking.type`；`effort` 额外写 `reasoning_effort` 原值 |
 | `openai-compatible` · Qwen | `off/on` 写 `enable_thinking`；`budget` 额外写 `thinking_budget` |
 | `openai-compatible` · GLM / Kimi | `off/on` 写 `thinking.type`；不支持的形态不臆造发送 |
-| `anthropic-messages` · Anthropic | 按模型声明支持 `effort`（Claude 4.7 自适应/强度）与 `budget`（`enabled + budget_tokens`）及 `off`；带签名历史按来源隔离保真重传，见 [Anthropic 适配](anthropic-adapter.md) |
+| `anthropic-messages` · Anthropic | 按模型能力选择手动预算或自适应思考，`off` 省略思考参数。各模式的请求字段及同源签名和不透明数据的重传规则见 [Anthropic 适配](anthropic-adapter.md) |
 | `openai-responses` | `reasoning.effort` + `reasoning.encrypted_content`（同来源同协议窄发送视图前缀保真，跨连接/改址不转发） |
 | `google-interactions` | `thinking_level` / `thinking_budget` 与无状态 `thought` step（同来源重传，跨源隔离） |
 | `none` 或不匹配形态 | 不生成思考参数 |

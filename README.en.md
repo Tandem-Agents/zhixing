@@ -71,7 +71,7 @@ Once the checklist is ready, say, “The movers now arrive at 4 pm. Update the s
 | Collaborate with another agent or local program | [Send a message and retrieve the reply](packages/cli/README.md#与其他智能体和程序协作) (in Chinese) |
 | See all interactive commands | `/help` |
 
-In the main conversation, `/exit` closes the interface and leaves Zhixing running in the background. To stop the service, run `zz stop` in a shell. For device pairing, backup, and recovery, see the [user guide](packages/cli/README.md) (in Chinese).
+In the main conversation, `/exit` closes the interface and leaves Zhixing running in the background. To stop the service, run `zz stop` in a shell. Before upgrading, follow the [maintenance stop procedure](packages/cli/README.md#升级与卸载). For device pairing, backup, and recovery, see the [user guide](packages/cli/README.md) (in Chinese).
 
 ## Data and permissions
 
@@ -85,6 +85,7 @@ See the [security policy](SECURITY.md). Please [report vulnerabilities privately
 
 - Run `zz doctor` first. If you need to [open an issue](https://github.com/Tandem-Agents/zhixing/issues), include the output of `zz --version` and steps to reproduce the problem with sensitive details removed.
 - Explore the [product direction](docs/product/direction.md) and [architecture](docs/architecture/overview.md) (in Chinese).
+- Embed the [standalone agent engine](packages/agent-engine/README.md) or [migrate an existing integration](docs/modules/agent-engine/README.md) (in Chinese).
 - To contribute, read the [contributing guide](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md).
 
 ---

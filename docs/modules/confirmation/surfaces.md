@@ -21,9 +21,9 @@
 | 始终允许，全局 | `allow-global`，跨上下文 |
 | 拒绝并说明原因 | `deny-with-reason`，映射为 `deny.reason` |
 
-持久选项只在有建议模式且未命中 `bypassImmune`、未要求逐次显式确认时生成；否则只保留本次允许与拒绝。模式优先选子命令通配，再选可执行命令通配，最后候选兜底；这是授权粒度，不保证通配模式本身排除了所有危险参数，安全底线仍须独立评估。`allow-session` 类型保留但常规面板不生成，因为其内存作用域不是用户感知的对话生命周期。
+只有答复路径支持持久授权、有建议模式、未命中 `bypassImmune` 且无需逐次显式确认时，才提供“始终允许”。[远端第一方确认](../../../packages/cli/src/serve/remote-first-party-confirmation-broker.ts)不接受持久授权或改参。建议模式优先选子命令通配，再选可执行命令通配，最后用候选兜底。安全底线仍按实际操作检查。常规面板不生成仅内存有效的 `allow-session`。
 
-[权限适配](../../../packages/cli/src/terminal/confirmation.ts)从真实请求构造通用选择页，[U 根](../../../packages/terminal-ui/src/root.tsx)处理输入，N 关联请求与回执。选项只来自权威能力，持久授权增加后果说明与独立确认；拒绝项可补充理由。无法完整展示时禁用允许，不默认继续。
+[终端适配](../../../packages/cli/src/terminal/confirmation.ts)从请求构造选择页，由[终端根](../../../packages/terminal-ui/src/root.tsx)处理输入。只展示请求中受支持的允许选项，持久授权另有后果说明和二次确认。终端保留直接拒绝入口，用户也可选“拒绝并说明原因”。无法完整展示时禁用允许。
 
 Esc／返回与 Ctrl+C 等用户取消须按真实动作保留语义：通用页面消失不是同意；拒绝与 cancelled 不得互换。当前适配将退出确认映射为 deny，将显式 cancelled 映射为 user-ctrl-c；Ctrl+D 与其他取消原因须有独立输入与回程证据，不能沿用退休 renderer 的结论。补充输入和二次确认的返回行为见[选择模块](../cli/selection.md)。
 
@@ -33,9 +33,11 @@ CLI 通过 [RpcConfirmationBroker](../../../packages/cli/src/runtime/rpc-confirm
 
 ## RPC 可见性、应答与重放
 
-[ConfirmationBridge](../../../packages/rpc/src/confirmation-bridge.ts)统一投影 pending／resolved；[方法层](../../../packages/server/src/rpc/methods/confirmation.ts)处理 list／resolve。会话列表按 observer 过滤，无会话请求的列表查询按发起身份匹配；通知另有边界：有会话时按 observer 推送，无会话时向宿主所有已认证、未关闭连接发送 pending 摘要和 resolved 通知。完整可执行请求仅附给已认证、loopback 且匹配发起身份的连接；不能把列表过滤等同于摘要通知隔离。
+[ConfirmationBridge](../../../packages/rpc/src/confirmation-bridge.ts)推送 `pending` 和 `resolved`，[RPC 方法](../../../packages/server/src/rpc/methods/confirmation.ts)处理 `list` 和 `resolve`。普通会话按观察关系筛选列表与通知。无会话请求按发起身份筛选列表，摘要及解决通知则发给宿主所有已认证且未关闭的连接。完整请求只交给已认证、经 loopback 接入且匹配发起身份的连接。
 
-活跃请求只允许匹配原始 RPC 发起身份的连接应答：请求来源须为 rpc，且 `turnOrigin.triggeredBy` 等于当前连接 ID 或其 `surfacePrincipal`。仅有 observer 身份不可代答；若来源绑定的是稳定 `surfacePrincipal`，连接变化本身不撤销匹配资格。已认证且 loopback 的本机面支持 allow-once、deny、allow-session、allow-context、allow-global，以及仅限 user-ctrl-c／user-ctrl-d 原因的 cancelled；其他 RPC 面仅支持 allow-once／deny。本机用户取消保留取消原因，不转换成拒绝或允许；内部取消原因、expired 与 edit-then-allow 均不能通过该入口提交。持久决定还校验 pattern 结构。不能用“经 RPC 就禁止持久授权”概括当前信任模型。
+活跃请求只允许原 RPC 发起面应答，`turnOrigin.triggeredBy` 须匹配连接 ID 或 `surfacePrincipal`。若绑定稳定的 `surfacePrincipal`，换连接后仍可按该身份校验。工作场景接续请求的查询与应答还须核实委托来源有效。当前连接须观察该场景会话，或以匹配的原身份观察来源会话。旁观权限本身不授予应答权。
+
+RPC 方法按接入面限制决定类型。已认证的本机 loopback 连接可以提交 `allow-once`、`deny`、带合法模式的 `allow-session`、`allow-context`、`allow-global`，以及原因限于 `user-ctrl-c` 或 `user-ctrl-d` 的 `cancelled`。其他 RPC 面仅支持 `allow-once` 和 `deny`。RPC 不接受内部取消原因、`expired` 或 `edit-then-allow`。具体授权范围仍受原请求和执行端能力约束。
 
 耐久对话请求已出内存索引时，可携 conversationId、requestId 和同一完整决定重放：answered 记录摘要一致返回成功，不再次执行；不一致返回 decision-conflict；其他终态或无记录返回 already-resolved-or-not-found。此只读结果重放不要求原 connectionId，不等于新连接取得未解决请求的应答权。
 

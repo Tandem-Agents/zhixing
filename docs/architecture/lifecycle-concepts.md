@@ -8,11 +8,11 @@
 
 Turn 是模型—工具循环中的一轮：一次模型调用及其请求的工具执行。工具结果回灌后，下一次模型调用属于下一轮；因此，一条用户消息可以引发多个 Turn，并非“一条用户消息就是一轮”。
 
-正常情况下，请求的工具全部执行完成后结束本轮；未请求工具时，随最终回复结束。中断或错误可能提前终止，不能把清理未执行工具所生成的协议占位结果当作工具已执行。`turn_complete` 标示循环的轮边界，`turnCount` 不是用户消息数，也不是 Provider 的重试次数。
+正常情况下，本轮所有工具调用都有结算记录后结束本轮；未请求工具时，随最终回复结束。中断或错误可能提前终止，不能把清理未执行工具所生成的协议占位结果当作工具已执行。宿主投影的 `turn_complete` 标示轮边界，`turnCount` 不是用户消息数，也不是 Provider 的重试次数。
 
 ### Run（运行）
 
-Run 是一次输入引发的完整智能执行；主对话中对应一次 `runtime.run()`，通常是一条用户消息的完整往返，内部驱动连续的 Turn，直到最终回复、中断、错误或运行限制使其终止，并返回运行结果、收束本次资源。
+Run 从初始输入被接纳开始，期间可并入补充输入，直到引擎封存终态。确认等待、写者接手和进程重启都可能发生在同一 Run 内。宿主重建执行实例时仍沿用原运行身份。
 
 Run 的执行结束不等于结果已被会话 owner 权威接受或耐久提交；执行、接受与持久化不能混为同一边界。模型调用也不都构成独立 Run，例如段摘要调用服务于上下文重构，不是新的一次用户往返。
 
@@ -41,4 +41,4 @@ Run 的执行结束不等于结果已被会话 owner 权威接受或耐久提交
 
 注册单位是运行体实例，触发单位是窗口或 Run；订阅集合在装配时确定，不因每次触发重新注册。上述边界提供介入机会，不承诺自动学习等额外能力，也不赋予钩子越过 owner 提交权威状态的权限。同一职责应由统一入口承接，不保留语义重复的新旧路径。
 
-钩子机制见[运行体生命周期钩子](../modules/conversation/runtime-lifecycle.md)。生产边界可核对[模型—工具循环](../../packages/core/src/loop/agent-loop.ts)、[运行体生命周期](../../packages/orchestrator/src/runtime/create-agent-runtime.ts)与[注意力窗口](../../packages/core/src/context/window/attention-window.ts)。
+钩子机制见[运行体生命周期钩子](../modules/conversation/runtime-lifecycle.md)。生产边界可核对[模型—工具循环](../../packages/agent-engine/src/step-driver.ts)、[运行体生命周期](../../packages/orchestrator/src/runtime/session-services.ts)与[注意力窗口](../../packages/core/src/context/window/attention-window.ts)。

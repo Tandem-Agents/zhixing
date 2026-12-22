@@ -69,7 +69,7 @@ zz
 | 让其他智能体或本机程序参与协作 | 向指定对话[发送消息并取回答复](packages/cli/README.md#与其他智能体和程序协作) |
 | 查看全部交互命令 | `/help` |
 
-在主对话中输入 `/exit` 后，界面关闭，知行仍在后台运行。要停止服务，请在命令行运行 `zz stop`。设备配对、备份与恢复等操作见[使用指南](packages/cli/README.md)。
+在主对话中输入 `/exit` 后，界面关闭，知行仍在后台运行。要停止服务，请在命令行运行 `zz stop`。升级前请先[安全停机](packages/cli/README.md#升级与卸载)。设备配对、备份与恢复等操作见[使用指南](packages/cli/README.md)。
 
 ## 数据与权限
 
@@ -83,6 +83,7 @@ zz
 
 - 遇到问题，先运行 `zz doctor`。如需[提交 Issue](https://github.com/Tandem-Agents/zhixing/issues)，请附上 `zz --version` 的输出和脱敏后的复现步骤。
 - 了解知行的[产品方向](docs/product/direction.md)和[架构设计](docs/architecture/overview.md)。
+- 在自己的程序里运行模型和工具，见[独立引擎示例](packages/agent-engine/README.md)和[旧接口迁移指南](docs/modules/agent-engine/README.md)。
 - 参与开发前，请阅读[贡献指南](CONTRIBUTING.md)和[行为准则](CODE_OF_CONDUCT.md)。
 
 ---

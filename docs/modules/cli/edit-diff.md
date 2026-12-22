@@ -19,7 +19,7 @@
 - artifact 最多保存 1,000 行；保存截断后仍遍历 patch 统计增删总数，以 `changeStats: exact` 与 `truncated` 区分完整计数和不完整片段。
 - 工具仍返回短 `content`；`presentation` 只携带结构化 artifact，不携带终端 ANSI。
 
-`trackMessages` 从 tool_end 只提取工具 id、content 和 isError 形成模型／历史消息，不将 presentation 写入这些消息。公开 session delta 经 `stripPresentationFromAgentYield` 去掉 presentation，保留其余事件与结果字段；默认跨接入面不应负担本地 diff 展示数据。其它持久化或传输边界也必须守住展示与协议事实分离，不能仅靠某个 CLI 消费者自觉忽略。
+宿主从已结算的调用投影模型和历史消息，保留内容、错误状态及可用的原件引用。`presentation` 只用于显示。公开 session delta 经 `stripPresentationFromAgentYield` 去掉该字段。
 
 新交互终端通过 bounded-v1 协商接收有界 file-diff／subagent 展示投影；默认 observer、模型结果及持久 transcript 仍不含 presentation。增强投影复用既有会话流及 current-anchor 责任，不另建 artifact 查询事实源。
 
@@ -41,4 +41,4 @@ N 验证 artifact 身份与容量后生成过程／差异文本，U 在统一正
 
 必须分别验证生成、隔离、渲染和生产接入：新增／覆盖／替换、空行与行尾、重复行、中文、无变化、大输入的未知统计与片段截断；模型消息和默认 delta 无 presentation；无颜色、长行、窄屏及摘要退化；最后沿真实 REPL 的工具结果到渲染器证明 artifact 可达。不能用人工构造 renderer 输入代替生产接入证明。
 
-实现入口：[差异生成](../../../packages/tools-builtin/src/file-diff.ts)、[消息投影](../../../packages/orchestrator/src/runtime/track-messages.ts)、[公开事件剥离](../../../packages/core/src/loop/presentation.ts)、[RPC 流](../../../packages/rpc/src/session-turn-stream.ts)、[会话控制器](../../../packages/cli/src/runtime/conversation-controller.ts)、[过程投影](../../../packages/cli/src/terminal/process-projection.ts)、[diff 格式](../../../packages/cli/src/terminal/process-presentation.ts)。
+实现入口：[差异生成](../../../packages/tools-builtin/src/file-diff.ts)、[消息投影](../../../packages/runtime-host/src/engine-transcript.ts)、[公开事件剥离](../../../packages/core/src/types/run-presentation.ts)、[RPC 流](../../../packages/rpc/src/session-turn-stream.ts)、[会话控制器](../../../packages/cli/src/runtime/conversation-controller.ts)、[过程投影](../../../packages/cli/src/terminal/process-projection.ts)、[diff 格式](../../../packages/cli/src/terminal/process-presentation.ts)。

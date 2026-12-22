@@ -18,7 +18,7 @@
 
 ## 能力检查与失败边界
 
-Runtime 装配当前模型的输入能力，Agent Loop 在调用模型前执行 `validateMessagesAgainstInputCapabilities`；检查包含历史在内的实际消息，而不只看本次是否附图。模型目录声明与用户覆盖共同决定能力，用户覆盖优先；未声明图片支持时默认不支持。
+宿主按模型目录与用户覆盖设置解析输入能力。新运行先用 `validatePreSendCompatibility` 检查含历史的消息。引擎投影与模型端口还会检查实际要发送的模态及编码能力。用户显式设置优先，未声明图片能力时默认不支持。
 
 当前检查维度是图片。发现模型不支持图片时返回明确错误，提示更换支持图片的模型或移除图片；Provider 不负责猜测文件路径，也不能把图片悄悄改成文本。消息可被协议接收不等于已通过模型能力检查，更不等于运行成功。
 
@@ -36,4 +36,4 @@ Runtime 装配当前模型的输入能力，Agent Loop 在调用模型前执行 
 
 验证应覆盖正文保真、图文顺序、图片消息转换、文本投影不代替完整输入、协议拒绝非法 part、模型能力拒绝以及历史含图的检查。接入面测试还须证明实际提交的是 parts 而非 chip 字面文本；仅 UI 展示正确不能证明材料已到达模型。
 
-实现入口：[输入类型与转换](../../../packages/core/src/types/user-input.ts)、[协议校验](../../../packages/core/src/protocol/values.ts)、[Owner 接收](../../../packages/owner-kernel/src/conversation-assignment.ts)、[Agent Loop](../../../packages/core/src/loop/agent-loop.ts)、[Runtime 装配](../../../packages/orchestrator/src/runtime/create-agent-runtime.ts)。
+实现入口：[输入类型与转换](../../../packages/core/src/types/user-input.ts)、[协议校验](../../../packages/core/src/protocol/values.ts)、[Owner 接收](../../../packages/owner-kernel/src/conversation-assignment.ts)、[宿主预检](../../../packages/runtime-host/src/host-execution.ts)、[模型端口](../../../packages/providers/src/model-port.ts)。

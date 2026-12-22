@@ -1,6 +1,8 @@
 # @zhixing-ai/core
 
-Core runtime and domain contracts for Zhixing, including the agent loop, event model, tool pipeline, security primitives, and durable domain boundaries.
+Zhixing domain contracts, events, context windows, tool definitions, security primitives and durable application state. [AgentEngine](https://github.com/Tandem-Agents/zhixing/blob/main/packages/agent-engine/README.md) drives the model and tool loop.
+
+The `@zhixing-ai/core/loop` and `@zhixing-ai/core/tool-loop` entries have been removed. Follow the [migration guide](https://github.com/Tandem-Agents/zhixing/blob/main/docs/modules/agent-engine/README.md) for replacement APIs and type imports.
 
 This is a foundational implementation package consumed by other Zhixing packages. Its exported subpaths support the coordinated Zhixing release and are not a separate general-purpose SDK stability promise.
 
