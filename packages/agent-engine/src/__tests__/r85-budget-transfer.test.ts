@@ -122,3 +122,38 @@ it.each([false, true])("retains the original charge across promotion and takeove
     await parent.waitForTerminal();
   } finally { childGate.release(); parentGate.release(); }
 }, 18_000);
+
+it.each([5, 8])("transfers only the unused part of a slice while the child is reporting %i", async reported => {
+  const rootDir = await createTempDir("live-transfer");
+  const parentGate = gate(), childGate = gate();
+  const budgetLease = new InMemoryBudgetLease({ leaseId: "pool", maxTotalTokens: 10 });
+  const modelPort: ModelPort = {
+    canContinue: () => false,
+    async countInputTokensUpperBound({ runId }) { if (runId === "p") await parentGate.pause(); return 3; },
+    async *stream() {
+      yield { type: "turn_end", stopReason: "end_turn", usage: {
+        ...usage, totalInputTokens: reported - 2, cacheReadTokens: reported - 5,
+      } };
+      await childGate.pause();
+    },
+  };
+  const open = () => createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort });
+  const owner = open();
+  const parent = await owner.open("p", { ...spec, governance: { budgetLease } }, "p");
+  try {
+    await parentGate.entered;
+    const child = await owner.spawnSubRun!("p", { runId: "c", input: "c", budgetSlice: { maxTotalTokens: 10 } }, "c");
+    await childGate.entered;
+    const transfer = { parentRunId: "p", childRunId: "c", controllerId: "job", transferId: "move" };
+    const receipt = await open().detachSubRun!(transfer);
+    expect(receipt).toMatchObject({ detached: true, transferredTokens: 10 - reported });
+    expect(await open().detachSubRun!(transfer)).toEqual(receipt);
+    await owner.submit("p", "stop", { type: "cancel" });
+    childGate.release();
+    expect((await child.waitForTerminal()).status).toBe("completed");
+  } finally {
+    childGate.release();
+    parentGate.release();
+    await parent.waitForTerminal();
+  }
+}, 12_000);

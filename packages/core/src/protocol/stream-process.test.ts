@@ -1,6 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { FileArtifactStore } from '../authority/artifact-store.js';
 import { projectSessionEvent, type SessionEventProjection } from '../types/agent-events.js';
 import { prepareStreamDataPayload, readStreamDisplayPayload, validateSessionEventProjection } from './stream.js';
@@ -8,6 +6,9 @@ import { stripPresentationFromAgentYield } from '../types/run-presentation.js';
 import { errorCauseSummary } from '../resilience/classify.js';
 import { createTempDir } from '@zhixing-ai/test-utils';
 async function store() { const root = await createTempDir('process'); return new FileArtifactStore(root); }
+function expectRejectedEvent(value: unknown) {
+  expect(() => validateSessionEventProjection(value as SessionEventProjection)).toThrow();
+}
 describe('finite process events and canonical display read', () => {
   it('keeps the default result closed instead of exposing display extensions through alternate keys', () => {
     const input = { type: 'tool_end' as const, id: 't', name: 'edit', duration: 1,
@@ -20,7 +21,7 @@ describe('finite process events and canonical display read', () => {
     const p = projectSessionEvent('tool:call_start', { id: 'call', name: 'read', input: { private: 'not on wire' } })!;
     expect(p).toEqual({ event: 'tool:call_start', payload: { id: 'call', name: 'read' } });
     expect(() => validateSessionEventProjection(p)).not.toThrow();
-    expect(() => validateSessionEventProjection({ ...p, payload: { ...p.payload, input: {} } } as SessionEventProjection)).toThrow();
+    expectRejectedEvent({ ...p, payload: { ...p.payload, input: {} } });
   });
   it.each([
     { event: 'tool:call_end', payload: { id: 'call', name: 'read', duration: 2, success: false, resultSize: 10 } },
@@ -29,12 +30,20 @@ describe('finite process events and canonical display read', () => {
     { event: 'llm:request_end', payload: { model: 'model', duration: 5, usage: { inputTokens: 2, totalInputTokens: 8, outputTokens: 3, cacheReadTokens: 6 }, stopReason: 'end_turn' } },
   ] satisfies SessionEventProjection[])('accepts finite $event and rejects extra keys', p => {
     expect(() => validateSessionEventProjection(p)).not.toThrow();
-    expect(() => validateSessionEventProjection({ ...p, payload: { ...p.payload, arbitrary: true } } as SessionEventProjection)).toThrow();
+    expectRejectedEvent({ ...p, payload: { ...p.payload, arbitrary: true } });
+  });
+  it.each([undefined, 0, 2])('preserves the reported reasoning subset %s without promoting a partial bill', reasoningTokens => {
+    const usage = { inputTokens: 3, outputTokens: 4, ...(reasoningTokens !== undefined && { reasoningTokens }) };
+    const event = projectSessionEvent('llm:request_end', {
+      model: 'm', duration: 1, usage: { ...usage }, usageReported: false, stopReason: 'end_turn',
+    })!;
+    expect(event.payload).toStrictEqual({ model: 'm', duration: 1, usage, usageReported: false, stopReason: 'end_turn' });
+    expect(() => validateSessionEventProjection(event)).not.toThrow();
   });
   it('用量未报来的请求结束只接受 usageReported: false 一种写法', () => {
     const ended = { model: 'm', duration: 1, usage: { inputTokens: 0, outputTokens: 0 }, stopReason: 'end_turn' as const };
     expect(() => validateSessionEventProjection({ event: 'llm:request_end', payload: { ...ended, usageReported: false } })).not.toThrow();
-    expect(() => validateSessionEventProjection({ event: 'llm:request_end', payload: { ...ended, usageReported: true } })).toThrow();
+    expectRejectedEvent({ event: 'llm:request_end', payload: { ...ended, usageReported: true } });
   });
   it('carries the bounded retry cause summary from the real producer through projection and the exact stream validator', async () => {
     // 生产端真实摘要 → 事件 → 会话投影 → 流协议精确校验：这一跳曾漏校验，导致首次重试即中止运行
@@ -53,13 +62,13 @@ describe('finite process events and canonical display read', () => {
     }
     const exhausted = { event: 'retry:exhausted', payload: { errorType: 'network', totalAttempts: 4, lastError: 'x' } } as SessionEventProjection;
     for (const bad of [1, '', 'x'.repeat(513)]) {
-      expect(() => validateSessionEventProjection({ ...exhausted, payload: { ...exhausted.payload, cause: bad } } as SessionEventProjection)).toThrow();
+      expectRejectedEvent({ ...exhausted, payload: { ...exhausted.payload, cause: bad } });
     }
-    expect(() => validateSessionEventProjection({ ...exhausted, payload: { ...exhausted.payload, other: 'x' } } as SessionEventProjection)).toThrow();
+    expectRejectedEvent({ ...exhausted, payload: { ...exhausted.payload, other: 'x' } });
   });
   it('rejects non-finite usage and invalid child terminal states', () => {
-    expect(() => validateSessionEventProjection({ event: 'llm:request_end', payload: { model: 'm', duration: 1, usage: { inputTokens: Infinity, outputTokens: 1 }, stopReason: 'end_turn' } })).toThrow();
-    expect(() => validateSessionEventProjection({ event: 'tool:child_end', payload: { parentToolCallId: 'p', childLineage: 'main/sub-a', childAgentId: 'c', status: 'running', duration: 0 } } as unknown as SessionEventProjection)).toThrow();
+    expectRejectedEvent({ event: 'llm:request_end', payload: { model: 'm', duration: 1, usage: { inputTokens: Infinity, outputTokens: 1 }, stopReason: 'end_turn' } });
+    expectRejectedEvent({ event: 'tool:child_end', payload: { parentToolCallId: 'p', childLineage: 'main/sub-a', childAgentId: 'c', status: 'running', duration: 0 } });
   });
   it('reads a real externalized value through a bounded authority range without changing its canonical ref', async () => {
     const artifacts = await store(), text = 'x'.repeat(40 * 1024);

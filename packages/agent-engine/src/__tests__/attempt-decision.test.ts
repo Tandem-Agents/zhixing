@@ -28,6 +28,10 @@ it("separates attempt outcome, held amount and payer acknowledgement", () => {
   expect(paymentAction({ ...hold, status: "settled" })).toBe("none");
   expect(paymentAction({ ...hold, status: "settled", paymentPending: true })).toBe("pay");
   expect(paymentAction({ ...hold, conservativeSettled: true, paymentPending: true })).toBe("pay");
+  const partial = { ...hold, actualCostMicros: 2 };
+  const retained = { ...partial, kind: "budget_intent" as const, conservativeSettled: true };
+  expect(paymentReceipt({ ...partial, paymentPending: true }, retained)).toBe("outstanding");
+  expect(paymentReceipt({ ...partial, paymentPending: true }, { ...retained, actualCostMicros: 0 })).toBeUndefined();
   const paid = { ...hold, status: "settled" as const, actualTokens: 3, actualCostMicros: 5 };
   const pending = { ...paid, paymentPending: true as const };
   const receipt = { ...paid, kind: "budget_intent" as const };

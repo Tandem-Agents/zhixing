@@ -515,7 +515,7 @@ export class SendViewProjector {
           // message. An arbitrary shorter prefix is not proof of this turn.
           const count = projected.length - (activeItems.length - 1 - i);
           if (
-            handle?.responseId && handle.prefixDigest && isCompleteTurn(item.stopReason) &&
+            handle?.responseId && handle.prefixDigest && isCompleteTurn(item.stopReason, item.blocks) &&
             count > 0 && count < projected.length && handle.projectedItemCount === count &&
             (handle.compactionSeq ?? 0) === activeCompactionSeq &&
             activeCompactionSeq <= item.seq &&
@@ -535,25 +535,20 @@ export class SendViewProjector {
       }
     }
 
-    const fullCanonical = canonicalJsonStringify({
-      systemPrompt: input.systemPrompt ?? "",
-      messages: projected,
-    });
-    const fullProjectedBytes = Buffer.byteLength(fullCanonical, "utf8");
-    const transmittedCanonical = canonicalJsonStringify({
-      ...(continuationToken
-        ? { previousResponseId: continuationToken.responseId }
-        : { systemPrompt: input.systemPrompt ?? "" }),
-      messages: transmittedMessages,
-    });
-    const transmittedBytes = Buffer.byteLength(transmittedCanonical, "utf8");
-    const savedBytesRatio =
-      fullProjectedBytes > 0
-        ? Math.max(0, (fullProjectedBytes - transmittedBytes) / fullProjectedBytes)
-        : 0;
-    const prefixDigest = crypto.createHash("sha256").update(fullCanonical).digest("hex");
-    const estimatedInputTokens = Math.max(1, Math.ceil(fullProjectedBytes / 4));
-
+    // The driver needs neither statistics nor heuristic tokens on a measured request.
+    const systemPrompt = input.systemPrompt ?? "";
+    let measured: { bytes: number; digest: string } | undefined;
+    const full = () => {
+      if (!measured) {
+        const canonical = canonicalJsonStringify({ systemPrompt, messages: projected });
+        measured = {
+          bytes: Buffer.byteLength(canonical, "utf8"),
+          digest: crypto.createHash("sha256").update(canonical).digest("hex"),
+        };
+      }
+      return measured;
+    };
+    let sent: number | undefined;
     return {
       messages: transmittedMessages,
       fullProjectedMessages: projected,
@@ -561,14 +556,23 @@ export class SendViewProjector {
       activeCompactionSeq,
       ...(continuationToken ? { continuationToken } : {}),
       metrics: {
-        fullProjectedBytes,
-        transmittedBytes,
-        savedBytesRatio,
+        get fullProjectedBytes() { return full().bytes; },
+        get transmittedBytes() {
+          return sent ??= continuationToken
+            ? Buffer.byteLength(canonicalJsonStringify({
+                previousResponseId: continuationToken.responseId, messages: transmittedMessages,
+              }), "utf8")
+            : full().bytes;
+        },
+        get savedBytesRatio() {
+          const total = full().bytes;
+          return total ? Math.max(0, (total - this.transmittedBytes) / total) : 0;
+        },
         usedContinuation: continuationToken !== undefined,
-        prefixDigest,
+        get prefixDigest() { return full().digest; },
         cacheHitPrefixCount,
       },
-      estimatedInputTokens,
+      get estimatedInputTokens() { return Math.max(1, Math.ceil(full().bytes / 4)); },
     };
   }
 

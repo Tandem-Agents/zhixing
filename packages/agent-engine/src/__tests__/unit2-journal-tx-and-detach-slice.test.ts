@@ -265,9 +265,16 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           rootDir: jAccDir,
           lockAcquireTimeoutMs: 100,
         });
+        // An idle missing-run lookup must not create storage. Exercise the lock at writer admission.
+        expect(await jAcc.snapshot("missing-run")).toBeUndefined();
+        await expect(fs.stat(jAccDir)).rejects.toMatchObject({ code: "ENOENT" });
         const t0 = Date.now();
-        await expect(jAcc.snapshot("missing-run")).rejects.toThrow(/Timed out after 100ms/iu);
+        await expect(jAcc.openRun({ runId: "missing-run", inputId: "in", payloadDigest: "d", writerEpoch: 1 }))
+          .rejects.toThrow(/Timed out after 100ms/iu);
         expect(Date.now() - t0).toBeLessThan(250);
+        await expect(fs.stat(path.join(jAccDir, "journal.lock"))).rejects.toMatchObject({ code: "ENOENT" });
+        denyUntilMs = 0;
+        expect(await jAcc.snapshot("missing-run")).toBeUndefined();
 
         denyUntilMs = Date.now() + 450;
         const sAcc = new FileArtifactSpillStore({
@@ -5622,6 +5629,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             : { state: "not_started" as const, writerStopped: true };
         },
       };
+      let acceptedCallKey: string | undefined;
       const bgJobTool: EngineToolSpec = {
         name: "bg_job",
         description: "external job with jobId 42",
@@ -5631,6 +5639,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         executionMode: "background_job",
         schema: { type: "object", properties: {} },
         async execute(_args, ctx) {
+          acceptedCallKey = ctx.callKey;
           return {
             kind: "accepted",
             jobId: "42",
@@ -5685,10 +5694,20 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       }
       expect((await jMid.snapshot(runId))?.parked).toBe(true);
 
-      // Submit external_job_result for jobId '42' and compactRun!
+      // The recovered write did not prove absence of a job. Only the accepted call can
+      // disambiguate this receipt, even though the approval also used the string "42".
+      expect(acceptedCallKey).toBeTruthy();
+      expect((await jMid.getCommandReceipt(runId, "cmd-appr-42"))?.receipt.status).toBe("consumed");
+      await engMid.submit(runId, "bare-job-42", {
+        type: "external_job_result", jobId: "42",
+        outcome: { kind: "completed", content: "ambiguous" }, writerStopped: true,
+      });
+      expect((await jMid.scanRunnable(Date.now())).runIds).not.toContain(runId);
+      expect((await jMid.getCommandReceipt(runId, "bare-job-42"))?.receipt.status).toBe("accepted_in_run");
       await engMid.submit(runId, "cmd-job-42", {
         type: "external_job_result",
         jobId: "42",
+        callKey: acceptedCallKey,
         outcome: { kind: "completed", content: "job-42-ok", isError: false },
         writerStopped: true,
       });
@@ -5714,6 +5733,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       expect(term.status).toBe("completed");
       expect(term.settlements.filter((s) => s.status === "ok")).toHaveLength(2);
       expect((await jCold.getCommandReceipt(runId, "cmd-job-42"))?.receipt.status).toBe("consumed");
+      expect(term.settlements[1]).toMatchObject({ callKey: acceptedCallKey, content: [{ text: "job-42-ok" }] });
+      expect((await jCold.getCommandReceipt(runId, "bare-job-42"))?.receipt.status).toBe("sealed_unconsumed");
     }
 
     // 78B: Dual-backend (FileTransactionalJournal + MemoryJournal) direct `JournalPort.append`:
@@ -7738,20 +7759,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const sA = term.settlements.find((s) => s.toolName === "row1_tool_a");
       const sB = term.settlements.find((s) => s.toolName === "row1_tool_b");
       expect(sB).toMatchObject({ status: "error", notStartedReason: "dispatch_failed" });
-      const entriesRow1 = (await jBase.read(runId, 0)).map((r) => r.entry);
-      const lastWsuA = entriesRow1
-        .filter(
-          (e): e is Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }> =>
-            e.kind === "writer_state_update" && e.callKey === sA!.callKey,
-        )
-        .at(-1);
+      const writerA = (await jBase.snapshot(runId, { checkpoint: true }))!.checkpoint!.intentStates[sA!.callKey];
       if (aKind === "write_receipt") {
         expect(term.status).toBe("failed");
         expect(sA).toMatchObject({
           status: "ok",
           writeReceipt: { target: "res:a", committed: true },
         });
-        expect(lastWsuA).toMatchObject({
+        expect(writerA).toMatchObject({
           effectOutcome: "committed",
           writerLiveness: "terminated_verified",
         });
@@ -7759,7 +7774,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         expect(term.status).toBe("uncertain");
         expect(sA).toMatchObject({ status: "uncertain", isError: true });
         expect(term.unconfirmedEffects.some((u) => u.toolName === "row1_tool_a")).toBe(true);
-        expect(lastWsuA).toMatchObject({
+        expect(writerA).toMatchObject({
           effectOutcome: "uncertain",
           jobId: "job-row1-a",
         });
@@ -8053,13 +8068,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
 
       const sA = term.settlements.find((s) => s.toolName === "row3_job_a");
       const entriesRow3 = (await jBase.read(runId, 0)).map((r) => r.entry);
-      const lastWsuA = entriesRow3
-        .filter(
-          (e): e is Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }> =>
-            e.kind === "writer_state_update" && e.callKey === sA!.callKey,
-        )
-        .at(-1);
-      expect(lastWsuA).toMatchObject({ writerLiveness: "terminated_verified" });
+      expect((await jBase.snapshot(runId, { checkpoint: true }))!.checkpoint!.intentStates[sA!.callKey])
+        .toMatchObject({ writerLiveness: "terminated_verified" });
       expect(
         entriesRow3.some(
           (e) => e.kind === "notification_consumed" && e.commandId === "cmd-rec-r3-a",
@@ -9223,9 +9233,17 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const term3 = await h3.waitForTerminal();
 
       expect(aExecRuns).toBe(1);
-      const preCompactEntries = (await jBase.read(runId, 0)).map((r) => r.entry);
+      // A later delta may prove absence of a background job without repeating the outcome.
+      const before = await jBase.snapshot(runId, { checkpoint: true });
       await jBase.compactRun(runId);
-      const coldSnap3 = await jBase.snapshot(runId);
+      const coldSnap3 = await jBase.snapshot(runId, { checkpoint: true });
+      const writer = Object.values(before!.checkpoint!.intentStates).filter(state =>
+        state.nested?.parentCallKey === term3.settlements[0]!.callKey && state.nested.index === 0);
+      expect(writer).toMatchObject([{
+        toolName: "nest_rec_a", effectOutcome: "committed", writerLiveness: "terminated_verified",
+        settledSnapshot: { status: "ok", writeReceipt: { target: "res:nreca", committed: true } },
+      }]);
+      expect(coldSnap3!.checkpoint!.intentStates[writer[0]!.callKey]).toEqual(writer[0]);
 
       if (recMode === "b_dispatch_eio") {
         expect(injectedBIntentEio).toBe(true);
@@ -9250,16 +9268,6 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         expect(parsed.results[1]).toMatchObject({
           name: "nest_rec_b",
           status: "error",
-        });
-        const lastWsuA = preCompactEntries
-          .filter(
-            (e): e is Extract<JournalRecord["entry"], { readonly kind: "writer_state_update" }> =>
-              e.kind === "writer_state_update" && e.callKey.endsWith(":nested:0"),
-          )
-          .at(-1);
-        expect(lastWsuA).toMatchObject({
-          effectOutcome: "committed",
-          writerLiveness: "terminated_verified",
         });
         expect(await jBase.listUnverifiedWritersInDomain("dom-nreca")).toHaveLength(0);
       } else {
@@ -9649,10 +9657,16 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         "const cfg = JSON.parse(process.argv[2]);",
         "class SignalJournal extends FileTransactionalJournal {",
         "  async append(runId, expectedVersion, writerEpoch, entries) {",
+        // The uncertain writer and completion fact now commit together. Stop on both sides of that commit.
+        '    const writer = entries.find((e) => e.kind === "writer_state_update" && e.effectOutcome === "uncertain");',
+        '    if (writer && cfg.cutpoint === "pos1_writer_uncertain") {',
+        '      await fs.writeFile(cfg.readyFlag, "READY", "utf8");',
+        '      await new Promise((r) => setTimeout(r, 60_000));',
+        "    }",
         "    const res = await super.append(runId, expectedVersion, writerEpoch, entries);",
         "    let hit = false;",
-        '    if (cfg.cutpoint === "pos1_writer_uncertain") {',
-        '      hit = entries.some((e) => e.kind === "writer_state_update" && e.effectOutcome === "uncertain");',
+        '    if (cfg.cutpoint === "pos1_writer_recorded") {',
+        '      hit = writer && entries.some((e) => e.kind === "fact" && e.event.type === "tool_settled" && e.event.settlement.callKey === writer.callKey);',
         '    } else if (cfg.cutpoint === "pos2_nested_leaf_settled") {',
         '      hit = entries.some((e) => e.kind === "fact" && e.event.type === "tool_settled" && e.event.settlement.callKey.includes(":nested:0")) && !entries.some((e) => e.kind === "canonical" && e.item.kind === "tool_settlement");',
         '    } else if (cfg.cutpoint === "pos3_wrapper_committed" || cfg.cutpoint === "pos4_top_committed") {',
@@ -9734,6 +9748,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       readonly id: string;
       readonly cutpoint:
         | "pos1_writer_uncertain"
+        | "pos1_writer_recorded"
         | "pos2_nested_leaf_settled"
         | "pos3_wrapper_committed"
         | "pos4_top_committed";
@@ -9754,6 +9769,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         id: "pos1-nested-uncertain",
         cutpoint: "pos1_writer_uncertain",
         nested: true,
+        outcomeMode: "uncertain",
+        compactBeforeResume: false,
+        expectModelStep2: true,
+      },
+      {
+        id: "pos1-top-recorded",
+        cutpoint: "pos1_writer_recorded",
+        nested: false,
         outcomeMode: "uncertain",
         compactBeforeResume: false,
         expectModelStep2: true,
@@ -9866,6 +9889,11 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       expect(await fs.readFile(effectFile, "utf8")).toBe("ONCE\n");
 
       const coldJournal = new FileTransactionalJournal({ rootDir: jDir });
+      if (c.cutpoint === "pos1_writer_uncertain" || c.cutpoint === "pos1_writer_recorded") {
+        const before = await coldJournal.snapshot(runId);
+        expect(before!.facts.filter(f => f.type === "tool_settled"))
+          .toHaveLength(c.cutpoint === "pos1_writer_recorded" ? 1 : 0);
+      }
       if (c.compactBeforeResume) {
         await coldJournal.compactRun(runId);
       }
@@ -10651,7 +10679,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
             },
           } as const;
         },
-      ]);
+      ], 5); // Same synthetic meter as the original writer, including after takeover.
       const eng2 = createAgentEngine({
         modelPort: port2,
         journal: j2,
@@ -10672,6 +10700,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         expect(term2.settlements[0]?.notStartedReason).toBe("budget_exceeded");
       } else {
         expect(term2.status).toBe("completed");
+        expect(reqs2).toHaveLength(1);
         expect(await fs.readFile(fxFile, "utf8")).toBe("A\n");
       }
     }
@@ -13212,7 +13241,12 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       expect(await fs.readFile(fx5b, "utf8")).toBe("a");
       expect(extraStep3Calls).toBe(0);
       expect(term5b.status).toBe("completed");
-      expect(term5b.finalOutputText).toBe("alpha");
+      // The first turn's draft is preserved in history, never substituted for the empty closing reply.
+      const replies = (await baseJ5b.snapshot("run-g5b"))!.items.filter(item => item.kind === "assistant_turn");
+      expect(replies).toHaveLength(2);
+      expect(replies[0]!.blocks).toContainEqual(expect.objectContaining({ type: "text", text: "alpha" }));
+      expect(replies[1]!.blocks.some(block => block.type === "text" && block.text.length > 0)).toBe(false);
+      expect(term5b.finalOutputText).toBe("");
     }
   }, 60_000);
 

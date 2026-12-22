@@ -1,5 +1,5 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createAgentEngine, FileTransactionalJournal, InMemoryBudgetLease, MemoryJournal,
   type BudgetLease, type EngineToolSpec, type JournalPort, type ModelPort, type RunHandle,
@@ -18,7 +18,9 @@ function gate() {
   return { wait, open };
 }
 
-function client(account: InMemoryBudgetLease, derive = false, authorityId = "A"): BudgetLease {
+let issuer: string;
+beforeEach(() => { issuer = crypto.randomUUID(); });
+function client(account: InMemoryBudgetLease, derive = false, authorityId = issuer): BudgetLease {
   return {
     authorityId, snapshot: () => account.snapshot(), reserve: r => account.reserve(r),
     settle: s => account.settle(s), releaseUndelivered: id => account.releaseUndelivered(id),

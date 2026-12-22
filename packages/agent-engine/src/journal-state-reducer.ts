@@ -230,6 +230,7 @@ function updateWriterIndex(doc: ReducedRunJournalState, writer: JournalDispatchS
   doc.activeWriters[writer.callKey] = {
     runId: doc.runId, callKey: writer.callKey, toolName: writer.toolName, effectIdempotencyKey: writer.effectIdempotencyKey,
     targetResources: writer.acceptedJob?.targetResources ?? writer.targetResources, conflictDomain: writer.conflictDomain,
+    ...(writer.ownerSerialized && { ownerSerialized: true }),
     writerEpoch: writer.acceptedJob?.ownerEpoch ?? writer.writerEpoch,
     ...(writer.recoveryAttemptCount || writer.dispatchVersion !== undefined ? { writerScope: writerProjection(writer) } : {}),
     ...(writer.jobId !== undefined && !writer.priorWriter ? { jobId: writer.jobId } : {}),
@@ -858,6 +859,13 @@ export function applyRevocation(state: { revokedTools: string[] | Set<string>; a
   return true;
 }
 
+function applyRevocationFact(state: Parameters<typeof applyRevocation>[0], fact: FactEvent): void {
+  if (fact.type === "permission_revoked") applyRevocation(state, fact.toolName);
+  if (fact.type !== "run_opened" || !fact.inheritedRevocations) return;
+  if (fact.inheritedRevocations === "all") applyRevocation(state);
+  else for (const name of fact.inheritedRevocations) applyRevocation(state, name);
+}
+
 export type RunControlSnapshot = JournalRunSnapshot & Required<Pick<JournalRunSnapshot, "revokedTools" | "allToolsRevoked">>;
 
 /** A forwarding journal may omit either projection independently of notifications
@@ -870,9 +878,7 @@ export function projectRunControls(snap: JournalRunSnapshot): RunControlSnapshot
       : Object.freeze({ ...snap, parentRunId, revokedTools, allToolsRevoked });
   }
   const scope = { revokedTools: new Set(revokedTools), allToolsRevoked: allToolsRevoked ?? false };
-  for (const fact of snap.facts) {
-    if (fact.type === "permission_revoked") applyRevocation(scope, fact.toolName);
-  }
+  for (const fact of snap.facts) applyRevocationFact(scope, fact);
   return Object.freeze({ ...snap, ...(parentRunId !== undefined && { parentRunId }),
     revokedTools: Object.freeze([...scope.revokedTools]), allToolsRevoked: scope.allToolsRevoked });
 }
@@ -1450,6 +1456,7 @@ export function applyJournalEntriesToState(
         writerEpoch,
         ...(entry.isMetaWrapper || prevIntent?.isMetaWrapper ? { isMetaWrapper: true } : {}),
         ...(entry.executionMode && { executionMode: entry.executionMode }),
+        ...(entry.ownerSerialized && { ownerSerialized: true }),
         ...(entry.supportsIdempotentReplay && { supportsIdempotentReplay: true }),
         ...(entry.foreground || prevIntent?.foreground ? { foreground: true } : {}),
         ...(entry.terminateAfterCall || prevIntent?.terminateAfterCall
@@ -1693,8 +1700,8 @@ export function applyJournalEntriesToState(
       }
       if (entry.event.type === "cancel_accepted") {
         doc.cancelAccepted = true;
-      } else if (entry.event.type === "permission_revoked") {
-        applyRevocation(doc, entry.event.toolName);
+      } else if (entry.event.type === "permission_revoked" || entry.event.type === "run_opened") {
+        applyRevocationFact(doc, entry.event);
       } else if (
         entry.event.type === "subrun_detached_from_parent" ||
         entry.event.type === "subrun_promoted_to_background"

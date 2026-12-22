@@ -1,5 +1,5 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import {
   createAgentEngine, FileTransactionalJournal, InMemoryBudgetLease, MemoryJournal, rootBudgetCoordStreamId,
   type BudgetLease, type EngineToolSpec, type JournalPort, type ModelPort,
@@ -19,8 +19,10 @@ function gate() {
   return { open, wait };
 }
 
+let authorityId: string;
+beforeEach(() => { authorityId = crypto.randomUUID(); });
 function external(account: InMemoryBudgetLease): BudgetLease {
-  return { authorityId: "account", reserve: request => account.reserve(request), settle: input => account.settle(input),
+  return { authorityId, reserve: request => account.reserve(request), settle: input => account.settle(input),
     releaseUndelivered: id => account.releaseUndelivered(id), snapshot: () => account.snapshot() };
 }
 const model: ModelPort = { canContinue: () => false, countInputTokensUpperBound: () => 3,
@@ -60,7 +62,7 @@ it.each([
   expect(account.snapshot()).toMatchObject({ consumedTokens: amount === 5 ? 10 : 8, reservedPendingTokens: 0 });
 });
 
-it.each([2, 3])("counts a shared hold once when another journal spends %i before entry", async outside => {
+it.each([2, 3])("rechecks a shared hold when the other journal reports %i for a quote of two", async outside => {
   const account = lease(10), journal = new MemoryJournal(), ready = gate(), release = gate();
   const sent: string[] = [];
   const open = (id: string, store: MemoryJournal, budgetLease: BudgetLease, tokens: number) =>
@@ -69,15 +71,17 @@ it.each([2, 3])("counts a shared hold once when another journal spends %i before
       async beforeStream() { if (id === "queued") { ready.open(); await release.wait; } },
       async *stream() {
         sent.push(id);
+        const actual = id === "other" ? outside : tokens;
         yield { type: "turn_end", stopReason: "end_turn",
-          usage: { ...usage, totalInputTokens: tokens - 2, uncachedInputTokens: tokens - 2 } };
+          usage: { ...usage, totalInputTokens: actual - 2, uncachedInputTokens: actual - 2 } };
       },
     } }).open(id, { ...spec, governance: { budgetLease } }, id);
   const queued = await open("queued", journal, account, 5);
   try {
     await ready.wait;
     expect((await (await open("shared", journal, lease(10), 3)).waitForTerminal()).status).toBe("completed");
-    expect((await (await open("other", new MemoryJournal(), account, outside)).waitForTerminal()).status).toBe("completed");
+    expect((await (await open("other", new MemoryJournal(), account, 2)).waitForTerminal()).status)
+      .toBe(outside === 2 ? "completed" : "limit_exceeded");
     expect(account.snapshot()).toMatchObject({ consumedTokens: outside, reservedPendingTokens: 5 });
   } finally { release.open(); }
   expect((await queued.waitForTerminal()).status).toBe(outside === 2 ? "completed" : "limit_exceeded");
@@ -650,3 +654,433 @@ it.each(["unknown", "committed", "settled before claim"] as const)("retains the 
     expect((await journal.snapshot("r"))?.terminal?.unconfirmedEffects).toHaveLength(state !== "committed" ? 1 : 0);
   } finally { claimed.open(); release.open(); await original; }
 }, 12_000);
+
+it.each(["memory", "file"])("a replayed progress report leaves the original bill intact in %s", async backend => {
+  const journal = backend === "file" ? new FileTransactionalJournal({ rootDir: await createTempDir("budget-replay") })
+    : new MemoryJournal();
+  for (const variant of ["before", "after", "conflict"]) {
+    const budgetLease = new InMemoryBudgetLease({ leaseId: variant, hardBudget: true, maxTotalTokens: 9, maxCostMicros: 9 });
+    const progress = { type: "usage", frameSeq: 1, usage: { ...usage, outputTokens: 0 } } as const;
+    const sent: number[] = [];
+    const engine = createAgentEngine({ journal, modelPort: {
+      ...model,
+      async *stream(request) {
+        sent.push(request.maxOutputTokens);
+        yield progress;
+        yield { type: "text_delta", text: "done", frameSeq: 2 };
+        if (variant === "before") yield progress;
+        yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn", usage: { ...usage, outputTokens: 1 } };
+        if (variant === "after") yield structuredClone(progress);
+        if (variant === "conflict") yield { ...progress, usage: { ...usage, outputTokens: 16 } };
+      },
+    } });
+    const run = async (id: string, maxOutputTokens: number) =>
+      (await engine.open(variant + id, { ...spec, maxOutputTokens, governance: { budgetLease } }, id)).waitForTerminal();
+    const first = await run("first", 6);
+    const trusted = variant !== "conflict";
+    expect(first.usage.authoritative).toBe(trusted);
+    expect(budgetLease.snapshot()).toMatchObject({
+      consumedTokens: trusted ? 4 : 0, consumedCostMicros: trusted ? 4 : 0,
+      reservedPendingTokens: trusted ? 0 : 19, reservedPendingCostMicros: trusted ? 0 : 19,
+    });
+    if (trusted) expect(first.finalOutputText).toBe("done");
+    expect((await run("second", 2)).status).toBe(trusted ? "completed" : "limit_exceeded");
+    expect(sent).toEqual(trusted ? [6, 2] : [6]);
+  }
+});
+
+it.each(["before", "after", "amendment"])("bounds a silent %s receipt without a run deadline", async cut => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const account = lease(20), ready = gate(), release = gate();
+  const held = () => { ready.open(); return release.wait; };
+  const payer: BudgetLease = {
+    ...external(account), authorityId: crypto.randomUUID(),
+    reserve(request) {
+      const receipt = account.reserve(request);
+      return { ...receipt,
+        async enter(begin) {
+          if (cut === "before") await held();
+          const answer = await begin();
+          if (cut === "after") await held();
+          return answer;
+        },
+        observer: { observe: () => cut === "amendment" ? held() : undefined },
+      };
+    },
+  };
+  const engine = createAgentEngine({ modelPort: model });
+  try {
+    const result = engine.run({ ...spec, limits: { modelIdleTimeoutMs: 0 }, governance: { budgetLease: payer } });
+    await Promise.race([ready.wait, result.then(() => { throw Error("missed receipt"); })]);
+    await vi.advanceTimersByTimeAsync(60_100);
+    expect((await result).status).toBe("limit_exceeded");
+    expect(account.snapshot()).toMatchObject({ consumedTokens: cut === "before" ? 0 : 5, reservedPendingTokens: 0 });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { release.open(); vi.useRealTimers(); }
+});
+
+it.each(["before", "during"].flatMap(cut => [true, false].flatMap(shared =>
+  [0, 2].map(spent => ({ cut, shared, spent })))))(
+  "includes $spent tokens paid $cut this charge (shared=$shared)", async ({ cut, shared, spent }) => {
+    const account = lease(10, crypto.randomUUID()), reading = gate(), release = gate(), sent: string[] = [];
+    const before = { runId: "earlier", attemptId: "earlier", estimatedInputTokens: 0, effectiveMaxOutputTokens: spent,
+      pricingKnown: false };
+    const spend = () => {
+      account.reserve(before);
+      account.settle({ ...before, terminalUsageMissing: false, usage: {
+        ...usage, totalInputTokens: 0, uncachedInputTokens: 0, outputTokens: spent,
+      } });
+    };
+    if (cut === "before") spend();
+    const engine = createAgentEngine({ journal: shared ? new MemoryJournal() : undefined, modelPort: { ...model,
+      countInputTokensUpperBound: ({ runId }) => runId === "a" ? 3 : 0,
+      async *stream({ runId }) {
+        sent.push(runId);
+        yield { type: "turn_end", stopReason: "end_turn", usage: runId === "a"
+          ? { ...usage, totalInputTokens: 6, cacheReadTokens: 3 }
+          : { ...usage, totalInputTokens: 0, uncachedInputTokens: 0 } };
+        if (runId === "a") { reading.open(); await release.wait; }
+      },
+    } });
+    const start = async (id: string) => (await engine.open(id, { ...spec, governance: { budgetLease: {
+      ...external(account), authorityId: account.leaseId, reserve(request) {
+        const { granted, reservedTokens } = account.reserve(request);
+        return { granted, reservedTokens };
+      },
+    } } }, id)).waitForTerminal();
+    const first = start("a");
+    try {
+      await Promise.race([reading.wait, first.then(() => { throw Error("missed reading"); })]);
+      if (cut === "during") spend();
+      expect((await start("b")).status).toBe(spent ? "limit_exceeded" : "completed");
+      expect(sent).toEqual(spent ? ["a"] : ["a", "b"]);
+    } finally { release.open(); await first; }
+    expect(account.snapshot()).toMatchObject({ consumedTokens: 10, reservedPendingTokens: 0 });
+  });
+
+it.each(["before", "after", "initial", "trailer", "partial"].flatMap(cut =>
+  ["continue", "cancel", "deadline"].map(stop => ({ cut, stop }))))(
+  "does not hold the driver for an external receipt at $cut ($stop)", async ({ cut, stop }) => {
+    const journal = new MemoryJournal(), account = lease(10);
+    const reached = gate(), release = gate(), left = gate();
+    const sent: string[] = [], charged: string[] = [], withdrawn: string[] = [];
+    const hold = async () => {
+      reached.open();
+      await release.wait;
+      left.open();
+    };
+    const payer: BudgetLease = {
+      ...external(account),
+      reserve(request) {
+        const reservation = account.reserve(request);
+        return { ...reservation, revoke: undefined, async enter(begin) {
+          if (cut === "before") await hold();
+          const result = await begin();
+          if (cut === "after") await hold();
+          return result;
+        }, observer: { async observe(bill) {
+          reservation.observer!.observe(bill);
+          if (cut !== "before" && cut !== "after") await hold();
+        } } };
+      },
+      releaseUndelivered(id) { withdrawn.push(id); account.releaseUndelivered(id); },
+      settle(input) { charged.push(input.attemptId); account.settle(input); },
+    };
+    const bill = { ...usage, totalInputTokens: 6, cacheReadTokens: 3 };
+    const engine = createAgentEngine({ journal, modelPort: { ...model, async *stream(request) {
+      sent.push(request.attemptId);
+      if (cut === "trailer") yield { type: "text_delta", text: "a" };
+      if (cut === "partial") yield { type: "usage", usage: bill };
+      yield { type: "turn_end", stopReason: "end_turn", usage: bill };
+    } } });
+    const run = await engine.open("r", { ...spec, governance: { budgetLease: payer },
+      ...(stop === "deadline" && { limits: { deadlineMs: 220 } }) }, "i");
+    const terminal = run.waitForTerminal();
+    try {
+      await Promise.race([reached.wait, terminal.then(() => { throw Error("missed receipt"); })]);
+      if (stop === "continue") release.open();
+      if (stop === "cancel") await engine.submit("r", "stop", { type: "cancel" });
+      const result = await terminal;
+      expect(result.status).toBe(stop === "deadline" ? "limit_exceeded" : stop === "cancel" ? "cancelled" : "completed");
+      const [intent] = Object.values((await journal.snapshot("r"))!.budgetIntents!);
+      const neverSent = cut === "before" && stop !== "continue";
+      const partial = cut === "partial" && stop !== "continue";
+      expect(result.usage.totalInputTokens + result.usage.outputTokens).toBe(neverSent ? 0 : 8);
+      expect(intent!.status).toBe(neverSent ? "released" : partial ? "reserved" : "settled");
+      release.open();
+      await left.wait;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(sent).toEqual(neverSent ? [] : [intent!.attemptId]);
+      expect(charged).toEqual(sent);
+      expect(withdrawn).toEqual(neverSent ? [intent!.attemptId] : []);
+      expect(account.snapshot()).toMatchObject({
+        consumedTokens: neverSent || partial ? 0 : 8, reservedPendingTokens: partial ? 8 : 0,
+      });
+      expect((await run.getSnapshot())!.terminal).toEqual(result);
+    } finally { release.open(); }
+  });
+
+it.each(["one engine", "two engines", "separate accounts", "two journals", "private first", "private peer", "narrow"].flatMap(owner =>
+  [5, 8].flatMap(tokens => [true, false].map(queued => ({ owner, tokens, queued })))))(
+  "binds bare budget clients by account ($owner, reported=$tokens, queued=$queued)", async ({ owner, tokens, queued }) => {
+    const first = lease(owner === "narrow" ? 15 : 10, crypto.randomUUID());
+    const peer = owner === "separate accounts" ? lease(10, crypto.randomUUID()) : first;
+    const client = (account: InMemoryBudgetLease, id: string): BudgetLease => ({
+      ...external(account), authorityId: account.leaseId,
+      ...(owner === "narrow" && id === "b" && {
+        snapshot: () => ({ ...account.snapshot(), maxTotalTokens: 10 }),
+      }),
+      reserve(request) {
+        const { granted, reservedTokens } = account.reserve(request);
+        return { granted, reservedTokens };
+      },
+    });
+    const reading = gate(), release = gate(), ready = gate(), begin = gate(), sent: string[] = [];
+    const engine = (side: string) => createAgentEngine({
+      journal: owner === "two journals" || (owner.startsWith("private ") && owner !== "private " + side)
+        ? new MemoryJournal() : undefined,
+      modelPort: {
+        ...model,
+        async beforeStream({ runId }) { if (queued && runId === "b") { ready.open(); await begin.wait; } },
+        async *stream({ runId }) {
+          sent.push(runId);
+          if (runId === "a" && queued) await ready.wait;
+          yield { type: "turn_end", stopReason: "end_turn", usage: runId === "b" ? usage :
+            { ...usage, totalInputTokens: tokens - 2, cacheReadTokens: tokens - 5 } };
+          if (runId === "a") { reading.open(); await release.wait; }
+        },
+      },
+    });
+    const core = engine("first");
+    const other = owner === "one engine" || owner === "separate accounts" ? core : engine("peer");
+    const open = async (id: string) => (await (id === "b" ? other : core)
+      .open(id, { ...spec, governance: { budgetLease: client(id === "a" ? first : peer, id) } }, id)).waitForTerminal();
+    const a = open("a");
+    try {
+      const b = queued ? open("b") : undefined;
+      await Promise.race([reading.wait, a.then(() => { throw Error("missed reading"); })]);
+      const allow = tokens === 5 || first !== peer;
+      expect(first.snapshot().reservedPendingTokens).toBe(queued && first === peer ? 10 : 5);
+      begin.open();
+      expect((await (b ?? open("b"))).status).toBe(allow ? "completed" : "limit_exceeded");
+      expect(sent).toEqual(allow ? ["a", "b"] : ["a"]);
+    } finally { release.open(); ready.open(); begin.open(); await a; }
+    expect((await a).status).toBe("completed");
+    expect(first.snapshot()).toMatchObject({ consumedTokens: tokens === 5 && first === peer ? 10 : tokens,
+      reservedPendingTokens: 0 });
+  });
+
+it.each(["private", "external alias", "memory", "file"].flatMap(backend =>
+  [
+    { reported: 5, next: 5, allowed: true },
+    { reported: 8, next: 5, allowed: false },
+    { reported: 8, next: 2, allowed: true },
+    { reported: 3, next: 6, allowed: false },
+    { reported: 8, next: 5, allowed: false, queued: true },
+    { reported: 5, next: 5, allowed: true, queued: true },
+    { reported: 8, next: 5, allowed: false, cost: true },
+    { reported: 5, next: 5, allowed: true, cost: true },
+  ].map(row => ({ backend, queued: false, cost: false, ...row }))))(
+  "retains a live $backend reading of $reported before spending $next (queued=$queued, cost=$cost)",
+  async ({ backend, reported, next, allowed, queued, cost }) => {
+    const rootDir = backend === "file" && await createTempDir("live-charge");
+    const memory = backend === "memory" ? new MemoryJournal() : undefined;
+    const store = () => rootDir ? new FileTransactionalJournal({ rootDir }) : memory;
+    const account = () => new InMemoryBudgetLease({
+      leaseId: "pool", ...(cost ? { maxCostMicros: 10 } : { maxTotalTokens: 10 }),
+    });
+    const shared = account(), received = gate(), release = gate(), ready = gate(), start = gate();
+    const sent: string[] = [];
+    const first = cost ? { ...usage, costMicros: reported }
+      : { ...usage, totalInputTokens: reported - 2, uncachedInputTokens: Math.min(3, reported - 2),
+          cacheReadTokens: Math.max(0, reported - 5) };
+    const open = (id: string) => {
+      const journal = store();
+      const budgetLease = backend === "external alias" ? external(shared)
+        : journal && id === "peer" ? account() : shared;
+      return createAgentEngine({ journal, modelPort: {
+        ...model,
+        countInputTokensUpperBound: () => id === "peer" ? next - 2 : 3,
+        async beforeStream() { if (queued && id === "peer") { ready.open(); await start.wait; } },
+        async *stream() {
+          sent.push(id);
+          if (id === "peer") {
+            yield { type: "turn_end", stopReason: "end_turn", usage: {
+              ...usage, totalInputTokens: next - 2, uncachedInputTokens: next - 2,
+            } };
+            return;
+          }
+          if (queued) await ready.wait;
+          const end = { type: "turn_end", stopReason: "end_turn", usage: first } as const;
+          if (queued || cost) yield end;
+          else yield { type: "usage", usage: first };
+          received.open();
+          await release.wait;
+          if (!queued && !cost) yield end;
+        },
+      } }).open(id, { ...spec, governance: { budgetLease } }, id);
+    };
+    const handle = await open("first");
+    const terminal = handle.waitForTerminal();
+    try {
+      const peer = queued ? open("peer") : undefined;
+      await Promise.race([received.wait, terminal.then(() => { throw Error("missed the in-flight charge"); })]);
+      if (!queued) {
+        const snapshot = shared.snapshot();
+        expect(snapshot.consumedTokens).toBe(0);
+        expect(cost ? snapshot.reservedPendingCostMicros : snapshot.reservedPendingTokens).toBe(Math.max(5, reported));
+        if (rootDir || memory) {
+          const [hold] = Object.values((await handle.getSnapshot())!.budgetIntents!);
+          expect(hold!.status).toBe("reserved");
+          expect(hold!.reconcileDeadlineMs).toBeUndefined();
+          expect(hold!.paymentPending).toBeUndefined();
+        }
+      }
+      start.open();
+      const result = await (await (peer ?? open("peer"))).waitForTerminal();
+      expect(result.status).toBe(allowed ? "completed" : "limit_exceeded");
+      expect(sent).toEqual(allowed ? ["first", "peer"] : ["first"]);
+    } finally { start.open(); release.open(); await terminal; }
+    expect((await terminal).status).toBe("completed");
+    const consumed = shared.snapshot();
+    expect(cost ? consumed.consumedCostMicros : consumed.consumedTokens)
+      .toBe(reported + (allowed && !rootDir && !memory ? next : 0));
+  }, 12_000);
+
+it("keeps an increased hold through compaction and takeover without a fabricated closed turn", async () => {
+  const rootDir = await createTempDir("open-charge");
+  const journal = new FileTransactionalJournal({ rootDir });
+  const received = gate(), leave = gate(), sent: string[] = [];
+  const budgetLease = lease(10);
+  const owner = createAgentEngine({ journal, modelPort: { ...model, async *stream({ attemptId }) {
+    sent.push(attemptId);
+    yield { type: "usage", usage: { ...usage, totalInputTokens: 6, cacheWriteTokens: 3 } };
+    received.open(); await leave.wait;
+  } } });
+  const handle = await owner.open("first", { ...spec, governance: { budgetLease } }, "i");
+  const old = handle.waitForTerminal().catch(() => undefined);
+  try {
+    await Promise.race([received.wait, old.then(() => { throw Error("missed charge"); })]);
+    await journal.compactRun("first");
+    const cold = new FileTransactionalJournal({ rootDir });
+    const prior = (await cold.snapshot("first"))!;
+    expect(prior.budgetIntents?.[sent[0]!]).toMatchObject({ status: "reserved", reservedTokens: 8 });
+    expect(prior.inFlightTurn).toBeFalsy();
+    const peer = createAgentEngine({ journal: cold, modelPort: { ...model, async *stream({ attemptId }) {
+      sent.push(attemptId); yield { type: "turn_end", stopReason: "end_turn", usage };
+    } } });
+    const result = await (await peer.resume("first")).waitForTerminal();
+    expect(result.status).toBe("limit_exceeded");
+    expect(result.usage).toMatchObject({ totalInputTokens: 6, cacheWriteTokens: 3, outputTokens: 2, authoritative: false });
+    expect(sent).toHaveLength(1);
+    const resumed = (await cold.snapshot("first"))!;
+    expect(resumed.budgetIntents?.[sent[0]!]).toMatchObject({ reservedTokens: 8, conservativeSettled: true });
+    expect(resumed.items.some(item => item.kind === "assistant_turn")).toBe(false);
+  } finally { leave.open(); await old; }
+}, 12_000);
+
+it.each(["memory", "file"])("preserves an interrupted reading across two consecutive claims in %s", async backend => {
+  const rootDir = backend === "file" && await createTempDir("charge-claims");
+  const memory = new MemoryJournal();
+  const store = () => rootDir ? new FileTransactionalJournal({ rootDir }) : memory;
+  const ready = gate(), release = gate(), second = gate(), leave = gate();
+  const sent: string[] = [];
+  const open = (writer: number) => createAgentEngine({ journal: store(), modelPort: {
+    ...model,
+    async countInputTokensUpperBound() {
+      if (writer === 1) { second.open(); await leave.wait; }
+      return 3;
+    },
+    async *stream({ attemptId }) {
+      sent.push(attemptId);
+      if (!writer) {
+        yield { type: "usage", usage: { ...usage, totalInputTokens: 6, cacheWriteTokens: 3 } };
+        ready.open();
+        await release.wait;
+      } else yield { type: "turn_end", stopReason: "end_turn", usage };
+    },
+  } });
+  const first = await open(0).open("r", { ...spec, governance: { budgetLease: lease(15) } }, "i");
+  const done = first.waitForTerminal().catch(() => undefined);
+  try {
+    await Promise.race([ready.wait, done.then(() => { throw Error("missed first contact"); })]);
+    const next = await open(1).resume("r");
+    await Promise.race([second.wait, next.waitForTerminal().then(() => { throw Error("missed retry"); })]);
+    if (rootDir) await new FileTransactionalJournal({ rootDir }).compactRun("r");
+    const interrupted = (await store().snapshot("r"))!;
+    expect(interrupted.budgetIntents?.[sent[0]!]?.paymentBasis).toBeUndefined();
+    expect(interrupted.facts.filter(f => f.type === "budget_updated" && f.attemptId === sent[0]))
+      .toEqual([expect.objectContaining({ usageDelta: expect.objectContaining({ cacheWriteTokens: 3 }) })]);
+    const result = await (await open(2).resume("r")).waitForTerminal();
+    expect(result.status).toBe("completed");
+    expect(sent).toHaveLength(2);
+    expect(result.usage).toMatchObject({ totalInputTokens: 9, cacheWriteTokens: 3, outputTokens: 4, authoritative: false });
+    expect((await store().snapshot("r"))?.terminal).toEqual(result);
+  } finally { release.open(); leave.open(); await done; }
+}, 12_000);
+
+it.each([2, 8])("prices a clarified partial bill against the original %i cost grant", async grant => {
+  const rootDir = await createTempDir("repriced-bill");
+  const rates = { ...pricing, inputPerMillionMicros: 0, cacheReadPerMillionMicros: 0, cacheWritePerMillionMicros: 0 };
+  const account = () => new InMemoryBudgetLease({ leaseId: "pool", maxCostMicros: 10 });
+  const lease = account(), sent: string[] = [];
+  const engine = (journal: FileTransactionalJournal) => createAgentEngine({ journal, modelPort: {
+    ...model,
+    async *stream({ runId }) {
+      sent.push(runId);
+      if (runId === "first") yield { type: "usage", usage: {
+        ...usage, totalInputTokens: 0, uncachedInputTokens: 0, outputTokens: 0, unattributedTokens: 10, authoritative: false,
+      } };
+      yield { type: "turn_end", stopReason: "end_turn", usage };
+    },
+  } });
+  const journal = new FileTransactionalJournal({ rootDir });
+  const first = await engine(journal).open("first", {
+    ...spec, pricing: rates, maxOutputTokens: grant, governance: { budgetLease: lease },
+  }, "i");
+  const result = await first.waitForTerminal();
+  expect(result.usage).toMatchObject({ totalInputTokens: 3, outputTokens: 2, unattributedTokens: 5, authoritative: false });
+  const cost = Math.max(grant, 7), tokens = Math.max(grant + 3, 10);
+  expect(lease.snapshot()).toMatchObject({ reservedPendingTokens: tokens, reservedPendingCostMicros: cost });
+  await journal.compactRun("first");
+  const reopened = new FileTransactionalJournal({ rootDir });
+  const [hold] = Object.values((await reopened.snapshot("first"))!.budgetIntents!);
+  expect(hold).toMatchObject({ reservedTokens: tokens, reservedCostMicros: cost, conservativeSettled: true });
+  expect((await reopened.snapshot(root))!.coordinationState!.attempts).toMatchObject({
+    [hold!.attemptId]: { reservedTokens: tokens, reservedCostMicros: cost, conservativeRetained: true },
+  });
+  const peer = await engine(reopened).open("peer", {
+    ...spec, pricing: rates, maxOutputTokens: 3, governance: { budgetLease: account() },
+  }, "p");
+  expect((await peer.waitForTerminal()).status).toBe(grant === 2 ? "completed" : "limit_exceeded");
+  expect(sent).toEqual(grant === 2 ? ["first", "peer"] : ["first"]);
+}, 12_000);
+
+it.each([3, 6])("holds an unconfirmed first reply of %i input tokens without adopting it", async reported => {
+  const journal = new MemoryJournal(), budgetLease = lease(10), sent: string[] = [];
+  const admit = journal.admitStart.bind(journal);
+  journal.admitStart = (request, begin) => {
+    if (request.runId !== "first") return admit(request, begin);
+    begin();
+    throw Error("missing admission");
+  };
+  const owner = createAgentEngine({ journal, modelPort: { ...model, async *stream({ runId }) {
+    sent.push(runId);
+    yield { type: "turn_end", stopReason: "end_turn", usage: {
+      ...usage, totalInputTokens: reported, uncachedInputTokens: reported,
+    } };
+  } } });
+  const run = async (id: string) => (await owner.open(id, { ...spec, governance: { budgetLease } }, id)).waitForTerminal();
+  expect(await run("first")).toMatchObject({
+    status: "failed", error: { code: "journal_error" }, usage: { totalInputTokens: 0, authoritative: false },
+  });
+  const state = (await journal.snapshot("first"))!;
+  expect(state.modelAdmission).toBeUndefined();
+  expect(state.items.some(i => i.kind === "assistant_turn")).toBe(false);
+  expect(Object.values(state.budgetIntents!)).toMatchObject([{
+    status: "reserved", conservativeSettled: true, reservedTokens: reported + 2,
+  }]);
+  expect(budgetLease.snapshot()).toMatchObject({ consumedTokens: 0, reservedPendingTokens: reported + 2 });
+  expect((await run("peer")).status).toBe(reported === 3 ? "completed" : "limit_exceeded");
+  expect(sent).toEqual(reported === 3 ? ["first", "peer"] : ["first"]);
+});
