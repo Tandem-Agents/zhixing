@@ -17,10 +17,12 @@ import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.j
  * factory 层关注的是装配 / 折叠契约,业务行为已被 loop-runner 测试覆盖
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type MockInstance } from "vitest";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { createEventBus } from "@zhixing-ai/core/events";
 import {
+  chatInputUpperBound,
+  collectModelCompletion,
   extractFirstText,
   type AgentEventMap,
   type LLMRole,
@@ -28,7 +30,7 @@ import {
   type ToolDefinition,
 } from "@zhixing-ai/core/types";
 import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
-import { PermissionStore, SecurityPipeline } from "@zhixing-ai/core/security";
+import { SecurityPipeline } from "@zhixing-ai/core/security";
 import type {
   AssignmentGlobalQueryPort,
   AssignmentMutationPort,
@@ -40,8 +42,9 @@ import type {
   DeviceCapacityArbiterPort,
   DeviceCapacityBudget,
 } from "@zhixing-ai/core/resources";
-import { runChildAgent, type RunChildAgentOptions } from "../factory.js";
-import { runContextStorage, type RunContext } from "../../runtime/run-context.js";
+// 与宿主使用同一份运行上下文，避免源码和包入口各持一份 AsyncLocalStorage。
+import { runChildAgent, type RunChildAgentOptions } from "@zhixing-ai/orchestrator/subagent";
+import { meteredProviderCall, runContextStorage, type RunContext } from "@zhixing-ai/orchestrator/runtime";
 import { KERNEL_LOG_SOURCE } from "../../runtime/logging.js";
 import { DEFAULT_LOG_POLICY, LogRecorder, type LogCapture, type LogStatus } from "@zhixing-ai/core/logging";
 
@@ -64,7 +67,7 @@ function makeRoles(provider: MockLLMProvider): LLMRoles {
   const role: LLMRole = {
     provider,
     model: "mock-model",
-    chat: (req) => provider.chat(req),
+    chat: (req) => provider.chat({ ...req, model: role.model }),
   };
   return { main: role, light: role, power: role };
 }
@@ -76,14 +79,17 @@ function makeBaseOpts(
   const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
   return {
     execution: bindHostExecution(),
-    securityApproval: { contextId: {kind:"main" as const}, recordApproval: () => ({ kind: "recorded" as const }) },
+    securityApproval: {
+      contextId: { kind: "main" },
+      persistentApprovals: false,
+      recordApproval: async () => ({ kind: "recorded" }),
+    },
     provider,
     model: "mock-model",
     llmRoles: makeRoles(provider),
     securityPipeline: new SecurityPipeline({
       trustContext: { kind: "workspace", dir: process.cwd() },
       sessionType: "ci",
-      permissionStore: new PermissionStore({ rootDir: null }),
     }),
     workspace: process.cwd(),
     workspaceSource: "cwd-fallback",
@@ -134,6 +140,7 @@ describe("runChildAgent · assignment child resource boundary", () => {
   it("acquires one stable child lease, meters the provider on it, and releases after inherited work closes", async () => {
     const provider = new MockLLMProvider([
       { toolCalls: [{ id: "probe-call", name: "read", input: {} }] },
+      { text: "ok", usage: { inputTokens: 7, cacheReadTokens: 2, outputTokens: 3 } },
       { text: "done" },
     ]);
     const parentLease = { reservationId: "parent-reservation" } as ResourceLease;
@@ -143,8 +150,8 @@ describe("runChildAgent · assignment child resource boundary", () => {
       workload: { kind: "orchestration-node", id: "child", attempt: 1 },
     } as ChildResourceLease;
     const acquireChild = vi.fn().mockResolvedValue(childLease);
-    const reserveUsage = vi.fn().mockResolvedValue(undefined);
-    const consume = vi.fn().mockResolvedValue(undefined);
+    const reserveUsage = vi.fn<ResourceReservationPort["reserveUsage"]>().mockResolvedValue(undefined);
+    const consume = vi.fn<ResourceReservationPort["consume"]>().mockResolvedValue(undefined);
     const settle = vi.fn().mockResolvedValue(undefined);
     const release = vi.fn().mockResolvedValue(undefined);
     const reservationPort = {
@@ -177,17 +184,21 @@ describe("runChildAgent · assignment child resource boundary", () => {
       quantum: { readBytes: 1, writeBytes: 1, ioOperations: 1 },
     };
     let childContext: RunContext | undefined;
+    const auxRequest = { model: "aux", messages: [] };
     const probe = makeReadOnlyTool("read");
-    probe.call = async () => {
+    probe.call = async (_input, context) => {
       childContext = runContextStorage.getStore();
       const metering = childContext?.modelCallMetering;
       if (!metering) throw new Error("child metering missing");
-      const reserved = await metering.meter.reserve({
-        callIndex: metering.nextCallIndex(),
-        tokenUpperBound: 100,
+      const send = meteredProviderCall({
+        ...metering,
+        defaultMaxOutputTokens: 7,
+        call: request => provider.chat(request),
       });
-      await metering.meter.consume({ usageId: reserved.usageId, tokens: 10 });
-      return { content: "ok", isError: false };
+      const answer = await collectModelCompletion(
+        abortSignal => send({ ...auxRequest, abortSignal }), context.abortSignal,
+      );
+      return { content: answer.text, isError: false };
     };
     const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
 
@@ -233,8 +244,30 @@ describe("runChildAgent · assignment child resource boundary", () => {
       id: result.subAgentId,
       attempt: 1,
     });
-    expect(reserveUsage).toHaveBeenCalled();
-    expect(consume).toHaveBeenCalled();
+    expect(provider.calls).toHaveLength(3);
+    expect(provider.calls[1]).toMatchObject({ ...auxRequest, maxTokens: 7 });
+    expect(provider.calls[2]?.messages.flatMap(message => message.content)).toContainEqual(
+      expect.objectContaining({ type: "tool_result", toolUseId: "probe-call", content: "ok" }),
+    );
+    expect(reserveUsage).toHaveBeenCalledTimes(3);
+    expect(consume).toHaveBeenCalledTimes(3);
+    const holds = reserveUsage.mock.calls.map(([, usage]) => usage);
+    expect(new Set(holds.map(hold => hold.usageId)).size).toBe(3);
+    expect(holds[1]?.usageId).toContain(":aux:");
+    expect(holds[1]?.tokens).toBe(chatInputUpperBound(auxRequest)! + 7);
+    for (const [index, tokens] of [150, 10, 150].entries()) {
+      const [lease, hold] = reserveUsage.mock.calls[index]!;
+      expect(lease).toBe(childLease);
+      expect(hold.calls).toBe(1);
+      expect(consume).toHaveBeenCalledWith(
+        childLease, expect.objectContaining({ usageId: hold.usageId, calls: 1, tokens }), expect.anything(),
+      );
+    }
+    expect(result.usage).toMatchObject({
+      inputTokens: 205, totalInputTokens: 207, cacheReadTokens: 2, outputTokens: 103,
+    });
+    expect(consume.mock.invocationCallOrder[2]).toBeLessThan(settle.mock.invocationCallOrder[0]!);
+    expect(settle).toHaveBeenCalledBefore(release);
     expect(settle).toHaveBeenCalledWith(childLease, expect.anything());
     expect(release).toHaveBeenCalledWith(childLease, expect.anything());
     expect(childContext?.assignmentMutations).toBe(assignmentMutations);
@@ -287,6 +320,8 @@ describe("runChildAgent · assignment child resource boundary", () => {
     );
 
     expect(result.status).toBe("failed");
+    expect(port.reserveUsage).toHaveBeenCalledWith(childLease, expect.anything(), expect.anything());
+    expect(port.consume).not.toHaveBeenCalled();
     expect(settle).toHaveBeenCalledWith(childLease, expect.anything());
     expect(release).toHaveBeenCalledWith(childLease, expect.anything());
   });
@@ -450,12 +485,12 @@ describe("runChildAgent · lineage 派生", () => {
     const provider = new MockLLMProvider([{ text: "ok" }]);
     const parentBus = createEventBus<AgentEventMap>({ lineage: "main" });
     const events: Array<{ type: string; payload: unknown; lineage?: string }> = [];
-    parentBus.on("tool:child_start", (payload, meta) =>
-      events.push({ type: "start", payload, lineage: meta?.lineage }),
-    );
-    parentBus.on("tool:child_end", (payload, meta) =>
-      events.push({ type: "end", payload, lineage: meta?.lineage }),
-    );
+    parentBus.on("tool:child_start", (payload, meta) => {
+      events.push({ type: "start", payload, lineage: meta?.lineage });
+    });
+    parentBus.on("tool:child_end", (payload, meta) => {
+      events.push({ type: "end", payload, lineage: meta?.lineage });
+    });
 
     const result = await runChildAgent(
       makeBaseOpts(provider, { parentBus, parentToolCallId: "task-call-1" }),
@@ -719,10 +754,10 @@ describe("runChildAgent · 永不抛契约", () => {
  * 据此过滤出 child broker 实例。
  */
 function findChildBroker(
-  cancelSpy: ReturnType<typeof vi.spyOn>,
+  cancelSpy: MockInstance<ConfirmationBroker["cancelAll"]>,
   parentBrokerId: string,
 ): ConfirmationBroker | undefined {
-  const instances = cancelSpy.mock.instances as readonly unknown[];
+  const instances: readonly unknown[] = cancelSpy.mock.instances;
   return instances.find(
     (b): b is ConfirmationBroker =>
       b instanceof ConfirmationBroker && b.id !== parentBrokerId,

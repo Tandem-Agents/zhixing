@@ -32,7 +32,7 @@ export function describeStatus(
 ): string {
   if (!enabled) return "已停用";
   if (!status) return "已启用（暂无连接信息）";
-  if (status.status === "connected") return `已连接 · ${status.toolCount} 工具`;
+  if (status.status === "connected") return `已连接 · ${status.toolCount} 工具${status.error ? ` · ${status.error}` : ""}`;
   return status.error ? `连接中 · ${status.error}` : "连接中";
 }
 

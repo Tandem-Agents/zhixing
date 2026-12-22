@@ -13,6 +13,7 @@ import type {
   CreateTransportOptions,
 } from "./transport.js";
 import type { McpServerSpec, McpToolDescriptor } from "./types.js";
+import { supportedSchema } from "./mapping.js";
 
 /** 知行作为 MCP client 向 server 申报的身份。 */
 export const CLIENT_INFO = { name: "zhixing", version: "0.1.0" };
@@ -34,6 +35,19 @@ export type CreateTransportFn = (
   options: CreateTransportOptions,
 ) => CreatedTransport;
 
+export interface ConnectedTools {
+  readonly client: Client;
+  readonly tools: McpToolDescriptor[];
+  readonly available: McpToolDescriptor[];
+}
+
+export interface McpConnection {
+  readonly signal: AbortSignal;
+  readonly stopped: AbortSignal;
+  connectAndListTools(): Promise<ConnectedTools>;
+  close(cancelStartup?: boolean): Promise<void>;
+}
+
 /** One transport per attempt, from startup through its final close receipt. */
 export function createMcpConnection(
   spec: McpServerSpec,
@@ -45,7 +59,7 @@ export function createMcpConnection(
     createStdioProcess?: CreateTransportOptions["createStdioProcess"];
     onDisconnect?: (error?: McpStageError) => void;
   },
-) {
+): McpConnection {
   const lifetime = new AbortController();
   const signal = opts.signal ? AbortSignal.any([lifetime.signal, opts.signal]) : lifetime.signal;
   const stopped = new AbortController();
@@ -110,7 +124,9 @@ export function createMcpConnection(
       }
       stage = "list-tools";
       const listed = await client.listTools({}, request);
-      return { client, tools: listed.tools.map(toDescriptor) };
+      const tools = listed.tools.map(toDescriptor);
+      const available = tools.filter(supportedSchema);
+      return { client, tools, available };
     } catch (err) {
       if (err instanceof McpStdioSpawnError || err instanceof McpStageError) throw err;
       throw new McpStageError(stage, err);

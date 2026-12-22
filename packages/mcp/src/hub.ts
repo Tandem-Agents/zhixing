@@ -19,7 +19,9 @@ import { pickMcpExplicitConfirmPolicy } from "@zhixing-ai/core/mcp-management";
 import type { NetworkPolicy } from "@zhixing-ai/network";
 import {
   createMcpConnection,
+  type ConnectedTools,
   type CreateTransportFn,
+  type McpConnection,
 } from "./connect.js";
 import {
   classifyMcpPublicFailure,
@@ -60,12 +62,12 @@ export interface McpServerStatus {
   status: "connected" | "connecting";
   /** 当前可用工具数（仅 connected 非 0）。 */
   toolCount: number;
-  /** 最近一次连接失败的简短无秘密分类（connecting 且曾失败时有；connected 时无）。 */
+  /** 连接失败或已隔离的工具声明，仅显示无秘密分类。 */
   error?: string;
 }
 
 export interface McpServerStatusV2 extends McpServerStatus {
-  /** 结构化公共失败归因（connected 时清零）。 */
+  /** 结构化公共失败归因。 */
   failure?: McpPublicFailure;
 }
 
@@ -100,13 +102,14 @@ export interface McpHubOptions {
   createTransport?: CreateTransportFn;
 }
 
-type Session = ReturnType<typeof createMcpConnection>;
+const unsupportedSchema = { stage: "list-tools", reason: "unsupported-schema" } as const;
+
 type Owner = {
   state: "active";
   transport: McpTransportKind;
-  session: Session;
+  session: McpConnection;
   opening: Promise<void>;
-  connected?: Awaited<ReturnType<Session["connectAndListTools"]>>;
+  connected?: ConnectedTools;
 };
 type Connection =
   | Owner
@@ -223,10 +226,10 @@ export function createMcpHub(
           const connected = await session.connectAndListTools();
           if (connections.get(id) !== owner) return;
           if (session.stopped.aborted || session.signal.aborted) throw Error("MCP connection closed");
-          for (const tool of connected.tools) declarations.set(tool, identity);
+          for (const tool of connected.available) declarations.set(tool, identity);
           owner.connected = connected;
           options.records?.record(() => ({
-            event: "connected", result: "success", data: { server: id, toolCount: connected.tools.length },
+            event: "connected", result: "success", data: { server: id, toolCount: connected.available.length },
           }));
         } catch (error) {
           if (connections.get(id) !== owner) return;
@@ -245,10 +248,11 @@ export function createMcpHub(
       const conn = connections.get(serverId);
       if (!conn) continue;
       const connected = conn.state === "active" ? conn.connected : undefined;
-      const failure = "failure" in conn && conn.failure;
+      const failure = connected && connected.available.length !== connected.tools.length
+        ? unsupportedSchema : "failure" in conn && conn.failure;
       result.push({
         serverId, transport, status: connected ? "connected" : "connecting",
-        toolCount: connected?.tools.length ?? 0,
+        toolCount: connected?.available.length ?? 0,
         ...(failure && { error: formatMcpShortError(failure) }),
         ...(extended && failure && { failure }),
       });
@@ -296,10 +300,12 @@ export function createMcpHub(
       let outputChars: number | undefined;
       const conn = connections.get(serverId);
       const expected = callOptions.declaration;
-      if (conn?.state !== "active" || !conn.connected ||
-          (expected && (expected.name !== toolName ||
-            !conn.connected.tools.some(tool => tool.name === toolName && matches(expected, tool))))) {
-        const unavailableFailure: McpPublicFailure = (conn && "failure" in conn ? conn.failure : undefined) ?? {
+      const connected = conn?.state === "active" && conn.connected;
+      if (!connected || !connected.available.some(tool =>
+        tool.name === toolName && (!expected || expected.name === toolName && matches(expected, tool)))) {
+        const unavailableFailure: McpPublicFailure = connected && connected.tools.some(tool =>
+          tool.name === toolName && !connected.available.includes(tool))
+          ? unsupportedSchema : (conn && "failure" in conn ? conn.failure : undefined) ?? {
           stage: "disconnected",
           reason: "closed",
         };
@@ -325,7 +331,7 @@ export function createMcpHub(
       }
       records?.record(() => ({ event: "requested", refs, data: { server: serverId, tool: toolName } }));
       try {
-        const outcome = await conn.connected.client.callTool(
+        const outcome = await connected.client.callTool(
           { name: toolName, arguments: input },
           undefined,
           { signal: callOptions.signal ? AbortSignal.any([callOptions.signal, conn.session.signal]) : conn.session.signal },

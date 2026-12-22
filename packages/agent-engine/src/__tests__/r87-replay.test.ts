@@ -1,7 +1,7 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { expect, it, vi } from "vitest";
 import {
-  createAgentEngine, DurableRecoveryOrchestrator, FileTransactionalJournal, MemoryJournal,
+  createAgentEngine, DefaultPolicyGate, DurableRecoveryOrchestrator, FileTransactionalJournal, MemoryJournal,
   ResourceLockCoordinator, resumeDurableCheckpoint, WriterLivenessTracker,
   type EngineToolSpec, type JournalRecord, type ModelPort, type ReconstructedDispatchIntent,
 } from "../durable.js";
@@ -39,6 +39,135 @@ function tool(name: string, execute: EngineToolSpec["execute"]): EngineToolSpec 
     async reconcile() { return { state: "not_started", writerStopped: true }; },
   };
 }
+
+const target = { provider: "fixture", endpoint: "local", authDomain: "test", protocol: "openai-responses", model: "m" };
+
+it.each(["committed", "unknown"] as const)("queries jobs and starts an independent read before a slow receipt (%s)", async outcome => {
+  const rootDir = await createTempDir("reconcile-ready");
+  const journal = new FileTransactionalJournal({ rootDir });
+  const started = latch(), release = latch();
+  const trace: string[] = [];
+  const names = ["slow", "fast", "read", "write", "same"];
+  const tools = names.map<EngineToolSpec>((name, index) => ({
+    ...base, name, effectClass: name === "read" || name === "same" ? "pure_read" : "external",
+    resolveResources: () => ["doc:" + (name === "same" ? "slow" : name)],
+    ...(index < 2 && { executionMode: "background_job" }),
+    async execute(_, ctx) {
+      trace.push("start:" + name);
+      if (index < 2) return { kind: "accepted", jobId: "job-" + name, ownerEpoch: ctx.writerEpoch,
+        targetResources: ctx.targetResources!, deadlineMs: Date.now() + 30000 };
+      return "done";
+    },
+    async reconcile(id) {
+      trace.push("check:" + id);
+      if (name === "slow") { started.release(); await release.done; }
+      return { state: name === "slow" ? outcome : "committed", writerStopped: true, jobId: id };
+    },
+  }));
+  let steps = 0;
+  const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+    if (!steps++) {
+      for (const [sourceIndex, name] of names.entries()) {
+        const id = { sourceIndex, providerCallId: name };
+        yield { type: "tool_call_start", name, ...id };
+        yield { type: "tool_call_delta", argsFragment: "{}", ...id };
+        yield { type: "tool_call_end", ...id };
+      }
+      yield { type: "turn_end", stopReason: "tool_use" };
+    } else {
+      yield { type: "text_delta", text: "finished" };
+      yield { type: "turn_end", stopReason: "end_turn" };
+    }
+  } };
+  const governance = { policyGate: new DefaultPolicyGate({ allowedTools: names, approvalRequiredTools: ["read", "write"] }) };
+  const hot = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  const run = await hot.open("r", { target, input: "go", tools, governance, limits: { maxConcurrentTools: 4 } }, "i");
+  for await (const { event } of hot.observe(run)) if (event.type === "run_parked") break;
+  const waiting = (await run.getSnapshot())?.pendingApprovals;
+  expect(waiting?.map(app => app.toolName)).toEqual(["read", "write"]);
+  const cold = createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false });
+  for (const { ticket } of waiting!) await cold.submit("r", "decision:" + ticket.requestId,
+    { type: "approval_decision", requestId: ticket.requestId, approved: true });
+  const resumed = await cold.resume("r", { tools, governance });
+  try {
+    await started.done;
+    await vi.waitFor(() => {
+      expect(trace).toContain("check:job-fast");
+      expect(trace).toContain("start:read");
+    }, { timeout: 2000 });
+    expect(trace).not.toContain("start:same");
+    expect(trace).not.toContain("start:write");
+  } finally { release.release(); }
+  const end = await resumed.waitForTerminal();
+  expect(end.status).toBe(outcome === "committed" ? "completed" : "uncertain");
+  expect(end.settlements.map(item => item.toolName)).toEqual(names);
+  expect(end.settlements.map(item => item.status)).toEqual(outcome === "committed" ?
+    ["ok", "ok", "ok", "ok", "ok"] : ["uncertain", "ok", "ok", "cancelled", "cancelled"]);
+  expect(trace.filter(t => t === "start:slow" || t === "start:fast").sort()).toEqual(["start:fast", "start:slow"]);
+}, 15000);
+
+it.each(["one", "exhausted", "changed read", "changed write"] as const)(
+  "separates the prior effect from replay eligibility at the last start boundary (%s)", async mode => {
+    const rootDir = await createTempDir("intent-outcome");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const release = latch(), starts: string[] = [], lookups: string[] = [];
+    const history: Array<string | undefined> = [];
+    const blocked: Array<ReturnType<typeof createAgentEngine>> = [];
+    const modelPort: ModelPort = { canContinue: () => false, async *stream(req) {
+      history.push(req.priorToolActivity);
+      if (history.length === 1) {
+        const id = { sourceIndex: 0, providerCallId: "t" };
+        yield { type: "tool_call_start", name: "action", ...id };
+        yield { type: "tool_call_delta", argsFragment: "{}", ...id };
+        yield { type: "tool_call_end", ...id };
+        yield { type: "turn_end", stopReason: "tool_use" };
+      } else {
+        yield { type: "text_delta", text: "done" };
+        yield { type: "turn_end", stopReason: "end_turn" };
+      }
+    } };
+    const action = (version: string): EngineToolSpec => ({
+      ...base, name: "action", version, effectClass: mode === "changed read" ? "pure_read" : "external",
+      async execute() { starts.push(version); return "done"; },
+      async reconcile(id) { lookups.push(id); return { state: "not_started", writerStopped: true }; },
+    });
+    const tools = [action("1")];
+    try {
+      for (let i = 0; i < (mode === "exhausted" ? 2 : 1); i++) {
+        const peer = new FileTransactionalJournal({ rootDir });
+        const admit = peer.admitStart.bind(peer), intent = latch();
+        vi.spyOn(peer, "admitStart").mockImplementation(async (proposal, start) => {
+          if (proposal.kind === "tool") { intent.release(); await release.done; }
+          return admit(proposal, start);
+        });
+        const hot = createAgentEngine({ journal: peer, modelPort });
+        blocked.push(hot);
+        const run = i ? await hot.resume("r", { tools }) : await hot.open("r", { target, input: "go", tools }, "i");
+        void run.waitForTerminal().catch(() => undefined);
+        await intent.done;
+        const state = await journal.snapshot("r", { checkpoint: true });
+        expect(Object.values(state!.checkpoint!.intentStates).map(item => item.recoveryAttemptCount ?? 0)).toEqual([i]);
+      }
+      const cold = createAgentEngine({ journal, modelPort });
+      const end = await (await cold.resume("r", { tools: [action(mode.startsWith("changed") ? "2" : "1")] })).waitForTerminal();
+      expect(starts).toEqual(mode === "one" ? ["1"] : []);
+      expect(lookups).toEqual(Array(mode === "exhausted" ? 2 : mode === "one" ? 1 : 0).fill(end.settlements[0]?.callKey));
+      // The model receives the pair. Neither an unverified write nor a possibly started read reopens a zero-start window.
+      expect(history).toEqual(["none", mode === "one" ? "started" : mode === "exhausted" ? "none" : "unknown"]);
+      expect(end.status).toBe(mode === "changed write" ? "uncertain" : "completed");
+      expect(end.unconfirmedEffects).toHaveLength(mode === "changed write" ? 1 : 0);
+      expect(end.settlements).toHaveLength(1);
+      const result = end.settlements[0]!;
+      if (mode === "exhausted") {
+        expect(result.notStartedReason).toBe("recovery_exhausted");
+        expect(result.executionStarted).toBeUndefined();
+      }
+      if (mode === "changed read") expect(result).toMatchObject({ notStartedReason: "tool_changed", executionStarted: null });
+    } finally {
+      release.release();
+      await vi.waitFor(() => expect(blocked.every(engine => engine.getActiveDriverCount?.() === 0)).toBe(true));
+    }
+  }, 15000);
 
 it.each(["empty", "recorded", "lost acknowledgement", "late stop"])("claims one replay for competing proposals (%s)", async mode => {
   const journal = new MemoryJournal(), intent = original();

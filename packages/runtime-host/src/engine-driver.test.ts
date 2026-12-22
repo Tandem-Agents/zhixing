@@ -9,13 +9,14 @@ import {
 import type { Message, RunInputPort } from "@zhixing-ai/core/types";
 import { bindInput } from "./engine-input.js";
 import { digest, settlementBlock } from "./engine-transcript.js";
-import { assignmentBudget, scopedMeter } from "./engine-session.js";
-import { executionAuthority } from "./engine-driver.js";
+import { assignmentBudget, conversationPolicy, proposalWindow, scopedMeter } from "./engine-session.js";
+import { executeBoundRun, executionAuthority } from "./engine-driver.js";
+import { bindDelivery } from "./delivery.js";
 import { bindTools } from "./host-tools.js";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { BoundaryRegistry, SecurityPipeline } from "@zhixing-ai/core/security";
 import { emptyDeviceCapacityBudget } from "@zhixing-ai/core/resources";
-import { createToolSecurity } from "@zhixing-ai/orchestrator/security";
+import { createToolSecurity, SecurityBlockError } from "@zhixing-ai/orchestrator/security";
 import { governToolExecution, meteredProviderCall } from "@zhixing-ai/orchestrator/runtime";
 import type { ToolDefinition } from "@zhixing-ai/core/types";
 
@@ -48,6 +49,172 @@ async function fixture() {
   };
   return { home, fresh, journal, binding, requests, modelPort };
 }
+
+it.each(["open", "resume", "slow execution", "resumed slow execution", "first pending", "prompt failure"] as const)(
+  "one approval wakes a permitted call while another decision waits (%s)", async mode => {
+  const slowExecution = mode.endsWith("execution");
+  const resumed = mode.startsWith("resume");
+  const { binding, journal } = await fixture();
+  const approved = new Set<string>();
+  const prompts: string[] = [], starts: string[] = [], finished: string[] = [];
+  const waitingFor = mode === "first pending" ? "first" : "second";
+  let release!: () => void;
+  const withheld = new Promise<void>(resolve => { release = resolve; });
+  let firstEntered!: () => void;
+  const firstStarted = new Promise<void>(resolve => { firstEntered = resolve; });
+  let firstAsked!: () => void;
+  const asking = new Promise<void>(resolve => { firstAsked = resolve; });
+  let withdrawn = false;
+  const products = ["first", "second"].map(name => ({
+    name, description: name, inputSchema: base.schema, effectClass: "external",
+    async call() {
+      starts.push(name);
+      if (slowExecution && name === "first") { firstEntered(); await withheld; }
+      return { content: name };
+    },
+  } as ToolDefinition));
+  const security = {
+    limits: () => undefined,
+    inspect: async (tool: ToolDefinition, _: unknown, context: { abortSignal?: AbortSignal }) => ({
+      needsConfirmation: true, scope: tool.name, execute: tool.call,
+      confirm: async ({ requestId }: { requestId: string }) => {
+        prompts.push(tool.name);
+        if (mode === "prompt failure") {
+          if (tool.name === "second") { await asking; throw Error("broker failed"); }
+          firstAsked();
+          await new Promise<void>(resolve => context.abortSignal!.addEventListener("abort", () => {
+            withdrawn = true;
+            resolve();
+          }, { once: true }));
+        }
+        if (slowExecution && tool.name === "second") await firstStarted;
+        if (!slowExecution && tool.name === waitingFor) await withheld;
+        approved.add(requestId);
+        return { kind: "allow-once" };
+      },
+    }),
+  };
+  let steps = 0;
+  const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+    if (!steps++) {
+      for (const [sourceIndex, { name }] of products.entries()) {
+        const ref = { sourceIndex, providerCallId: name };
+        yield { type: "tool_call_start", ...ref, name };
+        yield { type: "tool_call_delta", ...ref, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...ref };
+      }
+      yield { type: "turn_end", stopReason: "tool_use", usage };
+    } else {
+      yield { type: "text_delta", text: "finished" };
+      yield { type: "turn_end", stopReason: "end_turn", usage };
+    }
+  } };
+  const drive = async (phase: "open" | "resume", interrupt = false) => {
+    const engineRun = {
+      mode: phase, binding, authorize: async () => {},
+      readApproval: async (id: string) => approved.has(id) ? { approved: true } : undefined,
+    };
+    const options = {
+      engineRun, assignmentId: "test", assignmentIssuedAt: new Date().toISOString(),
+      authorizeToolExecution: async () => [], modelCallResourceMeter: {
+        reserve: async () => ({ usageId: "test" }), consume: async () => {},
+      },
+    };
+    const delivery = await bindDelivery(journal, engineRun);
+    const ports = bindTools({
+      security, tools: products, toolContext: { workingDirectory: "." },
+      envelope: { control: options, correctness: {} },
+    } as never, tools => tools.map(tool => ({
+      ...base, name: tool.name, conflictDomain: tool.name,
+      async execute(args, ctx) {
+        return (await tool.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey,
+          abortSignal: ctx.abortSignal, atStart: ctx.atStart })).content;
+      },
+    })), "r", delivery, journal);
+    const run = executeBoundRun({
+      ...ports, journal, root: "r", modelPort, delivery, options,
+      ...(interrupt && { approve: async () => { throw Error("interrupted while parked"); } }),
+      spec: { target, tools: ports.tools, input: "go", limits: { deadlineMs: 15000 } },
+      input: { role: "user", content: [{ type: "text", text: "go" }] },
+    });
+    for await (const event of run) if (event.type === "tool_end") finished.push(event.name);
+  };
+  if (mode === "prompt failure") {
+    await expect(drive("open")).rejects.toThrow("broker failed");
+    expect(withdrawn).toBe(true);
+    expect(starts).toEqual([]);
+    expect((await journal.snapshot("r"))?.parked).toBe(true);
+    return;
+  }
+  if (resumed) {
+    await expect(drive("open", true)).rejects.toThrow("interrupted while parked");
+    expect((await journal.snapshot("r"))?.pendingApprovals).toHaveLength(2);
+  }
+  const complete = drive(resumed ? "resume" : "open");
+  try {
+    await Promise.race([
+      vi.waitFor(() => {
+        expect([...prompts].sort()).toEqual(["first", "second"]);
+        const ready = slowExecution || waitingFor === "first" ? "second" : "first";
+        expect([...starts].sort()).toEqual(slowExecution ? ["first", "second"] : [ready]);
+        expect(finished).toEqual([ready]);
+      }, { timeout: 6000 }),
+      complete.then(() => { throw Error("Finished before releasing the waiting peer"); }),
+    ]);
+  } finally { release(); await complete; }
+  expect([...starts].sort()).toEqual(["first", "second"]);
+  expect([...prompts].sort()).toEqual(["first", "second"]);
+  expect([...finished].sort()).toEqual(["first", "second"]);
+  expect(steps).toBe(2);
+  const state = await journal.snapshot("r");
+  expect(state?.terminal?.status).toBe("completed");
+  expect(state?.terminal?.settlements.map(item => item.toolName)).toEqual(["first", "second"]);
+  expect((await journal.read("r")).filter(record => record.entry.kind === "notification_consumed" &&
+    record.entry.slot?.kind === "approval")).toHaveLength(2);
+}, 20000);
+
+it.each([
+  ["nested edit", { path: "edited", options: [null, false, { count: 2 }] }, "ok"],
+  ["policy refusal", { path: "forbidden" }, "denied"],
+  ["wrong schema", { path: 9 }, "error"],
+  ["non-JSON value", { options: [undefined] }, "denied"],
+  ["non-finite value", { options: [Infinity] }, "denied"],
+  ["missing object", null, "denied"],
+  ["array", [], "denied"],
+] as const)("rechecks an inline approval without falling back to the original arguments: %s",
+  async (_, modifiedInput, expected) => {
+    const { modelPort } = await fixture();
+    const confirm = vi.fn(async () => ({ kind: "edit-then-allow", modifiedInput }));
+    const execute = vi.fn(async (args: unknown) => ({ content: JSON.stringify(args) }));
+    const security = {
+      limits: () => undefined,
+      inspect: async (tool: ToolDefinition, args: Record<string, unknown>) => {
+        if (args.path === "forbidden") throw new SecurityBlockError("denied", tool.name, "policy");
+        return { needsConfirmation: true, scope: args.path ?? "original", confirm, execute: () => execute(args) };
+      },
+    };
+    const { policy, approve, tools } = bindTools({
+      security, tools: [{ name: base.name }], toolContext: { workingDirectory: "." },
+      envelope: { control: {}, correctness: {} },
+    } as never, ([tool]) => [{
+      ...base, schema: { type: "object", properties: { path: { type: "string" } } },
+      async execute(args, ctx) {
+        return (await tool!.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey,
+          abortSignal: ctx.abortSignal, atStart: ctx.atStart })).content;
+      },
+    }], "r", { control: async () => {} } as never);
+    const engine = createAgentEngine({ modelPort });
+    const run = await engine.open("r", { target, tools, input: "edit", governance: { policyGate: policy },
+      limits: { deadlineMs: 5000 } }, "i");
+    for await (const { event } of engine.observe(run)) {
+      if (event.type === "approval_requested") await approve(engine, "r", event.ticket, event.record);
+      if (event.type === "run_terminal") break;
+    }
+    expect(confirm).toHaveBeenCalledOnce();
+    const terminal = await run.waitForTerminal();
+    expect(execute.mock.calls).toEqual(expected === "ok" ? [[modifiedInput]] : []);
+    expect(terminal.settlements.map(item => item.status)).toEqual([expected]);
+  });
 
 it.each([false, true])("rechecks a queued tool after a previous effect becomes uncertain, already active=%s", async active => {
   let open!: () => void, second!: () => void;
@@ -189,38 +356,101 @@ it.each(["ok", "lost", "capacity", "permission", "expired while queued", "read e
   expect(seen).toEqual(mode === "cancel" ? ["none"] : ["none", started ? "started" : "none"]);
 });
 
-it.each([[false, "normal"], [false, "before"], [false, "after"], [true, "after"], [true, "receipt"]] as const)(
+it.each([[false, "normal"], [false, "before"], [false, "after"], [true, "after"], [true, "receipt"],
+  [true, "child-first"], [true, "parent-first"], [true, "nested-timeout"], [true, "proof-before-child"],
+  [false, "owner"], [true, "owner"]] as const)(
   "routes verified stop evidence to the actual foreground dispatch, child=%s, interruption=%s", async (child, cut) => {
   const { fresh, journal, binding } = await fixture();
   const starts: { id: string; key: string }[] = [];
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const detachedReady = gate();
   const seen = new Set<string>();
   const modelPort: ModelPort = {
     canContinue: () => false,
     async *stream({ runId }) {
       if (seen.has(runId)) return yield { type: "turn_end", stopReason: "end_turn", usage };
       seen.add(runId);
-      yield { type: "tool_call_start", ...id, name: child && runId === binding.runId ? "delegate" : "save" };
-      yield { type: "tool_call_delta", ...id, argsFragment: "{}" };
+      if (runId === "sibling") await detachedReady.promise;
+      const delegate = child && (runId === binding.runId || (cut === "nested-timeout" && seen.size === 2));
+      yield { type: "tool_call_start", ...id, name: runId === "sibling" ? "background" : delegate ? "delegate" : "save" };
+      yield { type: "tool_call_delta", ...id, argsFragment: !delegate && cut === "owner" ? '{"op":"launch"}' : "{}" };
       yield { type: "tool_call_end", ...id };
       yield { type: "turn_end", stopReason: "tool_use", usage };
     },
   };
   const tools: EngineToolSpec[] = [
     { ...base, name: "delegate", executionMode: "foreground",
-      async execute() { return { kind: "delegate", input: "child", allowedTools: ["save"] }; } },
-    { ...base, name: "save", async execute(_, ctx) {
+      async execute() { return { kind: "delegate", input: "child", allowedTools: ["delegate", "save"] }; } },
+    { ...base, name: "background", conflictDomain: "separate", async execute() { throw Error("independent writer"); } },
+    { ...base, name: "save", operations: { argument: "op", ownerSerialized: ["launch"] }, async execute(_, ctx) {
       starts.push({ id: ctx.runId, key: ctx.callKey });
       throw new Error("lost response");
     } },
   ];
+  const early = cut === "proof-before-child";
+  const delayed = early || cut === "child-first" || cut === "parent-first" || cut === "nested-timeout";
+  const parentFirst = delayed && cut !== "child-first";
+  const sealing = gate(), proceed = gate();
+  const commit = journal.append.bind(journal);
+  if (delayed) journal.append = async (...args) => {
+    if (args[0] === starts[0]?.id && args[3].some(e => e.kind === "fact" && e.event.type === "run_terminal")) {
+      sealing.resolve();
+      await proceed.promise;
+    }
+    return commit(...args);
+  };
   const engine = createAgentEngine({ journal, modelPort });
   const h = await engine.open(binding.runId, { target, input: "save", tools, limits: { deadlineMs: 8000 } }, binding.inputDigest);
+  if (delayed) {
+    await sealing.promise;
+    if (cut === "parent-first") {
+      const sibling = await engine.spawnSubRun!(h.runId, { runId: "sibling", input: "independent", allowedTools: ["background"] }, "s-in");
+      const transfer = await engine.detachSubRun!({
+        parentRunId: h.runId, childRunId: sibling.runId, transferId: "move", controllerId: "independent",
+      });
+      detachedReady.resolve();
+      expect(transfer.detached).toBe(true);
+      expect((await sibling.waitForTerminal()).status).toBe("uncertain");
+      expect(await journal.listUnverifiedWritersInDomain("separate")).toHaveLength(1);
+    }
+    expect((await engine.submit(h, "owner-stop", { type: "cancel" })).status).toBe("consumed");
+    if (!parentFirst) proceed.resolve();
+  }
   const end = await h.waitForTerminal();
   expect(end.status).toBe("uncertain");
   expect(starts).toHaveLength(1);
   const owner = starts[0]!;
   expect(owner.id !== binding.runId).toBe(child);
-  expect(end.unconfirmedEffects[0]?.callKey).toBe(owner.key);
+  const proof = "sha256:" + "0".repeat(64);
+  if (delayed) expect(end.cancelAccepted).toBe(true);
+  if (parentFirst) {
+    try {
+      expect(end.unconfirmedEffects).toMatchObject([{ toolName: "spawnSubRun" }]);
+      const beforeSeal = await journal.snapshot(owner.id, { checkpoint: true });
+      expect(beforeSeal?.terminal).toBeFalsy();
+      const cold = executionAuthority(fresh());
+      await expect(cold.verifyWriterStop!({ ...binding, inputDigest: "other" }, proof)).rejects.toThrow();
+      expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(1);
+      if (early) {
+        expect(beforeSeal?.cancelAccepted).toBe(true);
+        expect(beforeSeal?.checkpoint?.intentStates[owner.key]?.effectOutcome).toBe("uncertain");
+        await cold.verifyWriterStop!(binding, proof);
+        expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(0);
+        expect((await journal.snapshot(owner.id))?.terminal).toBeFalsy();
+      }
+    } finally { proceed.resolve(); }
+    await vi.waitFor(async () => expect((await journal.snapshot(owner.id))?.terminal?.status).toBe("uncertain"), { timeout: 4000 });
+    await journal.compactRun(binding.runId);
+  } else {
+    expect(end.unconfirmedEffects[0]?.callKey).toBe(owner.key);
+    expect(end.unconfirmedEffects[0]?.targetResources).toEqual(["domain:test:*"]);
+  }
+  const childEnd = (await journal.snapshot(owner.id))?.terminal;
+  expect(childEnd?.unconfirmedEffects).toMatchObject([{ callKey: owner.key, toolName: "save" }]);
   await journal.compactRun(owner.id);
   const port = fresh(), append = port.append.bind(port);
   let submissions = 0;
@@ -242,9 +472,17 @@ it.each([[false, "normal"], [false, "before"], [false, "after"], [true, "after"]
     return append(...args);
   };
   const authority = executionAuthority(port);
-  const proof = "sha256:" + "0".repeat(64);
+  if (parentFirst) {
+    const other = fresh(), read = other.snapshot.bind(other);
+    other.snapshot = async (...args) => {
+      const saved = await read(...args);
+      return saved?.runId === owner.id ? { ...saved, openInputId: "another-opening" } : saved;
+    };
+    await expect(executionAuthority(other).verifyWriterStop!(binding, proof)).rejects.toThrow();
+    expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(early ? 0 : 1);
+  }
   await expect(authority.verifyWriterStop!({ ...binding, inputDigest: "other" }, proof)).rejects.toThrow();
-  expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(false);
+  expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(early);
   if (cut === "before") {
     await expect(authority.verifyWriterStop!(binding, proof)).rejects.toThrow("not committed");
     expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(false);
@@ -252,18 +490,29 @@ it.each([[false, "normal"], [false, "before"], [false, "after"], [true, "after"]
   await authority.verifyWriterStop!(binding, proof);
   expect(await journal.isWriterVerifiedTerminated(owner.id, owner.key)).toBe(true);
   await authority.verifyWriterStop!(binding, proof);
-  expect(submissions).toBe(cut === "before" ? 2 : 1);
-  expect((await journal.snapshot(owner.id))?.facts.filter(f => f.type === "writer_termination_verified")).toHaveLength(1);
+  expect(submissions).toBe(early ? 0 : cut === "before" ? 2 : 1);
+  const saved = await journal.snapshot(owner.id, { checkpoint: true });
+  const dispatch = saved?.checkpoint?.intentStates[owner.key];
+  expect(dispatch?.dispatchPermit).toBeTruthy();
+  expect(saved?.facts.filter(f => f.type === "writer_termination_verified"))
+    .toMatchObject([{ callKey: owner.key, dispatchPermit: dispatch?.dispatchPermit, runId: owner.id }]);
+  if (cut === "parent-first") {
+    expect(await journal.listUnverifiedWritersInDomain("separate")).toHaveLength(1);
+    expect((await journal.snapshot("sibling"))?.facts.some(f => f.type === "writer_termination_verified")).toBe(false);
+  }
+  expect(saved?.terminal).toEqual(childEnd);
+  expect(starts).toHaveLength(1);
   expect(await journal.listUnverifiedWritersInDomain("test")).toHaveLength(0);
   expect((await journal.snapshot(binding.runId))?.terminal).toEqual(end);
 }, 15000);
 
-it.each(["cancel", "denied-in-executor", "denied-in-engine", "late-denial", "late-approval"] as const)(
+it.each(["cancel", "denied-in-executor", "denied-in-engine", "late-denial", "late-approval", "tool unavailable"] as const)(
   "reclaims a parked approval through its owner once: %s", async mode => {
     const { fresh, journal, modelPort, binding, requests } = await fixture();
     const execute = vi.fn(async () => "forbidden");
     const tools = [{ ...base, execute }];
-    const governance = { policyGate: new DefaultPolicyGate({allowedTools: ["one"], approvalRequiredTools: ["one"]}) };
+    const gate = new DefaultPolicyGate({ allowedTools: ["one"], approvalRequiredTools: ["one"] });
+    const governance = { policyGate: conversationPolicy(gate, {}, binding.authorityId, proposalWindow("r", {}, new Map())) };
     const freshEngine = () => createAgentEngine({journal: fresh(), modelPort, autoResumeParked:false});
     const first = freshEngine();
     const opening = await first.open("r",{target,input:"go",tools,governance},"i");
@@ -288,7 +537,10 @@ it.each(["cancel", "denied-in-executor", "denied-in-engine", "late-denial", "lat
         await first.submit("r","decision:" + requestId,{ type:"approval_decision", requestId, ...denial });
         expect(Object.keys((await journal.snapshot("r"))!.bufferedNotifications ?? {})).toHaveLength(1);
       }
-      const readApproval = vi.fn(async () => mode === "late-approval" ? {approved:true} : denial);
+      const readApproval = vi.fn(async () => mode === "tool unavailable" ? undefined :
+        mode === "late-approval" ? { approved: true } : denial);
+      const reason = mode === "late-approval" ? "expired" :
+        mode === "tool unavailable" ? "原审批的权限或对象已变更" : denial.reason;
       const { approve } = bindTools({
         tools: [], toolContext:{workingDirectory:"."}, envelope:{ control:{ engineRun:{readApproval} }, correctness:{} },
       } as never, () => [], "r", {} as never, journal);
@@ -307,12 +559,12 @@ it.each(["cancel", "denied-in-executor", "denied-in-engine", "late-denial", "lat
       } else {
         expect(submit).toHaveBeenCalledExactlyOnceWith("r", "decision:" + requestId,
           { type: "approval_decision", requestId, approved:false,
-            reason:mode === "late-approval" ? "expired" : denial.reason });
+            reason });
       }
       const terminal = await (await next.resume("r", {tools,governance})).waitForTerminal();
       expect(terminal.settlements.map(item => item.status)).toEqual(["denied"]);
       expect(terminal.settlements[0]?.content).toEqual([{type:"text",
-        text:mode === "late-approval" ? "expired" : denial.reason}]);
+        text: reason }]);
     }
     expect(execute).not.toHaveBeenCalled();
   }, 15000);

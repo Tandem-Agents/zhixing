@@ -10,6 +10,7 @@
  */
 
 import type { JsonSchema, ToolDefinition, ToolResult } from "@zhixing-ai/core";
+import { assertSupportedToolSchema } from "@zhixing-ai/agent-engine/schema";
 import { makeUniqueToolName, parseToolName } from "./naming.js";
 import type { McpCallFn, McpServerContext, McpToolDescriptor } from "./types.js";
 
@@ -39,7 +40,9 @@ export function mapServerTools(
       descriptor.name,
       usedNames,
     );
-    tools.push(mapOne(server, descriptor, toolName, callTool));
+    // Reserve the original name even for unavailable declarations, so a sibling cannot inherit it.
+    const inputSchema = supportedSchema(descriptor);
+    if (inputSchema) tools.push(mapOne(server, descriptor, toolName, callTool, inputSchema));
   }
 
   return tools;
@@ -50,12 +53,12 @@ function mapOne(
   descriptor: McpToolDescriptor,
   toolName: string,
   callTool: McpCallFn,
+  inputSchema: JsonSchema,
 ): ToolDefinition {
   const readOnly = descriptor.readOnlyHint === true;
   const explicitConfirm =
     server.requireExplicitConfirmation === true ||
     Boolean(server.explicitConfirmTools?.includes(descriptor.name));
-  const inputSchema = normalizeSchema(descriptor.inputSchema);
   // 确认面的可读名与终端过程行同一规则（反解析三段名）：“工具（服务）”
   const parsed = parseToolName(toolName);
 
@@ -108,16 +111,16 @@ function mapOne(
   };
 }
 
-/** 透传合规的 MCP inputSchema；顶层非 object 的异常 server 兜底为空 object schema。 */
-function normalizeSchema(raw: unknown): JsonSchema {
-  if (
-    typeof raw === "object" &&
-    raw !== null &&
-    (raw as { type?: unknown }).type === "object"
-  ) {
-    return raw as JsonSchema;
+/** Check the exact object that the tool adapter will register. Never remove constraints to make it fit. */
+export function supportedSchema({ inputSchema: raw }: McpToolDescriptor): JsonSchema | undefined {
+  const schema = typeof raw === "object" && raw !== null && "type" in raw && raw.type === "object"
+    ? raw as JsonSchema : { type: "object" } as const;
+  try {
+    assertSupportedToolSchema(schema as Parameters<typeof assertSupportedToolSchema>[0]);
+    return schema;
+  } catch {
+    return undefined;
   }
-  return { type: "object" };
 }
 
 /** 从 inputSchema.required 推断权限匹配主参数：第一个 type:"string" 的 required 字段。 */

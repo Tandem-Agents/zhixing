@@ -282,6 +282,26 @@ describe("McpHub — 连接 / 发现 / 调用 / 关闭", () => {
     } finally { await hub.dispose(); await server.close(); }
   });
 
+  it("isolates an unsupported declaration and refuses it even when selected directly", async () => {
+    const transport = await startTestServer([
+      { name: "calendar", inputSchema: { type: "object", properties: { time: { type: "string", format: "date-time" } } } },
+      { name: "echo", inputSchema: { type: "object" } },
+    ]);
+    const hub = createMcpHub([spec("demo")], { createTransport: () => ({ transport }) });
+    try {
+      await hub.connectAll();
+      expect(hub.serverStatuses()).toMatchObject([{ status: "connected", toolCount: 1, error: expect.stringContaining("参数规则") }]);
+      expect(hub.serverStatusesV2()[0]?.failure).toEqual({ stage: "list-tools", reason: "unsupported-schema" });
+      const { server, tools } = hub.catalog()[0]!;
+      const published = mapServerTools(server, tools, hub.callTool);
+      expect(published.map(t => t.name)).toEqual(["mcp__demo__echo"]);
+      expect((await published[0]!.call({}, { workingDirectory: "." })).content).toContain("called echo");
+      expect(await hub.callTool("demo", "calendar", {}, {})).toMatchObject({
+        isError: true, executionEvidence: { effectNotStarted: true },
+      });
+    } finally { await hub.dispose(); }
+  });
+
   it("连接后暴露工具目录并能调用", async () => {
     const clientTransport = await startTestServer([
       {

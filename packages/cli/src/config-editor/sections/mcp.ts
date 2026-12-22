@@ -18,6 +18,7 @@ import type {
   WorkingState,
 } from "../types.js";
 import type { McpManagementServerStatus } from "@zhixing-ai/core/mcp-management";
+import { describeStatus } from "../model/mcp.js";
 import { isMcpServerEnabled, listMcpServerIds } from "../state.js";
 import { presetToCandidate } from "@zhixing-ai/core/mcp-management";
 import { MCP_PRESETS } from "../../registries/index.js";
@@ -99,12 +100,5 @@ function buildEntryState(
     // 已启用但无运行态（无 hub 注入，或连接尚未落定）
     return { kind: "ready", statusText: "已启用" };
   }
-  if (status.status === "connected") {
-    return { kind: "ready", statusText: `已连接 · ${status.toolCount} 工具` };
-  }
-  // connecting —— 后台退避重试中；带上最近一次失败原因（若有）
-  return {
-    kind: "ready",
-    statusText: status.error ? `连接中 · ${status.error}` : "连接中",
-  };
+  return { kind: "ready", statusText: describeStatus(enabled, status) };
 }

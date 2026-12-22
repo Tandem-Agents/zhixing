@@ -94,6 +94,14 @@ describe("mcpSection.entries", () => {
     expect(entries.every((e) => e.state.kind !== "blocked")).toBe(true);
   });
 
+  it("shows partial tool rejection without disabling a connected server", () => {
+    const state = stateWith({ a: { type: "stdio", command: "c" } });
+    const runtime = runtimeOf([{ serverId: "a", transport: "stdio", status: "connected",
+      toolCount: 1, error: "已跳过参数规则不受支持的工具" }]);
+    expect(mcpSection.entries(state, runtime)[0]!.state)
+      .toEqual({ kind: "ready", statusText: "已连接 · 1 工具 · 已跳过参数规则不受支持的工具" });
+  });
+
   it("列表来源是 config——已停用 server 不在 serverStatuses 也仍出现", () => {
     const state = stateWith({ off: { type: "stdio", command: "c", enabled: false } });
     // runtime 不含 off（停用 server 不受管），列表仍要列出它供重新启用
@@ -161,7 +169,7 @@ describe("handleMcpAddPanelKey — 接入向导", () => {
     const action = handleMcpAddPanelKey(ctxWith(okProbe), s0, desc, { type: "enter" });
     expect(action.type).toBe("loading");
     if (action.type !== "loading") return;
-    const result = await action.run(new AbortController().signal);
+    const result = await action.run(new AbortController().signal, () => {});
     expect(result.type).toBe("pop");
     if (result.type === "pop") {
       expect(result.state.config.mcp?.servers?.github?.url).toBe(
@@ -177,7 +185,7 @@ describe("handleMcpAddPanelKey — 接入向导", () => {
     const action = handleMcpAddPanelKey(ctxWith(failProbe), s0, desc, { type: "enter" });
     expect(action.type).toBe("loading");
     if (action.type !== "loading") return;
-    const result = await action.run(new AbortController().signal);
+    const result = await action.run(new AbortController().signal, () => {});
     expect(result.type).toBe("replace");
     if (result.type === "replace") {
       // 探测原文不直接给用户：按类别给中文原因与下一步
@@ -242,7 +250,7 @@ describe("handleMcpAddPanelKey — 接入向导", () => {
     const last = handleMcpAddPanelKey(ctxWith(okProbe), s1, step.panel, { type: "enter" });
     expect(last.type).toBe("loading");
     if (last.type !== "loading") return;
-    const result = await last.run(new AbortController().signal);
+    const result = await last.run(new AbortController().signal, () => {});
     expect(result.type).toBe("pop");
     if (result.type === "pop") {
       expect(result.state.credentials.mcp?.["two-key"]).toEqual({ A: "av", B: "bv" });
@@ -279,7 +287,7 @@ describe("handleMcpAddInputPanelKey — 统一输入接入", () => {
     const action = handleMcpAddInputPanelKey(ctx, s0, inputDesc, { type: "enter" });
     expect(action.type).toBe("loading");
     if (action.type !== "loading") return;
-    const result = await action.run(new AbortController().signal);
+    const result = await action.run(new AbortController().signal, () => {});
     expect(result.type).toBe("replace");
     if (result.type === "replace" && result.panel.kind === "mcp-add") {
       expect(result.panel.candidate.serverId).toBe("linear");
@@ -293,7 +301,7 @@ describe("handleMcpAddInputPanelKey — 统一输入接入", () => {
     const ctx = ctxResolve(async () => ({ ok: false, error: "推断失败" }));
     const action = handleMcpAddInputPanelKey(ctx, s0, inputDesc, { type: "enter" });
     if (action.type !== "loading") return;
-    const result = await action.run(new AbortController().signal);
+    const result = await action.run(new AbortController().signal, () => {});
     expect(result.type).toBe("replace");
     if (result.type === "replace") {
       expect(result.panel).toMatchObject({ kind: "mcp-add-input", error: "推断失败" });
@@ -306,7 +314,7 @@ describe("handleMcpAddInputPanelKey — 统一输入接入", () => {
     const ctx = ctxResolve(async () => ({ ok: true, candidate: okCandidate }));
     const action = handleMcpAddInputPanelKey(ctx, s0, inputDesc, { type: "enter" });
     if (action.type !== "loading") return;
-    const result = await action.run(new AbortController().signal);
+    const result = await action.run(new AbortController().signal, () => {});
     expect(result.type).toBe("replace");
     if (result.type === "replace" && result.panel.kind === "mcp-add-input") {
       expect(result.panel.error).toContain("已存在");
@@ -375,7 +383,7 @@ describe("handleMcpChoicesPanelKey — 候选选择 + 阶段2 提取", () => {
   });
 
   it("Enter 选中 → loading → mcpExtract → mcp-add 候选面板", async () => {
-    const extract = vi.fn(async () => ({ ok: true as const, candidate: cand }));
+    const extract = vi.fn(async (_name: string) => ({ ok: true as const, candidate: cand }));
     const action = handleMcpChoicesPanelKey(ctxExtract(extract), s0, choicesDesc, { type: "enter" });
     expect(action.type).toBe("loading");
     if (action.type !== "loading") return;

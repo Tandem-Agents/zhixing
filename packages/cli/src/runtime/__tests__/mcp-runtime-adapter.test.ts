@@ -21,12 +21,13 @@ function hubFixture() {
   }];
   const connectAll = vi.fn(async () => undefined);
   const dispose = vi.fn(async () => undefined);
-  const callTool = vi.fn(async () => ({ content: "ok" }));
+  const callTool = vi.fn<McpHub["callTool"]>(async () => ({ content: "ok" }));
   const hub: McpHub = {
     connectAll,
     applyConfig: vi.fn(async () => undefined),
     catalog: () => catalog,
     serverStatuses: () => statuses,
+    serverStatusesV2: () => statuses,
     callTool,
     dispose,
   };
@@ -82,14 +83,15 @@ describe("Host MCP runtime adapter", () => {
     const controller = new AbortController();
     await snapshot.tools[0]!.call(
       { id: "1" },
-      { workingDirectory: "/tmp", abortSignal: controller.signal } as ToolExecutionContext,
+      { workingDirectory: "/tmp", abortSignal: controller.signal, toolCallId: "issued-call" } as ToolExecutionContext,
     );
     expect(fixture.callTool).toHaveBeenCalledWith(
       "demo",
       "read.item",
       { id: "1" },
-      { signal: controller.signal },
+      { signal: controller.signal, toolCallId: "issued-call", declaration: fixture.hub.catalog()[0]!.tools[0], records: undefined },
     );
+    expect(fixture.callTool.mock.calls[0]?.[3].declaration).toBe(fixture.hub.catalog()[0]!.tools[0]);
   });
 
   it("takes a fresh all-or-one catalog snapshot for every runtime issue", () => {

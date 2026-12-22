@@ -23,6 +23,7 @@ export type McpManagementFailureReason =
   | "http-auth"
   | "http-status"
   | "protocol-error"
+  | "unsupported-schema"
   | "tool-error-result"
   | "network-blocked"
   | "closed"

@@ -48,8 +48,8 @@ export async function probeServer(
   const connection = createMcpConnection(spec, { ...options, timeoutMs });
   try {
     try {
-      const { tools } = await connection.connectAndListTools();
-      return { ok: true, tools };
+      const { available } = await connection.connectAndListTools();
+      return { ok: true, tools: available };
     } finally {
       await connection.close();
     }

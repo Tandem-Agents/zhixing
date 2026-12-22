@@ -31,7 +31,7 @@ function firstTurn(names = [base.name] as string[], nested = false) {
         yield { type: "tool_call_delta", ...id, argsFragment: JSON.stringify(args) };
         yield { type: "tool_call_end", ...id };
       }
-      yield { type: "turn_end", stopReason: "tool_use" };
+      yield { type: "turn_end", stopReason: nested || names.length ? "tool_use" : "end_turn" };
     },
   };
   return { modelPort, requests };
@@ -1181,7 +1181,7 @@ it.each(["verified", "unrelated", "stop only", "implicit", "failed", "text", "in
   }, 12000,
 );
 
-it.each(["file", "private", "staggered", "proofs"] as const)(
+it.each(["file", "private", "contended", "staggered", "proofs"] as const)(
   "delivers each late operation through its own dispatch and releases its target (%s)", async mode => {
     const root = await createTempDir("late-operations");
     const file = (i: number) => join(root, i + ".txt");
@@ -1216,6 +1216,18 @@ it.each(["file", "private", "staggered", "proofs"] as const)(
       expect(terminal.unconfirmedEffects).toHaveLength(tools.length);
       expect(locks.activeHoldCount).toBe(tools.length);
       if (mode === "file") await open().compactRun("original");
+      let attempts = 0;
+      if (mode === "contended" && journal) {
+        const append = journal.append.bind(journal);
+        journal.append = async (...args) => {
+          if (args[3].some(e => e.kind === "fact" && e.event.type === "late_effect_reconciled")) {
+            attempts++;
+            // As on disk, concurrent proposals can all finish reading before the first write lands.
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+          return append(...args);
+        };
+      }
       for (const gate of gates) {
         gate.open();
         if (mode === "staggered") await new Promise<void>(resolve => setImmediate(resolve));
@@ -1232,6 +1244,11 @@ it.each(["file", "private", "staggered", "proofs"] as const)(
       expect(state.terminal).toEqual(terminal);
       const receipts = state.facts.filter(f => f.type === "late_effect_reconciled");
       expect(receipts).toHaveLength(mode === "proofs" ? 0 : tools.length);
+      if (mode === "contended") {
+        // No outside writes. Each losing operation needs at most one fresh proposal.
+        expect(attempts).toBeGreaterThan(tools.length);
+        expect(attempts).toBeLessThanOrEqual(2 * tools.length - 1);
+      }
       for (const [i, identity] of started) {
         expect(readFileSync(file(i), "utf8")).toBe("first\n");
         if (mode !== "proofs") expect(receipts.filter(f => f.callKey === identity.callKey)).toMatchObject([{
@@ -1406,7 +1423,7 @@ it.each(["job", "permit"])("recognizes a single job reported by its %s first", a
   expect(requests).toHaveLength(1);
 });
 
-it("a committed result awaiting its reply cannot block a second dispatch or an unrelated run", async () => {
+it.each([false, true])("a committed result awaiting its reply cannot block a second dispatch or an unrelated run (conflict %s)", async conflict => {
   const journal = new MemoryJournal(), ack = latch(), committed = latch(), ready = latch();
   const gates = [latch(), latch()];
   const names = ["a", "b"], { modelPort, requests } = firstTurn(names);
@@ -1427,10 +1444,16 @@ it("a committed result awaiting its reply cannot block a second dispatch or an u
     const terminal = await h.waitForTerminal();
     expect(terminal.unconfirmedEffects).toHaveLength(2);
     const append = journal.append.bind(journal);
+    const advanced = new Set<string>();
     journal.append = async (...args) => {
+      const [fact] = args[3].flatMap(e => e.kind === "fact" && e.event.type === "late_effect_reconciled" ? [e.event] : []);
+      const id = fact?.callKey;
+      if (conflict && id && !advanced.has(id)) {
+        advanced.add(id);
+        await owner.submit("pending", "advance-" + id, { type: "append_input", parts: [{ type: "text", text: "later" }] });
+      }
       const reply = await append(...args);
-      if (args[0] === "pending" && args[3].some(e => e.kind === "fact" &&
-          e.event.type === "late_effect_reconciled" && e.event.outcomeSummary === "a")) {
+      if (fact?.outcomeSummary === "a") {
         withheld++;
         committed.open();
         await ack.wait;
@@ -1448,6 +1471,7 @@ it("a committed result awaiting its reply cannot block a second dispatch or an u
     await vi.waitFor(async () => expect((await h.getSnapshot())!.facts.filter(f => f.type === "late_effect_reconciled"))
       .toMatchObject([{ outcomeSummary: "a" }, { outcomeSummary: "b" }]));
     expect([started, withheld, requests.length]).toEqual([2, 1, 1]);
+    expect(advanced.size).toBe(conflict ? 2 : 0);
     expect(writes.sort()).toEqual(["a", "b", "independent"]);
     expect((await h.getSnapshot())!.terminal).toEqual(terminal);
   } finally {

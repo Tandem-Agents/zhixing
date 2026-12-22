@@ -30,18 +30,57 @@ import {
   createSegmentManager,
   type SegmentManagerConfig,
 } from "../segment-manager.js";
+import { createSegmentSummarizeFn } from "../llm-fn.js";
+import type { LLMProvider } from "../../../types/llm.js";
 import { SEGMENT_SUMMARIZE_INSTRUCTION } from "../prompts.js";
 import { createSegmentLedger } from "../coverage.js";
 import type {
   ParsedSummary,
   SegmentManagerInput,
   SegmentPersistence,
-  SegmentSummarizeLLMFn,
   SegmentSummarizeRequest,
   SegmentThresholds,
   SegmentTransitionHook,
   TaskListReader,
 } from "../types.js";
+
+it.each(["google-interactions", "anthropic-messages", "openai-compatible", "openai-responses"] as const)(
+  "replays private history only to its source model when summarizing with %s", async protocol => {
+    const route = { protocol, sourceConnectionId: "client", sourceAuthDomain: "tenant", sourceOriginKey: "url" };
+    const source = { ...route, sourceModel: "primary" };
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "user" }] },
+      { role: "assistant", content: [
+        { type: "thinking", thinking: "private", signature: "signed", protocolState: {
+          ...source, payloadVersion: 1, signature: "signed", opaqueStep: "opaque", encryptedContent: "hidden",
+        } },
+        { type: "text", text: "visible", ...(protocol === "openai-responses" && {
+          protocolState: { ...source, protocol, itemId: "item", phase: "commentary" as const },
+        }) },
+      ] },
+      { role: "user", content: [{ type: "text", text: "summarize" }] },
+    ];
+    const original = structuredClone(messages);
+    for (const target of [
+      { ...route, model: "light" }, { ...route, model: "primary", sourceConnectionId: "other" },
+      { ...route, model: "primary", sourceAuthDomain: "other" }, { ...route, model: "primary", sourceOriginKey: "other" },
+      { ...route, model: "primary" },
+    ]) {
+      let sent: Message[] | undefined;
+      const provider: LLMProvider = { ...target, id: "p", models: [], async *chat(req) {
+        sent = [...req.messages];
+        yield { type: "text_delta", text: "done" };
+        yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } };
+      } };
+      const summarize = createSegmentSummarizeFn(req => provider.chat(req), target.model, provider);
+      await expect(summarize({ messages, systemPrompt: "s", tools: [] })).resolves.toBe("done");
+      expect(sent).toEqual(target.model === "primary" && target.sourceConnectionId === "client" &&
+        target.sourceAuthDomain === "tenant" && target.sourceOriginKey === "url" ? original :
+        [original[0], { role: "assistant", content: [{ type: "text", text: "visible" }] }, original[2]]);
+      expect(messages).toEqual(original);
+    }
+  },
+);
 
 // ─── Fixtures ───
 
@@ -288,7 +327,7 @@ describe("evaluate — pass / defer / trigger 决策", () => {
   });
 
   it("trigger risk-exceeded：tokens > risk 即使 in-progress 也强制切", async () => {
-    const { bus, events } = captureSegmentEvents();
+    const { bus } = captureSegmentEvents();
     const reader = fakeTaskListReader(true);
     const sm = createSegmentManager(
       makeConfig({ eventBus: bus, taskListReader: reader }),

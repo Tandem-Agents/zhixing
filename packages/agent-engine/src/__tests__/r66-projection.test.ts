@@ -1,4 +1,5 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { SendViewProjector } from "../projector.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, MemoryJournal,
@@ -9,6 +10,40 @@ const target = { provider: "fixture", endpoint: "local", authDomain: "test", pro
 const base = { version: "1", schema: { type: "object" }, conflictDomain: "report", effectClass: "pure_read" } as const;
 const usage = { totalInputTokens: 4, uncachedInputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0,
   outputTokens: 2, authoritative: true };
+
+it("does not encode metrics or heuristic estimates on measured steps and shares full and sent bytes", async () => {
+  const prefix = "warm-prefix-" + "中".repeat(8192);
+  const count = Buffer.byteLength;
+  let encodings = 0;
+  const bytes = vi.spyOn(Buffer, "byteLength").mockImplementation((input, encoding) => {
+    if (typeof input === "string" && input.includes(prefix)) encodings++;
+    return count(input, encoding);
+  });
+  try {
+    const projector = new SendViewProjector();
+    const measured: number[] = [];
+    const modelPort = { ...model("leaf"), countInputTokensUpperBound: () => 40000 };
+    const view = projector.project({
+      items: [{ kind: "user_input", seq: 1, parts: [{ type: "text", text: prefix }], commandId: "u" }],
+      target, branchId: "b", catalogRev: "c", policyRev: "p", modelPort, lossyModalityPolicy: "reject",
+    });
+    expect(view.metrics.usedContinuation).toBe(false);
+    expect(encodings).toBe(0);
+    expect(view.metrics.transmittedBytes).toBe(view.metrics.fullProjectedBytes);
+    expect(view.metrics.savedBytesRatio).toBe(0);
+    expect(view.estimatedInputTokens).toBe(Math.ceil(view.metrics.fullProjectedBytes / 4));
+    expect(view.metrics.prefixDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(encodings).toBe(1);
+    const engine = createAgentEngine({ modelPort });
+    const run = await engine.open("child", {
+      input: prefix, target, tools: [{ ...base, name: "read", async execute() { return "done"; } }],
+      contextTransform: { id: "measured-preview", beforeModelStep: async ctx => { measured.push(ctx.estimatedInputTokens); } },
+    }, "i");
+    expect((await run.waitForTerminal()).status).toBe("completed");
+    expect(measured).toEqual([40000, 40000]);
+    expect(encodings).toBe(1);
+  } finally { bytes.mockRestore(); }
+});
 
 function model(mode: "answer" | "fail" | "leaf", returned: string[] = []): ModelPort {
   const seen = new Set<string>();
