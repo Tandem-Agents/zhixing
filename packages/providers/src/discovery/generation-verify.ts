@@ -240,16 +240,15 @@ export async function verifyModelGeneration(
   };
 
   try {
-    let textBuffer = "";
-    const response = new ModelResponse();
-    for await (const event of response.read(abortSignal => provider.chat({
+    const response = new ModelResponse(Infinity);
+    for await (const _ of response.read(abortSignal => provider.chat({
       model: input.modelId,
       messages: [{ role: "user", content: [{ type: "text", text: GENERATION_VERIFICATION_PROMPT }] }],
       maxTokens: maxTokensUsed,
       includeStreamMetadata: true,
       abortSignal,
     }), controller.signal)) {
-      if (event.type === "text_delta") textBuffer += event.text;
+      // ModelResponse owns order and the terminal boundary.
     }
     const stopReason = response.end?.stopReason;
     const usage = response.reading?.authoritative ? response.end?.usage : undefined;
@@ -311,7 +310,7 @@ export async function verifyModelGeneration(
       };
     }
 
-    const previewText = textBuffer.trim().slice(0, 120);
+    const previewText = response.text.trim().slice(0, 120);
 
     // 预算截断（finish_reason=length / stopReason=max_tokens）不得冒充“完成生成已验证”
     if (response.stopReason === "max_tokens") {

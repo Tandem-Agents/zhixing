@@ -220,6 +220,6 @@ export type { RuntimeExecutionProfile } from "./runtime-execution-profile.js";
 export { COMMITMENT_SIGNAL } from "./run.js";
 export type { RunInputPort, AgentResult, AgentYield, RunResult } from "./run.js";
 export { stripPresentationFromAgentYield } from "./run-presentation.js";
-export { buildRunRecord, deriveToolCalls, finalAssistantMessageOf, userMessageOf, type BuildRunRecordInput } from "./run-record.js";
+export { buildRunRecord, deriveToolCalls, finalAssistantMessageOf, finalReplyIndex, userMessageOf, type BuildRunRecordInput } from "./run-record.js";
 export { extractJsonObject } from "../json.js";
 export type { TextAction, TextActionProgress, TextActionRequest, TextCompletion, TextActionOutcome, RunTextActions } from "./text-actions.js";

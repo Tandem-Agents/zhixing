@@ -5,6 +5,7 @@ import {
   StreamDigestChain,
   StreamFrameVerifier,
   streamConsumerKey,
+  validateAgentYield,
   validateStreamAck,
   validateStreamFrame,
   validateStreamSubscribe,
@@ -27,6 +28,13 @@ function frame(
     ...input,
   };
 }
+
+it("validates reply positions as an inseparable index and offset", () => {
+  const delta = { type: "text_delta" as const, text: "a" };
+  expect(() => validateAgentYield({ ...delta, reply: 0, offset: 0 })).not.toThrow();
+  for (const bad of [{ reply: 1 }, { offset: 1 }, { reply: 1, offset: -1 }, { reply: 0.1, offset: 0 }])
+    expect(() => validateAgentYield({ ...delta, ...bad })).toThrow();
+});
 
 describe("StreamDigestChain", () => {
   it("uses the frozen empty-stream seed and reserves the final sequence", () => {

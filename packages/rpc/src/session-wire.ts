@@ -119,6 +119,8 @@ export interface SessionDeltaPayload {
 
 export interface SessionCompletePayload {
   conversationId: string;
+  /** A multi-response run can finish before the final live delta is observed. */
+  reply?: number;
   /** @deprecated 使用 conversationId */
   sessionId: string;
   /** 本次 turn 的身份,与 session.send 返回值一致 */

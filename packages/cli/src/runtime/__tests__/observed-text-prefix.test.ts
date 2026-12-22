@@ -1,17 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { Message } from '@zhixing-ai/core/types';
+import { extractText, type Message } from '@zhixing-ai/core/types';
 import { ObservedTextPrefix } from '../observed-text-prefix.js';
 
 const message = (...texts: string[]): Message => ({ role: 'assistant', content: texts.map(text => ({ type: 'text', text })) });
 
 describe('observed final text without retaining the streamed prefix', () => {
-  it('matches the prior startsWith contract across multiple blocks, mismatches and resets', () => {
-    const prefix = new ObservedTextPrefix(); prefix.append('first'); prefix.append('\nsec');
+  it('matches the visible message text across multiple blocks, mismatches and resets', () => {
+    const prefix = new ObservedTextPrefix(); prefix.append('first'); prefix.append('sec');
     expect([...prefix.remaining(message('first', 'second'))].join('')).toBe('ond');
-    expect([...prefix.remaining(message('changed', 'second'))].join('')).toBe('changed\nsecond');
+    expect([...prefix.remaining(message('changed', 'second'))].join('')).toBe(extractText(message('changed', 'second')));
     expect([...prefix.remaining(message('short'))].join('')).toBe('short');
     expect([...prefix.remaining(undefined)]).toEqual([]);
-    prefix.reset(); expect([...prefix.remaining(message('first', '', 'last'))].join('')).toBe('first\n\nlast');
+    prefix.reset(); expect([...prefix.remaining(message('first', '', 'last'))].join('')).toBe('firstlast');
   });
   it('compares UTF-16 code units exactly when events split a surrogate pair', () => {
     const prefix = new ObservedTextPrefix(); prefix.append('a\ud83e'); prefix.append('\udd9e');

@@ -1413,6 +1413,26 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     expect(hangTerm.settlements[0]?.status).toBe("uncertain");
   });
 
+  it("releases only authorized progress and marks clipping at the affected fact boundary", async () => {
+    const hub = new DualSpeedEventHub({ maxProgressBufferSize: 3, maxProgressEventBytes: 256 });
+    const reader = hub.observe()[Symbol.asyncIterator]();
+    const base = { runId: "r", channel: "progress" } as const;
+    const text = { ...base, type: "text_delta", blockId: "one" } as const;
+    const end = hub.beginModelProgress(true, () => true);
+    hub.publishProgress({ ...text, text: "first" });
+    const release = hub.progressCut()!;
+    hub.publishProgress({ ...base, type: "tool_progress", callKey: "key", delta: "tool" });
+    hub.publishFact({ channel: "fact", runId: "r", type: "input_accepted", kind: "append_input", seq: 1, version: 1, commandId: "later" });
+    hub.publishProgress({ ...text, text: "x".repeat(254) + "🦞" });
+    expect((await reader.next()).value).toEqual({ cursor: 0, event: { ...base, type: "tool_progress", callKey: "key", delta: "tool" } });
+    expect((await reader.next()).value).toMatchObject({ cursor: 1, event: { type: "input_accepted" } });
+    release();
+    expect((await reader.next()).value).toEqual({ cursor: 1, event: { ...text, text: "first" } });
+    end();
+    expect((await reader.next()).value).toEqual({ cursor: 1, event: { ...text, text: "x".repeat(254), progressGap: true } });
+    await reader.return!();
+  });
+
   it("R1-#6 & R1-#7: invalidates continuation after compaction, retains cumulative inline deltas, suppresses private reasoning by default, bounds progress bytes, and enforces strict Schema intersection + pattern", async () => {
     // 1. Continuation invalidated after compaction_checkpoint -> full replay includes summary!
     const projector = new SendViewProjector();
@@ -8533,7 +8553,8 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       expect(beforeAll).toEqual([
         { cursor: 1, type: "run_opened" },
         { cursor: 2, type: "budget_updated" },
-        { cursor: 3, type: "run_terminal" },
+        { cursor: 3, type: "turn_committed" },
+        { cursor: 4, type: "run_terminal" },
       ]);
 
       // Complete 257 unrelated short runs to cross default `maxClosedRuns = 256` compaction threshold!
@@ -8546,19 +8567,16 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         await h.waitForTerminal();
       }
 
-      // Resuming observe() from cursor 1 MUST return the exact suffix `2 budget_updated -> 3 run_terminal`!
+      // Replaying from a fact cursor must preserve the entire original suffix.
       const afterFrom1: { cursor: number; type: string }[] = [];
       for await (const env of eng.observe(first, 1)) {
         if (env.event.channel === "fact") {
           afterFrom1.push({ cursor: env.cursor, type: env.event.type });
         }
       }
-      expect(afterFrom1).toEqual([
-        { cursor: 2, type: "budget_updated" },
-        { cursor: 3, type: "run_terminal" },
-      ]);
+      expect(afterFrom1).toEqual(beforeAll.slice(1));
 
-      // Full replay from cursor 0 MUST return exact unchanged cursors `1..3`!
+      // The same positions remain addressable after compaction.
       const afterFrom0: { cursor: number; type: string }[] = [];
       for await (const env of eng.observe(first, 0)) {
         if (env.event.channel === "fact") {
@@ -8567,12 +8585,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       }
       expect(afterFrom0).toEqual(beforeAll);
 
-      // Cursor at terminal (`3`) yields empty; heavy canonical `items[]` compacted; `open` stays idempotent!
-      const afterFrom3: unknown[] = [];
-      for await (const env of eng.observe(first, 3)) {
-        afterFrom3.push(env);
-      }
-      expect(afterFrom3).toEqual([]);
+      const afterTurn: unknown[] = [];
+      for await (const env of eng.observe(first, 3)) afterTurn.push(env);
+      expect(afterTurn).toMatchObject([{ cursor: 4, event: { type: "run_terminal" } }]);
+      expect((await eng.observe(first, 4)[Symbol.asyncIterator]().next()).done).toBe(true);
       expect((await first.getSnapshot())?.items).toEqual([]);
       const retryOpen = await eng.open("r14-2-first", firstSpec, "in-first");
       expect(retryOpen.created).toBe(false);

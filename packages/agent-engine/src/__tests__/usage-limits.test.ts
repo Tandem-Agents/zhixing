@@ -18,6 +18,28 @@ function* call(name: string, sourceIndex = 0, release?: "after_turn"): Generator
   yield { type: "tool_call_delta", ...key, argsFragment: "{}" };
   yield { type: "tool_call_end", ...key, release };
 }
+it.each(["memory", "file"] as const)("returns the closing reply even when it has no text (%s)", async mode => {
+  const journal = mode === "file" ? new FileTransactionalJournal({ rootDir: await createTempDir("closed-answer") }) : new MemoryJournal();
+  let calls = 0;
+  const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+    if (++calls === 1) {
+      yield { type: "text_delta", text: "draft" };
+      yield* call("read");
+      yield { type: "turn_end", stopReason: "tool_use", usage: usage(400) };
+    } else yield { type: "turn_end", stopReason: "end_turn", usage: usage(400) };
+  } };
+  const engine = createAgentEngine({ journal, modelPort });
+  const handle = await engine.open("run", { target, input: "go", tools: [
+    { ...base, name: "read", effectClass: "pure_read", execute: async () => "done" },
+  ] }, "input");
+  const terminal = await handle.waitForTerminal();
+  expect(terminal).toMatchObject({ status: "completed", finalOutputText: "" });
+  expect(terminal.settlements).toMatchObject([{ status: "ok" }]);
+  const resumed = await createAgentEngine({ journal, modelPort }).resume("run");
+  expect(await resumed.waitForTerminal()).toEqual(terminal);
+  expect(calls).toBe(2);
+});
+
 function gate() {
   let release!: () => void;
   const wait = new Promise<void>(resolve => { release = resolve; });

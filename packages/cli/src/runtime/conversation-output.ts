@@ -1,5 +1,5 @@
 import type { ConversationStatusNotice, FinalFrame, StreamFrame } from "@zhixing-ai/core/contracts";
-import type { SessionDeltaPayload } from "@zhixing-ai/rpc";
+import type { SessionCompletePayload, SessionDeltaPayload } from "@zhixing-ai/rpc";
 import type { SessionProcessProjection } from "@zhixing-ai/rpc/session-wire";
 
 export interface ConversationOutputIdentity {
@@ -11,10 +11,11 @@ export interface ConversationOutputIdentity {
 /** 保留实际来源；没有 turnId 的耐久通知只携 runId，不能替造 turn 身份。 */
 export type ConversationOutputSource = ConversationOutputIdentity & (
   | { readonly kind: "delta"; readonly notification: SessionDeltaPayload }
+  | { readonly kind: "complete"; readonly notification: SessionCompletePayload }
   | { readonly kind: "stream"; readonly frame: StreamFrame }
   | { readonly kind: "process"; readonly projection: SessionProcessProjection }
   | { readonly kind: "status"; readonly notice: ConversationStatusNotice }
-  | { readonly kind: "history"; readonly final: FinalFrame }
+  | { readonly kind: "history"; readonly final?: FinalFrame }
 );
 
 export function sameConversationOutput(left: ConversationOutputIdentity, right: ConversationOutputIdentity): boolean {

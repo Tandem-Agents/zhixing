@@ -179,6 +179,50 @@ function makeFakes() {
 
 describe('bounded authoritative recovery consumer', () => {
   const checkpoint = (lsn: number) => ({ logId: 'authority-test', lsn, frameEndOffset: lsn, prefixDigest: 'synthetic' });
+
+  it.each(["before", "prefix", "full", "late"] as const)("recovers a paged reply by its assistant position (%s)", async cut => {
+    const f = makeFakes(), conversationId = 'conv-1', text: string[] = [];
+    const final = { v: 1 as const, conversationId, runId: 'reply-run', commitRevision: 1, digest: `sha256:${'a'.repeat(64)}` };
+    let ready = false, release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const drained = vi.fn(async () => {});
+    const controlPage = vi.fn(async (_: string, after?: ConversationControlCursor) => ({
+      facts: ready && (after?.after.lsn ?? 0) < 2 ? [{ kind: 'final', frame: final }] : [],
+      cursor: cursor(ready ? 2 : 1), hasMore: false, reset: false,
+    }));
+    const position = { conversationId, ownerEpoch: 1, revision: 1, message: 4, block: 0, offset: 0 };
+    const bodyPage = vi.fn(async (_: string, at: typeof position | undefined, options: { finalReply?: true }) => {
+      if (options.finalReply) {
+        if (cut === "late") await held;
+        return { fragments: [], cursor: position, reply: 1, hasMore: false, reset: false };
+      }
+      if (!at || at.message !== 4) throw Error("bad cursor");
+      return { fragments: [{ role: "assistant", type: "text", text: at.block ? "乙" : "甲", block: at.block, cursor: at }],
+        hasMore: !at.block, reset: false, cursor: { ...at, block: at.block + 1 } };
+    });
+    const completion = async () => ({ ...final, summary: { runIndex: 1, handedOff: false, conflict: false } });
+    const controller = new ConversationController({ conversation: { ...f.conversation, controlPage, completion, bodyPage } as unknown as RpcConversationFacade,
+      workscene: f.workscene as unknown as RpcWorksceneFacade, pagedRecovery: true, projectCommittedOutcome: x => x,
+      onRecoveryDrain: drained, onYield: event => { if (event.type === "text_delta") text.push(event.text); } }, initial);
+    let seq = 0;
+    const send = (event: AgentYield) => f.emit.process(projectProcessYield({ conversationId, runId: final.runId, assignmentId: 'a', streamEpoch: 1, sourceSeq: ++seq }, event));
+    const delta = (reply: number, offset: number, value: string) => send({ type: "text_delta", text: value, reply, offset });
+    try {
+      await controller.start();
+      delta(0, 0, "甲");
+      send({ type: "assistant_message", reply: 0, message: { role: "assistant", content: [{ type: "text", text: "甲" }] } });
+      if (cut !== "before") delta(1, 0, "甲");
+      if (cut === "full") delta(1, 1, "乙");
+      ready = true; f.emit.final(final);
+      if (cut === "late") {
+        await vi.waitFor(() => expect(bodyPage).toHaveBeenCalled());
+        delta(1, 1, "乙"); release();
+      }
+      await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+      expect(text.join("")).toBe("甲甲乙");
+      expect(bodyPage).toHaveBeenCalledWith(conversationId, undefined, { runId: final.runId, finalReply: true });
+    } finally { release(); controller.dispose(); }
+  });
   const cursor = (lsn: number): ConversationControlCursor => ({ conversationId: 'conv-1', ownerEpoch: 1, clearedThroughLsn: 0, baseItem: 0, upper: checkpoint(100), after: checkpoint(lsn), item: 0 });
   const inputCursor = (offset = 0): ConversationInputCursor => ({ conversationId: 'conv-1', runId: 'old-failed', ownerEpoch: 1, clearedThroughLsn: 0, upper: checkpoint(11), position: 1, part: 0, offset, contentOffset: offset });
   const notice = (revision: number) => ({ v: 1 as const, ref: { execution: 'conversation' as const, conversationId: 'conv-1', ownerEpoch: 1, runId: `run-${revision}` }, state: 'cancelled' as const, statusRevision: revision, actions: [] as [], at: '2026-10-05T00:00:00.000Z' });
@@ -449,7 +493,7 @@ describe('bounded authoritative recovery consumer', () => {
     }));
     const completion = vi.fn(async () => ({ conversationId: 'conv-1', runId, commitRevision: 9, ...(committed ? { summary } : {}) }));
     const fragmentCursor = { conversationId: 'conv-1', ownerEpoch: 1, revision: 9, message: 0, block: 0, offset: 0 };
-    const bodyPage = vi.fn(async () => ({ fragments: [{ type: 'text', role: 'assistant', text, block: 0, message: 0, length: text.length, cursor: fragmentCursor }],
+    const bodyPage = vi.fn(async () => ({ reply: 0, cursor: fragmentCursor, fragments: [{ type: 'text', role: 'assistant', text, block: 0, message: 0, length: text.length, cursor: fragmentCursor }],
       hasMore: false, reset: false }));
     const controller = new ConversationController({ conversation: { ...f.conversation, controlPage: pages, consumeInputPage, completion, bodyPage } as unknown as RpcConversationFacade,
       workscene: f.workscene as unknown as RpcWorksceneFacade, pagedRecovery: true, onYield: () => {}, onObservedInputFragment: fragment,
@@ -1094,6 +1138,31 @@ describe("ConversationController", () => {
     if (mode === "stream") expect(onYield.mock.calls.filter(([delta]) => delta.type === "text_delta").map(([delta]) => [delta])).toEqual([[{ type: "text_delta", text: "完成" }]]);
     if (local) await local.outcome;
     controller.dispose();
+  });
+  it.each(["tool", "follow-up", "tool-final"])("recovers only the missing final suffix after a %s turn", async mode => {
+    const f = makeFakes(), complete = vi.fn();
+    const { controller, onYield } = makeController(f, vi.fn(), { onObservedTurnComplete: complete });
+    const origin = { channel: "rpc", worksceneContinuation: { kind: "result", conversationId: "ws:reports:primary", runId: "child" } };
+    const frame = { v: 1, ref: { execution: "conversation", conversationId: "conv-1", runId: "continued" },
+      assignmentId: "a", streamEpoch: 1, meta: { turnOrigin: origin } };
+    let seq = 0;
+    const send = (delta: unknown) => f.emit.assignment({ ...frame, seq: ++seq, payload: { kind: "agent-yield", yield: delta } });
+    const message = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+    try {
+      send({ type: "text_delta", text: "A" });
+      if (mode !== "follow-up") send({ type: "tool_start", id: "k", name: "read", input: {} });
+      send({ type: "text_delta", text: "B" });
+      if (mode !== "follow-up") send({ type: "tool_end", id: "k", name: "read", duration: 1, result: { content: "ok" } });
+      send({ type: "assistant_message", message: message("AB") });
+      if (mode !== "follow-up") send({ type: "turn_complete", turnCount: 1, usage: { inputTokens: 1, outputTokens: 2 } });
+      const closed = mode === "tool-final";
+      if (!closed) send({ type: "text_delta", text: "C" });
+      f.conversation.history.mockResolvedValue({ runs: [{ shardId: "s", record: { type: "run", runId: "continued", runIndex: 1,
+        worksceneContinuation: origin.worksceneContinuation, messages: closed ? [message("AB")] : [message("AB"), message("CD")] } }], hasMore: false } as never);
+      f.emit.final({ v: 1, conversationId: "conv-1", runId: "continued", commitRevision: 1, digest: `sha256:${"0".repeat(64)}` });
+      await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce());
+      expect(onYield.mock.calls.map(([item]) => item.text ?? "").join("")).toBe(closed ? "AB" : "ABCD");
+    } finally { controller.dispose(); }
   });
   it.each(["reference", "sequence-gap", "late-subscribe", "replacement-stream"])("restores a contiguous final without duplicated or out-of-order text after %s", async (gap) => {
     const f = makeFakes();

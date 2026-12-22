@@ -606,13 +606,14 @@ interface ProgressCut {
 }
 
 interface BufferedProgressEntry {
+  /** Position between committed facts. Progress never advances a resume cursor. */
+  readonly after: number;
   readonly cut?: ProgressCut;
   readonly event: ProgressEvent;
   readonly bytes: number;
 }
 
 interface SubscriberQueue {
-  readonly id: number;
   factCursor: number;
   readonly progressBuffer: BufferedProgressEntry[];
   totalBufferedBytes: number;
@@ -638,7 +639,6 @@ export class DualSpeedEventHub {
   private readonly facts: FactEvent[] = [];
   private readonly publishedVersionedFactKeys = new Set<string>();
   private readonly subscribers = new Set<SubscriberQueue>();
-  private nextSubscriberId = 1;
   private modelProgress?: { window: ProgressCut["window"]; hold: boolean; allowed: () => boolean };
 
   /** Keep speculative deltas in the existing bounded queues. A watcher can release
@@ -765,31 +765,30 @@ export class DualSpeedEventHub {
   }
 
   publishProgress(rawEvent: ProgressEvent): void {
+    if (this.finished || !this.subscribers.size) return;
+    const after = this.facts.length;
     const progress = rawEvent.type !== "tool_progress" && this.modelProgress;
     const cut = progress && (progress.hold || !progress.allowed())
       ? { window: progress.window, batch: progress.window.batch } : undefined;
-    const { event, bytes, clipped } = clipProgressEventToBytes(
+    const { event, bytes } = clipProgressEventToBytes(
       rawEvent,
       this.maxProgressEventBytes,
     );
 
     for (const sub of this.subscribers) {
       if (sub.closed) continue;
-      if (clipped) sub.droppedProgress = true;
 
       const buf = sub.progressBuffer;
       const last = buf[buf.length - 1];
-      if (
-        last &&
+      const merged = last?.after === after &&
         last.cut?.window === cut?.window && last.cut?.batch === cut?.batch &&
-        canCoalesceProgress(last.event, event) &&
         last.bytes + bytes <= this.maxProgressEventBytes &&
-        sub.totalBufferedBytes + bytes <= this.maxProgressBufferBytes
-      ) {
-        const merged = mergeProgress(last.event, event);
+        sub.totalBufferedBytes + bytes <= this.maxProgressBufferBytes &&
+        mergeProgress(last.event, event);
+      if (merged) {
         const mergedBytes = measureProgressPayloadBytes(merged);
         sub.totalBufferedBytes += mergedBytes - last.bytes;
-        buf[buf.length - 1] = { event: merged, bytes: mergedBytes, cut };
+        buf[buf.length - 1] = { after, event: merged, bytes: mergedBytes, cut };
       } else {
         while (
           buf.length > 0 &&
@@ -800,7 +799,7 @@ export class DualSpeedEventHub {
           sub.totalBufferedBytes -= evicted.bytes;
           sub.droppedProgress = true;
         }
-        buf.push({ event, bytes, cut });
+        buf.push({ after, event, bytes, cut });
         sub.totalBufferedBytes += bytes;
       }
       sub.notify?.();
@@ -813,7 +812,6 @@ export class DualSpeedEventHub {
     return {
       [Symbol.asyncIterator](): AsyncIterator<ObservedEventEnvelope> {
         const sub: SubscriberQueue = {
-          id: hub.nextSubscriberId++,
           factCursor: startCursor,
           progressBuffer: [],
           totalBufferedBytes: 0,
@@ -833,33 +831,30 @@ export class DualSpeedEventHub {
         return serializeObservation({
           async next(): Promise<IteratorResult<ObservedEventEnvelope>> {
             while (!sub.closed) {
-              if (sub.factCursor < hub.facts.length) {
-                const fact = hub.facts[sub.factCursor]!;
-                sub.factCursor += 1;
-                return {
-                  done: false,
-                  value: { cursor: sub.factCursor, event: fact },
-                };
-              }
-              if (sub.progressBuffer.length > 0) {
-                const cut = sub.progressBuffer[0]!.cut;
+              const fact = hub.facts[sub.factCursor];
+              const buffer = sub.progressBuffer;
+              const head = buffer[0];
+              if (head && head.after <= sub.factCursor) {
+                const { cut } = head;
+                let index = 0;
                 if (cut && cut.batch > cut.window.visible) {
-                  if (!cut.window.closed && !hub.finished) { await waitForSignal(); continue; }
-                  sub.totalBufferedBytes -= sub.progressBuffer.shift()!.bytes;
-                  sub.droppedProgress = true;
-                  continue;
+                  if (cut.window.closed || hub.finished || fact?.type === "turn_committed") {
+                    sub.totalBufferedBytes -= buffer.shift()!.bytes;
+                    sub.droppedProgress = true;
+                    continue;
+                  }
+                  // Speculative model output cannot delay an independent tool or a committed fact.
+                  index = buffer.findIndex(entry => entry.after <= sub.factCursor && entry.event.type === "tool_progress");
                 }
-                const nextEntry = sub.progressBuffer.shift()!;
-                sub.totalBufferedBytes = Math.max(0, sub.totalBufferedBytes - nextEntry.bytes);
-                const flagged = sub.droppedProgress
-                  ? ({ ...nextEntry.event, progressGap: true } as ProgressEvent)
-                  : nextEntry.event;
-                sub.droppedProgress = false;
-                return {
-                  done: false,
-                  value: { cursor: sub.factCursor, event: flagged },
-                };
+                if (index >= 0) {
+                  const entry = index ? buffer.splice(index, 1)[0]! : buffer.shift()!;
+                  sub.totalBufferedBytes -= entry.bytes;
+                  const event = sub.droppedProgress ? { ...entry.event, progressGap: true } : entry.event;
+                  sub.droppedProgress = false;
+                  return { done: false, value: { cursor: sub.factCursor, event } };
+                }
               }
+              if (fact) return { done: false, value: { cursor: ++sub.factCursor, event: fact } };
               if (hub.finished) {
                 sub.closed = true;
                 hub.subscribers.delete(sub);
@@ -884,85 +879,34 @@ export class DualSpeedEventHub {
 
 function measureProgressPayloadBytes(event: ProgressEvent): number {
   if (event.type === "model_idle_warning") return 3 * Float64Array.BYTES_PER_ELEMENT;
-  if (event.type === "text_delta" || event.type === "reasoning_delta") {
-    return Buffer.byteLength(event.text, "utf8");
-  }
-  return Buffer.byteLength(event.delta, "utf8");
-}
-
-function clipUtf8String(
-  text: string,
-  maxBytes: number,
-): { readonly text: string; readonly clipped: boolean } {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return { text, clipped: false };
-  let end = maxBytes;
-  let back = 0;
-  while (back < 3 && end - 1 - back >= 0 && (buf[end - 1 - back]! & 0xc0) === 0x80) {
-    back += 1;
-  }
-  const leadIdx = end - 1 - back;
-  if (leadIdx >= 0) {
-    const lead = buf[leadIdx]!;
-    let expectedLen = 1;
-    if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-    if (back + 1 < expectedLen) end = leadIdx;
-  }
-  return { text: buf.subarray(0, end).toString("utf8"), clipped: true };
+  return Buffer.byteLength(event.type === "tool_progress" ? event.delta : event.text);
 }
 
 function clipProgressEventToBytes(
   event: ProgressEvent,
   maxBytes: number,
-): { readonly event: ProgressEvent; readonly bytes: number; readonly clipped: boolean } {
-  if (event.type === "model_idle_warning") return { event, bytes: measureProgressPayloadBytes(event), clipped: false };
-  if (event.type === "text_delta" || event.type === "reasoning_delta") {
-    const c = clipUtf8String(event.text, maxBytes);
-    const out: ProgressEvent = c.clipped ? { ...event, text: c.text, progressGap: true } : event;
-    return { event: out, bytes: Buffer.byteLength(c.text, "utf8"), clipped: c.clipped };
-  }
-  const c = clipUtf8String(event.delta, maxBytes);
-  const out: ProgressEvent = c.clipped ? { ...event, delta: c.text, progressGap: true } : event;
-  return { event: out, bytes: Buffer.byteLength(c.text, "utf8"), clipped: c.clipped };
+): { readonly event: ProgressEvent; readonly bytes: number } {
+  const bytes = measureProgressPayloadBytes(event);
+  if (bytes <= maxBytes || event.type === "model_idle_warning") return { event, bytes };
+  // Buffer.write stops before a partial UTF-8 character and never copies the discarded tail.
+  const prefix = Buffer.alloc(maxBytes);
+  const written = prefix.write(event.type === "tool_progress" ? event.delta : event.text);
+  const text = prefix.toString("utf8", 0, written);
+  return {
+    event: event.type === "tool_progress"
+      ? { ...event, delta: text, progressGap: true }
+      : { ...event, text, progressGap: true },
+    bytes: written,
+  };
 }
 
-function canCoalesceProgress(a: ProgressEvent, b: ProgressEvent): boolean {
-  if (a.type !== b.type) return false;
-  if (a.type === "text_delta" && b.type === "text_delta") {
-    return a.blockId === b.blockId;
-  }
-  if (a.type === "reasoning_delta" && b.type === "reasoning_delta") {
-    return Boolean(a.redacted) === Boolean(b.redacted);
-  }
-  if (a.type === "tool_progress" && b.type === "tool_progress") {
-    return a.callKey === b.callKey;
-  }
-  return false;
-}
-
-function mergeProgress(a: ProgressEvent, b: ProgressEvent): ProgressEvent {
-  if (a.type === "text_delta" && b.type === "text_delta") {
-    return {
-      ...a,
-      text: a.text + b.text,
-      ...(a.progressGap || b.progressGap ? { progressGap: true } : {}),
-    };
-  }
-  if (a.type === "reasoning_delta" && b.type === "reasoning_delta") {
-    return {
-      ...a,
-      text: a.text + b.text,
-      ...(a.progressGap || b.progressGap ? { progressGap: true } : {}),
-    };
-  }
-  if (a.type === "tool_progress" && b.type === "tool_progress") {
-    return {
-      ...a,
-      delta: a.delta + b.delta,
-      ...(a.progressGap || b.progressGap ? { progressGap: true } : {}),
-    };
-  }
-  return b;
+function mergeProgress(a: ProgressEvent, b: ProgressEvent): ProgressEvent | undefined {
+  if (a.type !== b.type || a.runId !== b.runId) return;
+  const gap = a.progressGap || b.progressGap ? { progressGap: true } : {};
+  if ((a.type === "text_delta" && b.type === "text_delta" && a.blockId === b.blockId &&
+      (a.offset === undefined ? b.offset === undefined : b.offset === a.offset + a.text.length)) ||
+      (a.type === "reasoning_delta" && b.type === "reasoning_delta" && !!a.redacted === !!b.redacted))
+    return { ...a, text: a.text + b.text, ...gap };
+  if (a.type === "tool_progress" && b.type === "tool_progress" && a.callKey === b.callKey)
+    return { ...a, delta: a.delta + b.delta, ...gap };
 }

@@ -11,7 +11,7 @@ import type { ProcessBlock } from './process-presentation.js';
 // owned UTF-16 string and its encoded representation; IPC keeps its own limit.
 const OUTPUT_PREFIX_BYTES = 8 * 1024 * 1024;
 
-interface Stream { readonly key: string; block: number; assistantUnits: number; role?: string }
+interface Stream { readonly key: string; block: number; role?: string }
 interface BodyCommand { readonly blockId: string; readonly role: string; readonly text: string; readonly end: boolean;
   readonly transient?: boolean;
   readonly body?: BodyFragmentMetadata;
@@ -117,19 +117,12 @@ export class TerminalOutputProjection {
     let stream = this.#streams.get(key);
     if (!stream) {
       if (this.#streams.size >= 128) { this.#pause(Error('terminal-body-active-capacity')); return; }
-      stream = { key, block: 0, assistantUnits: 0 }; this.#streams.set(key, stream);
+      stream = { key, block: 0 }; this.#streams.set(key, stream);
     }
     switch (event.type) {
       case 'progress_gap': this.#pause(Error('terminal-progress-gap')); return;
-      case 'text_delta': this.#text(stream, 'assistant', event.text); stream.assistantUnits += event.text.length; break;
-      case 'assistant_message': {
-        let offset = 0;
-        for (const block of event.message.content) if (block.type === 'text') {
-          if (offset + block.text.length > stream.assistantUnits) this.#text(stream, 'assistant', block.text.slice(Math.max(0, stream.assistantUnits - offset)));
-          offset += block.text.length;
-        }
-        this.#endBlock(stream); stream.assistantUnits = 0; break;
-      }
+      case 'text_delta': this.#text(stream, 'assistant', event.text); break;
+      case 'assistant_message': this.#endBlock(stream); break;
       case 'tool_start':
         this.#endBlock(stream);
         if (this.process) break;

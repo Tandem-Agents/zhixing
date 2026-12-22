@@ -98,7 +98,7 @@ export class ConversationBodyReader {
     if (after.deleted || after.clearId !== state.clearId) throw Error('conversation-context-generation-changed');
     return { turnCount: state.count, ...(lines.length ? { text: lines.join('\n') } : {}) };
   }
-  async page(input: { cursor?: ConversationBodyCursor; direction?: 'forward' | 'reverse'; runId?: string }): Promise<ConversationBodyPage> {
+  async page(input: { cursor?: ConversationBodyCursor; direction?: 'forward' | 'reverse'; runId?: string; finalReply?: true }): Promise<ConversationBodyPage> {
     const before = { ...await this.directory.state(this.conversationId) };
     const result = await this.#page(input, before);
     const after = await this.directory.state(this.conversationId);
@@ -110,7 +110,7 @@ export class ConversationBodyReader {
     if (input.runId !== commit.runId || !Number.isInteger(limit) || limit < 1 || limit > 4) throw Error('conversation-body-page-binding');
     return this.#page(input, state, commit, limit);
   }
-  async #page(input: { cursor?: ConversationBodyCursor; direction?: 'forward' | 'reverse'; runId?: string }, state: ReadMeta, selected?: CommitPointer, limit = 4): Promise<ConversationBodyPage> {
+  async #page(input: { cursor?: ConversationBodyCursor; direction?: 'forward' | 'reverse'; runId?: string; finalReply?: true }, state: ReadMeta, selected?: CommitPointer, limit = 4): Promise<ConversationBodyPage> {
     const cursor = input.cursor;
     if (state.deleted || cursor && (cursor.conversationId !== this.conversationId || cursor.ownerEpoch !== this.ownerEpoch || cursor.clearId !== state.clearId || cursor.revision <= state.clearedThrough))
       return { fragments: [], hasMore: !state.deleted, reset: true };
@@ -130,6 +130,21 @@ export class ConversationBodyReader {
         ...(fragments.length ? {} : { preparing: { bytes: source.bytes, total: source.total } }) };
       const messages = await this.json.node(source.ref, [...source.keys, 'messages']);
       if (!messages || messages.kind !== 'array') throw Error('conversation-body-messages');
+      if (input.finalReply) {
+        // Count actual assistant messages. A paired tool call need not have a
+        // visible fragment, and extra inputs need not alternate with replies.
+        if (!input.runId || cursor || input.direction) throw Error('conversation-body-reply-binding');
+        let reply = -1;
+        for (let i = 0; i < messages.units; i++) {
+          if (i && i % 64 === 0) await new Promise<void>(setImmediate);
+          if (await this.json.value(source.ref, [...source.keys, 'messages', i, 'role'], 128) === 'assistant') {
+            reply++;
+            message = i;
+          }
+        }
+        return { fragments, hasMore: false, reset: false,
+          ...(reply >= 0 && { reply, cursor: { ...position(), block: 0, offset: 0 } }) };
+      }
       if (message === MAX) message = messages.units - 1;
       if (message < 0) {
         if (input.runId || !reverse) return { fragments, hasMore: false, reset: false };

@@ -164,23 +164,29 @@ export function stripOpaqueProtocolStateFromMessage(message: Message): Message {
   return changed ? { ...message, content } : message;
 }
 
+/** Strip private protocol payloads before any public snapshot leaves the host. */
+export function projectSessionYield(delta: AgentYield, includePresentation = false): AgentYield {
+  if (delta.type !== 'assistant_message') return includePresentation ? delta : stripPresentationFromAgentYield(delta);
+  return {
+    type: 'assistant_message',
+    ...(delta.reply !== undefined && { reply: delta.reply }),
+    message: stripOpaqueProtocolStateFromMessage(delta.message),
+  };
+}
+
 export function projectProcessYield(source: SessionProcessSource, delta: AgentYield): SessionProcessProjection {
   if (delta.type === 'progress_gap') return { version: 1, source, payload: { kind: 'gap', reason: '运行进度有缺段，请刷新正文。' } };
   const artifact = delta.type === 'tool_end' ? projectSessionArtifact(delta.result.presentation, delta.id) : undefined;
-  let projected = stripPresentationFromAgentYield(delta), truncated = false;
+  let projected = projectSessionYield(delta), truncated = false;
   // The live text has its own incremental path. A final persistence snapshot
   // must not send that entire text a second time or exhaust the observer wire.
   // Keep small snapshots (including provider-only final tails) unchanged. The
   // explicit omitted snapshot leaves committed-history recovery responsible
   // for any unseen suffix; it is not an empty authoritative assistant message.
   if (projected.type === 'assistant_message') {
-    projected = {
-      type: 'assistant_message',
-      message: stripOpaqueProtocolStateFromMessage(projected.message),
-    };
     try { boundedProcessValue(projected, 128 * 1024); }
     catch {
-      projected = { type: 'assistant_message', message: { role: 'assistant', content: [] } };
+      projected = { ...projected, message: { role: 'assistant', content: [] } };
       truncated = true;
     }
   }
@@ -229,7 +235,7 @@ export function projectProcessEvent(event: SessionEventProjection): SessionEvent
 export function processForProfile(value: SessionProcessProjection, profile: SessionPresentationProfile): SessionProcessProjection {
   validateSessionProcessProjection(value);
   if (value.payload.kind !== 'yield') return value;
-  const delta = stripPresentationFromAgentYield(value.payload.delta);
+  const delta = projectSessionYield(value.payload.delta);
   const artifact = profile === 'bounded-v1' && delta.type === 'tool_end' ? projectSessionArtifact(value.payload.artifact, delta.id) : undefined;
   return { ...value, payload: { kind: 'yield', delta, ...(artifact ? { artifact } : {}) } };
 }

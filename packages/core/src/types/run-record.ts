@@ -61,6 +61,13 @@ export function buildRunRecord(input: BuildRunRecordInput): RunRecordInput {
 
 // ─── 读侧派生 ───
 
+/** Zero-based assistant ordinal in a run, independent of intervening inputs and tool results. */
+export function finalReplyIndex(messages: readonly Message[]): number {
+  let last = -1;
+  for (const message of messages) if (message.role === "assistant") last++;
+  return last;
+}
+
 /** 用户原文 —— 完整协议序列的首条（持久化契约保证） */
 export function userMessageOf(messages: readonly Message[]): Message {
   const first = messages[0];

@@ -728,8 +728,10 @@ export class ModelResponse {
 
   constructor(private remainingTextChars = 0) {}
 
+  /** Before closure only the irrevocable prefix is safe to expose, including
+   * when a local byte/character limit forces an early marked truncation. */
   get text() {
-    return this.output.segments.map(part => part.kind === "text" ? part.text : "").join("");
+    return this.output.segments.map(part => part.kind === "text" && !part.deferred ? part.text : "").join("");
   }
 
   get reading(): ModelUsageReading | undefined {

@@ -30,7 +30,7 @@ export function parseConversationRecoveryRequest(raw: unknown): ConversationReco
     return value as unknown as ConversationRecoveryRequest;
   }
   if (value.mode === 'body-page') {
-    if (!keys(value, ['mode', 'conversationId', 'cursor', 'direction', 'runId', 'includeInputs']) || !isProtocolIdentifier(value.conversationId) ||
+    if (!keys(value, ['mode', 'conversationId', 'cursor', 'direction', 'runId', 'includeInputs', 'finalReply']) || !isProtocolIdentifier(value.conversationId) ||
       value.includeInputs !== undefined && value.includeInputs !== true || value.runId !== undefined && !isProtocolIdentifier(value.runId) || value.direction !== undefined && !['forward', 'reverse'].includes(value.direction as string)) fail();
     if (value.cursor !== undefined) {
       const cursor = object(value.cursor);
@@ -43,6 +43,8 @@ export function parseConversationRecoveryRequest(raw: unknown): ConversationReco
       if (!keys(history, ['key', 'throughLsn', 'after']) || typeof history.key !== 'string' || !/^[01]:[0-9]{16}:[0-9]{16}$/.test(history.key) ||
           !integer(history.throughLsn) || history.after !== undefined && history.after !== true) fail();
     }
+    if (value.finalReply !== undefined && (value.finalReply !== true || !value.runId ||
+        value.includeInputs !== undefined || value.cursor !== undefined || value.direction !== undefined)) fail();
     if (value.direction === 'forward' && (!value.cursor || object(object(value.cursor).history ?? {}).after)) fail();
     return value as unknown as ConversationRecoveryRequest;
   }

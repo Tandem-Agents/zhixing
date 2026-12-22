@@ -8,8 +8,7 @@
  */
 
 import type { RpcNotificationConnection } from "./connection.js";
-import { stripPresentationFromAgentYield } from '@zhixing-ai/core/types';
-import { SESSION_PROCESS_METHOD, processForProfile, projectSessionArtifact, type SessionProcessProjection } from './session-presentation.js';
+import { SESSION_PROCESS_METHOD, processForProfile, projectSessionYield, projectSessionArtifact, type SessionProcessProjection } from './session-presentation.js';
 import type { SessionDeltaPayload } from './session-wire.js';
 import {
   SESSION_NOTIFICATIONS,
@@ -102,7 +101,7 @@ export function notifySessionObserver(conn: RpcNotificationConnection, conversat
   }
   if (method === SESSION_NOTIFICATIONS.delta) {
     const value = params as SessionDeltaPayload;
-    const delta = stripPresentationFromAgentYield(value.delta);
+    const delta = projectSessionYield(value.delta);
     const artifact = profile === 'bounded-v1' && value.delta.type === 'tool_end'
       ? projectSessionArtifact(value.delta.result.presentation, value.delta.id) : undefined;
     conn.notify(method, { ...value, delta: artifact && delta.type === 'tool_end'

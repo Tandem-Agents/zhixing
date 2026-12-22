@@ -112,10 +112,10 @@ function assembleAssistantBlocks(
   output: ModelOutput<ReasoningBlock>,
   toolCalls: readonly ToolCallItem[],
   target: ModelTargetDescriptor,
+  complete: boolean,
 ): { blocks: AssistantBlock[]; complete: boolean } {
   const bySourceIndex = new Map(toolCalls.map(call => [call.sourceIndex, call]));
   const blocks: AssistantBlock[] = [];
-  let complete = output.finish();
   for (const seg of output.segments) {
     const block = seg.kind === "tool_call" ? bySourceIndex.get(seg.sourceIndex) :
       seg.kind === "text" ? {
@@ -386,7 +386,15 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
 }> {
   const exchange = modelExchange(input);
   const { signal, closeOffers } = exchange;
-  const output = new ModelOutput<ReasoningBlock>();
+  let offset = 0;
+  let ordered: boolean;
+  const output = new ModelOutput<ReasoningBlock>((blockId, text) => {
+    if (signal.aborted) return;
+    input.eventHub.publishProgress({
+      channel: "progress", runId: input.runId, type: "text_delta", blockId, text, offset,
+    });
+    offset += text.length;
+  });
   let stopReason: AssistantTurnItem["stopReason"] = "end_turn";
   let streamErrorFrame: Extract<ModelStreamFrame, { type: "stream_error" }> | undefined;
   let receivedTurnEnd = false;
@@ -563,19 +571,9 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
             }
             break;
           }
-          case "text_delta": {
-            const { blockId } = output.text(frame.outputIndex, frame.blockId, frame, frame.text);
-            if (frame.text.length > 0) {
-              input.eventHub.publishProgress({
-                channel: "progress",
-                runId: input.runId,
-                type: "text_delta",
-                blockId,
-                text: frame.text,
-              });
-            }
+          case "text_delta":
+            output.text(frame.outputIndex, frame.blockId, frame, frame.text);
             break;
-          }
           case "tool_call_start":
             if (!input.isConvergenceStep) {
               output.tool(frame.sourceIndex, frame.outputIndex);
@@ -626,13 +624,16 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
     resetIdle();
     // A genuinely pending native reply can overlap payment. A result
     // already received must be committed before deciding retry or withdrawal.
+    // Release the ordered tail inside the same cancellation and progress
+    // window as the live prefix, before publishing the turn boundary.
+    ordered = output.finish();
     const pending = exchange.awaitingReply;
     drained = exchange.drain();
     if (!pending) await drained;
   }
 
   const { toolCalls, invalidCallErrors, complete } = input.scheduler.closeCalls();
-  const { blocks: assistantBlocks, complete: blocksComplete } = assembleAssistantBlocks(output, toolCalls, input.target);
+  const { blocks: assistantBlocks, complete: blocksComplete } = assembleAssistantBlocks(output, toolCalls, input.target, ordered);
   if ((!complete || !blocksComplete) && isCompleteTurn(stopReason, assistantBlocks)) stopReason = "incomplete";
   const attemptUsage = exchange.projecting ?? sequence.reading(output.conflict);
   const { responseId } = output;

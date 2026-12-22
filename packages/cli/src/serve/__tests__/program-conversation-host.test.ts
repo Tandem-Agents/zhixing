@@ -241,8 +241,15 @@ describe("HostProgramConversationApplication & Unit 1 kernel closure", () => {
               }
 
               const reply = assistantMessage(`echo:${prompt}`);
-              captured.push(reply);
-              yield { type: "text_delta", text: `echo:${prompt}` };
+              if (prompt === "TOOL_ONLY_FINAL") {
+                captured.push(assistantMessage("draft"), { role: "user", content: [{ type: "text", text: "continue" }] });
+                reply.content = [{ type: "tool_use", id: "call", name: "read", input: {} }];
+                captured.push(reply, { role: "user", content: [{ type: "tool_result", toolUseId: "call", content: "done" }] });
+              } else {
+                if (prompt === "TWO_BLOCKS") reply.content = [{ type: "text", text: "甲" }, { type: "text", text: "乙" }];
+                captured.push(reply);
+                yield { type: "text_delta", text: extractText(reply) };
+              }
               return {
                 agentResult: {
                   reason: "completed",
@@ -711,6 +718,17 @@ describe("HostProgramConversationApplication & Unit 1 kernel closure", () => {
           },
           nowIso,
         );
+
+        // Paired tool calls are absent from body fragments. They still identify
+        // the closing reply and must not redirect a read to a previous draft.
+        for (const text of ["TOOL_ONLY_FINAL", "TWO_BLOCKS"]) {
+          const input = { conversationId: mainConv.conversationId, requestId: text };
+          await hostProgram.send({ ...input, text });
+          const result = await hostProgram.result({ ...input, waitMs: 10_000 });
+          expect(result).toMatchObject(text === "TOOL_ONLY_FINAL"
+            ? { state: "completed", answer: null, emptyReason: "no_assistant_text" }
+            : { state: "completed", answer: "甲\n乙" });
+        }
 
         // 6. Single-run > 1 MiB Chinese JSON message read pagination within < 1 MiB frame budget
         await hostProgram.send({

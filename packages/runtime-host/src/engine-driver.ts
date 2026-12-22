@@ -300,7 +300,7 @@ function endEvent(run: BoundExecution, settlement: Settlement, duration: number,
 /** Canonical items have already been paired in source order by the engine. This cursor is UI only. */
 function* committedEvents(
   state: JournalRunSnapshot,
-  cursor: { index: number; turns: number; progress: Map<string, number | null> },
+  cursor: { index: number; reply: number; turns: number; progress: Map<string, number | null> },
   run: BoundExecution,
   throughAttempt?: string,
 ): Generator<AgentYield> {
@@ -314,7 +314,7 @@ function* committedEvents(
   for (; cursor.index < state.items.length; cursor.index++) {
     const item = state.items[cursor.index]!;
     if (item.kind === "assistant_turn") {
-      yield { type: "assistant_message", message: assistantMessage(item) };
+      yield { type: "assistant_message", reply: cursor.reply++, message: assistantMessage(item) };
       for (const block of item.blocks)
         if (block.type === "tool_call" && !cursor.progress.has(block.callKey)) {
           yield {
@@ -433,7 +433,14 @@ async function* drive(
       if (event.type === "tool_settled" && !event.settlement.nested && progress.has(event.settlement.callKey))
         progress.set(event.settlement.callKey, null);
     }
-    const cursor = { index: prior?.items.length ?? 0, turns: 0, progress };
+    // Positions are relative to assistant messages in this run only. Inputs,
+    // retries and tool-only turn_complete counters are not reply identities.
+    let reply = 0;
+    if (prior) {
+      const start = prior.items.findIndex(item => item.kind === "user_input" && item.commandId === prior.openInputId);
+      for (let i = start + 1; i < prior.items.length; i++) if (prior.items[i]!.kind === "assistant_turn") reply++;
+    }
+    const cursor = { index: prior?.items.length ?? 0, reply, turns: 0, progress };
     const retries = retryFeedback(run.eventBus, prior?.facts);
     let thinking = false;
     const events = engine.observe(handle, prior?.facts.length)[Symbol.asyncIterator]();
@@ -460,7 +467,10 @@ async function* drive(
         thinking = false;
         yield { type: "thinking_block_end" };
       }
-      if (event.type === "text_delta") yield { type: "text_delta", text: event.text };
+      if (event.type === "text_delta") yield {
+        type: "text_delta", text: event.text,
+        ...(event.offset !== undefined && { reply: cursor.reply, offset: event.offset }),
+      };
       if (event.type === "run_terminal") break;
       if (event.type === "model_idle_warning") {
         await run.eventBus?.emit("interrupt:warn", {

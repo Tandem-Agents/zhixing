@@ -140,7 +140,7 @@ function harness(mode: Mode, gates: { controlPageGate?: () => Promise<void>; inp
     bodyPage: vi.fn(async (conversationId: string, cursor: unknown, options: { runId: string }) => {
       const reply = owners.get(conversationId)!.runs.get(options.runId)!.commit!.reply;
       const position = { conversationId, ownerEpoch: 1, revision: 1, message: 1, block: 0, offset: 0 };
-      return { fragments: [{ cursor: position, runId: options.runId, runIndex: 0, message: 1, block: 0, role: 'assistant', type: 'text', text: reply, offset: 0, length: reply.length, final: true }],
+      return { reply: 0, fragments: [{ cursor: position, runId: options.runId, runIndex: 0, message: 1, block: 0, role: 'assistant', type: 'text', text: reply, offset: 0, length: reply.length, final: true }],
         hasMore: false, reset: false, cursor: cursor ?? position };
     }),
   };

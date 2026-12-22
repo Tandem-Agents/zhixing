@@ -12,11 +12,27 @@ function connection(id: number, profile: SessionPresentationProfile) {
     presentationProfile: () => profile, presentationSince: () => 0 };
 }
 describe('one bounded Server presentation egress', () => {
+  it('keeps the same visible reply position on both observer channels without protocol state', () => {
+    const peer = connection(1, 'default');
+    const transport = createSessionBroadcastTransport({ connections: new Set([peer]), observerConnectionIds: () => new Set(['1']) });
+    const snapshot = { type: 'assistant_message' as const, reply: 2, message: { role: 'assistant' as const, content: [
+      { type: 'thinking' as const, thinking: 'summary', signature: 'opaque' }, { type: 'text' as const, text: 'visible' },
+    ] } };
+    transport.session('conv', 'session.delta', { conversationId: 'conv', turnId: 'turn', delta: snapshot });
+    const projected = projectProcessYield(source, snapshot);
+    expect(projected.payload.kind).toBe('yield');
+    if (projected.payload.kind !== 'yield') throw Error('missing snapshot');
+    expect(peer.notify.mock.calls[0]![1].delta).toEqual(projected.payload.delta);
+    expect(projected.payload.delta).toEqual({ type: 'assistant_message', reply: 2, message: { role: 'assistant', content: [
+      { type: 'thinking', thinking: 'summary' }, { type: 'text', text: 'visible' },
+    ] } });
+    expect(snapshot.message.content[0]!.signature).toBe('opaque');
+  });
   it('omits an oversized persistence snapshot without dropping the live text or rewriting the original', () => {
     const text = '中文长回答'.repeat(50_000);
-    const delta = { type: 'assistant_message' as const, message: { role: 'assistant' as const, content: [{ type: 'text' as const, text }] } };
+    const delta = { type: 'assistant_message' as const, reply: 3, message: { role: 'assistant' as const, content: [{ type: 'text' as const, text }] } };
     const value = projectProcessYield(source, delta);
-    expect(value).toMatchObject({ truncated: true, payload: { kind: 'yield', delta: { type: 'assistant_message', message: { role: 'assistant', content: [] } } } });
+    expect(value).toMatchObject({ truncated: true, payload: { kind: 'yield', delta: { type: 'assistant_message', reply: 3, message: { role: 'assistant', content: [] } } } });
     expect(() => validateSessionProcessProjection(value)).not.toThrow();
     expect(delta.message.content[0]!.text).toBe(text);
     expect(processForProfile(value, 'bounded-v1')).toEqual(value);
@@ -45,9 +61,9 @@ describe('one bounded Server presentation egress', () => {
   });
   it('validates materialized body values independently from the canonical ref threshold and keeps the latest thinking tail', () => {
     const text = 'x'.repeat(40 * 1024);
-    const body = projectProcessYield(source, { type: 'text_delta', text });
+    const body = projectProcessYield(source, { type: 'text_delta', text, reply: 1, offset: 50 });
     expect(() => validateSessionProcessProjection(body)).not.toThrow();
-    expect(body.payload).toMatchObject({ delta: { text } });
+    expect(body.payload).toMatchObject({ delta: { text, reply: 1, offset: 50 } });
     const thinking = projectProcessYield(source, { type: 'thinking_delta', thinking: '汉'.repeat(40_000) + '尾部' });
     expect(thinking).toMatchObject({ truncated: true, payload: { delta: { thinking: expect.stringMatching(/尾部$/u) } } });
     expect(() => validateSessionProcessProjection(thinking)).not.toThrow();

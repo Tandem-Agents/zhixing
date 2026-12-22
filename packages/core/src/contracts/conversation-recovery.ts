@@ -94,6 +94,8 @@ export interface TranscriptToolCallFacts {
   readonly input: Readonly<Record<string, string>>;
 }
 export interface ConversationBodyPage {
+  /** A final-reply lookup returns the assistant ordinal and its original start cursor, without the body. */
+  readonly reply?: number;
   readonly historyThroughInputLsn?: number;
   /** 首页冻结的本地权威边界（完整 checkpoint）；控制页以它为起点，跳过已由历史覆盖的部分。 */
   readonly historyThrough?: DurableLogCheckpoint;
@@ -177,7 +179,7 @@ export interface ConversationInputPage {
 export type ConversationRecoveryRequest =
   | { readonly mode: 'context'; readonly conversationId: string }
   | { readonly mode: 'control-targets'; readonly conversationId: string }
-  | { readonly mode: 'body-page'; readonly conversationId: string; readonly includeInputs?: true; readonly cursor?: ConversationBodyCursor; readonly direction?: 'forward' | 'reverse'; readonly runId?: string }
+  | { readonly mode: 'body-page'; readonly conversationId: string; readonly finalReply?: true; readonly includeInputs?: true; readonly cursor?: ConversationBodyCursor; readonly direction?: 'forward' | 'reverse'; readonly runId?: string }
   | { readonly mode: 'completion'; readonly conversationId: string; readonly runId: string; readonly ownerEpoch?: number }
   | { readonly mode: 'control-page'; readonly conversationId: string; readonly cursor?: ConversationControlCursor; readonly historyRunIds?: readonly string[]; readonly historyThrough?: DurableLogCheckpoint }
   /** 指定运行在历史边界之前的控制事实（已不在当前集合里的终态与已提交的 final），按运行精确读取，每次至多 32 个。

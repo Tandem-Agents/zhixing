@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ObservedTextPrefix } from '../../runtime/observed-text-prefix.js';
 import { TerminalOutputProjection, type TerminalOutputBody } from '../output.js';
 import { processArtifactText, processArtifactLines, processArtifactSpans } from '../process-presentation.js';
 import type { ConversationOutputSource } from '../../runtime/conversation-output.js';
@@ -336,8 +337,9 @@ describe('terminal output projection', () => {
     const text: string[] = [], gap = vi.fn(async () => {});
     const projection = new TerminalOutputProjection(async part => { text.push(part.text); }, async () => {}, gap, body);
     const release = projection.hold();
-    projection.accept({ type: 'text_delta', text: '中文 🦞 ' } as AgentYield, source);
-    projection.accept({ type: 'assistant_message', message: { role: 'assistant', content: [{ type: 'text', text: '中文 🦞 完成' }] } } as AgentYield, source);
+    const reply = new ObservedTextPrefix(), emit = (event: AgentYield) => projection.accept(event, source);
+    reply.observe({ type: 'text_delta', text: '中文 🦞 ' }, emit);
+    reply.observe({ type: 'assistant_message', message: { role: 'assistant', content: [{ type: 'text', text: '中文 🦞 完成' }] } }, emit);
     await vi.advanceTimersByTimeAsync(50); expect(text).toEqual([]);
     release(); release(); await vi.advanceTimersByTimeAsync(50);
     expect(text.join('')).toBe('中文 🦞 完成'); expect(gap).not.toHaveBeenCalled(); await projection.close();

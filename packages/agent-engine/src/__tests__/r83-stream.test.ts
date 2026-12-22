@@ -5,6 +5,52 @@ import { createAgentEngine, MemoryJournal, type EngineLimits, type ModelStreamFr
 const target = { provider: "mock", endpoint: "local", protocol: "openai-responses", authDomain: "a", model: "m" };
 const key = { sourceIndex: 0, providerCallId: "pending" };
 
+it("an empty opening fragment still reserves its named block's position", async () => {
+  const engine = createAgentEngine({ modelPort: { canContinue: () => false, async *stream() {
+    yield { type: "text_delta", blockId: "a", text: "" };
+    yield { type: "text_delta", blockId: "b", text: "B" };
+    yield { type: "text_delta", blockId: "a", text: "A" };
+    yield { type: "turn_end", stopReason: "end_turn" };
+  } } });
+  const handle = await engine.open("empty", { target, input: "test" }, "i");
+  let text = "";
+  for await (const { event } of engine.observe(handle)) if (event.type === "text_delta") text += event.text;
+  expect(text).toBe("AB");
+  expect((await handle.waitForTerminal()).finalOutputText).toBe("AB");
+});
+
+it.each(["indexed", "named"] as const)("streams only the stable text while a later %s block is open", async shape => {
+  let release!: () => void, received!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const prefix = new Promise<void>(resolve => { received = resolve; });
+  const block = (i: number) => shape === "indexed" ? { outputIndex: i } : { blockId: "part-" + i };
+  const engine = createAgentEngine({ modelPort: {
+    canContinue: () => false,
+    async *stream() {
+      yield { type: "text_delta", ...block(0), text: "x", frameSeq: 1 };
+      yield { type: "text_delta", ...block(1), text: "z", frameSeq: 2 };
+      yield { type: "text_delta", ...block(0), text: "y", frameSeq: 3 };
+      await wait;
+      yield { type: "turn_end", stopReason: "end_turn", frameSeq: 4 };
+    },
+  } });
+  const handle = await engine.open("ordered", { target, input: "test" }, "i");
+  let body = "";
+  const observe = (async () => {
+    for await (const { event } of engine.observe(handle)) if (event.type === "text_delta") {
+      expect(event.offset).toBe(body.length);
+      body += event.text;
+      if (body.includes("y")) received();
+    }
+  })();
+  try {
+    await prefix;
+    expect(body).toBe("xy");
+  } finally { release(); await observe; }
+  expect(body).toBe("xyz");
+  expect(await handle.waitForTerminal()).toMatchObject({ status: "completed", finalOutputText: "xyz" });
+});
+
 it.each([0, 1])("does not repeat a delivered but unclosed try at cap %d", async cap => {
   const journal = new MemoryJournal();
   let release!: () => void, entered!: () => void;

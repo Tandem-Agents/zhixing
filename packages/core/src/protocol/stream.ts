@@ -722,7 +722,12 @@ export function validateAgentYield(value: AgentYield): void {
   assertPlainObject(value, "Agent yield");
   switch (value.type) {
     case "text_delta":
-      assertExactKeys(value, ["text", "type"], "Text delta yield");
+      if (value.reply === undefined) assertExactKeys(value, ["text", "type"], "Text delta yield");
+      else {
+        assertExactKeys(value, ["text", "type", "reply", "offset"], "Text delta yield");
+        assertNonNegativeInteger(value.reply, "Reply index");
+        assertNonNegativeInteger(value.offset, "Reply offset");
+      }
       assertString(value.text, "Text delta");
       return;
     case "progress_gap":
@@ -735,7 +740,8 @@ export function validateAgentYield(value: AgentYield): void {
       assertString(value.thinking, "Thinking delta");
       return;
     case "assistant_message":
-      assertExactKeys(value, ["message", "type"], "Assistant message yield");
+      assertExactKeys(value, value.reply === undefined ? ["message", "type"] : ["message", "type", "reply"], "Assistant message yield");
+      if (value.reply !== undefined) assertNonNegativeInteger(value.reply, "Reply index");
       validateMessage(value.message, "Assistant message yield");
       return;
     case "tool_start":

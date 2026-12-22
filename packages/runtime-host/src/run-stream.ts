@@ -21,8 +21,10 @@ export function createRunStream<T>(
   const emit = (value: AgentYield) => {
     if (closed) return;
     let tail = frames.at(-1);
-    if (tail?.value.type === "text_delta" && value.type === "text_delta") {
-      tail.value = { type: "text_delta", text: tail.value.text + value.text };
+    if (tail?.value.type === "text_delta" && value.type === "text_delta" &&
+        tail.value.reply === value.reply && (tail.value.offset === undefined
+          ? value.offset === undefined : value.offset === tail.value.offset + tail.value.text.length)) {
+      tail.value = { ...tail.value, text: tail.value.text + value.text };
     } else if (tail?.value.type === "thinking_delta" && value.type === "thinking_delta") {
       tail.value = { type: "thinking_delta", thinking: tail.value.thinking + value.thinking };
     } else {

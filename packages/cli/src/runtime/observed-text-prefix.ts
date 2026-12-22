@@ -1,5 +1,5 @@
 import { createHash, type Hash } from 'node:crypto';
-import type { Message } from '@zhixing-ai/core/types';
+import { finalAssistantMessageOf, finalReplyIndex, type AgentYield, type Message } from '@zhixing-ai/core/types';
 
 const STRIDE = Math.floor(32 * 1024 / 3);
 
@@ -9,11 +9,47 @@ const STRIDE = Math.floor(32 * 1024 / 3);
 export class ObservedTextPrefix {
   #hash: Hash = createHash('sha256');
   #units = 0;
+  #reply = 0;
+  #messageEnded = false;
+
+  /** A snapshot closes exactly one response. The surface consumes only deltas
+   * for body text, including any tail missing from its live stream. */
+  observe(event: AgentYield, emit: (value: AgentYield) => void, omitted = false): void {
+    if (event.type !== 'text_delta' && event.type !== 'assistant_message') return emit(event);
+    const reply = event.reply ?? this.#reply + Number(this.#messageEnded);
+    if (reply < this.#reply || (reply === this.#reply && this.#messageEnded)) return;
+    this.select(reply);
+    if (event.type === 'text_delta') {
+      // Joining midway or missing a piece cannot create a new displayable prefix.
+      if (event.offset !== undefined && event.offset !== this.#units) return;
+      emit(event);
+      this.append(event.text);
+      return;
+    }
+    if (!omitted) for (const text of this.remaining(event.message)) {
+      emit({ type: 'text_delta', text });
+      this.append(text);
+    }
+    this.#messageEnded = true;
+    emit(event);
+  }
+
+  select(reply: number): void {
+    if (reply !== this.#reply) this.reset(reply);
+  }
+
+  *final(messages: readonly Message[]): Generator<string> {
+    const reply = finalReplyIndex(messages);
+    if (reply < 0) return;
+    this.select(reply);
+    yield* this.remaining(finalAssistantMessageOf(messages));
+  }
+
   append(text: string): void {
     for (let at = 0; at < text.length; at += STRIDE) this.#hash.update(Buffer.from(text.slice(at, at + STRIDE), 'utf16le'));
     this.#units += text.length;
   }
-  reset(): void { this.#hash = createHash('sha256'); this.#units = 0; }
+  reset(reply = 0): void { this.#hash = createHash('sha256'); this.#units = 0; this.#reply = reply; this.#messageEnded = false; }
   /** Validate an already displayed prefix and replay its suffix using bounded
    * source pages. The producer can be reopened without retaining its body. */
   async *remainingStream(source: () => AsyncIterable<string>): AsyncGenerator<string> {
@@ -25,7 +61,7 @@ export class ObservedTextPrefix {
         hash.update(Buffer.from(text.slice(0, count), 'utf16le')); remaining -= count;
         if (!remaining) break;
       }
-      if (remaining || hash.digest('hex') !== this.#hash.copy().digest('hex')) this.reset();
+      if (remaining || hash.digest('hex') !== this.#hash.copy().digest('hex')) this.reset(this.#reply);
     }
     let skip = this.#units;
     for await (const text of source()) {
@@ -37,12 +73,9 @@ export class ObservedTextPrefix {
       }
     }
   }
-  /** Final recovery can resume after an acknowledged fragment without keeping
-   * the decoded history page. A mismatching live prefix starts a new prefix. */
-  align(message: Message | undefined): void { if (!this.#matches(message)) this.reset(); }
-
   *remaining(message: Message | undefined): Generator<string> {
-    let skip = this.#matches(message) ? this.#units : 0;
+    if (!this.#matches(message)) this.reset(this.#reply);
+    let skip = this.#units;
     let batch = '';
     for (const text of parts(message)) {
       const start = Math.min(skip, text.length); skip -= start;
@@ -72,10 +105,7 @@ export class ObservedTextPrefix {
 }
 
 function* parts(message: Message | undefined): Generator<string> {
-  let first = true;
-  for (const block of message?.content ?? []) if (block.type === 'text') {
-    if (!first) yield '\n'; first = false; yield block.text;
-  }
+  for (const block of message?.content ?? []) if (block.type === 'text') yield block.text;
 }
 const isHigh = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
 const isLow = (unit: number) => unit >= 0xdc00 && unit <= 0xdfff;

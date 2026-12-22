@@ -131,7 +131,7 @@ export async function readModelReply<T>(
 }
 
 type TextIdentity = { phase?: "commentary" | "final_answer"; itemId?: string; refusal?: true };
-type TextSegment = TextIdentity & { kind: "text"; outputIndex?: number; blockId: string; text: string };
+type TextSegment = TextIdentity & { kind: "text"; outputIndex?: number; blockId: string; text: string; deferred?: true };
 type ReasoningSegment<T> = { kind: "reasoning"; outputIndex?: number; text?: string; block?: T };
 type ToolPosition = { kind: "tool_call"; outputIndex?: number; sourceIndex: number };
 
@@ -144,10 +144,14 @@ export class ModelOutput<T = never> {
   private readonly tools = new Map<number, ToolPosition>();
   private implicit?: TextSegment;
   private nextImplicit = 0;
+  private openText?: TextSegment;
+  private firstPossibleText = 0;
   private indexed?: boolean;
-  private readonly occupied = new Set<number>();
+  private readonly occupied = new Map<number, (typeof this.segments)[number]>();
   responseId?: string;
   conflict = false;
+
+  constructor(private readonly publish?: (id: string, delta: string) => void) {}
 
   identify(id?: string) {
     if (!id) return;
@@ -161,7 +165,13 @@ export class ModelOutput<T = never> {
     if (this.indexed !== (outputIndex !== undefined)) this.conflict = true;
     if (outputIndex !== undefined) {
       if (!Number.isSafeInteger(outputIndex) || outputIndex < 0 || this.occupied.has(outputIndex)) this.conflict = true;
-      this.occupied.add(outputIndex);
+      this.occupied.set(outputIndex, segment);
+      if (!this.conflict && !this.openText && outputIndex === this.firstPossibleText) {
+        let first = this.occupied.get(this.firstPossibleText);
+        while (first && first.kind !== "text") first = this.occupied.get(++this.firstPossibleText);
+        this.openText = first;
+        if (first) this.release(first);
+      }
     }
     this.segments.push(segment);
   }
@@ -172,7 +182,11 @@ export class ModelOutput<T = never> {
     if (!part) {
       part = { kind: "text", outputIndex, blockId: id ?? key ?? "implicit:" + this.nextImplicit++, text: "" };
       this.add(part);
-      if (key) this.texts.set(key, part);
+      if (key) {
+        this.texts.set(key, part);
+        // Even an empty opening frame reserves the named block's place.
+        if (outputIndex === undefined) this.openText ??= part;
+      }
     }
     this.implicit = key ? undefined : part;
     if (part.outputIndex !== outputIndex || (part.phase && state?.phase && part.phase !== state.phase) ||
@@ -180,8 +194,22 @@ export class ModelOutput<T = never> {
     if (state?.phase) part.phase = state.phase;
     if (state?.itemId) part.itemId = state.itemId;
     if (state?.refusal) part.refusal = true;
-    if (delta) part.text += delta;
+    if (delta) {
+      part.text += delta;
+      if (!this.conflict) {
+        // An implicit run ends on the next block. A named/indexed block may
+        // reopen until the response ends, so only its own prefix is stable.
+        if (part === this.openText || (!key && !this.openText)) this.publish?.(part.blockId, delta);
+        else part.deferred = true;
+      }
+    }
     return part;
+  }
+
+  private release(part: TextSegment) {
+    if (!part.deferred) return;
+    delete part.deferred;
+    this.publish?.(part.blockId, part.text);
   }
 
   thought(outputIndex: number | undefined, boundary?: "start" | "end") {
@@ -229,6 +257,8 @@ export class ModelOutput<T = never> {
         for (const [offset, part] of run.entries()) this.segments[start + offset] = part;
       }
     }
-    return !this.conflict && this.reasoning.size === 0;
+    if (this.conflict || this.reasoning.size) return false;
+    for (const part of this.segments) if (part.kind === "text") this.release(part);
+    return true;
   }
 }

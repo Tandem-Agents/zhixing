@@ -36,11 +36,12 @@ export type AgentResult =
 
 export type AgentYield =
   | { readonly type: "progress_gap" }
-  | { readonly type: "text_delta"; readonly text: string }
+  /** Run-local assistant ordinal and UTF-16 offset, both zero-based. */
+  | { readonly type: "text_delta"; readonly text: string; readonly reply?: number; readonly offset?: number }
   | { readonly type: "thinking_block_start" }
   | { readonly type: "thinking_delta"; readonly thinking: string }
   | { readonly type: "thinking_block_end" }
-  | { readonly type: "assistant_message"; readonly message: Message }
+  | { readonly type: "assistant_message"; readonly message: Message; readonly reply?: number }
   | {
       readonly type: "tool_start";
       readonly id: string;

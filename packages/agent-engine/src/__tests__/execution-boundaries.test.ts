@@ -1499,7 +1499,15 @@ it.each(["pull", "cancel", "partial", "early", "tail", "accepted", "rejected", "
       const continues = cut === "accepted" || cut === "ordinary" || cut === "paid";
       expect(effects).toEqual(continues ? ["write"] : cut === "early" ? ["read"] : []);
       expect(result.status).toBe(cut === "cancel" ? "cancelled" : "completed");
-      expect(result.finalOutputText).toBe(continues ? "old" : "");
+      // The old evidence belongs to the write's own turn. A later empty
+      // closing reply cannot promote it to the answer for the new input.
+      const replies = (await claimant.getSnapshot())!.items.filter(item => item.kind === "assistant_turn");
+      expect(replies.flatMap(turn => turn.blocks.flatMap(block => block.type === "text"
+        ? [[turn.attemptId, block.text]] : []))).toEqual(continues ? [[requests[0], "old"]] : []);
+      if (cut !== "cancel") expect(replies.at(-1)).toMatchObject({
+        attemptId: requests.at(-1), stopReason: "end_turn", blocks: [],
+      });
+      expect(result.finalOutputText).toBe("");
       if (cut === "pull" || cut === "cancel" || cut === "rejected") expect(shown).toEqual([]);
       if (cut === "early") expect(result.settlements).toMatchObject([{ status: "ok", executionStarted: true }]);
       if (cut === "cancel") { expect(requests).toHaveLength(1); expect(result.settlements).toHaveLength(0); }

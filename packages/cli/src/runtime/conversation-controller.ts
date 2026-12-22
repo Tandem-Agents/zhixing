@@ -23,7 +23,7 @@ import { finalAssistantMessageOf, type AgentYield } from "@zhixing-ai/core/types
 import { advancementExecutionTurnId } from "@zhixing-ai/core/advancement/proposal-identity";
 import { validateSessionProcessProjection, type SessionProcessProjection, type SessionProcessSource, type SessionPresentationProfile } from "@zhixing-ai/rpc/session-wire";
 import { resolveWorksceneMainReturn } from "@zhixing-ai/core/workscene/application";
-import { extractText, generateTurnId, type Message, type MessageInputIdentity, type AgentEventMap, type UserTurnInput, type PostTurnControlOutcome } from "@zhixing-ai/core/types";
+import { extractText, generateTurnId, type Message, type MessageInputIdentity, type UserTurnInput, type PostTurnControlOutcome } from "@zhixing-ai/core/types";
 import { parseConversationId, WORKSCENE_CONVERSATION_PREFIX } from "@zhixing-ai/core/conversation";
 import { isMainConversationId } from "../conversation-selection.js";
 import type {
@@ -464,6 +464,7 @@ export class ConversationController<Outcome = TurnOutcome> {
     initial: ActiveConversation,
   ) {
     this.active = initial;
+    const peerDeltas = new Map<string, ObservedTextPrefix>();
     this.unsubscribes = [
       opts.conversation.onProcess?.(value => this.consumeProcess(value)) ?? (() => {}),
       opts.conversation.onAssignmentStream((frame) => this.consumeContinuationFrame(frame)),
@@ -487,16 +488,15 @@ export class ConversationController<Outcome = TurnOutcome> {
           });
         }
         const runId = this.durableRunByTurn.get(p.turnId);
-        this.opts.onYield(p.delta, { conversationId: p.conversationId, turnId: p.turnId, ...(runId ? { runId } : {}), kind: "delta", notification: p });
-        if (output) {
-          if (p.delta.type === 'text_delta') output.text.append(p.delta.text);
-          else if (p.delta.type === 'tool_start') output.text.reset();
-          else if (p.delta.type === 'assistant_message') {
-            output.text.reset(); let first = true;
-            for (const block of p.delta.message.content) if (block.type === 'text') {
-              if (!first) output.text.append('\n'); first = false; output.text.append(block.text);
-            }
-          }
+        const emit = (event: AgentYield) => this.opts.onYield(event, {
+          conversationId: p.conversationId, turnId: p.turnId, ...(runId ? { runId } : {}), kind: "delta", notification: p,
+        });
+        if (output) output.text.observe(p.delta, emit);
+        else {
+          const key = JSON.stringify([p.conversationId, p.turnId]);
+          const text = peerDeltas.get(key) ?? new ObservedTextPrefix();
+          rememberBounded(peerDeltas, key, text);
+          text.observe(p.delta, emit);
         }
       }),
       // 控制意图:仅发起连接可达,先于 complete;暂存到 turn 落定统一消费
@@ -507,7 +507,21 @@ export class ConversationController<Outcome = TurnOutcome> {
         });
       }),
       opts.conversation.onComplete((p) => {
+        const key = JSON.stringify([p.conversationId, p.turnId]);
+        const prefix = this.localOutput.get(p.turnId)?.text ?? peerDeltas.get(key);
+        peerDeltas.delete(key);
         if (this.opts.pagedRecovery) { if (p.conversationId === this.active.conversationId) this.wakeRecovery(); return; }
+        if (prefix && p.conversationId === this.active.conversationId && p.result.reason === "completed" && p.result.message) {
+          const runId = this.durableRunByTurn.get(p.turnId);
+          if (runId) this.markProcessHistoryRendered(runId);
+          if (p.reply !== undefined) prefix.select(p.reply);
+          for (const text of prefix.remaining(p.result.message)) {
+            this.opts.onYield({ type: "text_delta", text }, {
+              kind: "complete", notification: p, conversationId: p.conversationId, turnId: p.turnId, runId,
+            });
+            prefix.append(text);
+          }
+        }
         if (!this.waiters.has(p.turnId)) {
           if (
             p.conversationId === this.active.conversationId &&
@@ -614,7 +628,7 @@ export class ConversationController<Outcome = TurnOutcome> {
     if (attemptChanged || newAttempt) {
       const attempt = this.lifecycles.get(runId)?.assignmentId, process = this.processRuns.get(runId);
       const stale = !!attempt && !!process && process.source.assignmentId !== attempt;
-      if (stale) this.processRuns.delete(runId);
+      if (stale) { process.text.reset(); this.processRuns.delete(runId); }
       if (stale || newAttempt) {
         const turnId = this.lifecycles.get(runId)?.turnId ?? process?.source.turnId;
         this.opts.onProcessAttempt?.({ conversationId, runId, ...(turnId ? { turnId } : {}) });
@@ -1083,7 +1097,7 @@ export class ConversationController<Outcome = TurnOutcome> {
       });
     });
     this.localTurnsByConversation.set(conversationId, turnId);
-    if (this.opts.pagedRecovery) this.localOutput.set(turnId, { conversationId, text: new ObservedTextPrefix(), recovering: false, pendingReceipt: true });
+    this.localOutput.set(turnId, { conversationId, text: new ObservedTextPrefix(), recovering: false, pendingReceipt: true });
     projected = outcome.then(value => 'committed' in value ? this.opts.projectCommittedOutcome!(value.committed)
       : this.opts.projectOutcome ? this.opts.projectOutcome(value) : value as Outcome);
     this.localTurnAcceptances.set(turnId, turn => {
@@ -1096,6 +1110,7 @@ export class ConversationController<Outcome = TurnOutcome> {
 
   private completedTurnAfterError(conversationId: string, turnId: string, outcome: Promise<Outcome>): AcceptedTurn<Outcome> | undefined {
     if (this.disposed || !this.completedOutcomes.has(outcome)) return undefined;
+    this.localOutput.delete(turnId);
     this.observedConversationId = conversationId;
     const runId = this.durableRunByTurn.get(turnId);
     return { conversationId, turnId, outcome, ...(runId ? { runId } : {}) };
@@ -1146,7 +1161,12 @@ export class ConversationController<Outcome = TurnOutcome> {
     if (!waiter) return;
     this.waiters.delete(turnId);
     this.turnOutcomes.delete(turnId);
-    this.localOutput.delete(turnId); this.wakeReceipt?.();
+    const output = this.localOutput.get(turnId);
+    // Complete can precede the send receipt. Keep its displayed position
+    // until the receipt binds the turn to the assignment's run.
+    if (!this.opts.pagedRecovery && output?.pendingReceipt && result.reason === "completed") output.recovering = true;
+    else this.localOutput.delete(turnId);
+    this.wakeReceipt?.();
     const intent = this.pendingPostTurnControls.get(turnId);
     this.pendingPostTurnControls.delete(turnId);
     if (this.localTurnsByConversation.get(conversationId) === turnId) {
@@ -1183,13 +1203,16 @@ export class ConversationController<Outcome = TurnOutcome> {
         .abort(conversationId, pendingAbort.requestId, runId)
         .then(pendingAbort.resolve, pendingAbort.reject);
     }
-    if (!runId) return;
     if (!this.waiters.has(turnId)) {
-      // A terminal notification can settle the waiter before the send receipt.
-      const observed = this.observedContinuations.get(runId) ?? { conversationId, sequences: new Map(), text: new ObservedTextPrefix(), settled: true };
-      rememberBounded(this.observedContinuations, runId, { ...observed, localTurnId: turnId });
+      this.localOutput.delete(turnId);
+      if (!runId) return;
+      const observed = this.observedContinuations.get(runId) ?? {
+        conversationId, sequences: new Map(), text: output?.text ?? new ObservedTextPrefix(),
+      };
+      rememberBounded(this.observedContinuations, runId, { ...observed, localTurnId: turnId, settled: true });
       return;
     }
+    if (!runId) return;
     const order = ++this.acceptOrder;
     this.durableRuns.set(runId, {
       conversationId,
@@ -1725,7 +1748,9 @@ export class ConversationController<Outcome = TurnOutcome> {
       if (completed.settled) return;
       completed.recovering = true;
       const identity = { conversationId: frame.conversationId, runId: frame.runId, turnId: completed.localTurnId };
-      for await (const text of completed.text.remainingStream(() => this.committedText(frame, current))) {
+      const start = await this.finalReply(frame, current);
+      if (start) completed.text.select(start.reply);
+      if (start) for await (const text of completed.text.remainingStream(() => this.committedText(frame, current, start.cursor))) {
         if (!current()) return;
         await this.emitRecoveredYield({ type: 'text_delta', text }, { ...identity, kind: 'history', final: frame });
         completed.text.append(text);
@@ -1754,8 +1779,7 @@ export class ConversationController<Outcome = TurnOutcome> {
           const output = this.localOutput.get(watch.turnId);
           if (output && !historyCovered) {
             output.recovering = true;
-            const message = finalAssistantMessageOf(match.record.messages); output.text.align(message);
-            for (const text of output.text.remaining(message)) {
+            for (const text of output.text.final(match.record.messages)) {
               if (!current()) return true;
               await this.emitRecoveredYield({ type: 'text_delta', text }, { conversationId: frame.conversationId, turnId: watch.turnId, runId: frame.runId, kind: 'history', final: frame });
               output.text.append(text);
@@ -1775,10 +1799,8 @@ export class ConversationController<Outcome = TurnOutcome> {
           rememberBounded(this.observedContinuations, frame.runId, observed);
         }
         observed.recovering = true;
-        const message = finalAssistantMessageOf(match.record.messages);
-        observed.text.align(message);
         const identity = { conversationId: frame.conversationId, runId: frame.runId, turnId: observed.localTurnId };
-        for (const text of observed.text.remaining(message)) {
+        for (const text of observed.text.final(match.record.messages)) {
           if (!current()) return true;
           await this.emitRecoveredYield({ type: 'text_delta', text }, { ...identity, kind: 'history', final: frame });
           observed.text.append(text);
@@ -1793,31 +1815,24 @@ export class ConversationController<Outcome = TurnOutcome> {
     }
   }
 
-  private async *committedText(frame: FinalFrame, current: () => boolean): AsyncGenerator<string> {
-    let cursor: ConversationBodyCursor | undefined;
-    // Find the last assistant message by immutable source positions. Large
-    // non-text or tool blocks can be skipped without reading their whole body.
+  private async finalReply(frame: FinalFrame, current: () => boolean) {
     while (current()) {
-      const page = await this.opts.conversation.bodyPage(frame.conversationId, cursor, { runId: frame.runId });
-      if (!current()) throw new RecoveryGenerationChanged();
-      if (page.reset) throw new RecoveryGenerationChanged();
-      if (page.preparing) { cursor = page.cursor; await new Promise<void>(setImmediate); continue; }
-      const assistant = page.fragments.find(item => item.role === 'assistant');
-      if (assistant) { cursor = { ...assistant.cursor, block: 0, offset: 0 }; break; }
-      const first = page.fragments[0];
-      if (first) cursor = { ...first.cursor, block: -1, offset: 0 };
-      else if (page.hasMore) cursor = page.cursor;
-      else return;
+      const page = await this.opts.conversation.bodyPage(frame.conversationId, undefined, { runId: frame.runId, finalReply: true });
+      if (!current() || page.reset) throw new RecoveryGenerationChanged();
+      if (page.preparing) { await new Promise<void>(setImmediate); continue; }
+      if (page.reply === undefined) return;
+      if (!page.cursor) throw Error('Missing committed reply cursor');
+      return { reply: page.reply, cursor: page.cursor };
     }
-    let textBlocks = 0, previousBlock = -1;
-    while (current() && cursor) {
+    throw new RecoveryGenerationChanged();
+  }
+
+  private async *committedText(frame: FinalFrame, current: () => boolean, cursor: ConversationBodyCursor): AsyncGenerator<string> {
+    while (current()) {
       const page = await this.opts.conversation.bodyPage(frame.conversationId, cursor, { runId: frame.runId, direction: 'forward' });
       if (!current() || page.reset) throw new RecoveryGenerationChanged();
       if (page.preparing) { await new Promise<void>(setImmediate); continue; }
-      for (const item of page.fragments) if (item.type === 'text') {
-        if (item.block !== previousBlock) { if (textBlocks++) yield '\n'; previousBlock = item.block; }
-        yield item.text;
-      }
+      for (const item of page.fragments) if (item.type === 'text') yield item.text;
       if (!page.hasMore) return;
       if (!page.cursor || JSON.stringify(page.cursor) === JSON.stringify(cursor)) throw Error('Committed body cursor did not advance');
       cursor = page.cursor;
@@ -1926,6 +1941,7 @@ export class ConversationController<Outcome = TurnOutcome> {
     if (admission === 'drop') return;
     if (admission === 'restart') {
       const turnId = this.lifecycles.get(runId)?.turnId ?? this.processRuns.get(runId)?.source.turnId ?? source.turnId;
+      this.processRuns.get(runId)?.text.reset();
       this.processRuns.delete(runId);
       this.opts.onProcessAttempt?.({ conversationId: source.conversationId, runId, ...(turnId ? { turnId } : {}) });
     }
@@ -1936,7 +1952,12 @@ export class ConversationController<Outcome = TurnOutcome> {
         if (closed) this.processRuns.delete(closed[0]);
         else { this.opts.onNotice?.('过程展示超出容量，请刷新正文。'); return; }
       }
-      process = { source, text: new ObservedTextPrefix(), lastSeq: -1, closed: false, historyRendered: this.processHistory.has(runId) };
+      const input = source.turnOrigin?.messageIdentity;
+      const local = this.durableRuns.get(runId)?.turnId ?? source.turnId ?? (input?.source.kind === 'user' ? input.id : undefined);
+      const candidate = local ? this.localOutput.get(local) : undefined;
+      const output = candidate?.conversationId === source.conversationId ? candidate : undefined;
+      const text = this.observedContinuations.get(runId)?.text ?? output?.text ?? new ObservedTextPrefix();
+      process = { source, text, lastSeq: -1, closed: false, historyRendered: this.processHistory.has(runId) || !!output?.recovering };
       this.processRuns.set(runId, process);
     }
     if (process.closed) return;
@@ -1970,20 +1991,12 @@ export class ConversationController<Outcome = TurnOutcome> {
         communication: source.turnOrigin?.messageIdentity?.source.kind === 'conversation' || source.turnOrigin?.channel === 'program' };
       rememberBounded(this.observedContinuations, runId, observed);
     }
-    if (payload.kind !== 'yield' || process.historyRendered) return;
+    if (payload.kind !== 'yield' || process.historyRendered || observed.recovering || observed.settled) return;
     const identity = { conversationId: source.conversationId, runId };
     if (watch) this.markLocalTurnAccepted({ conversationId: watch.conversationId, turnId: watch.turnId });
     else this.opts.onObservedTurnDelta?.(identity);
     const delta = payload.delta;
-    if (delta.type === 'text_delta') process.text.append(delta.text);
-    else if (delta.type === 'tool_start') process.text.reset();
-    else if (delta.type === 'assistant_message' && !value.truncated) {
-      process.text.reset(); let first = true;
-      for (const block of delta.message.content) if (block.type === 'text') {
-        if (!first) process.text.append('\n'); first = false; process.text.append(block.text);
-      }
-    }
-    this.opts.onYield(delta, { ...identity, kind: 'process', projection: value });
+    process.text.observe(delta, event => this.opts.onYield(event, { ...identity, kind: 'process', projection: value }), value.truncated);
   }
 
   /** Automatically admitted work has no local send waiter or legacy delta producer. */
@@ -2036,12 +2049,10 @@ export class ConversationController<Outcome = TurnOutcome> {
       return;
     }
     const delta = frame.payload.yield;
-    if (delta.type === "text_delta") observed.text.append(delta.text);
-    // Only the final assistant segment can be a prefix of the committed answer.
-    if (delta.type === "tool_start") observed.text.reset();
+    if (delta.type === "progress_gap") { observed.streamIncomplete = true; return; }
     const identity = { conversationId: observed.conversationId, runId: frame.ref.runId };
     this.opts.onObservedTurnDelta?.(identity);
-    this.opts.onYield(delta, { ...identity, kind: "stream", frame });
+    observed.text.observe(delta, event => this.opts.onYield(event, { ...identity, kind: "stream", frame }));
   }
 
   private async presentContinuationFinal(frame: FinalFrame): Promise<void> {
@@ -2069,8 +2080,7 @@ export class ConversationController<Outcome = TurnOutcome> {
               rememberBounded(this.observedContinuations, frame.runId, observed);
             }
             observed.settled = true;
-            const message = finalAssistantMessageOf(match.record.messages);
-            for (const remaining of observed.text.remaining(message)) {
+            for (const remaining of observed.text.final(match.record.messages)) {
               const identity = { conversationId: frame.conversationId, runId: frame.runId };
               this.opts.onObservedTurnDelta?.(identity);
               this.opts.onYield({ type: "text_delta", text: remaining }, { ...identity, kind: "history", final: frame });
@@ -2147,6 +2157,18 @@ export class ConversationController<Outcome = TurnOutcome> {
         if (match) {
           this.markProcessHistoryRendered(runId);
           this.presentRecordedInputs(watch.conversationId, runId, match.record.messages);
+          // A reconnect can discover the committed record without receiving a
+          // Final notification. Finish its body before releasing the local waiter.
+          const output = this.localOutput.get(watch.turnId);
+          const observed = this.observedContinuations.get(runId);
+          if (output && !observed?.settled && watch.conversationId === this.active.conversationId) {
+            output.recovering = true;
+            for (const text of output.text.final(match.record.messages)) {
+              this.opts.onYield({ type: "text_delta", text }, { conversationId: watch.conversationId, turnId: watch.turnId, runId, kind: "history" });
+              output.text.append(text);
+            }
+            if (observed) observed.settled = true;
+          }
           if (match.record.postTurnControl) {
             this.pendingPostTurnControls.set(watch.turnId, match.record.postTurnControl);
           }

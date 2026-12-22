@@ -3,6 +3,17 @@ import { buildBuiltinRegistry } from "../index.js";
 import { RPC_ERROR_CODES } from "../../protocol.js";
 
 describe("session.statusHistory", () => {
+  it('addresses the final assistant by a single run without an observer-selected position', async () => {
+    const read = vi.fn(async () => ({ fragments: [], reset: false, hasMore: false }));
+    const registry = buildBuiltinRegistry();
+    const context = { connection: { authenticated: true }, server: { serverInfoRuntime: { conversationRecovery: read } } };
+    const request = { mode: 'body-page', conversationId: 'c', runId: 'run', finalReply: true };
+    await registry.dispatch('session.statusHistory', request, context as never);
+    for (const change of [{ runId: undefined }, { direction: 'reverse' }, { includeInputs: true }, { finalReply: 'yes' }])
+      await expect(registry.dispatch('session.statusHistory', { ...request, ...change }, context as never))
+        .rejects.toMatchObject({ code: RPC_ERROR_CODES.INVALID_PARAMS });
+    expect(read).toHaveBeenCalledExactlyOnceWith(request);
+  });
   it('routes current control targets without permitting history payload or unauthenticated access', async () => {
     const read = vi.fn(async () => ({ targets: [] })), registry = buildBuiltinRegistry();
     const context = { connection: { authenticated: true }, server: { serverInfoRuntime: { conversationRecovery: read } } };

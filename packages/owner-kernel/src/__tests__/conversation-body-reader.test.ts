@@ -52,6 +52,9 @@ it('reads a giant single run through bounded source pages and preserves all sour
     expect(output).toBe(text); expect(question).toBe('question'); expect(get).not.toHaveBeenCalled();
     expect(Math.max(...range.mock.calls.map(call => call[2]))).toBeLessThanOrEqual(64 * 1024);
     expect(await reader.summary(pointer)).toMatchObject({ runIndex: 0, navigation: { kind: 'enter', sceneId: 'scene-1' }, handedOff: false, conflict: false });
+    await expect(reader.page({ runId: 'run-1', finalReply: true })).resolves.toMatchObject({
+      fragments: [], reply: 0, cursor: { message: 1, block: 0, offset: 0 },
+    });
     range.mockClear();
     const context = await reader.context();
     expect(context.turnCount).toBe(1); expect(context.text).toContain('用户：question');

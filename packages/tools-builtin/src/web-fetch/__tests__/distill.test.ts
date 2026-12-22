@@ -84,6 +84,15 @@ describe("collectStream", () => {
     await expect(collectStream(makeStream(events))).rejects.toThrow();
   });
 
+  it("clips the stable prefix, never an interleaved later item", async () => {
+    const stream = makeStream([
+      { type: "text_delta", outputIndex: 1, text: "z" },
+      { type: "text_delta", outputIndex: 0, text: "a" },
+      { type: "text_delta", outputIndex: 0, text: "b".repeat(20) },
+    ]);
+    await expect(collectStream(stream, 17)).resolves.toBe("ab[... truncated]");
+  });
+
   it("stops at the local limit without waiting for more frames", async () => {
     async function* source(): AsyncGenerator<StreamEvent, void, undefined> {
       yield { type: "text_delta", text: "abc".repeat(30) };

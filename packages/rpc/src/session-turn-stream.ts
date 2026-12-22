@@ -7,7 +7,7 @@
  */
 
 import {
-  stripPresentationFromAgentYield,
+  finalReplyIndex,
   type RunResult,
 } from "@zhixing-ai/core/types";
 import {
@@ -20,6 +20,7 @@ import type {
 } from "@zhixing-ai/owner-kernel/conversation-manager";
 import type { RunTurnOptions } from "@zhixing-ai/owner-kernel/types";
 import type { ExplicitEnvironmentSelection } from "@zhixing-ai/core/contracts";
+import { projectSessionYield } from "./session-presentation.js";
 import { runTurnWithCommit, type RunTurnHooks } from "@zhixing-ai/owner-kernel/run-turn";
 import {
   SESSION_NOTIFICATIONS,
@@ -80,7 +81,9 @@ export async function projectSessionTurn(
         if (runResult.agentResult.reason === "completed" && runResult.pendingPostTurnControl) {
           opts.onPostTurnControlIntent?.(runResult.pendingPostTurnControl);
         }
+        const reply = runResult.agentResult.reason === "completed" ? finalReplyIndex(runResult.runRecord.messages) : -1;
         opts.notify(SESSION_NOTIFICATIONS.complete, {
+          ...(reply > 0 && { reply }),
           conversationId,
           sessionId: conversationId,
           turnId: opts.turnId,
@@ -101,7 +104,7 @@ export async function projectSessionTurn(
         conversationId,
         sessionId: conversationId,
         turnId: opts.turnId,
-        delta: opts.presentation === 'server-bounded' ? iter.value : stripPresentationFromAgentYield(iter.value),
+        delta: projectSessionYield(iter.value, opts.presentation === 'server-bounded'),
       } satisfies SessionDeltaPayload);
     }
   } catch (err) {

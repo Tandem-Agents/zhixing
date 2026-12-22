@@ -747,7 +747,7 @@ export class RpcConversationFacade {
     return boundedControlProjection(await client.request('session.statusHistory', { mode: 'completion', conversationId, runId, ownerEpoch }), 32 * 1024);
   }
   async bodyPage(conversationId: string, cursor?: import('@zhixing-ai/core/contracts').ConversationBodyCursor,
-    options: { direction?: 'forward' | 'reverse'; runId?: string; includeInputs?: true } = {}): Promise<import('@zhixing-ai/core/contracts').ConversationBodyPage> {
+    options: { direction?: 'forward' | 'reverse'; runId?: string; includeInputs?: true; finalReply?: true } = {}): Promise<import('@zhixing-ai/core/contracts').ConversationBodyPage> {
     const client = await this.link.getClient();
     const page = await client.request<import('@zhixing-ai/core/contracts').ConversationBodyPage>('session.statusHistory', { mode: 'body-page', conversationId, ...(cursor ? { cursor } : {}), ...options });
     return boundedControlProjection(page, 224 * 1024);

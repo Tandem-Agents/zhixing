@@ -1581,7 +1581,7 @@ describe("引擎", () => {
       expect(result?.reason).toBe("aborted");
 
       expect(filterYields(yields, "text_delta")).toEqual([
-        { type: "text_delta", text: "Partial response" },
+        { type: "text_delta", text: "Partial response", reply: 0, offset: 0 },
       ]);
       expect(filterYields(yields, "assistant_message")).toEqual([]);
     });
