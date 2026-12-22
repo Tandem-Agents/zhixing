@@ -2,8 +2,8 @@
   "signed": {
     "_type": "targets",
     "spec_version": "1.0.31",
-    "version": 43,
-    "expires": "2027-01-20T23:56:46Z",
+    "version": 44,
+    "expires": "2027-01-21T13:14:13Z",
     "targets": {
       "catalog-v1.json": {
         "length": 28359,
@@ -20,7 +20,7 @@
   "signatures": [
     {
       "keyid": "eae263d0e7f0cc3c339a4e35be542581fc6551aef23f670e8c975008c5ef5bbc",
-      "sig": "d7e037253bacd84cda58e57c2c94a1b2b52cde964f13feeedc6edd7c4d8b39d060891d2c3183adf716ff104c96be4f50a7d1ffde6fdf78e0bb2406a1bd6cb30e"
+      "sig": "7443613f703a33e86b69b0478cca2974e24f65987f499ec485a8aea146d70145c13169d140c72af7cc59cc3a139fe51b4301ca07046d09a423c3481e16a95409"
     }
   ]
 }
