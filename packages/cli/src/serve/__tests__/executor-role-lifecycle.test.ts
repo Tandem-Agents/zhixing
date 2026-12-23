@@ -61,10 +61,9 @@ describe("ExecutorRoleLifecycle", () => {
 
   it("uses each sealed contribution exactly once on repeated normal close", async () => {
     const lifecycle = new ExecutorRoleLifecycle();
-    const cleanups = new Map<ExecutorRoleLifecycleIdentity, ReturnType<typeof vi.fn>>();
-    for (const { id } of EXECUTOR_ROLE_LIFECYCLE_DESCRIPTORS) {
-      const cleanup = vi.fn(async () => undefined);
-      cleanups.set(id, cleanup);
+    const closed: ExecutorRoleLifecycleIdentity[] = [];
+    for (const { id } of [...EXECUTOR_ROLE_LIFECYCLE_DESCRIPTORS].reverse()) {
+      const cleanup = async () => { closed.push(id); };
       if (id === "authorityRuntime.stopStorageMaintenance") {
         const handle = lifecycle.authorityStartupRollback().register(id, cleanup);
         lifecycle.adoptAuthority(handle);
@@ -77,9 +76,7 @@ describe("ExecutorRoleLifecycle", () => {
     await lifecycle.close();
     await lifecycle.close();
 
-    for (const cleanup of cleanups.values()) {
-      expect(cleanup).toHaveBeenCalledTimes(1);
-    }
+    expect(closed).toEqual(EXECUTOR_ROLE_LIFECYCLE_DESCRIPTORS.map(({ id }) => id));
     expect(() => lifecycle.acquire("mcpRuntime.close", () => undefined))
       .toThrow("already closing");
   });

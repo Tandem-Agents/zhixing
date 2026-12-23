@@ -1,5 +1,6 @@
 import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { TimeProvider } from "@zhixing-ai/core/context";
 import { createEventBus } from "@zhixing-ai/core/events";
 import { createLogQueryTools } from "@zhixing-ai/core/logging/application";
 import { MockLLMProvider } from "@zhixing-ai/core/test-support/mock-provider";
@@ -10,6 +11,7 @@ import {
   toPermissionContext,
 } from "@zhixing-ai/core/security";
 import {
+  assistantMessage,
   userMessage,
   type AgentEventMap,
   type ChatRequest,
@@ -438,6 +440,7 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
         { text: "turn1" },
         { text: "turn2" },
         { text: "turn3" },
+        { text: "turn4" },
       ]),
       { appendOnlyTurnContext: true as const },
     );
@@ -468,56 +471,38 @@ describe("Wave 5.2 orchestrator self-awareness & transient prefix", () => {
       ],
     });
 
+    // Keep the clock section stable across the reset, then change it once.
+    const clock = vi.spyOn(TimeProvider.prototype, "render").mockReturnValue({ title: "时间", body: "09:00" });
     try {
-      const m1 = userMessage("hello 1");
-      await runtime.run({
-        modelInput: { messages: [m1] },
-        identity: { turnIndex: 0 },
+      const m1 = userMessage("hello 1"), m2 = userMessage("hello 2");
+      const m3 = userMessage("hello 3"), m4 = userMessage("hello 4");
+      const a1 = assistantMessage("turn1"), a2 = assistantMessage("turn2"), a3 = assistantMessage("turn3");
+      const ask = (turnIndex: number, messages: ChatRequest["messages"]) => runtime.run({
+        modelInput: { messages },
+        identity: { turnIndex },
         control: {},
         observation: {},
         correctness: {},
       });
+      await ask(0, [m1]);
+      await ask(1, [m1, a1, m2]);
+      await ask(2, [m1, a1, m2, a2, m3]);
+      clock.mockReturnValue({ title: "时间", body: "09:01" });
+      await ask(3, [m1, a1, m2, a2, m3, a3, m4]);
 
-      const m2 = userMessage("hello 2");
-      await runtime.run({
-        modelInput: {
-          messages: [
-            m1,
-            { role: "assistant", content: [{ type: "text", text: "turn1" }] },
-            m2,
-          ],
-        },
-        identity: { turnIndex: 1 },
-        control: {},
-        observation: {},
-        correctness: {},
-      });
-
-      const m3 = userMessage("hello 3");
-      await runtime.run({
-        modelInput: {
-          messages: [
-            m1,
-            { role: "assistant", content: [{ type: "text", text: "turn1" }] },
-            m2,
-            { role: "assistant", content: [{ type: "text", text: "turn2" }] },
-            m3,
-          ],
-        },
-        identity: { turnIndex: 2 },
-        control: {},
-        observation: {},
-        correctness: {},
-      });
-
-      const inv1 = provider.calls[0]?.invalidatedPrefixBeforeIndex;
-      const inv2 = provider.calls[1]?.invalidatedPrefixBeforeIndex;
-      const inv3 = provider.calls[2]?.invalidatedPrefixBeforeIndex;
-      expect(inv1).toBeUndefined();
-      expect(inv2).toBe(3);
-      expect(inv3).toBe(4);
-      expect(provider.calls[2]?.messages.length).toBe(7);
+      const original = userMessage("<turn-context>\n[时间] 09:00\n</turn-context>");
+      const changed = userMessage("<turn-context>\n[时间] 09:01\n</turn-context>");
+      const injected = userMessage("<context>\n<transient-hint>ephemeral</transient-hint>\n</context>\n\nhello 1");
+      const prefix = [userMessage("hello 1"), a1, m2, original];
+      expect(provider.calls.map(call => call.invalidatedPrefixBeforeIndex)).toEqual([undefined, 3, 4, 4]);
+      expect(provider.calls.map(call => call.messages)).toEqual([
+        [injected, original],
+        prefix,
+        [...prefix, a2, m3],
+        [...prefix, a2, m3, a3, m4, changed],
+      ]);
     } finally {
+      clock.mockRestore();
       await runtime.dispose();
     }
   });

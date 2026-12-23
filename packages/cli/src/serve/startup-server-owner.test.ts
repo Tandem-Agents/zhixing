@@ -232,7 +232,7 @@ describe("production startup server ownership", () => {
     );
     const authority = location(source, "prepareAuthorityServices({");
     const conversation = location(source, "const conversationServices = await observeLogPhase(startupRecords, \"create-conversation-services\", () => createConversationServices({");
-    const runtimeHost = location(source, "const runtimeHost = new RuntimeHost({");
+    const runtimeHost = location(source, "const runtimeHost = createSessionHost({");
     expect(authority).toBeLessThan(conversation);
     expect(conversation).toBeLessThan(runtimeHost);
     expect(runtimeHost).toBeLessThan(location(source, "const owner = await createLocalConversationOwner({"));
@@ -574,7 +574,24 @@ describe("production startup server ownership", () => {
     expect(source.indexOf("executorInternalStopLifecycle.install({"))
       .toBe(source.lastIndexOf("executorInternalStopLifecycle.install({"));
     expect(source.indexOf("await onTrustApplied();")).toBe(source.lastIndexOf("await onTrustApplied();"));
-    expect(source.match(/executorRoleLifecycle\.acquire\(/gu)).toHaveLength(7);
+    const acquisitions = source.split(/executorRoleLifecycle\.acquire\s*\(/u).slice(1);
+    expect(acquisitions.map(entry => {
+      const call = /^\s*"([^"]+)",\s*(?:async )?\(\) => (\{[^}]*\}|[\w.]+\(\)),?\s*\);/u.exec(entry);
+      return [call?.[1], call?.[2]?.replace(/\s+/gu, " ")];
+    })).toEqual([
+      ["logAccess.close", "logAccess.close()"],
+      ["mcpRuntime.close", "mcpRuntime.lifecycle.close()"],
+      ["modelRuntimePort.dispose", "{ modelCatalogManager.stopAutoCheck(); unsubscribeCatalog(); await modelRuntimePort.dispose(); }"],
+      ["localWorkspaceHost.close", "localWorkspaceHost.close()"],
+      ["evidenceHandler.stopAccepting", "evidenceHandler.stopAccepting()"],
+      ["executorDataPlane.close", "dataPlane.close()"],
+      ["localConversationOwner.close", "localConversationOwner.close()"],
+      ["executorJobOwnerLifecycle.close", "jobOwnerLifecycle.close()"],
+    ]);
+    const seal = location(source, "executorRoleLifecycle.seal()");
+    expect(source.lastIndexOf("executorRoleLifecycle.acquire(")).toBeLessThan(seal);
+    expect(location(source, "executorRoleLifecycle.adoptAuthority(authority.startupCleanup)")).toBeLessThan(seal);
+    expect(seal).toBeLessThan(location(source, "await localConversationOwner.start("));
     expect(source.match(/executorRoleLifecycle\.authorityStartupRollback\(\)/gu))
       .toHaveLength(1);
     expect(source.match(/executorRoleLifecycle\.adoptAuthority\(/gu)).toHaveLength(1);
@@ -634,6 +651,7 @@ describe("production startup server ownership", () => {
       "await mesh?.stop()",
       "await dataPlane?.close()",
       "await authority?.stopStorageMaintenance()",
+      "await modelRuntimePort.dispose()",
       "await mcpRuntime.lifecycle.close()",
       "await localServerState?.markStopping",
       "await localConversationServer?.shutdown",

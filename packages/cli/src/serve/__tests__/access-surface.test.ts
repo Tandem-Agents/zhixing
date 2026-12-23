@@ -10,7 +10,7 @@ describe("Host static construction graph", () => {
     const calls = [
       "prepareAuthorityServices({",
       "await observeLogPhase(startupRecords, \"create-conversation-services\", () => createConversationServices({",
-      "new RuntimeHost({",
+      "const runtimeHost = createSessionHost({",
       "await createLocalConversationOwner({",
       "await createExecutorJobOwner({",
       "await observeLogPhase(startupRecords, \"start-asset-maintenance\", () => startAssetMaintenance({",
@@ -46,6 +46,29 @@ describe("Host static construction graph", () => {
       .toBeLessThan(command.indexOf("await observeLogPhase(startupRecords, \"activate-confirmation-bridge\", () => installConfirmationBridge({"));
     expect(command.indexOf("await observeLogPhase(startupRecords, \"start-conversation-recovery\", () => startConversationRecovery({"))
       .toBeLessThan(command.indexOf("startupRollback.commit()"));
+  });
+
+  it("builds local and executor sessions through one execution-bound host factory", async () => {
+    const [anchor, executor, factory] = await Promise.all(
+      ["command.ts", "executor-role-runtime.ts", "session-host.ts"].map(read),
+    );
+    for (const role of [anchor, executor]) {
+      expect(role).toMatch(/import \{[^}]*\bcreateSessionHost\b[^}]*\} from "\.\/session-host\.js"/u);
+      expect(role.match(/\bcreateSessionHost\s*\(/gu)).toHaveLength(1);
+      expect(role).not.toMatch(/new\s+RuntimeHost\s*\(/u);
+    }
+    expect(factory.match(/new\s+RuntimeHost\s*\(/gu)).toHaveLength(1);
+    expect(factory).toMatch(/export function createSessionHost\([^{}]*\)\s*\{\s*return new RuntimeHost\(\{\s*execution: bindHostExecution\(options.zhixingHome\)/u);
+    expect(executor).toContain("this.#host = createSessionHost(options)");
+    const substrate = executor.indexOf("const runtime = new ExecutorRuntimeSubstrate({");
+    expect(substrate).toBeGreaterThanOrEqual(0);
+    for (const consumer of ["runtime.engineAuthority", "runtime.createConversationRuntime(", "runtime.createJobRuntime("]) {
+      expect(executor.indexOf(consumer), consumer).toBeGreaterThan(substrate);
+    }
+    for (const method of ["createConversationRuntime", "createJobRuntime"]) {
+      expect(anchor).toContain("runtimeHost." + method + "(");
+      expect(executor).toContain("this.#host." + method + "(");
+    }
   });
 
   it("counts the Host's peer mesh requests as this device's foreground, like RPC requests", async () => {

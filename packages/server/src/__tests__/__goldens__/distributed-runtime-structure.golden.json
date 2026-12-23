@@ -1,6 +1,9 @@
 {
   "dependencyGraph": {
     "development": {
+      "@zhixing-ai/agent-engine": [
+        "@zhixing-ai/test-utils"
+      ],
       "@zhixing-ai/channel-feishu": [],
       "@zhixing-ai/core": [
         "@zhixing-ai/test-utils"
@@ -24,7 +27,9 @@
         "@zhixing-ai/test-utils"
       ],
       "@zhixing-ai/rpc": [],
-      "@zhixing-ai/runtime-host": [],
+      "@zhixing-ai/runtime-host": [
+        "@zhixing-ai/test-utils"
+      ],
       "@zhixing-ai/secrets": [
         "@zhixing-ai/test-utils"
       ],
@@ -43,6 +48,7 @@
       ]
     },
     "peer": {
+      "@zhixing-ai/agent-engine": [],
       "@zhixing-ai/channel-feishu": [],
       "@zhixing-ai/core": [],
       "@zhixing-ai/executor": [],
@@ -63,16 +69,20 @@
       "zhixing": []
     },
     "production": {
+      "@zhixing-ai/agent-engine": [],
       "@zhixing-ai/channel-feishu": [
         "@zhixing-ai/core"
       ],
-      "@zhixing-ai/core": [],
+      "@zhixing-ai/core": [
+        "@zhixing-ai/agent-engine"
+      ],
       "@zhixing-ai/executor": [
         "@zhixing-ai/core",
         "@zhixing-ai/owner-kernel",
         "@zhixing-ai/runtime-host"
       ],
       "@zhixing-ai/mcp": [
+        "@zhixing-ai/agent-engine",
         "@zhixing-ai/core",
         "@zhixing-ai/network"
       ],
@@ -91,6 +101,7 @@
         "@zhixing-ai/core"
       ],
       "@zhixing-ai/providers": [
+        "@zhixing-ai/agent-engine",
         "@zhixing-ai/core",
         "@zhixing-ai/network"
       ],
@@ -99,6 +110,7 @@
         "@zhixing-ai/owner-kernel"
       ],
       "@zhixing-ai/runtime-host": [
+        "@zhixing-ai/agent-engine",
         "@zhixing-ai/core",
         "@zhixing-ai/orchestrator",
         "@zhixing-ai/owner-kernel"
@@ -115,10 +127,12 @@
       "@zhixing-ai/terminal-ui": [],
       "@zhixing-ai/test-utils": [],
       "@zhixing-ai/tools-builtin": [
+        "@zhixing-ai/agent-engine",
         "@zhixing-ai/core",
         "@zhixing-ai/network"
       ],
       "zhixing": [
+        "@zhixing-ai/agent-engine",
         "@zhixing-ai/core",
         "@zhixing-ai/executor",
         "@zhixing-ai/mcp",
@@ -359,6 +373,7 @@
     },
     {
       "definition": [
+        "callId?: string;",
         "prompt?: string;",
         "role?: unknown;"
       ],
@@ -374,6 +389,7 @@
       "definition": [
         "name: string;",
         "requiresAuth?: boolean;",
+        "requiresCurrentSurface?: boolean;",
         "handler: RpcHandler;"
       ],
       "kind": "interface",
@@ -410,6 +426,7 @@
         "clientInfo?: { id?: string; version?: string };",
         "surfacePrincipal?: string;",
         "surfaceGeneration?: number;",
+        "isCurrentRelay?(): boolean;",
         "sendSuccess(id: string | number | null, result: unknown): void;",
         "sendError(id: string | number | null, error: JsonRpcError): void;",
         "notify(method: string, params?: unknown): void;",
@@ -798,6 +815,7 @@
     {
       "definition": [
         "conversationId: string;",
+        "reply?: number;",
         "sessionId: string;",
         "turnId: string;",
         "result: WireAgentResult;",
@@ -1224,6 +1242,12 @@
   ],
   "topologyEdges": [
     {
+      "kind": "import",
+      "references": 1,
+      "sourceZone": "agent-engine",
+      "target": "external:node:net"
+    },
+    {
       "kind": "dynamic-import",
       "references": 4,
       "sourceZone": "cli/runtime",
@@ -1243,7 +1267,7 @@
     },
     {
       "kind": "import",
-      "references": 23,
+      "references": 24,
       "sourceZone": "cli/runtime",
       "target": "cli/serve"
     },
@@ -1255,7 +1279,13 @@
     },
     {
       "kind": "import",
-      "references": 71,
+      "references": 1,
+      "sourceZone": "cli/runtime",
+      "target": "package:@zhixing-ai/agent-engine"
+    },
+    {
+      "kind": "import",
+      "references": 77,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1285,7 +1315,7 @@
     },
     {
       "kind": "import",
-      "references": 11,
+      "references": 12,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/providers"
     },
@@ -1294,6 +1324,12 @@
       "references": 10,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/rpc"
+    },
+    {
+      "kind": "import",
+      "references": 3,
+      "sourceZone": "cli/runtime",
+      "target": "package:@zhixing-ai/runtime-host"
     },
     {
       "kind": "import",
@@ -1309,7 +1345,7 @@
     },
     {
       "kind": "import",
-      "references": 1,
+      "references": 2,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/tools-builtin"
     },
@@ -1333,7 +1369,7 @@
     },
     {
       "kind": "type-import",
-      "references": 61,
+      "references": 60,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1411,7 +1447,7 @@
     },
     {
       "kind": "import",
-      "references": 44,
+      "references": 45,
       "sourceZone": "cli/serve",
       "target": "cli/runtime"
     },
@@ -1423,13 +1459,13 @@
     },
     {
       "kind": "import",
-      "references": 391,
+      "references": 402,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },
     {
       "kind": "import",
-      "references": 6,
+      "references": 7,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/executor"
     },
@@ -1471,7 +1507,7 @@
     },
     {
       "kind": "import",
-      "references": 3,
+      "references": 5,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/runtime-host"
     },
@@ -1495,43 +1531,43 @@
     },
     {
       "kind": "import",
-      "references": 5,
+      "references": 6,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/tools-builtin"
     },
     {
       "kind": "type-import",
-      "references": 17,
+      "references": 18,
       "sourceZone": "cli/serve",
       "target": "cli/runtime"
     },
     {
       "kind": "type-import",
-      "references": 282,
+      "references": 291,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },
     {
       "kind": "type-import",
-      "references": 16,
+      "references": 18,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/executor"
     },
     {
       "kind": "type-import",
-      "references": 91,
+      "references": 92,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/mesh"
     },
     {
       "kind": "type-import",
-      "references": 9,
+      "references": 8,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/orchestrator"
     },
     {
       "kind": "type-import",
-      "references": 64,
+      "references": 65,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/owner-kernel"
     },
@@ -1552,6 +1588,12 @@
       "references": 4,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/rpc"
+    },
+    {
+      "kind": "type-import",
+      "references": 1,
+      "sourceZone": "cli/serve",
+      "target": "package:@zhixing-ai/runtime-host"
     },
     {
       "kind": "type-import",
@@ -1608,6 +1650,12 @@
       "target": "core/authority"
     },
     {
+      "kind": "import",
+      "references": 1,
+      "sourceZone": "core/protocol",
+      "target": "package:@zhixing-ai/agent-engine"
+    },
+    {
       "kind": "type-import",
       "references": 2,
       "sourceZone": "core/protocol",
@@ -1645,7 +1693,7 @@
     },
     {
       "kind": "import",
-      "references": 41,
+      "references": 44,
       "sourceZone": "executor",
       "target": "package:@zhixing-ai/core"
     },
@@ -1710,8 +1758,14 @@
       "target": "package:@zhixing-ai/core"
     },
     {
+      "kind": "export",
+      "references": 1,
+      "sourceZone": "orchestrator/runtime",
+      "target": "package:@zhixing-ai/core"
+    },
+    {
       "kind": "import",
-      "references": 27,
+      "references": 28,
       "sourceZone": "orchestrator/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1723,7 +1777,7 @@
     },
     {
       "kind": "type-import",
-      "references": 33,
+      "references": 28,
       "sourceZone": "orchestrator/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1735,13 +1789,13 @@
     },
     {
       "kind": "import",
-      "references": 211,
+      "references": 212,
       "sourceZone": "owner-kernel",
       "target": "package:@zhixing-ai/core"
     },
     {
       "kind": "type-import",
-      "references": 172,
+      "references": 173,
       "sourceZone": "owner-kernel",
       "target": "package:@zhixing-ai/core"
     },
@@ -1759,7 +1813,7 @@
     },
     {
       "kind": "import",
-      "references": 8,
+      "references": 7,
       "sourceZone": "rpc",
       "target": "package:@zhixing-ai/core"
     },
@@ -1783,25 +1837,43 @@
     },
     {
       "kind": "import",
-      "references": 2,
+      "references": 8,
+      "sourceZone": "runtime-host",
+      "target": "package:@zhixing-ai/agent-engine"
+    },
+    {
+      "kind": "import",
+      "references": 18,
       "sourceZone": "runtime-host",
       "target": "package:@zhixing-ai/core"
     },
     {
       "kind": "import",
-      "references": 3,
+      "references": 10,
       "sourceZone": "runtime-host",
       "target": "package:@zhixing-ai/orchestrator"
     },
     {
       "kind": "type-import",
-      "references": 4,
+      "references": 2,
+      "sourceZone": "runtime-host",
+      "target": "package:@zhixing-ai/agent-engine"
+    },
+    {
+      "kind": "type-import",
+      "references": 10,
       "sourceZone": "runtime-host",
       "target": "package:@zhixing-ai/core"
     },
     {
       "kind": "type-import",
       "references": 1,
+      "sourceZone": "runtime-host",
+      "target": "package:@zhixing-ai/orchestrator"
+    },
+    {
+      "kind": "type-import",
+      "references": 4,
       "sourceZone": "runtime-host",
       "target": "package:@zhixing-ai/owner-kernel"
     },
@@ -1861,7 +1933,7 @@
     },
     {
       "kind": "import",
-      "references": 31,
+      "references": 32,
       "sourceZone": "server/rpc",
       "target": "package:@zhixing-ai/core"
     },
@@ -1885,7 +1957,7 @@
     },
     {
       "kind": "type-import",
-      "references": 12,
+      "references": 13,
       "sourceZone": "server/rpc",
       "target": "package:@zhixing-ai/core"
     },

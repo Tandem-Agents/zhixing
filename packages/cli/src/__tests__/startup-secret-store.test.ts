@@ -3,10 +3,16 @@ import path from "node:path";
 import type { SecretRef, SecretStorePort } from "@zhixing-ai/core/contracts";
 import { FileLockBusyError } from "@zhixing-ai/core/persistence";
 import { StorageMaintenanceAdmissionError } from "@zhixing-ai/core/resources";
-import { writeCredentials } from "@zhixing-ai/providers";
+import {
+  type LegacyLLMConfigV1,
+  loadConfig,
+  loadConfigurationSnapshot,
+  resolveLLMRoles,
+  writeCredentials,
+} from "@zhixing-ai/providers";
 import { createTempDir } from "@zhixing-ai/test-utils";
-import { describe, expect, it, vi } from "vitest";
-import { runStartupCheck } from "../startup.js";
+import { assert, describe, expect, it, vi } from "vitest";
+import { runStartupCheck, type StartupCheckResult } from "../startup.js";
 import { checkStartupConfiguration } from "../runtime/startup-application.js";
 import { FileMeshBootstrapStore } from "../serve/mesh-bootstrap-store.js";
 import { DeviceKey, enrollDeviceIdentity } from "@zhixing-ai/mesh/device-identity";
@@ -54,6 +60,72 @@ class MemoryStore implements SecretStorePort {
     this.unlockCalls += 1;
     return this.state;
   }
+}
+
+const legacyConfig = {
+  llm: { main: { provider: "deepseek", model: "deepseek-chat" } } satisfies LegacyLLMConfigV1,
+};
+
+// 用现行读取入口接收旧版编辑内容，不预写启动目录的正式配置。
+async function loadLegacyEdit(homeDir: string) {
+  const configPath = path.join(homeDir, "legacy-edit.jsonc");
+  await writeFile(configPath, JSON.stringify(legacyConfig));
+  const edit = loadConfig({ configPath });
+  expect(edit).toStrictEqual(legacyConfig);
+  return edit;
+}
+
+async function expectMigratedStartup(
+  result: StartupCheckResult,
+  homeDir: string,
+  store: MemoryStore,
+  value: string,
+) {
+  assert(result.kind === "ready", result.kind);
+  expect(result.secretStore).toBe(store);
+  expect(result.credentialGeneration).toMatch(/^[A-Za-z0-9_-]{16,64}$/u);
+  expect(result).not.toHaveProperty("config");
+  expect(result).not.toHaveProperty("credentials");
+
+  const { runtimeConfiguration } = result;
+  const { llm } = runtimeConfiguration;
+  assert(llm?.schemaVersion === 2);
+  expect(llm.main).toStrictEqual({ connectionId: "deepseek", model: "deepseek-chat" });
+  const connection = llm.connections.deepseek;
+  assert(connection);
+  expect(connection.auth).toStrictEqual({ mode: "api-key", secretRef: "deepseek" });
+  for (const part of [runtimeConfiguration, llm, llm.main, llm.connections, connection, connection.auth]) {
+    expect(Object.isFrozen(part)).toBe(true);
+  }
+  expect(JSON.stringify(runtimeConfiguration)).not.toContain(value);
+
+  const modelSecrets = { deepseek: { v: 2, kind: "api-key", value } };
+  for (const projection of [
+    result.providerCredentials,
+    result.credentialExposureCredentials,
+    result.credentialRotationCredentials,
+  ]) {
+    expect(projection).toStrictEqual({ modelSecrets });
+    expect(Object.isFrozen(projection)).toBe(true);
+    expect(Object.isFrozen(projection.modelSecrets)).toBe(true);
+    expect(Object.isFrozen(projection.modelSecrets?.deepseek)).toBe(true);
+  }
+  expect(result.mcpCredentials).toStrictEqual({});
+  expect(result.channelCredentials).toStrictEqual({});
+  expect(resolveLLMRoles(runtimeConfiguration, result.providerCredentials).main).toMatchObject({
+    model: "deepseek-chat",
+    resolved: { connectionId: "deepseek", apiKey: value },
+  });
+
+  // 普通配对读不再发起迁移，核对启动时已提交的配置与凭据代际。
+  const configPath = path.join(homeDir, "config.jsonc");
+  expect(await readFile(configPath, "utf8")).not.toContain(value);
+  const saved = await loadConfigurationSnapshot({ configPath, store });
+  expect(saved.modelConfigVersion).toBe(2);
+  expect(saved.generation).toBe(result.credentialGeneration);
+  expect(saved.config.llm).toStrictEqual(llm);
+  expect(saved.credentials.modelSecrets).toStrictEqual(modelSecrets);
+  expect(saved.credentials.providers).toBeUndefined();
 }
 
 describe("startup SecretStore boundary", () => {
@@ -108,7 +180,7 @@ describe("startup SecretStore boundary", () => {
         roles: ["anchor", "executor"], homeId: "configuration-fresh-policy", at: "2026-10-17T00:00:00.000Z" });
       const application = createLocalConfigurationApplication({ homeDir, configPath: path.join(homeDir, "config.jsonc"), store });
       const initial = await application.read();
-      await application.edit(initial, { config: { llm: { main: { provider: "deepseek", model: "deepseek-chat" } } },
+      await application.edit(initial, { config: await loadLegacyEdit(homeDir),
         credentials: { providers: { deepseek: { apiKey: "synthetic-only" } } } });
       expect((await application.read()).credentials.providers?.deepseek?.apiKey).toBe("synthetic-only");
       const exposure = new CredentialExposureAuthority({ deviceId: device.deviceId, log: writer.authorityLog(), secretStore: store });
@@ -149,13 +221,13 @@ describe("startup SecretStore boundary", () => {
     const homeDir = await createTempDir("startup-edit-port");
     const store = new MemoryStore();
     const edit = vi.fn(async ({ save }: Parameters<Parameters<typeof checkStartupConfiguration>[0]["edit"]>[0]) => {
-      await save({ config: { llm: { main: { provider: "deepseek", model: "deepseek-chat" } } }, credentials: { providers: { deepseek: { apiKey: "synthetic-key" } } } });
+      await save({ config: await loadLegacyEdit(homeDir), credentials: { providers: { deepseek: { apiKey: "synthetic-key" } } } });
       return { kind: "completed" as const };
     });
     const result = await checkStartupConfiguration({ homeDir, mode, isTTY: true, secretStore: store, edit });
     expect(edit).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ kind: "ready", configurationCompleted: true, runtimeConfiguration: { llm: { main: { provider: "deepseek" } } } });
-    expect(await readFile(path.join(homeDir, "config.jsonc"), "utf8")).not.toContain("synthetic-key");
+    expect(result).toMatchObject({ configurationCompleted: true });
+    await expectMigratedStartup(result, homeDir, store, "synthetic-key");
   });
 
   it("取消首配不宣称完成，非交互必要缺项不调用编辑端口", async () => {
@@ -171,7 +243,7 @@ describe("startup SecretStore boundary", () => {
     await mkdir(homeDir, { recursive: true });
     await writeFile(
       path.join(homeDir, "config.jsonc"),
-      JSON.stringify({ llm: { main: { provider: "deepseek", model: "deepseek-chat" } } }),
+      JSON.stringify(legacyConfig),
       "utf8",
     );
     const legacyPath = path.join(homeDir, "credentials.json");
@@ -188,34 +260,8 @@ describe("startup SecretStore boundary", () => {
       isTTY: false,
       secretStore: store,
     });
-    expect(result).toMatchObject({
-      kind: "ready",
-      runtimeConfiguration: {
-        llm: { main: { provider: "deepseek", model: "deepseek-chat" } },
-      },
-      providerCredentials: {
-        providers: { deepseek: { apiKey: "startup-secret" } },
-      },
-      mcpCredentials: {},
-      channelCredentials: {},
-      credentialExposureCredentials: {
-        providers: { deepseek: { apiKey: "startup-secret" } },
-      },
-      credentialRotationCredentials: {
-        providers: { deepseek: { apiKey: "startup-secret" } },
-      },
-      secretStore: store,
-    });
-    expect(result.kind === "ready" && "credentials" in result).toBe(false);
-    if (result.kind === "ready") {
-      expect("config" in result).toBe(false);
-      expect(Object.isFrozen(result.runtimeConfiguration)).toBe(true);
-      expect(Object.isFrozen(result.runtimeConfiguration.llm)).toBe(true);
-      expect(Object.isFrozen(result.providerCredentials)).toBe(true);
-      expect(Object.isFrozen(result.providerCredentials.providers)).toBe(true);
-    }
-    expect(result.kind === "ready" ? result.credentialGeneration : null)
-      .toMatch(/^[A-Za-z0-9_-]{16,64}$/u);
+    expect(result).not.toHaveProperty("configurationCompleted");
+    await expectMigratedStartup(result, homeDir, store, "startup-secret");
     await expect(readFile(legacyPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 

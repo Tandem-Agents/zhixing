@@ -267,11 +267,16 @@ describe("运行体与 owner 折叠保留同一组配对", () => {
     const window = windowWith({ bootstrap, pairs: accepted });
     const out = await compactOnce(window, ok);
     expect(out.modified).toBe(true);
-    const runtimeKept = out.newSegmentMessages!.slice(2);
-    expect(runtimeKept).toEqual(pairs(...kept));
-    expect(window.getMessages().slice(2)).toEqual(pairs(...kept));
-    // 运行体新首部与 owner 折叠后的首部同一文本
-    expect(out.newSegmentMessages!.slice(0, 2)).toEqual(window.getMessages().slice(0, 2));
+    const pairsCompacted = accepted.length - kept.length;
+    const summary = ok ? "F\n\nS\n\nA" : describeEmergencyFloor({
+      droppedTurns: pairsCompacted, droppedRunSteps: 0, priorContext: bootstrap ? "removed" : "none",
+    });
+    expect(out.windowCompact).toMatchObject({ pairsCompacted, summary });
+    const expected = [...head(ok ? "context" : "note", summary), ...pairs(...kept)];
+    expect(out.newSegmentMessages).toStrictEqual(expected);
+    expect(window.getRunInputMessages()).toStrictEqual(expected);
+    // 历史视图保留同一文本和配对，但不写入运行时首部标记。
+    expect(window.getMessages()).toStrictEqual([...buildCompactSummaryPair(summary), ...pairs(...kept)]);
   });
 
   it("启动装填 + 1 对 · 地板：0 轮也如实说明移除了恢复内容", async () => {

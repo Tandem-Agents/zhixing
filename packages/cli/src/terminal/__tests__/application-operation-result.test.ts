@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { backgroundFixture } from './background-fixture.js';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { terminalStorageFullMessage } from '../failure.js';
+import { RpcClientError } from '@zhixing-ai/server/client';
 import { opensManagedCandidates } from '../candidates.js';
 
 // 操作结果的生命周期：主视图存取器、#showResult、#retractResult、#retractResultFrame、#command、#background、#publish、#dropHandoff、
@@ -20,8 +20,7 @@ const methods = ['#showResult', '#retractResult', '#retractResultFrame', '#comma
   return node.getText(source);
 });
 const body = [...accessors.map(node => node.getText(source)), ...methods].join('\n').replace(/#/gu, '');
-const Fixture = new Function('AsyncLocalStorage', 'terminalEnvironment', 'recordTerminalFailure', 'ConfigurationEditPendingError',
-  'terminalStorageFullMessage', 'COMMAND_HANDOFF_WAIT_MS', 'opensManagedCandidates', 'formatRelativeTimeText', ts.transpile(`${handoffClass.getText(source)}
+const Fixture = backgroundFixture(`${handoffClass.getText(source)}
 class Fixture {
   args = []; abort = new AbortController(); generation = 0; logging = { records: undefined }; commandScope = new AsyncLocalStorage();
   uiOpen = true; uiReady = Promise.resolve(); closed = [];
@@ -29,8 +28,9 @@ class Fixture {
   writingResult = false;
   drainConfirmations() {} close(code, reason) { this.closed.push(reason); return Promise.resolve(); }
   ${body}
-} return Fixture;`, { target: ts.ScriptTarget.ES2022 }))(AsyncLocalStorage, () => undefined, () => {}, class extends Error {},
-  terminalStorageFullMessage, 60_000, opensManagedCandidates, () => '');
+} return Fixture;`, {
+  recordTerminalFailure: () => {}, COMMAND_HANDOFF_WAIT_MS: 60_000, opensManagedCandidates, formatRelativeTimeText: () => '',
+});
 
 const RESULT = '已取消本次配置编辑。';
 const turns = async (count = 10) => { for (let i = 0; i < count; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
@@ -81,6 +81,21 @@ describe('operation result ownership', () => {
     show(); target.dispatchCommand = async () => ({ accepted: false });
     await target.command('nosuch', ''); await turns();
     expect(target.mainView.message).toBe(RESULT); expect(target.result).toBeDefined();
+  });
+  it('replaces a held result with a committed operation notice that cannot be retracted', async () => {
+    const { target, sent, show } = fixture();
+    show();
+    const message = '删除请求已记录，尚未完成同步。';
+    target.background(async () => {
+      throw new RpcClientError(-32603, message, {
+        lifecycleStage: 'committed-projection-pending', mutation: 'delete', conversationId: 'chat', operationId: 'request',
+      });
+    });
+    await target.operation;
+    expect(target.closed).toEqual([]);
+    expect(sent.map(view => view.message)).toEqual([message]);
+    expect(target.retractResult()).toBe(false);
+    expect(target.mainView.message).toBe(message);
   });
   it('drops ownership when an ordinary write replaces the message, so a later trigger never clears that message', async () => {
     const { target, sent, show } = fixture();

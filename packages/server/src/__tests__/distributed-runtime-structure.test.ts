@@ -13,6 +13,7 @@ const RPC_ROOTS = [
 ];
 
 const ZONES = [
+  ["agent-engine", "packages/agent-engine/src"],
   ["core/authority", "packages/core/src/authority"],
   ["core/conversation", "packages/core/src/conversation"],
   ["core/persistence", "packages/core/src/persistence"],
@@ -55,7 +56,17 @@ describe("distributed runtime structural gates", () => {
     expect(dependencyGraph.production["@zhixing-ai/owner-services"]).toEqual([
       "@zhixing-ai/core",
     ]);
+    const engine = "@zhixing-ai/agent-engine";
+    expect(dependencyGraph.production[engine]).toEqual([]);
+    expect(dependencyGraph.peer[engine]).toEqual([]);
+    // production 合并了可选依赖。静态导入引擎的包必须一同安装同版引擎。
+    for (const { name, dependencies, optionalDependencies } of manifests) {
+      if (!dependencyGraph.production[name]?.includes(engine)) continue;
+      expect(dependencies[engine], name).toBe("workspace:*");
+      expect(optionalDependencies[engine], name).toBeUndefined();
+    }
     expect(dependencyGraph.production["@zhixing-ai/runtime-host"]).toEqual([
+      engine,
       "@zhixing-ai/core",
       "@zhixing-ai/orchestrator",
       "@zhixing-ai/owner-kernel",
