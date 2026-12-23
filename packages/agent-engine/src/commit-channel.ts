@@ -71,7 +71,19 @@ export async function commitResult<T>(owner: "driver" | "caller", send: () => Pr
  * Undefined means the dispatch is ineligible, [] means it is already recorded. */
 type Receipt = (head: JournalRunSnapshot) => readonly JournalRecord["entry"][] | undefined;
 type ReceiptResult = "recorded" | "inapplicable";
-type PendingReceipts = Map<Receipt, (result: ReceiptResult) => void>;
+class PendingReceipts extends Map<Receipt, (result: ReceiptResult) => void> {
+  private readonly retries = new WeakMap<JournalPort, { version: number; done: Promise<unknown> }>();
+
+  // Only contenders that lost to the same version share a retry turn. Fresh
+  // deliveries, a newer head and reattachments bypass any outstanding reply.
+  retry(journal: JournalPort, runId: string, receipt: Receipt, version: number) {
+    const send = () => this.has(receipt) ? submitReceipt(journal, runId, receipt) : undefined;
+    const prior = this.retries.get(journal);
+    const attempt = prior?.version === version ? prior.done.then(send) : Promise.resolve(send());
+    this.retries.set(journal, { version, done: waitForReceipt(attempt).catch(() => undefined) });
+    return attempt;
+  }
+}
 const undelivered = new WeakMap<object, Map<string, PendingReceipts>>();
 
 async function submitReceipt(journal: JournalPort, runId: string, prepare: Receipt) {
@@ -105,12 +117,14 @@ export function deliverReceipts(journal: JournalPort, runId: string, add?: Recei
   let pending = runs?.get(runId);
   if (!pending && !add) return;
   if (!runs) undelivered.set(authority, runs = new Map());
-  if (!pending) runs.set(runId, pending = new Map());
+  if (!pending) runs.set(runId, pending = new PendingReceipts());
   const deliver = async (receipt: Receipt) => {
     let pause = 2, version = -1;
     while (pending.has(receipt)) {
       try {
-        const result = await submitReceipt(journal, runId, receipt);
+        const result = version < 0 ? await submitReceipt(journal, runId, receipt)
+          : await pending.retry(journal, runId, receipt, version);
+        if (!result) return;
         const finish = pending.get(receipt);
         if (pending.delete(receipt) && !pending.size) runs.delete(runId);
         return finish?.(result);

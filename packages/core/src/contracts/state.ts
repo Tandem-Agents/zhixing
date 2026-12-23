@@ -203,6 +203,7 @@ export type ScheduleActionDto = {
   kind: "agent-turn";
   prompt: string;
   model?: string;
+  modelSelection?: import("./foundation.js").CrossDeviceModelSelectionIntent;
   tools?: string[];
 };
 

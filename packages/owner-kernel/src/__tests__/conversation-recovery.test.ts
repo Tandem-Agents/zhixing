@@ -555,10 +555,18 @@ it('indexes final-outbox locators using their own contract after reopening compl
 
 it('fits the maximum control chunk into one 256-key authority read', async () => {
   const h = await harness();
+  await h.journal.admit({ ingressKey: 'program-ingress', runId: 'run-62', queuedPosition: 0,
+    userInput: { parts: [{ type: 'text', text: 'program input' }] }, invocation: { kind: 'agent', source: 'interactive' },
+    ingress: { kind: 'first-party', surfacePrincipal: 'program:local', deviceId: 'device:test', ingressId: 'program-ingress', receivedAt: NOW,
+      turnOrigin: { channel: 'program', messageIdentity: { id: 'program-message', source: { kind: 'user' } } } } });
   const directory = new ConversationReadIndex(h.log, h.artifacts, verifier);
   const read = vi.spyOn(directory.index, 'getMany');
   const runs = Array.from({ length: 63 }, (_, index) => 'run-' + index);
-  expect((await directory.control('recovery-conversation', runs)).size).toBe(63);
+  const controls = await directory.control('recovery-conversation', runs);
+  expect(controls.size).toBe(63);
+  expect(controls.get('run-62')).toMatchObject({ programOrigin: true, continuation: false, communication: false });
+  expect(controls.get('run-61')?.programOrigin).toBe(false);
+  expect(await directory.hasProgramOrigin('recovery-conversation', 'run-62')).toBe(true);
   expect(read).toHaveBeenCalledOnce(); expect(read.mock.calls[0]![0]).toHaveLength(253);
   await expect(directory.control('recovery-conversation', [...runs, 'overflow'])).rejects.toThrow('exceeds 63 runs');
 });

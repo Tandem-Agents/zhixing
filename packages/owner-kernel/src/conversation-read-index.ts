@@ -100,6 +100,7 @@ export interface ReadMeta {
   modelSelection?: import('@zhixing-ai/core/contracts').SessionModelSelection;
   activity: string; sessionActivity?: string; clearId?: string; clearedLsn?: number; deleted?: boolean;
 }
+type AdmissionOrigin = { readonly continuation?: { readonly kind: string }; readonly programOrigin: boolean };
 export interface ControlRead { readonly entry?: StatusHistoryEntry; readonly communication: boolean; readonly continuation: boolean; readonly programOrigin?: boolean; readonly commit?: CommitPointer }
 export interface CommitPointer { readonly timelineKey?: string; readonly runId: string; readonly assignmentId: string; readonly commitRevision: number; readonly bundle: ArtifactRef; readonly readSummary?: ConversationCommitSummary; readonly publish?: Extract<import('@zhixing-ai/core/contracts').PublishRecord, { t: 'publish-decision' }> }
 export interface InputPointer { readonly runId: string; readonly inputKey: string; readonly position: number; readonly lsn: number; readonly identity: NonNullable<import('@zhixing-ai/core').Message['inputIdentity']>; readonly checkpoint?: DurableLogCheckpoint; readonly item: number; readonly initial?: boolean }
@@ -449,7 +450,7 @@ export class ConversationReadIndex {
     if (!ids.length) return new Map();
     const keys = [p + 'meta', ...ids.flatMap(id => {
       const suffix = JSON.stringify(id);
-      return [p + 'status:' + suffix, p + 'communication:' + suffix, p + 'run:' + suffix, p + 'continuation:' + suffix, p + 'program-origin:' + suffix];
+      return [p + 'status:' + suffix, p + 'communication:' + suffix, p + 'run:' + suffix, p + 'admission-origin:' + suffix];
     })];
     const values = await this.index.getMany(keys);
     const meta = this.#baseView
@@ -457,19 +458,20 @@ export class ConversationReadIndex {
       : this.#mergeState(conversationId, values[0] as unknown as ReadMeta | undefined);
     const result = new Map<string, ControlRead>();
     for (const [i, id] of ids.entries()) {
-      const offset = 1 + i * 5;
+      const offset = 1 + i * 4;
       const read = async (n: number) => values[offset + n] ?? (this.#baseView ? await this.#baseView.get(keys[offset + n]!) : this.#base.get(keys[offset + n]!));
       const commit = await read(2) as unknown as CommitPointer | undefined;
-      result.set(id, { entry: await read(0) as unknown as StatusHistoryEntry | undefined, communication: !!(await read(1)), continuation: !!(await read(3)),
-        programOrigin: !!(await read(4)),
+      const origin = await read(3) as AdmissionOrigin | undefined;
+      result.set(id, { entry: await read(0) as unknown as StatusHistoryEntry | undefined, communication: !!(await read(1)),
+        continuation: !!origin?.continuation, programOrigin: origin?.programOrigin === true,
         commit: !meta.deleted && commit && commit.commitRevision > meta.clearedThrough ? commit : undefined });
     }
     return result;
   }
   async hasProgramOrigin(conversationId: string, runId: string): Promise<boolean> {
-    const key = prefix(conversationId) + 'program-origin:' + JSON.stringify(runId);
-    if (this.#baseView) return (await this.#baseView.get(key)) === true;
-    return (await this.index.get(key)) === true || this.#base.get(key) === true;
+    const key = prefix(conversationId) + 'admission-origin:' + JSON.stringify(runId);
+    const origin = this.#baseView ? await this.#baseView.get(key) : await this.index.get(key) ?? this.#base.get(key);
+    return (origin as AdmissionOrigin | undefined)?.programOrigin === true;
   }
   async clearCoverageForRun(conversationId: string, runId: string): Promise<{ deleted: boolean; clearCovered: boolean }> {
     const p = prefix(conversationId), suffix = JSON.stringify(runId);
@@ -924,8 +926,11 @@ export class ConversationDirectoryReducer {
       if (body.t === 'admitted') {
         put(p + 'admission-at:' + JSON.stringify(body.runId), lsn);
         const origin = body.ingress.turnOrigin?.worksceneContinuation;
+        const programOrigin = isProgramOrigin(body.ingress);
+        if (origin || programOrigin) put(p + 'admission-origin:' + JSON.stringify(body.runId), {
+          programOrigin, ...(origin ? { continuation: { kind: origin.kind } } : {}),
+        } satisfies AdmissionOrigin);
         if (origin) {
-          put(p + 'continuation-origin:' + JSON.stringify(body.runId), origin);
           const root = await read(prefix(origin.conversationId) + 'continuation-root:' + JSON.stringify(origin.runId)) ?? { conversationId: origin.conversationId, runId: origin.runId };
           put(p + 'continuation-root:' + JSON.stringify(body.runId), root);
           const rootRef = root as unknown as { conversationId: string; runId: string };
@@ -942,7 +947,7 @@ export class ConversationDirectoryReducer {
         const activeAdvancement = await read(p + 'continuation-active-advancement');
         if (typeof activeAdvancement === 'string') put(p + 'continuation-advancement:' + JSON.stringify(body.runId), { conversationId: id, sessionId: activeAdvancement });
         const summary = body.readSummary;
-        const admittedOrigin = await read(p + 'continuation-origin:' + JSON.stringify(body.runId)) as { kind?: string } | undefined;
+        const admittedOrigin = (await read(p + 'admission-origin:' + JSON.stringify(body.runId)) as AdmissionOrigin | undefined)?.continuation;
         if (summary?.controlRecovery !== false || admittedOrigin) {
           const metadata = await this.#continuationMetadata(body.bundle.ref);
           const origin = metadata.origin ?? admittedOrigin;
@@ -980,8 +985,6 @@ export class ConversationDirectoryReducer {
         put(p + 'session:' + ordinal(lsn), checkpoint);
       }
       if (body.t === 'admitted' || body.t === 'run-input-appended') {
-        if (body.t === 'admitted' && body.ingress.turnOrigin?.worksceneContinuation) put(p + 'continuation:' + JSON.stringify(body.runId), true);
-        if (body.t === 'admitted' && isProgramOrigin(body.ingress)) put(p + 'program-origin:' + JSON.stringify(body.runId), true);
         // 指针保留按 ingressId 查询较早接纳的兜底定位身份；消息物化仍由 inputsAt 按实证裁定、不伪造 "user"
         const identity =
           deriveDurableAdmittedInputIdentity(body.ingress) ??
@@ -1188,7 +1191,7 @@ export function registerConversationReadProjection(log: AuthorityCommitLog, arti
   registerConversationBaseContext(log, artifacts, verifier);
   const reducer = new ConversationDirectoryReducer(artifacts, verifier);
   const index = log.durableProjection<ConversationRunJournalRecord>({
-    projectionId: 'conversation-read-directory', reducerVersion: 20,
+    projectionId: 'conversation-read-directory', reducerVersion: 21,
     inputs: { families: ['run:', 'transfer:'], streams: ['final-outbox', 'control'] },
     reduce: async (envelope, current, position) => {
       const seeds = new Map<string, JsonValue | undefined>();
@@ -1215,7 +1218,7 @@ export function registerConversationReadProjection(log: AuthorityCommitLog, arti
           await scan(p + 'continuation-drain:', (key, value) => { if (typeof value !== 'string') throw Error('Invalid continuation drain'); runs.add(value); seeds.set(key, value); });
           for (const runId of runs) {
             const suffix = JSON.stringify(runId);
-            for (const field of ['obligation:', 'continuation-root:', 'continuation-origin:', 'continuation-pending:', 'continuation-consumed:', 'continuation-advancement:', 'continuation-cancel-advancement-run:', 'stop:']) {
+            for (const field of ['obligation:', 'continuation-root:', 'admission-origin:', 'continuation-pending:', 'continuation-consumed:', 'continuation-advancement:', 'continuation-cancel-advancement-run:', 'stop:']) {
               const value = await read(p + field + suffix); if (value !== undefined) seeds.set(p + field + suffix, value);
             }
             const advancement = seeds.get(p + 'continuation-advancement:' + suffix) as unknown as { conversationId: string; sessionId: string } | undefined;
