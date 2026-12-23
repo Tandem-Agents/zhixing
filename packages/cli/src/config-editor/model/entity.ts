@@ -19,10 +19,10 @@ import {
   getPreset,
   hasExplicitUrlCredentialsOrQueryAuth,
   IMPLEMENTED_MODEL_ADAPTERS,
+  isLegacyLLMConfigV1,
   isLLMConfigV2,
   ROLE_SPECS,
   synthesizeConnectionModels,
-  type LLMConfigV2,
   type ModelConnectionConfig,
 } from "@zhixing-ai/providers/configuration";
 import { isLocalOrPrivateHostname, validateSingleHopHeaderName } from "@zhixing-ai/network";
@@ -61,7 +61,7 @@ import {
 } from "../state.js";
 import { listSupportedProviders, listSupportedChannels, findSupportedChannel } from "../../registries/index.js";
 import { maskForDisplay } from "../ui/mask.js";
-import { checkModel, connectionCredentialStatus } from "../checks/model.js";
+import { checkModel, connectionCredentialStatus, modelCheckCredentials } from "../checks/model.js";
 import { checkMessaging } from "../checks/messaging.js";
 import type { KeyEvent } from "../../tui/key-event.js";
 
@@ -113,7 +113,7 @@ export function commitProviderConfig(
 ): { ok: true; state: WorkingState } | { ok: false; errorMessage: string } {
   const model = resolveProviderEffectiveModel(state, descriptor.role, descriptor.providerId, runtime);
   const next = writeModelRole(state, descriptor.role, descriptor.providerId, model ?? "");
-  const issues = checkModel(next.config, next.credentials).filter(
+  const issues = checkModel(next.config, modelCheckCredentials(next.credentials)).filter(
     (i) => i.role === descriptor.role,
   );
   const labels = issues.map((i) => i.fieldLabel);
@@ -269,7 +269,7 @@ export function buildProviderConfigMeta(
   const roleLabel = ROLE_SPECS.find(spec => spec.id === descriptor.role)!.labelZh;
 
   const credStatus = conn
-    ? connectionCredentialStatus(conn, state.credentials)
+    ? connectionCredentialStatus(conn, modelCheckCredentials(state.credentials))
     : undefined;
   const apiKey =
     conn && (conn.auth.mode === "api-key" || conn.auth.mode === "header")
@@ -344,7 +344,7 @@ export function buildProviderConfigMeta(
   );
   const myIssues = checkModel(
     previewState.config,
-    previewState.credentials,
+    modelCheckCredentials(previewState.credentials),
   ).filter((i) => i.role === descriptor.role);
   const canProceed = Boolean(previewModel.trim()) && myIssues.length === 0;
 
@@ -979,7 +979,7 @@ export function buildMigrationRepairProviderMeta(
   const preservedRoles: string[] = [];
   const rawLlm = state.config.llm as unknown;
   if (isLLMConfigV2(rawLlm)) {
-    const matching = ((rawLlm as LLMConfigV2).migrationPending ?? []).find(
+    const matching = (rawLlm.migrationPending ?? []).find(
       (item) =>
         item.kind === "protected-legacy-roles" && item.sourceProviderId === descriptor.providerId,
     );
@@ -990,9 +990,9 @@ export function buildMigrationRepairProviderMeta(
         }
       }
     }
-  } else if (state.config.llm) {
+  } else if (isLegacyLLMConfigV1(rawLlm)) {
     for (const role of ["main", "light", "power"] as const) {
-      const r = state.config.llm[role];
+      const r = rawLlm[role];
       if (r?.provider === descriptor.providerId) {
         preservedRoles.push(`${role}=${r.model}`);
       }

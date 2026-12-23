@@ -245,8 +245,8 @@ function buildRoleFromResolved(
     configured,
     followsMain,
     ...(degradation ? { degradedToMain: true } : {}),
-    connectionId: resolvedRole.resolved.connectionId,
-    connectionName: resolvedRole.resolved.name || resolvedRole.resolved.connectionId,
+    connectionId: resolvedRole.resolved.id,
+    connectionName: resolvedRole.resolved.name || resolvedRole.resolved.id,
     model: resolvedRole.model,
     ...(resolvedRole.params ? { params: resolvedRole.params } : {}),
     ...(paramsSummary ? { paramsSummary } : {}),
@@ -478,7 +478,7 @@ export function projectEffectiveModelDisplay(
 
     if (resolvedRoles) {
       const mainAvail = evaluateV2TargetAvailability(
-        resolvedRoles.main.resolved.connectionId,
+        resolvedRoles.main.resolved.id,
         resolvedRoles.main.model,
         rawLlm.connections,
         input.credentials,
@@ -500,7 +500,7 @@ export function projectEffectiveModelDisplay(
         const explicit = rawLlm[role];
         const target = resolvedRoles[role];
         const effectiveAvail = evaluateV2TargetAvailability(
-          target.resolved.connectionId,
+          target.resolved.id,
           target.model,
           rawLlm.connections,
           input.credentials,

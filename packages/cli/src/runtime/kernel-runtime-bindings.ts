@@ -21,6 +21,7 @@ import {
   ensureWorkspaceDir,
   getGlobalConfigPath,
   getModelCapabilityOverride,
+  isLegacyLLMConfigV1,
   isLLMConfigV2,
   PROTOCOL_BUDGET_DEFAULTS,
   resolveModelCapability,
@@ -53,18 +54,11 @@ export function createHostKernelModelProviderFactory(input: {
       // 兼容旧 job mainModelOverride（v1 配置沿用主角色覆写；v2 配置保持 roles.* 纯净，经 sessionPrimary 独立叠加完整参数）
       const sessionOverride: SessionModelSelection | undefined = request.sessionOverride;
       const isV2 = isLLMConfigV2(configuration.llm);
-      let effectiveConfiguration: RuntimeModelConfigurationProjection = configuration;
-      if (request.mainModelOverride && configuration.llm && !isV2 && configuration.llm.main) {
-        effectiveConfiguration = {
-          ...configuration,
-          llm: {
-            ...configuration.llm,
-            main: {
-              ...configuration.llm.main,
-              model: request.mainModelOverride,
-            },
-          },
-        };
+      let effectiveConfiguration = configuration;
+      if (request.mainModelOverride && !isV2) {
+        effectiveConfiguration = structuredClone(configuration);
+        const legacy: unknown = effectiveConfiguration.llm;
+        if (isLegacyLLMConfigV1(legacy) && legacy.main) legacy.main.model = request.mainModelOverride;
       }
 
       const catalogPort = runtimePort?.catalogPort();

@@ -55,6 +55,7 @@ function panelAllowsStackComplete(
     case 'connection-add':
     case 'connection-hide-picker':
     case 'model-verify-confirm':
+    case 'model-override-delete-confirm':
     case 'connection-delete':
     case 'migration-repair':
     case 'migration-repair-provider':

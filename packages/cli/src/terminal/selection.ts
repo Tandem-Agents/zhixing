@@ -307,7 +307,9 @@ async function details(title: string, text: readonly string[], choose: TerminalS
   const count = pageCount(text);
   for (;;) {
     const response = await choose({ kind: 'selection', selectionLayer: 'details', initialItemId: 'return', title, message: `${pageText(text, page)}\n（${page + 1}/${count}）`, choices: [
-      ...(page ? [{ id: 'previous', label: '上一页', paging: 'previous' }] : []), ...(page + 1 < count ? [{ id: 'next', label: '下一页', paging: 'next' }] : []), { id: 'return', label: '返回选择', dismiss: true },
+      ...(page ? [{ id: 'previous', label: '上一页', paging: 'previous' as const }] : []),
+      ...(page + 1 < count ? [{ id: 'next', label: '下一页', paging: 'next' as const }] : []),
+      { id: 'return', label: '返回选择', dismiss: true },
     ] });
     if (!response || response.itemId === 'return') return;
     const cancelled = cancellation(response); if (cancelled) return cancelled;

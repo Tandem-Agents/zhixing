@@ -33,6 +33,7 @@ import {
   connectionCredentialStatus,
   hasApiKey,
   isConnectionReady,
+  modelCheckCredentials,
   type ModelIssue,
 } from "../checks/model.js";
 import { collectBlockingConnectionIssues } from "../model/entity.js";
@@ -75,14 +76,15 @@ export const modelSection: Section = {
   description: "三块统一组织：服务商连接、用途默认（主模型必填；轻/强力缺省沿用主模型）、模型资料与更新",
   entries: (state, runtime?: ConfigEditorRuntime) => {
     const catalog = runtime?.modelCatalog?.() ?? DEFAULT_MODEL_CATALOG_PORT;
-    const allIssues = checkModel(state.config, state.credentials);
+    const credentials = modelCheckCredentials(state.credentials);
+    const allIssues = checkModel(state.config, credentials);
     const connections = readConnections(state);
     const connEntries = Object.entries(connections);
     const compromisedCount = connEntries.filter(
-      ([, c]) => connectionCredentialStatus(c, state.credentials) === "compromised",
+      ([, c]) => connectionCredentialStatus(c, credentials) === "compromised",
     ).length;
     const readyCount = connEntries.filter(([, c]) =>
-      isConnectionReady(c, state.credentials),
+      isConnectionReady(c, credentials),
     ).length;
     const presetSuggestions = listPresetUpdateSuggestions(state, catalog);
     const connBlockingIssues = collectBlockingConnectionIssues(state);
@@ -175,11 +177,12 @@ function buildRoleEntry(
   const myIssues = allIssues.filter((i) => i.role === role);
   const conn = roleCfg?.provider ? readConnection(state, roleCfg.provider) : undefined;
   const connLabel = conn?.name ?? roleCfg?.provider ?? "";
-  const credStatus = conn ? connectionCredentialStatus(conn, state.credentials) : undefined;
+  const credentials = modelCheckCredentials(state.credentials);
+  const credStatus = conn ? connectionCredentialStatus(conn, credentials) : undefined;
   const isReady = conn
-    ? isConnectionReady(conn, state.credentials)
+    ? isConnectionReady(conn, credentials)
     : roleCfg?.provider
-      ? hasApiKey(state.credentials, roleCfg.provider)
+      ? hasApiKey(credentials, roleCfg.provider)
       : false;
   const mainConnectionId = readModelRole(state, "main")?.provider;
   const maxOutputPreference = readModelMaxOutputPreference(state, role);

@@ -53,6 +53,14 @@ describe("runtime secret projections", () => {
       .toBe("provider-secret");
   });
 
+  it("snapshots the revocation list before publication", () => {
+    const revokedModelSecretRefs = ["retired"];
+    const snapshot = projectRuntimeSecrets({ revokedModelSecretRefs });
+    revokedModelSecretRefs.length = 0;
+    expect(snapshot.providerCredentials.revokedModelSecretRefs).toEqual(["retired"]);
+    expect(Object.isFrozen(snapshot.providerCredentials.revokedModelSecretRefs)).toBe(true);
+  });
+
   it("preserves missing families as frozen empty purpose projections", () => {
     const projections = projectRuntimeSecrets({});
 

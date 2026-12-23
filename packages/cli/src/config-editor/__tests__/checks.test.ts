@@ -6,10 +6,23 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { checkModel } from "../checks/model.js";
+import { checkModel, hasApiKey, modelCheckCredentials } from "../checks/model.js";
 import { checkMessaging } from "../checks/messaging.js";
 
 describe("checkModel", () => {
+  it("keeps revoked and compromised model references while excluding unrelated editor data", () => {
+    const model = modelCheckCredentials({
+      providers: { a: { apiKey: "test" }, b: { apiKey: "test" } },
+      modelSecrets: { c: { v: 2, kind: "api-key", value: "test" } },
+      compromisedModelSecretTokens: { a: "changed" }, revokedModelSecretRefs: ["b"],
+      mcp: {}, channels: {}, protectedLegacyProviders: {},
+    });
+    expect(Object.keys(model).sort()).toEqual(["compromisedModelSecretTokens", "modelSecrets", "providers", "revokedModelSecretRefs"]);
+    expect(hasApiKey(model, "a")).toBe(false);
+    expect(hasApiKey(model, "b")).toBe(false);
+    expect(hasApiKey(model, "c")).toBe(true);
+  });
+
   it("空 config + 空 credentials → main provider/model 缺失", () => {
     const missing = checkModel({}, {});
     const paths = missing.map((m) => m.path);

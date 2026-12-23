@@ -46,7 +46,7 @@ export function projectRuntimeSecrets(
     : freezeClone(credentials.protectedLegacyProviders);
   const revokedModelSecretRefs = credentials.revokedModelSecretRefs === undefined
     ? undefined
-    : Object.freeze([...credentials.revokedModelSecretRefs]);
+    : freezeClone(credentials.revokedModelSecretRefs);
   const compromisedModelSecretTokens = credentials.compromisedModelSecretTokens === undefined
     ? undefined
     : freezeClone(credentials.compromisedModelSecretTokens);

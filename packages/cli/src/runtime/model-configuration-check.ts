@@ -22,6 +22,7 @@
 import {
   hasExplicitUrlCredentialsOrQueryAuth,
   isAdapterImplemented,
+  isLegacyLLMConfigV1,
   isLLMConfigV2,
   type ModelConnectionConfig,
   type ProviderCredentialProjection,
@@ -188,8 +189,9 @@ export function checkModel(
   }
 
   // Legacy v1 兼容检测
-  const mainProvider = config.llm?.main?.provider;
-  const mainModel = config.llm?.main?.model;
+  const main = isLegacyLLMConfigV1(rawLlm) ? rawLlm.main : undefined;
+  const mainProvider = main?.provider;
+  const mainModel = main?.model;
 
   if (!mainProvider) {
     issues.push({

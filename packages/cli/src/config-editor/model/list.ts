@@ -11,10 +11,8 @@
 import {
   DEFAULT_MODEL_CATALOG_PORT,
   getPreset,
-  isLLMConfigV2,
   ROLE_SPECS,
   synthesizeConnectionModels,
-  type LLMConfigV2,
   type ModelCatalogPort,
 } from "@zhixing-ai/providers/configuration";
 import type { ThinkingConfig, ThinkingControl } from "@zhixing-ai/core";
@@ -28,6 +26,7 @@ import {
   hideConnectionModel,
   listBlockedLegacyProviders,
   listPresetUpdateSuggestions,
+  standaloneMigrationItems,
   nextCustomConnectionId,
   readConnection,
   readConnections,
@@ -42,7 +41,7 @@ import {
   writeModelRole,
   writeModelThinking,
 } from "../state.js";
-import { connectionCredentialStatus } from "../checks/model.js";
+import { connectionCredentialStatus, modelCheckCredentials } from "../checks/model.js";
 import { listSupportedProviders } from "../../registries/index.js";
 import { isThinkingCompatible } from "../../terminal/model-command.js";
 import type { KeyEvent } from "../../tui/key-event.js";
@@ -76,8 +75,9 @@ export function buildConnectionListMeta(
 ): ListPanelMeta {
   const catalog = runtime?.modelCatalog?.() ?? DEFAULT_MODEL_CATALOG_PORT;
   const connections = readConnections(state);
+  const credentials = modelCheckCredentials(state.credentials);
   const items: ListItem[] = Object.entries(connections).map(([connectionId, conn]): ListItem => {
-    const status = connectionCredentialStatus(conn, state.credentials);
+    const status = connectionCredentialStatus(conn, credentials);
     const statusLabel =
       status === "none"
         ? "免密就绪"
@@ -294,17 +294,10 @@ export function buildMigrationRepairMeta(state: WorkingState): ListPanelMeta {
       }),
     });
   }
-  const raw = state.config.llm as unknown;
-  const pendingItems = isLLMConfigV2(raw) ? ((raw as LLMConfigV2).migrationPending ?? []) : [];
-  for (const item of pendingItems) {
-    if (item.kind === "protected-legacy-roles" && protectedIds.has(item.sourceProviderId)) {
-      continue;
-    }
+  for (const item of standaloneMigrationItems(state, protectedIds)) {
+    const label = item.kind === "protected-legacy-roles" ? "残留旧用途记录" : "未归属覆盖";
     items.push({
-      label:
-        item.kind === "protected-legacy-roles"
-          ? `残留旧用途记录 · ${item.sourceProviderId}`
-          : `未归属覆盖 · ${item.sourceProviderId}`,
+      label: item.sourceProviderId ? `${label} · ${item.sourceProviderId}` : label,
       description: `${item.summary}（按 Enter 确认忽略并清理）`,
       onEnter: (s) => ({
         type: "stay",
@@ -344,9 +337,10 @@ export function buildProviderListMeta(
   const customConnectionItems: ListItem[] = [];
   const seenIds = new Set<string>();
 
+  const credentials = modelCheckCredentials(state.credentials);
   for (const [connId, conn] of Object.entries(v2Connections)) {
     seenIds.add(connId);
-    const status = connectionCredentialStatus(conn, state.credentials);
+    const status = connectionCredentialStatus(conn, credentials);
     const tag =
       status === "none"
         ? "免密"

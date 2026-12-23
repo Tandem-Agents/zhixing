@@ -14,6 +14,7 @@ import {
   DEFAULT_MODEL_CATALOG_PORT,
   getPreset,
   hasExplicitUrlCredentialsOrQueryAuth,
+  isLegacyLLMConfigV1,
   isLLMConfigV2,
   mergeLegacyModelOverrides,
   normalizeModelId,
@@ -24,10 +25,10 @@ import {
   type LLMRoleConfig,
   type McpServerConfigEntry,
   type MigrationPendingItem,
+  type ModelCapabilityOverride,
   type ModelCatalogPort,
   type ModelConnectionConfig,
   type ModelSpecOverride,
-  type PendingModelSecretRetirement,
   type PresetUpdateSuggestion,
   type ProviderCredentialEntry,
   type RoleSelection,
@@ -39,7 +40,7 @@ import { isLocalOrPrivateHostname } from "@zhixing-ai/network";
 import type { ModelAdapterId, ThinkingConfig, ThinkingControl } from "@zhixing-ai/core";
 import { describeProvenanceSource } from "../terminal/model-command.js";
 import type { ModelRole, WorkingState } from "./types.js";
-import { connectionCredentialStatus, type ConnectionCredentialStatus } from "./checks/model.js";
+import { connectionCredentialStatus, modelCheckCredentials, type ConnectionCredentialStatus } from "./checks/model.js";
 
 // ─── 初始化 ───
 
@@ -99,10 +100,16 @@ export function buildPresetConnection(
   };
 }
 
+// Only drafts cloned by the editor may replace roles or update the connection map.
+type EditableLlm = {
+  -readonly [K in keyof LLMConfigV2]: K extends "connections"
+    ? Record<string, ModelConnectionConfig> : LLMConfigV2[K];
+};
+
 function ensureLlmV2Mutable(
   config: ZhixingConfig,
   credentials: ZhixingCredentials,
-): LLMConfigV2 {
+): EditableLlm {
   const raw = config.llm as unknown;
   if (isLLMConfigV2(raw)) {
     credentials.version = 2;
@@ -110,7 +117,7 @@ function ensureLlmV2Mutable(
   }
   const connections: Record<string, ModelConnectionConfig> = {};
   const legacyProviders = credentials.providers ?? {};
-  const legacyLlm = config.llm;
+  const legacyLlm = isLegacyLLMConfigV1(raw) ? raw : undefined;
   const candidateIds = new Set<string>([
     ...Object.keys(legacyProviders),
     ...(legacyLlm?.main?.provider ? [legacyLlm.main.provider] : []),
@@ -199,14 +206,14 @@ function ensureLlmV2Mutable(
       ...(r.thinking ? { params: { thinking: r.thinking } } : {}),
     };
   };
-  const attentionPolicies: NonNullable<LLMConfigV2["attentionPolicies"]> = {};
+  const attentionPolicies: Record<string, ModelCapabilityOverride> = {};
   for (const [modelKey, policy] of Object.entries(config.modelCapabilityOverrides ?? {})) {
     attentionPolicies[normalizeModelId(modelKey)] = {
       ...(policy.optimalMaxTokens !== undefined ? { optimalMaxTokens: policy.optimalMaxTokens } : {}),
       ...(policy.riskMaxTokens !== undefined ? { riskMaxTokens: policy.riskMaxTokens } : {}),
     };
   }
-  const v2: LLMConfigV2 = {
+  const v2: EditableLlm = {
     schemaVersion: 2,
     connections,
     ...(mapRole(legacyLlm?.main) ? { main: mapRole(legacyLlm?.main)! } : {}),
@@ -266,7 +273,7 @@ export function readConnectionSecretStatus(
 ): ConnectionCredentialStatus {
   const conn = readConnection(state, connectionId);
   if (!conn) return "missing";
-  return connectionCredentialStatus(conn, state.credentials);
+  return connectionCredentialStatus(conn, modelCheckCredentials(state.credentials));
 }
 
 export function nextCustomConnectionId(state: WorkingState, base = "custom"): string {
@@ -303,7 +310,7 @@ export function upsertConnection(
 
   const hasExistingMain = Boolean(llm.main?.connectionId && llm.main?.model);
   if (!hasExistingMain && options?.autoBindMainModel?.trim()) {
-    const status = connectionCredentialStatus(connection, credentials);
+    const status = connectionCredentialStatus(connection, modelCheckCredentials(credentials));
     if (status === "none" || status === "ready") {
       llm.main = {
         connectionId,
@@ -828,24 +835,25 @@ export function discardProtectedLegacyProvider(
       delete credentials.protectedLegacyProviders;
     }
   }
-  if (!isLLMConfigV2(config.llm as unknown) && credentials.providers?.[providerId]) {
+  const raw: unknown = config.llm;
+  if (!isLLMConfigV2(raw) && credentials.providers?.[providerId]) {
     delete credentials.providers[providerId];
     if (Object.keys(credentials.providers).length === 0) {
       delete credentials.providers;
     }
-    if (config.llm) {
-      if (config.llm.main?.provider === providerId) delete config.llm.main;
-      if (config.llm.light?.provider === providerId) delete config.llm.light;
-      if (config.llm.power?.provider === providerId) delete config.llm.power;
+    if (isLegacyLLMConfigV1(raw)) {
+      for (const role of ["main", "light", "power"] as const) {
+        if (raw[role]?.provider === providerId) delete raw[role];
+      }
     }
   }
-  const raw = config.llm as unknown;
   if (isLLMConfigV2(raw) && raw.migrationPending) {
+    const llm: EditableLlm = raw;
     const nextPending = raw.migrationPending.filter(
       (item) => !(item.kind === "protected-legacy-roles" && item.sourceProviderId === providerId),
     );
-    if (nextPending.length > 0) raw.migrationPending = nextPending;
-    else delete raw.migrationPending;
+    if (nextPending.length > 0) llm.migrationPending = nextPending;
+    else delete llm.migrationPending;
   }
   let confirmedRepairEndpoints = state.confirmedRepairEndpoints;
   if (confirmedRepairEndpoints && providerId in confirmedRepairEndpoints) {
@@ -868,23 +876,24 @@ export function dismissMigrationPendingItem(
   const raw = state.config.llm as unknown;
   if (!isLLMConfigV2(raw) || !raw.migrationPending?.length) return state;
   const config = structuredClone(state.config);
-  const llm = config.llm as LLMConfigV2;
+  const llm: EditableLlm = config.llm!;
   const next = (llm.migrationPending ?? []).filter((item) => item.id !== itemId);
   if (next.length > 0) llm.migrationPending = next;
   else delete llm.migrationPending;
   return { ...state, config };
 }
 
+export function standaloneMigrationItems(state: WorkingState, protectedIds: ReadonlySet<string>) {
+  const llm = state.config.llm;
+  if (!isLLMConfigV2(llm)) return [];
+  return (llm.migrationPending ?? []).filter(item =>
+    item.kind !== "protected-legacy-roles" || item.sourceProviderId === undefined || !protectedIds.has(item.sourceProviderId));
+}
+
 export function countMigrationRepairItems(state: WorkingState): number {
   const protectedIds = new Set(Object.keys(state.credentials.protectedLegacyProviders ?? {}));
   const blockedIds = listBlockedLegacyProviders(state).filter((id) => !protectedIds.has(id));
-  const raw = state.config.llm as unknown;
-  const standalonePending = isLLMConfigV2(raw)
-    ? (raw.migrationPending ?? []).filter(
-        (item) => !(item.kind === "protected-legacy-roles" && protectedIds.has(item.sourceProviderId)),
-      )
-    : [];
-  return protectedIds.size + blockedIds.length + standalonePending.length;
+  return protectedIds.size + blockedIds.length + standaloneMigrationItems(state, protectedIds).length;
 }
 
 // ─── 模型角色字段读写（兼容 v2 与旧单测入口） ───
@@ -900,24 +909,16 @@ export function readModelRole(
     if (!sel) return undefined;
     return { provider: sel.connectionId, model: sel.model };
   }
-  return state.config.llm?.[role];
+  return isLegacyLLMConfigV1(raw) ? raw[role] : undefined;
 }
 
 /** 撤回可选角色（轻量 / 强力）的单独配置，回到沿用主模型；主模型是必填键，不能撤回 */
 export function clearModelRole(state: WorkingState, role: ModelRole): WorkingState {
   if (role === "main") return state;
-  const raw = state.config.llm as unknown;
-  if (isLLMConfigV2(raw)) {
-    if (!raw[role]) return state;
-    const config = structuredClone(state.config);
-    delete (config.llm as LLMConfigV2)[role];
-    return { ...state, config };
-  }
   if (!state.config.llm?.[role]) return state;
   const config = structuredClone(state.config);
-  const llm = { ...config.llm! };
+  const llm: EditableLlm = config.llm!;
   delete llm[role];
-  config.llm = llm;
   return { ...state, config };
 }
 
@@ -956,7 +957,7 @@ export function readModelThinking(
   if (isLLMConfigV2(raw)) {
     return raw[role]?.params?.thinking;
   }
-  return state.config.llm?.[role]?.thinking;
+  return isLegacyLLMConfigV1(raw) ? raw[role]?.thinking : undefined;
 }
 
 /** 设置 llm 角色的思考控制配置——保留已选连接 + model 不动。 */
@@ -983,7 +984,7 @@ export function clearModelThinking(state: WorkingState, role: ModelRole): Workin
     const existing = raw[role];
     if (!existing?.params?.thinking) return state;
     const config = structuredClone(state.config);
-    const llm = config.llm as LLMConfigV2 & Record<ModelRole, RoleSelection | undefined>;
+    const llm: EditableLlm = config.llm!;
     const current = llm[role]!;
     const nextParams = { ...current.params };
     delete (nextParams as { thinking?: ThinkingConfig }).thinking;
@@ -997,11 +998,10 @@ export function clearModelThinking(state: WorkingState, role: ModelRole): Workin
     };
     return { ...state, config };
   }
-  if (!state.config.llm?.[role]?.thinking) return state;
+  if (!isLegacyLLMConfigV1(raw) || !raw[role]?.thinking) return state;
   const config = structuredClone(state.config);
-  const roleCfg = { ...config.llm![role]! };
-  delete roleCfg.thinking;
-  config.llm = { ...config.llm!, [role]: roleCfg };
+  const legacy: unknown = config.llm;
+  if (isLegacyLLMConfigV1(legacy)) delete legacy[role]?.thinking;
   return { ...state, config };
 }
 
@@ -1057,7 +1057,7 @@ export function clearModelMaxOutputPreference(
   const existing = raw[role];
   if (!existing || existing.maxOutputPreference === undefined) return state;
   const config = structuredClone(state.config);
-  const llm = config.llm as LLMConfigV2 & Record<ModelRole, RoleSelection | undefined>;
+  const llm: EditableLlm = config.llm!;
   const current = llm[role]!;
   llm[role] = {
     connectionId: current.connectionId,
@@ -1436,8 +1436,9 @@ export function patchProviderEntry(
   }
   if (patch.models && conn) {
     const cfg = structuredClone(next.config);
-    (cfg.llm as LLMConfigV2).connections[providerId] = {
-      ...(cfg.llm as LLMConfigV2).connections[providerId]!,
+    const draft: EditableLlm = cfg.llm!;
+    draft.connections[providerId] = {
+      ...draft.connections[providerId]!,
       customModels: [...patch.models],
     };
     next = { ...next, config: cfg };

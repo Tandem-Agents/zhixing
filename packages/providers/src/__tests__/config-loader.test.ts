@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -15,10 +15,20 @@ import { ROLE_RECOMMENDATIONS } from "../role-recommendations.js";
 import type { ZhixingConfig } from "../types.js";
 
 describe("getGlobalConfigPath", () => {
-  it("默认应返回 ~/.zhixing/config.jsonc", () => {
-    const result = getGlobalConfigPath({});
-    expect(result).toContain(".zhixing");
-    expect(result).toContain("config.jsonc");
+  it("默认使用用户目录，ZHIXING_HOME 覆盖默认目录，显式文件优先", () => {
+    const home = path.join(os.tmpdir(), "config-test-home");
+    try {
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("ZHIXING_HOME", undefined);
+      expect(getGlobalConfigPath({})).toBe(path.join(home, ".zhixing", "config.jsonc"));
+      const profile = path.join(home, "profile");
+      vi.stubEnv("ZHIXING_HOME", profile);
+      expect(getGlobalConfigPath({})).toBe(path.join(profile, "config.jsonc"));
+      const file = path.join(home, "override.jsonc");
+      expect(getGlobalConfigPath({ ZHIXING_CONFIG_PATH: file })).toBe(file);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("ZHIXING_CONFIG_PATH 应覆盖默认路径", () => {

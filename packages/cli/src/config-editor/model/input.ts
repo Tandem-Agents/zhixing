@@ -328,11 +328,12 @@ export function resolveInputField(
 
   const roleMaxOutputMatch = /^role-max-output:(main|light|power):(.+)$/.exec(fieldId);
   if (roleMaxOutputMatch) {
-    const [, rawRole, providerId] = roleMaxOutputMatch;
+    const [, rawRole] = roleMaxOutputMatch;
+    const providerId = roleMaxOutputMatch[2]!;
     const role = rawRole as "main" | "light" | "power";
     const roleLabel = ROLE_SPECS.find((spec) => spec.id === role)?.labelZh ?? role;
-    const conn = readConnection(state, providerId!);
-    const presetLookupId = conn?.presetId ?? providerId!;
+    const conn = readConnection(state, providerId);
+    const presetLookupId = conn?.presetId ?? providerId;
     const currentRole = readModelRole(state, role);
     const roleRec = catalog.getRoleRecommendation(role);
     const targetModel =
@@ -344,9 +345,9 @@ export function resolveInputField(
     let physicalMaxOutput: number | undefined;
     let recommendedMaxOutput: number | undefined;
     if (targetModel && conn) {
-      const draftDiscovery = state.draftDiscoveryByConnection?.[providerId!];
+      const draftDiscovery = state.draftDiscoveryByConnection?.[providerId];
       const synthesized = synthesizeConnectionModels({
-        connectionId: providerId!,
+        connectionId: providerId,
         connection: conn,
         catalog: catalog.bundle,
         discoveredModels:
@@ -408,9 +409,9 @@ export function resolveInputField(
         const base =
           cur?.provider === providerId && cur.model === fallbackModel
             ? s
-            : writeModelRole(s, role, providerId!, fallbackModel);
+            : writeModelRole(s, role, providerId, fallbackModel);
         return writeModelMaxOutputPreference(base, role, check.value, {
-          connectionId: providerId!,
+          connectionId: providerId,
           model: fallbackModel,
         });
       },
