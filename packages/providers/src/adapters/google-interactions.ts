@@ -777,8 +777,6 @@ async function* readSseFrames(
 ): AsyncGenerator<SseFrame, void, undefined> {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let tail = "";
 
   try {
     while (true) {
@@ -789,21 +787,10 @@ async function* readSseFrames(
         void reader.cancel().catch(() => undefined);
       });
       if (done) break;
-      // Scan each incoming byte once, retaining the possible prefix of a split CRLF separator.
-      const text = tail + decoder.decode(value, { stream: true });
-      let start = 0;
-      for (const match of text.matchAll(/\r?\n\r?\n/gu)) {
-        const frame = parseSseBlock(buffer + text.slice(start, match.index));
-        start = match.index + match[0].length;
-        buffer = "";
-        if (frame) yield frame;
-      }
-      const end = Math.max(start, text.length - 3);
-      buffer += text.slice(start, end);
-      tail = text.slice(end);
+      // boundedModelFetch delivers one SSE block at a time, including an unterminated EOF tail.
+      const frame = parseSseBlock(decoder.decode(value));
+      if (frame) yield frame;
     }
-    const trailing = parseSseBlock(buffer + tail + decoder.decode());
-    if (trailing) yield trailing;
   } finally {
     void reader.cancel().catch(() => undefined);
     reader.releaseLock();

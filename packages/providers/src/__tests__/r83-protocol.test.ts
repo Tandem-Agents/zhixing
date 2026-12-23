@@ -3,6 +3,7 @@ import { createAgentEngine, InMemoryBudgetLease, calculateUsageCostMicros, runAg
   type BudgetLease, type EngineToolSpec } from "@zhixing-ai/agent-engine";
 import { createContextTransformPipeline } from "@zhixing-ai/agent-engine/strategies";
 import { ModelResponse } from "@zhixing-ai/core/types";
+import { boundedModelFetch } from "../adapters/delivery-transport.js";
 import { createProviderFromResolved } from "../create-provider.js";
 import { createProviderModelPort } from "../model-port.js";
 import { DEFAULT_QUIRKS, type Protocol } from "../types.js";
@@ -282,6 +283,68 @@ it.each(["openai-responses", "openai-compatible", "anthropic-messages", "google-
     expect(cancelled).toBe(true);
     expect(pulls).toBeLessThan(16);
   });
+
+it.each([
+  ["openai-responses", "\n\n"],
+  ["openai-compatible", "\r\n\r\n"],
+  ["anthropic-messages", "\r\r"],
+  ["google-interactions", "\n\r\n"],
+] as const)("frames raw SSE once across transport splits and preserves EOF bytes (%s)", async (protocol, sep) => {
+  const first = "data: 知行" + sep;
+  const second = "data: two\r\n\r\n";
+  const tail = "data: unfinished";
+  const bytes = new TextEncoder().encode(first + second + tail);
+  const split = new TextEncoder().encode(first).length - 1;
+  vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, 7)); // mid-codepoint
+      controller.enqueue(bytes.subarray(7, split));
+      controller.enqueue(bytes.subarray(split)); // separator, complete event and partial tail
+      controller.close();
+    },
+  })));
+  const response = await boundedModelFetch(undefined, protocol)("https://fixture.invalid");
+  const events: string[] = [];
+  for await (const event of response.body!) events.push(new TextDecoder().decode(event));
+  expect(events).toEqual([first, second, tail]);
+});
+
+it("delivers the 8 MiB boundary intact and rejects byte 8 MiB + 1 before handing out another prefix", async () => {
+  const limit = 8 * 1024 * 1024;
+  const data = new Uint8Array(limit).fill(97);
+  const cancel = vi.fn();
+  vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(data.subarray(2));
+      controller.enqueue(Uint8Array.of(10, 10));
+      controller.enqueue(data);
+      controller.enqueue(Uint8Array.of(10));
+    },
+    cancel,
+  })));
+  const response = await boundedModelFetch(undefined, "anthropic-messages")("https://fixture.invalid");
+  const reader = response.body!.getReader();
+  const { value } = await reader.read();
+  expect(value?.byteLength).toBe(limit);
+  expect(value?.slice(-3)).toEqual(Uint8Array.of(97, 10, 10));
+  await expect(reader.read()).rejects.toThrow("model_response_limit: SSE event too large");
+  await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+});
+
+it("interrupts an unfinished event without delivering partial data or waiting for EOF", async () => {
+  const abort = new AbortController();
+  const cancel = vi.fn();
+  vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode("data: incomplete")); },
+    cancel,
+  })));
+  const response = await boundedModelFetch(undefined, "google-interactions")("https://fixture.invalid", { signal: abort.signal });
+  const reading = response.body!.getReader().read();
+  await new Promise(resolve => setImmediate(resolve));
+  abort.abort();
+  await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+  await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+});
 
 it.each(["consistent", "conflict"])("checks the final reasoning item before dispatch (%s)", async mode => {
   const reasoning = { type: "reasoning", id: "reason", summary: [{ type: "summary_text", text: "ab" }],

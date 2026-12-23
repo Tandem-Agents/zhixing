@@ -58,7 +58,7 @@ export function bindAdapter(input: ResolvedProvider, protocol: ModelAdapterId) {
       })
     : undefined;
   const secret = provider.apiKey?.trim();
-  return { provider, provenance, connectionTransport, boundFetch: boundedModelFetch(connectionTransport),
+  return { provider, provenance, connectionTransport, boundFetch: boundedModelFetch(connectionTransport, protocol),
     boundSecrets: secret ? [secret] : [] };
 }
 

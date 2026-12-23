@@ -10,6 +10,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ModelAdapterId } from "@zhixing-ai/core/types";
 import { isConnectPhaseFailure } from "@zhixing-ai/core/resilience";
 import {
   createControlledSingleHopTransport,
@@ -139,14 +140,63 @@ const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
-export function boundedModelFetch(transport?: ConnectionDeliveryTransport): ConnectionDeliveryTransport["fetch"] {
+// Both SDKs copy and rescan the entire unfinished event for each incoming chunk.
+// Scan once, retaining only the unfinished event. Its delimiters must match the
+// consumer, or it could accumulate multiple "bounded" fragments as one event.
+function frameModelEvents(protocol: ModelAdapterId) {
+  const google = protocol === "google-interactions";
+  let tail = 0;
+  let pending = new Uint8Array(0);
+  let used = 0;
+  function append(fragment: Uint8Array) {
+    const size = used + fragment.length;
+    if (size > pending.length) {
+      const next = new Uint8Array(Math.min(MAX_SSE_EVENT_BYTES, Math.max(size, pending.length * 2)));
+      next.set(pending.subarray(0, used));
+      pending = next;
+    }
+    pending.set(fragment, used);
+    used = size;
+  }
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (used + i - start >= MAX_SSE_EVENT_BYTES) throw new Error("model_response_limit: SSE event too large");
+        tail = (tail << 8) | chunk[i]!;
+        const complete = (tail & 0xffff) === 0x0a0a || (google
+          ? (tail & 0xffffff) === 0x0a0d0a
+          : (tail & 0xffff) === 0x0d0d || tail === 0x0d0a0d0a);
+        if (!complete) continue;
+        const fragment = chunk.subarray(start, i + 1);
+        if (used) {
+          append(fragment);
+          controller.enqueue(pending.subarray(0, used));
+          pending = new Uint8Array(0);
+          used = 0;
+        } else controller.enqueue(fragment);
+        tail = 0;
+        start = i + 1;
+      }
+      if (start < chunk.length) append(chunk.subarray(start));
+    },
+    flush(controller) {
+      // Leave EOF and final-event validation to the protocol. Never synthesize a delimiter.
+      if (used) controller.enqueue(pending.subarray(0, used));
+    },
+  });
+}
+
+export function boundedModelFetch(
+  transport: ConnectionDeliveryTransport | undefined,
+  protocol: ModelAdapterId,
+): ConnectionDeliveryTransport["fetch"] {
   const send = transport?.fetch ?? deliveryFetch;
   return async (input, init) => {
     const response = await send(input, init);
     if (!response.body) return response;
     let remaining = response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BODY_BYTES;
-    let eventBytes = 0;
-    let tail = 0;
     let emptyReads = 0;
     const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
@@ -161,21 +211,13 @@ export function boundedModelFetch(transport?: ConnectionDeliveryTransport): Conn
           return;
         }
         if ((remaining -= chunk.byteLength) < 0) throw new Error("model_response_limit: response too large");
-        for (const byte of chunk) {
-          if (++eventBytes > MAX_SSE_EVENT_BYTES) throw new Error("model_response_limit: SSE event too large");
-          tail = (tail << 8) | byte;
-          if ((tail & 0xffff) === 0x0a0a || tail === 0x0d0a0d0a) {
-            eventBytes = 0;
-            tail = 0;
-          }
-        }
-        // A transport chunk may contain many small events. Bound each decoder input as well.
+        // Bound the number of tiny events the framer can queue per transform.
         for (let start = 0; start < chunk.length; start += 65536) {
           controller.enqueue(chunk.subarray(start, start + 65536));
         }
       },
     }), { signal: init?.signal ?? (input instanceof Request ? input.signal : undefined) });
-    return new Response(body, response);
+    return new Response(response.ok ? body.pipeThrough(frameModelEvents(protocol)) : body, response);
   };
 }
 
