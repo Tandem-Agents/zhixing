@@ -106,6 +106,31 @@ it("holds input admission open through child teardown and seals each committed c
   } finally { release.release(); releaseParent.release(); }
 });
 
+it.each(["memory", "file"])("rejects lossy approval edits before consuming a command id (%s)", async mode => {
+  const journal = mode === "file"
+    ? new FileTransactionalJournal({ rootDir: await createTempDir("approval-edit") }) : new MemoryJournal();
+  const { owner, peer, bindings, epochs, waiting } = fixture(journal);
+  const save = vi.spyOn(bindings.tools[0]!, "execute");
+  const run = await owner.open("r", { ...spec, ...bindings }, "i");
+  try {
+    await waiting();
+    const before = (await journal.snapshot("r"))!.version;
+    for (const invalid of [null, [], { nested: [undefined] }, { amount: Infinity }, { when: new Date(0) }]) {
+      const editedArgs = invalid as Record<string, unknown>;
+      await expect(peer.submit("r", "edit", { ...approve, editedArgs })).rejects.toThrow(/JSON object/);
+    }
+    expect((await journal.snapshot("r"))!.version).toBe(before);
+    expect(epochs).toEqual([]);
+    const editedArgs = { path: "edited", flags: [false, null, { n: 3 }] };
+    await peer.submit("r", "edit", { ...approve, editedArgs });
+    const result = await (await peer.resume("r", bindings)).waitForTerminal();
+    expect(await run.waitForTerminal()).toEqual(result);
+    expect(result.settlements.map(entry => entry.status)).toEqual(["ok"]);
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0]![0]).toEqual(editedArgs);
+  } finally { await owner.submit("r", "cleanup", { type: "cancel" }); }
+}, 15000);
+
 it.each(["local", "memory", "file"])("admits from the live epoch, retires old waits and consumes one approval (%s)", async mode => {
   const journal = mode === "file"
     ? new FileTransactionalJournal({ rootDir: await createTempDir("control-handoff") }) : new MemoryJournal();

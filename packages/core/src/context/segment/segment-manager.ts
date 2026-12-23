@@ -29,15 +29,13 @@
  *      - risk-exceeded 且非 abort → 应急地板机械截断 → emit emergency_floor（携失败
  *        根因）+ new_started → return modified:true（段切换以降级方式完成）
  *      - 其余 → emit transition_failed → return modified:false（本轮切换没发生，
- *        agent-loop 拿原 messages 继续）
+ *        窗口保留原消息）
  *
  * 关键不变量：
  *   - 压缩请求不带发送前缀，只消费可摘要 state messages
- *   - 段切换失败绝不阻塞 turn（agent-loop 拿原 messages 继续，下次再评估）
- *   - **窗口折叠不由 SegmentManager 直接应用**：通过 segment:new_started
- *     事件携带 windowCompact 流向 orchestrator accumulator，随 RunResult 在
- *     run 边界由调用方交给注意力窗口折叠——整个 run 的折叠指令收敛到
- *     唯一出口；持久化是 append-only 原文，压缩不触碰磁盘
+ *   - 切段未发生时，窗口保留原消息，下一轮再评估
+ *   - 自动切段由宿主窗口策略准备，待引擎采纳后发布。会话所有者在提交时
+ *     根据 windowCompact 折叠窗口，保留原始消息。
  *   - segmentMetadata 是独立观测元数据流：写入失败不阻断段切换主流程
  *     （marker 已通过事件流转出，下次启动 transcript rebuild 仍能还原新段 LLM 视图；
  *     segmentMetadata 失败仅影响"段历史浏览"未来 UI，不影响 LLM 行为）
@@ -171,8 +169,8 @@ export class SegmentManager {
   /**
    * 评估当前对话状态并按需切段。
    *
-   * 调用方：agent-loop 在 turn 边界（assistant 输出完成、newMessages 重建后）
-   * 调用一次。返回 modified=true 时替换 state.messages 为 newSegmentMessages。
+   * 自动切段由 applyWindowPolicy 调用，手动切段由运行体的 forceCompact 调用。
+   * 提供 defer 时，调用方在采纳新窗口后执行延迟的发布操作。
    */
   async evaluate(input: SegmentManagerInput, defer?: (apply: () => Promise<void>) => void): Promise<SegmentManagerOutput> {
     const currentTokens = this.estimateTotalTokens(input);

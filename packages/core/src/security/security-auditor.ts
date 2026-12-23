@@ -6,7 +6,7 @@
  * 决策评估后调用。
  *
  * 设计要点：
- *   - run 级实例：由 create-agent-runtime 在每次 run 的 per-run eventBus 上实例化，
+ *   - run 级实例：createToolSecurity 传入本次运行的 eventBus 时创建，
  *     生命周期与 eventBus 对齐（pipeline 是 runtime 级、跨 run 复用，不能持 per-run eventBus）。
  *   - 通过 AgentEventMap（已并入 SecurityEventMap）的 eventBus 发射，安全事件
  *     与 agent 运行事件同流，可被 renderer / accumulator / 任意订阅者消费。

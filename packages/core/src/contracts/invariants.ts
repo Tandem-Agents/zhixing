@@ -12,6 +12,7 @@ import type {
   AdvancementSnapshot,
   DeliveryTargetDto,
   IsoTime,
+  JsonValue,
   ScheduleTaskSpec,
   SegmentRecord,
   SkillModeDto,
@@ -23,6 +24,7 @@ import type {
   TrustRule,
   WindowCompactInstruction,
 } from "./foundation.js";
+import type { AssignmentEngineRun } from "./records.js";
 import type { DispatchEnvelope } from "./protocol.js";
 import type { RunDispatchArguments } from "./ports.js";
 import type { JobGlobalStagedMutation, SkillStatePatch } from "./state.js";
@@ -53,6 +55,11 @@ type RegisteredPrincipalMethods =
 
 export type PrincipalMethodCoverageInvariant = Assert<
   Equal<AuthorityPortMethodId, RegisteredPrincipalMethods>
+>;
+
+type Approval = NonNullable<Awaited<ReturnType<AssignmentEngineRun["readApproval"]>>>;
+export type ApprovalArgumentsInvariant = Assert<
+  Equal<Approval["editedArgs"], Record<string, JsonValue> | undefined>
 >;
 
 type ConversationDispatch = Extract<

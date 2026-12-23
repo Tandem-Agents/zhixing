@@ -1,23 +1,7 @@
 /**
- * 主对话运行体生命周期钩子契约。
- *
- * 为经 createAgentRuntime 装配的 user-facing 主对话运行体（cli main / work、serve
- * 每会话 main）提供四阶段注册式介入点：
- *
- *   ① onWindowOpen   注意力窗口开启（首窗 + 段切换 / compact / clear / resume 后的新窗）
- *   ② onBeforeRun    每次 run 前（一条用户消息发送前）
- *   ③ onAfterRun     每次 run 后（多轮 LLM 全部干完）
- *   ④ onWindowClose  注意力窗口结束（旧窗终结，或实例销毁的末窗）
- *
- * 绑定单位分两层：外层（①④）绑**注意力窗口**，内层（②③）绑 **run**。订阅者集合
- * 在实例装配期注入、实例内恒定（注册单位是实例，触发单位是窗口 / run）。
- *
- * 它不替代 EventBus（观测仍走 EventBus）—— 补齐"生命周期边界、注册式、可在合适
- * 时机更新上下文"的介入：onWindowOpen 把"更新 system prompt 数据驱动段"作为
- * **公共接口**暴露，任何订阅者按需贡献；首个内置消费者是 skill 索引的窗口边界重建。
- *
- * 唯一排除 Task 工具派生的 sub-agent —— 它不经 createAgentRuntime、不启用段切换、
- * 无注意力窗口换代，by-construction 不携带本钩子。
+ * assembleSession 为每个会话或临时运行体固定一组生命周期钩子。
+ * 窗口开启与关闭包围同一窗口内的运行，每次执行前后另有运行级钩子。
+ * Task 子运行继承父级授权，使用独立的提示和工具集，不触发父级窗口换代。
  */
 
 import type { ImageSource, LifecycleWarningInput, Message, TurnOrigin } from "@zhixing-ai/core/types";
@@ -71,8 +55,7 @@ export type DisposeReason = Extract<
 
 /**
  * run 外注意力窗口换代原因 —— onAttentionWindowChange(reason) 的入参（/clear ·
- * /resume · 手动 /compact）。run 内换代（段切换）走 agent-loop 的
- * windowLifecycle.onChange。
+ * /resume · 手动 /compact）。运行中切段由宿主窗口策略调用 windowLifecycle.onChange。
  */
 export type AttentionWindowChangeReason = Extract<
   WindowOpenReason,
@@ -163,7 +146,7 @@ export interface LifecycleWindowCloseContext extends LifecycleContextBase {
 
 /**
  * 主对话运行体生命周期钩子。订阅者集合在装配期注入一个运行体实例、实例内恒定；
- * 框架在该实例的注意力窗口边界（①④）与 run 边界（②③）按注册顺序串行调用。
+ * 框架在该实例的窗口边界和运行边界按注册顺序串行调用。
  * 所有钩子可选、可 async。
  */
 export interface AgentRuntimeLifecycle {
@@ -175,7 +158,7 @@ export interface AgentRuntimeLifecycle {
    *  任何订阅者按需用 —— 这是 cache 安全的窗口级上下文更新点。 */
   onWindowOpen?(ctx: LifecycleWindowOpenContext): Promise<void> | void;
 
-  /** ② 每次 run 前：run() 入口、agent-loop 启动前调 —— run 前唯一业务介入点。
+  /** ② 在将本轮请求交给执行端口前调用。
    *  观测即将发送的 messages、异步副作用，以及经 ctx.injectUserContext 向当前 run
    *  用户消息贡献注入内容。不重建 system prompt（run 边界在窗口内）。 */
   onBeforeRun?(ctx: LifecycleBeforeRunContext): Promise<void> | void;

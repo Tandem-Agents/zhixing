@@ -1,5 +1,6 @@
 import type {
   AssignmentActivationProof,
+  AssignmentEngineRun,
   AssignmentMutationOverlayRecord,
   AssignmentRecord,
   AssignmentStagedReceipt,
@@ -33,6 +34,7 @@ import {
   type validateFirstPartyInteractionDecision,
   type createJobSealedBundle,
 } from "@zhixing-ai/core/protocol";
+import { projectEditedApproval } from "@zhixing-ai/core/confirmation";
 import type { PermissionRule } from "@zhixing-ai/core/security";
 import {
   AssignmentLeaseClock,
@@ -477,7 +479,10 @@ export class ConversationAssignmentLedger
   }
 
   /** An engine can park before the UI request is recorded. Only an accepted decision is reusable. */
-  async approvalDecision(assignmentId: string, requestId: string) {
+  async approvalDecision(
+    assignmentId: string,
+    requestId: string,
+  ): ReturnType<AssignmentEngineRun["readApproval"]> {
     const record = await this.#store.selectInteractionEffect(assignmentId,
       facts => facts.finishedById(requestId)?.body, () => ({ requests: [requestId] }));
     if (!record) return;
@@ -489,10 +494,9 @@ export class ConversationAssignmentLedger
     const evidence = approval ?? { kind: "allow-once" as const, ...(reason !== undefined ? { note: reason } : {}) };
     if (outcome.decisionDigest !== confirmationDecisionDigest(requestId, evidence))
       return { approved: false, reason: "缺少可核验的原始审批内容" };
-    return {
-      approved: true, reason,
-      ...(evidence.kind === "edit-then-allow" && { editedArgs: structuredClone(evidence.modifiedInput) }),
-    };
+    return evidence.kind === "edit-then-allow"
+      ? { reason, ...projectEditedApproval(evidence) }
+      : { approved: true, reason };
   }
 
   async pendingInteractionRequests(

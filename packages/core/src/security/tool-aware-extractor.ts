@@ -6,9 +6,8 @@
  * 字段工具（`web_fetch { url, prompt }` / `http_request { method, url }` 等）
  * 误用 priority list / 字段顺序导致命中错误字段。
  *
- * 解耦定位：`PermissionStore` 不持有 tools 列表（cohesion——它只负责规则
- * 存储与匹配，不负责参数提取策略）。本类在持有 tools 的入口（cli run-agent）
- * 构建一次注入，store 通过 `PermissionStoreOptions.extractArgument` 函数式消费。
+ * assembleSession 从已装配的工具目录创建提取器，按 PermissionStoreOptions.extractArgument
+ * 提供参数提取函数。
  *
  * 两种使用模式（与 `BoundaryRegistry` 对偶）：
  *
@@ -107,8 +106,7 @@ export class ToolFilePathExtractor implements IToolFilePathExtractor {
 /**
  * 可演进的工具参数提取器实现。
  *
- * implements `IToolArgumentExtractor`——caller（cli 入口）持有接口
- * 类型，未来 swap 实现零成本。注入到 `PermissionStoreOptions.extractArgument` 时
+ * 注入到 `PermissionStoreOptions.extractArgument` 时
  * 使用 `(req) => extractor.extract(req)` 箭头函数桥接保持 store 端函数式契约。
  */
 export class ToolArgumentExtractor implements IToolArgumentExtractor {

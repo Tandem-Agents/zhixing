@@ -2637,6 +2637,7 @@ export type EngineCommand =
       readonly requestId: string;
       readonly approved: boolean;
       readonly reason?: string;
+      /** Complete replacement JSON object. Invalid data rejects the command before consuming the approval. */
       readonly editedArgs?: Readonly<Record<string, unknown>>;
     }
   | {

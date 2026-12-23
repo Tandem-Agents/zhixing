@@ -3,7 +3,7 @@
  *
  * 背景：
  *   "外部依赖型工具"指需要宿主注入运行时依赖（Scheduler / ConversationRepository
- *   等）才能装配的工具。它们走 `createAgentRuntime({ extraTools })` 注入，与
+ *   等）才能装配的工具。它们走 `assembleSession` 的 `extraTools` 参数注入，与
  *   `BUILTIN_TOOL_FACTORIES` 中的纯 builtin 工具（read / write / bash 等）分两条
  *   装配路径。
  *

@@ -136,6 +136,18 @@ export interface CreateAgentEngineOptions {
   readonly maxRetainedClosedRuns?: number;
 }
 
+/** Only JSON data survives both the command digest and durable replay without losing an edit. */
+function isApprovalValue(value: unknown): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+  if (typeof value !== "object") return Number.isFinite(value);
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length) return false;
+    for (const item of value) if (!isApprovalValue(item)) return false;
+    return true;
+  }
+  return Object.getPrototypeOf(value) === Object.prototype && Object.values(value).every(isApprovalValue);
+}
+
 function toolIdentity(tool: EngineToolSpec, declaration = toolDeclaration(tool)): string {
   return sha256Hex(canonicalJsonStringify(declaration));
 }
@@ -1790,6 +1802,12 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     ): Promise<CommandReceipt> {
       const runId = resolveRunId(handleOrRunId);
       const frozenCommand = deepCloneAndFreeze(command);
+      if (frozenCommand.type === "approval_decision" && frozenCommand.editedArgs !== undefined) {
+        const args = frozenCommand.editedArgs;
+        if (args === null || typeof args !== "object" || Array.isArray(args) || !isApprovalValue(args)) {
+          throw new TypeError("Edited approval arguments must be a JSON object.");
+        }
+      }
       const digest = sha256Hex(canonicalJsonStringify(frozenCommand));
       if (!sharedJournal && !recoveryOrchestrator && (frozenCommand.type === "writer_termination_proof" ||
           frozenCommand.type === "late_reconciliation_receipt" || frozenCommand.type === "external_job_result")) await prepareRecovery();

@@ -24,7 +24,7 @@ import { bindHostExecution } from "../../../../cli/src/runtime/engine-adapters.j
  *       message: "用户拒绝了这次工具调用。用户的反馈:改用 rm -i。请根据该反馈调整方案。"
  *     })
  *     ↓
- *     tool-executor catch → isUserFacingError → 原样作为 tool_result.content
+ *     宿主提交拒绝决定，引擎将理由配对回填到 tool_result.content
  *
  *   Round 2:
  *     MockLLMProvider 收到 messages(含 Round 1 的 tool_result)
@@ -191,7 +191,6 @@ describe("端到端：拒绝理由回流到模型", () => {
     expect(content).toContain("用户拒绝了这次工具调用");
 
     // ── 关键断言 3：内容**不含** "Tool execution failed" 前缀 ──
-    // 这证明 isUserFacingError 识别生效，没有被当成工具崩溃
     expect(content).not.toContain("Tool execution failed");
   });
 

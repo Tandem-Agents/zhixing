@@ -9,9 +9,8 @@ import {
 /**
  * The finite event stream emitted by one Intelligence Kernel run.
  *
- * This contract is intentionally independent from the core Agent Loop's
- * `AgentYield`. The Kernel owns the public boundary and projects every loop
- * event into a fresh, frozen value before notifying a product binding.
+ * The host projects each AgentYield from the execution port into a fresh,
+ * frozen value before notifying a product binding.
  */
 export type KernelRunEvent =
   | { readonly type: "progress_gap" }

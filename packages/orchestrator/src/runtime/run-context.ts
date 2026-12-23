@@ -3,9 +3,7 @@
  * 隐式传递 EventBus 与 lineage,供子 agent 派生 / Task 工具 closure 取用。
  *
  * 为什么要 ALS:
- *   - Task 工具 closure 在 createAgentRuntime 装配期 capture 父级共享服务
- *     (provider / pipeline / tools / broker 等),但 EventBus 与 lineage
- *     是**每次 run() 独立的**,closure 不可能 capture
+ *   - assembleSession 固定 Task 可用工具范围，EventBus 与 lineage 随每次运行变化
  *   - 把 bus / lineage 显式塞进 ToolExecutionContext 会污染 ToolDefinition
  *     接口,且每个工具都得透传 —— 与 Task 工具是少数派的现实不符
  *   - ALS 走 node:async_hooks,在 Promise / async 链路自动透传上下文,

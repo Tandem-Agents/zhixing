@@ -332,7 +332,7 @@ export interface AssignmentEngineRun {
     readonly approved: boolean;
     readonly reason?: string;
     /** Snapshot of the original approved edit. Schema and permissions still require revalidation. */
-    readonly editedArgs?: Record<string, unknown>;
+    readonly editedArgs?: Record<string, JsonValue>;
   } | undefined>;
 }
 

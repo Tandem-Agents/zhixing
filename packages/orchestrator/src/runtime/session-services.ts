@@ -1,8 +1,7 @@
 /**
  * Agent 运行编排
  *
- * 职责：组装 Provider + Tools + EventBus，运行 Agent Loop，
- * 通过回调通知调用方 yield 事件。
+ * 装配模型、工具、窗口和事件总线，经注入的 RuntimeExecution 执行并投影终态。
  *
  * 运行时不感知具体调用方(REPL / 服务端 / 子 agent)。展示层订阅与安全事件 UI 通知
  * 都通过依赖注入(decorateRunBus / onSecurityBlocked / onUserDenied)从外部接入。
@@ -406,8 +405,7 @@ export interface AgentRuntime {
   /**
    * run 外注意力窗口换代（/clear · /resume）—— 旧窗 onWindowClose → 新窗
    * onWindowOpen，更新实例权威 prompt（下个 run 入口 capture 到新值）。失败聚合
-   * 抛 {@link LifecycleHookError}。run 内换代（段切换 / compact）不走此入口,由
-   * agent-loop 的 windowLifecycle.onChange 驱动。
+   * 抛 {@link LifecycleHookError}。运行中切段由宿主窗口策略调用 windowLifecycle.onChange。
    */
   onAttentionWindowChange(reason: AttentionWindowChangeReason): Promise<void>;
 }
@@ -537,34 +535,28 @@ export interface SessionServicesOptions {
   decorateRunBus?: DecorateRunBusFn;
   /**
    * 工具被 SecurityPipeline 阻止时的 UI 通知钩子。
-   * cli 路径注入终端渲染;服务端 / 子 agent 路径不传,静默处理(事件仍走 EventBus)。
+   * 由宿主在会话装配时提供，子运行不继承此渲染回调。
    */
   onSecurityBlocked?: OnBlockedFn;
   /**
    * 用户在 confirmation 面板选择拒绝时的 UI 通知钩子。
-   * cli 路径注入终端渲染;服务端 / 子 agent 路径不传。
+   * 可由调用方提供。知行终端通过工具结果展示拒绝原因。
    */
   onUserDenied?: OnUserDeniedFn;
   /**
    * 角色 profile —— 决定 system prompt 身份段 + 工具集装配。
    *
    * 默认 mainProfile()。可传入预定义 profile（mainProfile / subAgentProfile）
-   * 或自定义 profile；profile.enabledTools 是工具装配的唯一权威源。
+   * 或自定义 profile。enabledTools 指定内置及派生工具，extraTools 提供其他工具实例。
    *
-   * Task 工具的装配条件：profile.enabledTools 含 "Task"。Task 工具 closure capture
-   * 装配期已知的服务（provider / pipeline / broker / 当前工具集 snapshot 等），
-   * per-run 上下文通过 runContextStorage 传递。
+   * 角色启用 Task 且父级目录包含可委派工具时才装配 Task。
+   * 每次运行按当前授权和上下文绑定子任务。
    */
   profile?: AgentRoleProfile;
   /**
-   * 主对话槽位 —— 缺省 "main"。决定主对话语义六处（capability /
-   * Task provider+model / budget resolveModelInfo / 返回 providerId+model /
-   * resilientCallLLM / runAgentLoop）取 roles[primaryRole]，及主对话 loop +
-   * Task 子 agent loop 的思考解析跟随；单发调用域按性质分流（callText main
-   * →roles.main / callText→roles.light / 段切换→roles.light）
-   * 不随 primaryRole 漂移，
-   * roleThinking 三角色映射为真实 per-role 不跟随。
-   * 工作模式装配 power runtime 时传 "power"。
+   * 主运行的模型角色，默认 main。会话显式选择的模型优先。
+   * 主运行与委派的 Task 共用生效的主模型和思考设置。
+   * 工具的角色调用和单发文本调用按指定角色取模型，切段摘要使用 light。
    */
   primaryRole?: "main" | "light" | "power";
   /** Product-bound finite Security execution for this runtime. */
@@ -572,14 +564,8 @@ export interface SessionServicesOptions {
   /** 产品组合根声明的本机秘密路径；所有工具调用都由安全管线旁路免疫地阻断。 */
   systemProtectedPaths?: readonly string[];
   /**
-   * 段切换外部依赖 —— cli 装配层注入 task_list 读取 + 持久化实现。
-   *
-   * orchestrator 内部用此 + 解析自身的依赖（provider / capability / estimator /
-   * per-run eventBus）构造 SegmentManager，按 turn 边界透传给 agent-loop。
-   *
-   * 缺省时 SegmentManager 不构造、不透传，agent-loop 走 budget-only 兜底路径
-   * 。这让小型/极简集成（如纯测试 runtime）
-   * 不必装配段切换也能跑通；段切换是 cli 装配层的产品能力，不是 runtime 必需。
+   * 宿主提供任务列表读取和切段记录存储。装配后由每次运行的窗口策略
+   * 调用 SegmentManager 准备自动切段，缺省时不执行自动切段。
    */
   segmentDeps?: {
     readonly taskListReader: TaskListReader;
@@ -602,8 +588,7 @@ export interface SessionServicesOptions {
 // ─── 创建运行时 ───
 
 /**
- * 创建一个 Agent 运行时。运行时持有 Provider/Tools/EventBus 实例，
- * 可多次调用 run() 执行不同的对话。
+ * 装配一个运行体。实例持有窗口和工具目录，每次 run() 创建独立事件总线。
  */
 export async function assembleSession(
   options: SessionServicesOptions,
@@ -634,11 +619,6 @@ export async function assembleSession(
   // 合同；estimator 跨 run() 共享以保持自适应校准，并供出站上下文剩余空间计算共用。
   const estimator = createTokenEstimator();
 
-  // 主对话槽位 —— 决定主对话语义六处取哪个 role（capability / Task
-  // provider+model / budget resolveModelInfo / 返回 providerId+model /
-
-  // （callText main→main / callText 默认档+段切换→light）不跟随、
-  // roleThinking 三角色聚合与显式 roles.main/light/power 不跟随（设计 §5.1）。
   const runtimeId = randomUUID();
   const runtimeLogs = optionalKernelLogs(options.createLogRecords, { refs: [{ kind: "runtime", id: runtimeId }] });
   const resolveRoleBoundWindow = (roleId: keyof LLMRoles, roleObj: LLMRole): number | undefined =>
@@ -680,38 +660,12 @@ export async function assembleSession(
   const workspace = options.runtimeEnvironment.workspace;
   const sessionType = options.runtimeEnvironment.sessionType;
 
-  // 角色 profile —— 决定工具集与身份段。enabledTools 是装配的唯一权威源。
+  // 角色决定身份段及启用的内置、派生工具。
   const profile = options.profile ?? mainProfile({
     agentIdentity: options.runtimeEnvironment.agentIdentity,
   });
 
-  // baseTools = profile.enabledTools 中的 builtin + options.extraTools，
-  // **不含 Task** —— Task 装配依赖 securityPipeline / confirmationBroker
-  // （都在下方装配），需要后置追加。
-  //
-  // 装配两步走：
-  //   1. profile.enabledTools 中除 Task 外的有限工具名由 Host Tool implementation 实例化
-  //      （含 "Task" 则跳过本步骤，由后续装配块处理；未提供实现会 fail-fast）
-  //   2. options.extraTools 全部追加（cli 注入的外部依赖工具如 schedule，
-  //      由 cli 持有所需 ref 在外部实例化后传入）
-  //
-  // baseTools 是 SecurityPipeline / BoundaryRegistry / ToolArgumentExtractor
-  // 的注册输入（Task 工具 needsPermission: false 且无 boundaries，不参与
-  // 这些链路）。
-  // 思考控制装配期一次性解析（runtime 生命周期内 config + 解析后的 role 均不变，
-  // 无需 per-run 重算）。三类用途严格分区：
-  //   - roleThinking ：**真实 per-role 映射**（每个 role 按其自身 config 解析），
-  //     沿 llmRoles 同路径下传 ToolExecutionContext 供工具按所用角色扇出；
-  //     不跟随 primaryRole（工具调 ctx.llm.light 就该拿 light 的思考配置）
-  //   - primaryThinking：主对话 loop + Task 子 agent loop（二者均跑
-  //     roles[primaryRole] 单 model）→ 取 roleThinking[primaryRole]
-  //   - lightThinking ：callText + 段切换摘要（恒走 roles.light，
-  //     不跟 primaryRole；质量敏感单发（callText main）走 roles.main 用 mainThinking。
-  // 构造位置先于 builtinCtx：单发通道（mainCallLLM）要直接注入工具上下文
-  // （admit_skill 的独立裁判通道），零 lazy 间接层。
-  // 单发文本 LLM 调用按档位分流到不同角色——质量敏感单发（callText "main"）
-  // 走 main，callText 默认档走 light（I/O 边界结构化数据净化）。
-  // 详见 call-llm.ts 的设计注释。
+  // 单发文本按请求角色选用模型。任务委派及自动切段所需的运行能力在下方单独装配。
   const mainCallLLM = createMainCallLLM(roles, roleThinking.main);
   const lightCallLLM = createLightCallLLM(roles, roleThinking.light);
   const mainCallLLMWithUsage = createMainCallLLMWithUsage(
@@ -800,8 +754,6 @@ export async function assembleSession(
       : {}),
   });
 
-  // tools = baseTools + (可选 Task 工具)。Task 装配时 capture 装配期已知的
-  // 共享服务 + 当前 childToolPool（同名为子运行注入更窄实现如 system-only skill_read）
   const primaryModelCapability = primaryModelRuntime.attention;
 
   const primaryThinking = baseSessionPrimary

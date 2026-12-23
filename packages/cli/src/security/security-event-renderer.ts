@@ -12,9 +12,6 @@
  * 写屏经 CliWriter 协调——blocked 触发时 chrome 在屏幕（turn 进行中），
  * 直接 console.log 会推走 chrome；走 writer.line 让屏幕协调器擦+写+重画。
  *
- * createXxxRenderer factory 模式：caller 在初始化时绑 cliWriter，返回符合
- * createAgentRuntime 公共回调签名的函数，无侵入注入到 onSecurityBlocked。
- *
  * 交互式确认对话框(broker.attach)归 terminal-renderer.ts;
  * 子 agent 路径不传此回调 → 自动静默,失败信息由 tool_result 回流给父 LLM。
  */
@@ -101,8 +98,7 @@ function formatOperation(
 }
 
 /**
- * 创建 onSecurityBlocked 渲染器——绑定 cliWriter，返回符合 createAgentRuntime 回调
- * 签名的函数。caller 在 cli 入口创建一次，传给 createAgentRuntime.onSecurityBlocked。
+ * createSessionFeedback 将此渲染器绑定到宿主的 onSecurityBlocked 回调。
  */
 export function createBlockedRenderer(writer: CliWriter) {
   return (

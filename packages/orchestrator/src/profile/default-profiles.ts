@@ -20,8 +20,8 @@ export const MAIN_IDENTITY_INSTRUCTIONS = "你是任务助手，依据当前委�
  * 主 agent 启用的工具集 —— builtin 与 Task 的权威源。
  *
  * 包含：
- *   - 10 个内置工具需求（由 Host Tool implementation 提供实例）
- *   - Task（启用子 agent 派发；create-agent-runtime 后置装配）
+ *   - 由宿主提供实现的内置工具
+ *   - Task（由 assembleSession 在有可委派工具时装配）
  *
  * **不含外部依赖型工具**（如 schedule 需要 scheduler ref，由 cli 通过
  * `options.extraTools` 注入；profile 声明 builtin / Task，extraTools 补充

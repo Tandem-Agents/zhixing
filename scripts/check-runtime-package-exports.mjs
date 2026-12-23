@@ -208,7 +208,7 @@ const migrationPackageSurfaces = [
         "createAnchorSkillCatalogManagementCorrectnessPort",
       ],
       ["./product-api", "product-api/catalog", "ProductApiDispatcher"],
-      ["./types", "types/index", "buildRunRecord"],
+      ["./types", "types/index"],
       ["./test-support/mock-provider", "test-support/mock-provider", "MockLLMProvider"],
       ["./confirmation", "confirmation/index"],
       ["./channels", "channels/index"],
@@ -482,6 +482,9 @@ async function verifyCoreRestrictedRoot(failures) {
     ...Object.keys(coreEvents),
   ]);
   const actualRuntime = Object.keys(coreRoot);
+  if (typeof coreTypes.buildRunRecord !== "function" || typeof coreRoot.buildRunRecord !== "function") {
+    failures.push("core-exports:./types:missing-run-record-builder");
+  }
   if (
     actualRuntime.length !== expectedRuntime.size ||
     actualRuntime.some((name) => !expectedRuntime.has(name))
@@ -1779,6 +1782,17 @@ async function verifyRpcSkillCatalogClientExport(failures) {
 }
 
 async function verifyAgentEnginePackageBoundary(failures) {
+  // Shared declaration chunks carry public JSDoc as well as the entry files.
+  const retiredApi = /\b(?:AsyncGenerator Agent Loop|AgentLoopDeps|runAgentLoop|drainAgentLoop|runToolLoop|runSubAgentLoop|createAgentRuntime|create-agent-runtime|createSecureExecuteTool|createToolAwareExtractor|tool-executor)\b/u;
+  for (const name of ["core", "orchestrator", "runtime-host", "mcp"]) {
+    const root = new URL("../packages/" + name + "/", import.meta.url);
+    const { description } = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
+    if (retiredApi.test(description)) failures.push(name + "-exports:retired-runtime-description");
+    for await (const file of glob("dist/**/*.d.ts", { cwd: root })) {
+      const declaration = await readFile(new URL(file.replaceAll("\\", "/"), root), "utf8");
+      if (retiredApi.test(declaration)) failures.push(name + "-exports:retired-runtime-api:" + file);
+    }
+  }
   const packageRoot = new URL("../packages/agent-engine/", import.meta.url);
   const manifest = JSON.parse(
     await readFile(new URL("package.json", packageRoot), "utf8"),

@@ -35,7 +35,7 @@ export {
 } from "./broker.js";
 export type { ConfirmationBrokerOptions } from "./broker.js";
 
-export { isFreeTextDeny, validateConfirmationDecisionText } from "./types.js";
+export { isFreeTextDeny, projectEditedApproval, validateConfirmationDecisionText } from "./types.js";
 
 export {
   failToAllowResolver,

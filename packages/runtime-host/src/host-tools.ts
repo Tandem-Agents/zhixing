@@ -11,7 +11,7 @@ import {
   type PolicyAuthorizationContext,
   type PolicyGate,
 } from "@zhixing-ai/agent-engine/durable";
-import { DEFAULT_CONFIRMATION_TIMEOUT_MS } from "@zhixing-ai/core/confirmation";
+import { DEFAULT_CONFIRMATION_TIMEOUT_MS, projectEditedApproval } from "@zhixing-ai/core/confirmation";
 import { COMMITMENT_SIGNAL, type ToolDefinition, type ToolResult } from "@zhixing-ai/core/types";
 import type { RunContext, RuntimeInvocation } from "@zhixing-ai/orchestrator/runtime";
 import { SecurityBlockError, type ToolInspection } from "@zhixing-ai/orchestrator/security";
@@ -139,10 +139,8 @@ export function bindTools(
         const response = await action.confirm({ requestId, requestedAtMs, deadlineMs });
         if (response === "steward") decision = { approved: true };
         else if (engineRun) decision = await engineRun.readApproval(requestId);
-        else decision = {
-          approved: response.kind.startsWith("allow-") || response.kind === "edit-then-allow",
-          ...(response.kind === "edit-then-allow" && { editedArgs: response.modifiedInput }),
-        };
+        else if (response.kind === "edit-then-allow") decision = projectEditedApproval(response);
+        else decision = { approved: response.kind.startsWith("allow-") };
       } catch (err) {
         if (signal?.aborted) return;
         if (!(err instanceof SecurityBlockError)) throw err;

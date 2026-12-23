@@ -1,9 +1,8 @@
 /**
  * 映射层 —— 把已发现的 MCP 工具物化成知行 ToolDefinition。
  *
- * 这是 MCP 接入知行的集成层核心：MCP 工具经此映射后，与内置工具走完全相同的装配
- * （extraTools → baseTools）、安全（boundaries → SecurityPipeline）、执行（tool-executor）
- * 路径，而非平行的第二套系统。
+ * 映射后的 MCP 工具由 assembleSession 通过 extraTools 装配，
+ * 与内置工具共用安全检查和引擎调度。
  *
  * 纯函数：调用通道（McpCallFn）由 hub 注入，映射层不依赖任何连接 / SDK，可独立单测。
  * 命名规则（消毒 / 长度 / 去重）委托 naming 模块，本层只做字段映射。
@@ -14,7 +13,7 @@ import { assertSupportedToolSchema } from "@zhixing-ai/agent-engine/schema";
 import { makeUniqueToolName, parseToolName } from "./naming.js";
 import type { McpCallFn, McpServerContext, McpToolDescriptor } from "./types.js";
 
-/** MCP server 巨结果上限 —— 防撑爆上下文（tool-executor 会据此自动截断）。 */
+/** 工具端口按此值限制成功结果的内联字符数。 */
 const MAX_RESULT_CHARS = 100_000;
 /** 工具描述上限 —— 防巨描述灌爆 system prompt。 */
 const MAX_DESCRIPTION_CHARS = 2048;
@@ -67,8 +66,7 @@ function mapOne(
     description: truncate(descriptor.description ?? "", MAX_DESCRIPTION_CHARS),
     inputSchema,
     ...(parsed ? { confirmationDisplayContext: { toolDisplayName: `${parsed.tool}（${parsed.serverId}）` } } : {}),
-    // 只读工具不改外部状态：可并发、未声明显式确认时经 boundary 分类自动放行。
-    // fail-closed：缺 readOnlyHint 视为有副作用、不可并发。
+    // readOnlyHint 用于权限分类和提示。未声明 effectClass 时，引擎按 external 调度。
     isReadOnly: readOnly,
     isParallelSafe: readOnly,
     needsPermission: true,
@@ -99,8 +97,7 @@ function mapOne(
           toolCallId: context.toolCallId,
         });
       } catch (err) {
-        // abort 不是工具错误：让它冒泡，由 tool-executor 的 cleanup 注入与内置工具
-        // 一致的中断 placeholder，而非吞成 isError 让 LLM 误读为"工具失败"。
+        // 取消交给引擎按调用身份和执行证据结算。
         if (context.abortSignal?.aborted) throw err;
         // 其余意外异常作防御性兜底（hub 约定不抛），转 isError 不污染主 loop。
         const reason = err instanceof Error ? err.message : String(err);

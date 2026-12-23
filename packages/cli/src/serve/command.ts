@@ -1602,23 +1602,8 @@ async function runServerProcess(
   // 不受此序约束、可前置）。
   // ============================================================================
 
-  // 4b. Ephemeral Runtime — 定时任务专用（恒定核心，不属任何接入面）。
-  //
-  // 为什么独立于会话执行面：
-  // - ConversationManager 为持久用户会话设计，会建立持久身份并累积
-  //   消息历史、依赖 idle-reaper 释放。定时任务若走此路径，每次执行都留磁盘痕迹，导致
-  //   conversations/ 无限膨胀。
-  // - Ephemeral 执行对标 K8s Job / Serverless / Claude Code 子 Agent：任务独立、无身份、
-  //   不累积历史、零磁盘痕迹。与持久用户会话是两套完全独立的语义。
-  //
-  // 为什么共享单例 runtime 而非每任务新建：createAgentRuntime 有 provider 连接、系统提示、
-  // 项目上下文加载等启动成本；AgentRuntime.run() 对会话历史无状态（messages 每次传入），
-  // 复用安全；token estimator 校准、permission 规则跨任务共享是正收益。
-  //
-  // 装配经 RuntimeHost 与会话实例完全对称（同资产层、同 turn-context 注册）；
-  // 定时任务路径 runtime.run 不传 conversationId——schedule origin 派生为 null
-  // （任务 AI 自创建子任务非用户发起），TaskListProvider 闭包内 ALS 取不到
-  // → getItems 返 [] → 整段跳过，不污染 turn-context。
+  // 管理面的 llm.complete 共享单发文本运行体。配置换代时先切换实例，
+  // 旧实例等在途请求结束后释放。定时作业由执行器按指派单独装配。
   const createHostEphemeralRuntime = () =>
     runtimeHost.createEphemeralRuntime(anchorRuntimeProjections.ephemeral());
   let ephemeralRuntime = await observeLogPhase(startupRecords, "create-ephemeral-runtime", createHostEphemeralRuntime);

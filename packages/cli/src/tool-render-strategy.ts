@@ -2,7 +2,7 @@
  * 工具在 cli 端的渲染策略表 —— cli 包内"哪个工具由谁渲染"的单一事实源。
  *
  * 背景:
- *   tool-executor 对每个工具调用同时产生两路输出 ——
+ *   运行宿主向调用方和事件总线投影工具进度 ——
  *     - yield tool_start/tool_end → onYield → renderer.handleEvent → 主路径单行 ⟡ 卡片
  *     - emit tool:call_start/end  → EventBus listener → 专用订阅器(如状态条)
  *   多数工具(read/write/bash/grep 等)只走主路径 ⟡ 卡片即可;少数工具

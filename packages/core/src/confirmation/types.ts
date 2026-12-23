@@ -23,6 +23,8 @@ import type {
 } from "../security/types.js";
 import type { TrustAdministrationSuggestedPattern } from "../trust-administration/application.js";
 import type { TurnOrigin } from "../types/tools.js";
+import type { JsonValue } from "../types/distributed.js";
+import { canonicalize } from "../protocol/canonical.js";
 import { MAX_INTERACTION_RESPONSE_TEXT_BYTES } from "../contracts/protocol.js";
 
 /** Confirmation surface projection of the Trust Administration suggestion. */
@@ -203,10 +205,8 @@ export interface ConfirmationRequest {
 /**
  * 所有可能的决定——判别式联合。
  *
- * 核心创新:
- *   - `note` / `reason` 字段是自由文本（来自 inline input）。批准时追加的 note
- *     和拒绝时的 reason 都会回流到 tool_result，让模型理解用户意图。
- *   - `edit-then-allow.modifiedInput` 让用户在审批时修改工具参数。
+ *   - `note` 记录批准时的附言，`reason` 记录拒绝的原因。
+ *   - `edit-then-allow.modifiedInput` 接收编辑后的完整参数，须为可编码的 JSON 对象。
  *   - `expired` / `cancelled` 与 `deny` 语义严格区分：前二者不是用户主动拒绝。
  */
 export type ConfirmationDecision =
@@ -222,6 +222,22 @@ export type ConfirmationDecision =
   | { kind: "deny"; reason?: string }
   | { kind: "expired" }
   | { kind: "cancelled"; cause: CancelCause };
+
+/** Snapshot the exact JSON edit. Dropping a malformed edit would approve the original arguments. */
+export function projectEditedApproval(
+  decision: Extract<ConfirmationDecision, { kind: "edit-then-allow" }>,
+) {
+  let editedArgs: JsonValue;
+  try {
+    editedArgs = JSON.parse(canonicalize(decision.modifiedInput));
+  } catch {
+    editedArgs = null;
+  }
+  if (editedArgs === null || typeof editedArgs !== "object" || Array.isArray(editedArgs)) {
+    return { approved: false, reason: "修改后的工具参数必须是有效的 JSON 对象" } as const;
+  }
+  return { approved: true, editedArgs } as const;
+}
 
 export function validateConfirmationDecisionText(
   decision: ConfirmationDecision,

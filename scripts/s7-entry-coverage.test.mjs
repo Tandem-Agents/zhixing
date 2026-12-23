@@ -5844,6 +5844,20 @@ test("Kernel run events have one finite owner and explicit two-sided projections
   );
 
   assert.deepEqual(inspectKernelRunEventOwnership(records), []);
+  for (const [before, after] of [
+    ['  | { readonly type: "progress_gap" }', ""],
+    ["readonly offset?: number;", "readonly offset: number;"],
+    ["readonly reply?: number;", "reply?: number;"],
+    ["readonly text: string;", "readonly text?: string;"],
+  ]) {
+    assert.match(
+      inspectKernelRunEventOwnership(mutate(
+        "packages/orchestrator/src/runtime/kernel-run-event.ts",
+        text => text.replace(before, after),
+      )).join("\n"),
+      /field exact-set drifted|not readonly/,
+    );
+  }
   assert.deepEqual(
     inspectKernelRunEventOwnership(mutate(
       "packages/runtime-host/src/host-execution.ts",
@@ -6438,6 +6452,14 @@ test("Kernel tool implementations are concrete only at the Host edge", async () 
   );
 
   assert.deepEqual(inspectKernelToolImplementationDependencyInversion(records), []);
+  assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
+    "packages/cli/src/serve/workmode-tools.ts",
+    text => text + "\nlet writes: AssignmentMutationPort;",
+  )).join("\n"), /Workscene tools/);
+  assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
+    "packages/runtime-host/src/host-tools.ts",
+    text => text.replace("entry.inspection.execute(ctx, refuse, authorize)", "entry.inspection.execute(ctx, refuse)"),
+  )).join("\n"), /parent controlled-effect chain/);
   assert.match(inspectKernelToolImplementationDependencyInversion(mutate(
     "packages/orchestrator/src/runtime/session-services.ts",
     (text) => `import { BUILTIN_TOOL_FACTORIES } from "@zhixing-ai/tools-builtin";\n${text}`,
@@ -7498,8 +7520,8 @@ test("Trust Administration management has one domain application and Product API
       "  const detachedRules = createDetachedRules();\n  const securityExecution = assembleKernelSecurityExecution("],
       [agentRuntimeSource, "securityExecution.executionPermissionRules(scope)", "detachedRules.executionPermissionRules(scope)"]],
       /Agent runtime does not compose the one Trust application and readonly Security projection/],
-    [[[permissionInfrastructureSource, "  effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;",
-      "  effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;\n" +
+    [[[permissionInfrastructureSource, "  const effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;",
+      "  const effects = hostPersistentApprovals ? new ExplicitApprovalEffects(durable) : undefined;\n" +
         "  const shadow = new DurablePermissionRuleStore(path.join(input.zhixingHome, \"permissions-shadow\"));"]], permissionFailure],
     [[[permissionInfrastructureSource, "      const store = new PermissionStore({ durable });", "      const store = new PermissionStore({});"]], permissionFailure],
     [[[permissionInfrastructureSource, '    path.join(input.zhixingHome, "permissions"),', '    path.join(input.zhixingHome, "permissions-v2"),']],

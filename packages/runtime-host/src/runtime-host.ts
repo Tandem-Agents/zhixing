@@ -4,10 +4,8 @@
  * 两层结构:
  * - 资产层(构造注入):模型、环境、段切换依赖、渲染装饰与安全回调钩子——全部实例共享,
  *   是配置换代的单位。
- * - 实例层(按需发放):每个对话一个 runtime 实例——AgentRuntime 闭包持有窗口级
- *   状态,设计假定是服务单一对话的窗口序列,跨对话共享即互相践踏;定时任务路径
- *   发放 ephemeral 实例,同享资产层。实例所有权归调用方(会话适配层 / 任务执行
- *   器负责 dispose),host 只管装配。
+ * - 实例层按请求发放。耐久对话与作业按指派装配，宿主管理面可复用独立的
+ *   单发文本实例。窗口状态归实例所有，由调用方负责释放。
  *
  * turnContextProviders 是资产层的固定 provider 工厂:每次发放先取得只读投影，
  * 再作为 assembleSession 装配输入同步注册，运行体对外可见后不再二次装配。
@@ -113,9 +111,7 @@ export class RuntimeHost {
   }
 
   /**
-   * 发放一个 ephemeral runtime 实例(定时任务执行体)——任务 AI 自创建的
-   * 子任务非用户发起、无渠道投递目标,origin 恒 null;无模式语义,不装
-   * workmode 工具组。
+   * 为管理面的单发文本调用装配无会话身份的临时运行体。
    */
   async createEphemeralRuntime(
     projection: RuntimeProductProjection,

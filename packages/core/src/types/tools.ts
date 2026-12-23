@@ -123,7 +123,7 @@ export interface TurnContext {
   emissionTarget?: DeliveryTarget;
   /** 直接向用户发送 commitment（经 Outbox）
    *
-   * `meta.toolName` 由 AgentLoop 层注入（每次 tool.call 注入当前工具名），
+   * `meta.toolName` 由宿主的工具安全适配器绑定为当前工具名，
    * 用于 EmissionSource 的 `tool-commitment.toolName` 字段——提供生产日志中
    * "这条 commit 是哪个工具发的"的可观测性。
    */
@@ -296,7 +296,7 @@ export interface ToolExecutionContext {
    *   会让用户完全感知不到副作用
    * - 若整体为 undefined（非 channel 上下文），工具应退化为"在 ToolResult.content 描述结果让 LLM 叙述"
    *
-   * 注意：工具看到的 commitToUser 是由 AgentLoop 包装过的——已经自动带上当前工具名，
+   * 宿主已为 commitToUser 绑定当前工具名，
    * 工具**无需**手动传 `{ toolName }` 参数。
    */
   commitToUser?: (content: OutboundContent) => Promise<DeliveryResult>;
@@ -323,7 +323,7 @@ export interface ToolExecutionContext {
   /**
    * 当前会话可用的 LLM 角色实例（main + light + power）。
    *
-   * 入口（cli/run-agent → core agent-loop → tool-executor）创建 ctx 时一次性注入；
+   * 宿主在装配运行的工具上下文时注入，
    * 工具消费 `ctx.llm.light` 在 I/O 边界做信息净化，避免噪音灌入主上下文；
    * `ctx.llm.power` 是重活槽（基础设施已就位，消费者按需接入）。
    *
@@ -543,9 +543,7 @@ export interface ToolResult {
 /**
  * 工具被 abort 时的预期行为。每个值表达工具如何响应 ctx.abortSignal。
  *
- * 协议字段是工具自描述的一部分 —— tool-executor 不读取此字段(中断响应是工具
- * 自身职责),仅作为契约文档让审计者 / 维护者 / 未来 background 调度器知道每个
- * 工具的中断语义。新增 background 等高阶行为时,tool-executor 才需要消费。
+ * 工具实现负责响应取消并报告停止证据，单独声明本字段不会停止执行。
  */
 export type ToolInterruptBehavior =
   /**
@@ -570,17 +568,9 @@ export type ToolInterruptBehavior =
 /**
  * 工具定义 — 工具向系统声明自己的全部信息。
  *
- * 安全属性采用 fail-closed 设计（借鉴 Claude Code）：
- * - isReadOnly 默认 false → 假设有副作用
- * - isParallelSafe 默认 false → 假设不能并发
- * - needsPermission 默认 true → 假设需要用户确认
- *
- * 这意味着新工具如果忘了声明这些属性，系统会采取最保守的策略，
- * 而不是意外地允许危险操作。
- *
- * 子 agent 工具集由 `AgentRoleProfile.enabledTools` 显式声明驱动 —— profile
- * 是工具装配的唯一权威源。防递归（子不能再派子）由 sub-agent profile.enabledTools
- * 不含 "Task" 保证。
+ * 调度以 effectClass、操作规则和实际资源冲突为准。缺省效果按 external 处理。
+ * 宿主根据工具目录、权限策略与显式确认要求裁决每次调用。
+ * 子运行可用的工具受父级授权和子角色配置共同限制。
  */
 export interface ToolDefinition {
   /** 工具名称，全局唯一标识符 */
@@ -590,11 +580,11 @@ export interface ToolDefinition {
   /** 输入参数的 JSON Schema */
   inputSchema: JsonSchema;
 
-  /** 此工具是否只读（不修改文件系统或外部状态）。默认 false */
+  /** 工具自述的只读属性。引擎的早发资格取决于实际效果分类。 */
   isReadOnly?: boolean;
-  /** 此工具是否可以与其他工具并行执行。默认 false */
+  /** 用于系统提示的并行建议，实际调度仍需检查冲突。 */
   isParallelSafe?: boolean;
-  /** 此工具是否需要用户权限确认。默认 true */
+  /** 工具的权限声明。设为 false 仍需通过宿主策略。 */
   needsPermission?: boolean;
   /**
    * 是否每次执行都必须让用户显式拍板。
@@ -613,7 +603,7 @@ export interface ToolDefinition {
    */
   confirmationDisplayContext?: ConfirmationDisplayContext;
 
-  /** 结果的最大字符数，超出时自动截断。不设置则不限制 */
+  /** 成功结果的内联字符上限，未设置时仍受执行端的字节上限约束。 */
   maxResultChars?: number;
 
   /**
@@ -655,9 +645,7 @@ export interface ToolDefinition {
   /**
    * 工具自描述的 system-prompt 引导行（forward-looking 字段）。
    *
-   * 由 cli/system-prompt 的 `buildToolUsage` 自动追加到 ## Tool Usage 段——
-   * 工具自描述,无需在 cli 包 hardcode 每个工具的提示模板。与 `boundaries` /
-   * `permissionArgumentKey` 同属"工具自描述"哲学(21A 既定模式)。
+   * 由 orchestrator 的 buildToolUsage 追加到系统提示的 Tool Usage 段。
    *
    * 典型用途:
    *   - web_fetch: preapproved hosts 列表(避免与 PermissionRule 字面值重复)
@@ -690,22 +678,9 @@ export interface ToolDefinition {
   mayCommitToUser?: boolean;
 
   /**
-   * 权限规则匹配时使用哪个输入字段作为 "argument"（forward-looking 字段）。
-   *
-   * `PermissionStore` 在匹配 `pattern.argument` glob 时需要从工具参数中提取一个字符串。
-   * 默认使用内置启发式（priority list `path / file_path / target / destination`，否则取
-   * 第一个 string 字段）——对单 string 字段工具够用，但对多 string 字段工具
-   * （如未来 `web_fetch { url, prompt? }`、`web_search { query, allowed_domains? }`）
-   * 不可靠，可能命中错误字段。
-   *
-   * 推荐每个 `needsPermission: true` 的工具显式声明，避免依赖隐式约定。
-   * 仅 `needsPermission: false` 的工具（glob / grep）不进权限匹配链路，无需声明。
-   *
-   * 实际生效路径：CLI / serve 入口注入 `createToolAwareExtractor(tools)` 到
-   * `PermissionStoreOptions.extractArgument`；store 在 match 时优先用此字段、
-   * 未声明则降级到内置启发式。
-   *
-   * 该字段让权限匹配读取工具声明的主参数，而不是猜测第一个字符串字段。
+   * 指定权限规则匹配使用的主参数。多字符串参数的工具应显式声明此字段。
+   * assembleSession 通过 ToolArgumentExtractor.fromTools 读取声明。
+   * 未声明或该参数不是字符串时，使用 PermissionStore 的默认提取规则。
    */
   permissionArgumentKey?: string;
 
@@ -733,8 +708,7 @@ export interface ToolDefinition {
    * 立即中止;持有外部子进程的工具(bash)应声明 "grace" 并 import gracefulKill helper
    * 实现 SIGTERM → grace 期 → SIGKILL 升级链。
    *
-   * 协议字段是工具自描述的一部分 —— tool-executor 不读取此字段, 工具自身负责按
-   * 声明实现中断响应。详见 ToolInterruptBehavior 各 variant 的注释。
+   * 工具自身负责按声明实现中断响应。详见 ToolInterruptBehavior。
    */
   interruptBehavior?: ToolInterruptBehavior;
 

@@ -71,8 +71,8 @@ import { executeChild, type ChildOutcome } from "./child-run.js";
  * 两类来源合并为单一联合,让 ChildAgentResult.error.type 字段编译期可枚举,
  * 避免散落字符串字面量(添加新 type 时编译器强制更新所有匹配点):
  *
- *   1. **透传 AgentErrorType**:sub-agent 内部 LLM / tool 错误经 agent-loop
- *      转成 AgentError, child-run 透传 type+message 字段, factory 在 reason="error"
+ *   1. **透传 AgentErrorType**:执行端口返回 AgentError，
+ *      executeChild 透传 type 和 message 字段，工厂在 reason="error"
  *      时直接采用——例如 "provider_error" / "context_overflow" / "rate_limit"
  *
  *   2. **sub-agent 路径专属 type**:budget 软上限触发 + loop 基础设施崩 + 装配阶段
@@ -154,8 +154,7 @@ export interface RunChildAgentOptions {
   /** 父级工具集 —— 子工具按 sub-agent profile.enabledTools 过滤后从此派生 */
   parentTools: readonly ToolDefinition[];
   /**
-   * 父级 abort signal —— 父打断时 runAgentLoop 内部 createInterruptController
-   * 派生 child controller 自动注入 parent-abort kind,无需本函数手工 fork
+   * executeChild 从父信号派生子控制器。父级中断时，子运行收到 parent-abort 和原始原因。
    */
   parentSignal: AbortSignal;
   /** 任务文本，通过专用 user message 注入，不进入 system prompt。 */
@@ -310,7 +309,7 @@ async function runChildAgentInner(
     // 跨 spawn 的静态前缀 byte-identical 利于 prompt cache
     //
     // ⚠ Prompt cache 死线:此处是 sub-agent systemPrompt 的**唯一构造点**,
-    // 子 agent 生命周期内 byte-equal 不变。child-run 透传后 agent-loop 不得
+    // 子 agent 生命周期内 byte-equal 不变。执行端口收到提示后不得
     // 重建。同一 (profile, childTools, workspace) 跨 spawn 应得到字面一致的
     // systemPrompt —— 这是同角色子 agent 跨 spawn 命中 prompt cache 的前提。
     // 详见 buildSystemPrompt 的"调用契约"注释。

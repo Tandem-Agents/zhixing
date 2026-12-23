@@ -571,7 +571,8 @@ describe("conversation assignment protocol", { timeout: DURABLE_IO_TEST_TIMEOUT_
       requestId:id,toolName:"write", display:{title:"write",lines:["draft"]},issuedAt:NOW,
       ttlMs:60000,expiresAt:"2026-07-13T09:01:00.000Z",
     });
-    const decision={kind:"edit-then-allow" as const,modifiedInput:{path:"revised"},note:"only here"};
+    const modifiedInput = { path: "revised", options: [null, false, { count: 2 }] };
+    const decision = { kind: "edit-then-allow" as const, modifiedInput, note: "only here" };
     const finished=await adapter.finishAndMirror(ASSIGNMENT_ID,id,{
       t:"answered",authority:{via:"surface-ticket",ticketId:"ticket-edit"},
       decision:{allowed:true,reason:decision.note},decisionDigest:confirmationDecisionDigest(id,decision),by:"surface:user-1",
@@ -582,7 +583,12 @@ describe("conversation assignment protocol", { timeout: DURABLE_IO_TEST_TIMEOUT_
       signer:harness.identity,verifier:harness.identity,ownerControl,snapshotFor:matchingSnapshotFor,
       permissionSnapshotFor:digest=>matchingPermissionSnapshotFor(harness.identity,digest),clock:()=>NOW,
     });
-    expect(await cold.approvalDecision(ASSIGNMENT_ID,id)).toEqual({ approved:true,reason:"only here",editedArgs:{path:"revised"} });
+    const original = { approved: true, reason: "only here", editedArgs: modifiedInput };
+    const replay = await cold.approvalDecision(ASSIGNMENT_ID, id);
+    expect(replay).toEqual(original);
+    if (!replay?.editedArgs) throw Error("Missing approval arguments");
+    replay.editedArgs.path = "changed after replay";
+    expect(await cold.approvalDecision(ASSIGNMENT_ID, id)).toEqual(original);
   });
 
   it("recovers interaction truth, mirrors terminal outcomes, and preserves the ledger chain", async () => {

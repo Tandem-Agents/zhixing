@@ -360,7 +360,7 @@ export function createMcpHub(
         outputChars = formatted.length;
         return { content: formatted, isError: true };
       } catch (err) {
-        // abort 让异常冒泡，交 tool-executor 统一中断；其余协议 / 连接错误转无秘密 McpPublicFailure。
+        // abort 让异常冒泡，由引擎按取消语义结算；其余协议 / 连接错误转无秘密 McpPublicFailure。
         if (callOptions.signal?.aborted) throw err;
         failure = classifyMcpPublicFailure("call-tool", err);
         // After handoff the transport cannot rule out delivery. An explicit

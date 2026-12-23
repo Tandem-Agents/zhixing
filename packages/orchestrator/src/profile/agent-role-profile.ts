@@ -37,7 +37,7 @@ export interface AgentRoleProfile {
    *
    * 常见值：
    *   - 内置：read / write / edit / glob / grep / bash / web_fetch
-   *   - 派生：Task（主 agent 启用子任务派发；create-agent-runtime 后置装配）
+   *   - 派生：Task（由 assembleSession 在有可委派工具时装配）
    *
    * **不含外部依赖型工具**——如 schedule 需要 scheduler ref 在 cli 层实例化，
    * 通过 `options.extraTools` 注入；profile 声明 builtin / 派生，extraTools

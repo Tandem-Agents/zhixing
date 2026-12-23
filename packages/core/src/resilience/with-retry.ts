@@ -1,24 +1,3 @@
-/**
- * withRetry — LLM 调用重试包装器
- *
- * 核心设计：通过包装 deps.callLLM，将容错能力注入 Agent Loop，
- * 而 agent-loop.ts 本身零修改。
- *
- * "Withhold Error" 模式（借鉴 Claude Code 并改进）：
- * - 可重试错误不立即暴露给消费者，先尝试自动恢复
- * - 只有所有重试耗尽后，才将最后一个错误发射出去
- * - 对消费者来说，要么收到成功的流，要么收到最终的 error 事件
- *
- * 安全重试边界：
- * - 如果尚未向消费者发射任何内容事件（text_delta / tool_call_start 等），
- *   可以安全丢弃当前流并重新发起调用
- * - 如果已经有内容流出，不重试（避免重复数据），直接暴露错误
- *
- * 覆盖 Claude Code 的盲区：
- * - 连接错误（ECONNRESET 等）同样重试
- * - Claude Code 不重试连接错误，这是其 #1 用户报告问题
- */
-
 import type { IEventBus } from "../events/types.js";
 import type { AgentEventMap } from "../types/agent-events.js";
 import type { ChatRequest, StreamEvent } from "../types/llm.js";
@@ -34,10 +13,7 @@ import {
 import type { RetryConfig } from "./types.js";
 import { DEFAULT_RETRY_CONFIG } from "./types.js";
 
-/**
- * callLLM 函数签名。
- * 与 AgentLoopDeps.callLLM 一致。
- */
+/** 单次流式模型调用。 */
 export type CallLLMFn = (
   request: ChatRequest,
 ) => AsyncGenerator<StreamEvent, void, undefined>;
@@ -50,17 +26,14 @@ export interface WithRetryOptions {
 }
 
 /**
- * 包装 callLLM，添加自动重试和熔断。
+ * 为独立的流式模型调用提供重试和熔断。内容已发出或响应流中断后，直接转交错误。
+ * AgentEngine 自行管理尝试和用量，接入引擎的模型端口应直接调用原始提供方。
  *
- * 使用方式：
  * ```ts
- * const resilientCallLLM = withRetry(provider.chat.bind(provider), {
- *   config: { maxRetries: 3 },
- *   eventBus,
- * });
- *
- * // 注入到 Agent Loop
- * runAgentLoop({ ..., deps: { callLLM: resilientCallLLM } });
+ * const chat = withRetry(provider.chat.bind(provider), { config: { maxRetries: 3 } });
+ * for await (const event of chat(request)) {
+ *   handleEvent(event);
+ * }
  * ```
  */
 export function withRetry(
@@ -101,7 +74,7 @@ async function* retryableStream(
   for (let attempt = 0; attempt <= config.maxRetries; attempt++) {
     // ── abort fast-path (循环顶) ──
     // abort 是协议层"用户/系统主动终止"信号, 永不重试。signal aborted → silent return,
-    // 不 emit retry, 不 yield error —— 让上游 streamLLMCall 走正常 abort 路径。
+    // 调用方从请求的 abortSignal 判断取消。
     if (request.abortSignal?.aborted) return;
 
     // ── 熔断器检查 ──

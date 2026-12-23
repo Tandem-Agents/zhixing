@@ -167,7 +167,7 @@ function unreachableAgentResult(value: never): never {
   throw new TypeError(`Unhandled AgentResult terminal: ${String(value)}`);
 }
 
-/** Explicit Agent Loop completion → Kernel terminal projection. */
+/** Project AgentResult from the execution port into a Kernel terminal. */
 export function projectAgentResultToKernelTerminal(
   value: unknown,
 ): KernelTerminal {
@@ -222,7 +222,7 @@ export function assertKernelTerminal(
 /**
  * Transfers Kernel-owned products into one shallow, immutable completion shell.
  *
- * The Agent Loop creates the artifact graph and stops writing it before this
+ * The execution port finishes writing the artifact graph before this
  * call. The shell snapshots the five references without traversing or cloning
  * potentially large messages, tool results, thinking blocks or images. Product
  * adapters become the next owner and copy only when their existing contract

@@ -182,9 +182,8 @@ export interface PermissionStoreOptions {
    *
    * - 未注入：使用 `defaultExtractArgument`（priority list `path / file_path /
    *   target / destination` + bash/shell 特例 + 第一个 string 字段 fallback）
-   * - 生产入口（CLI run-agent / serve）应注入 `createToolAwareExtractor(tools)`，
-   *   读取每个工具自身的 `ToolDefinition.permissionArgumentKey` 显式声明，
-   *   避免多 string 字段工具的字段顺序歧义
+   * - 持有工具目录时，用 `ToolArgumentExtractor.fromTools(tools)` 创建提取器，
+   *   注入 `request => extractor.extract(request)`，优先使用工具声明的主参数。
    *
    * 见 [工具与权限集成](../../../../docs/modules/tools/permission-integration.md)
    * 与 ADR-TPE-007（依赖注入而非穿透 tools）。

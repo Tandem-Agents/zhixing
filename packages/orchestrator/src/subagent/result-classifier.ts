@@ -2,7 +2,7 @@
  * 子 agent 结果分类与文本提取 (internal)
  *
  * runChildAgent 用这组纯函数把:
- *   - SubAgentLoopResult (loop 透传的 reason: completed / max_turns / aborted / error
+ *   - ChildOutcome (执行端口返回的 reason: completed / max_turns / aborted / error
  *     + 软上限触发种类 budgetExceededKind: max_turns / max_tokens / wall_clock)
  *   - 父侧 catch 到的异常 (loop 自身基础设施崩才有)
  * 折叠成 ChildAgentResult.status 三态:`"completed" | "failed" | "aborted"`
@@ -26,9 +26,6 @@ export type ChildResultKind = "completed" | "failed" | "aborted";
 
 /**
  * classifyResult 入参的最小结构 —— 只读 reason / budgetExceededKind 字段。
- *
- * 这样 classifier 不耦合 SubAgentLoopResult 完整定义(避免循环 / 反向依赖),
- * 调用方传 SubAgentLoopResult 仍可隐式满足该结构(structural typing)。
  */
 export interface ClassifiableLoopResult {
   reason: AgentResult["reason"];

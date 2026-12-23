@@ -162,7 +162,7 @@ export interface PromptBuildContext {
  * 这是 prompt cache 的死线 —— 系统提示词作为缓存前缀的最前段,任何变化
  * (插入时间戳 / 重排段顺序 / 让 ctx.tools 在装配后变化等)都会破坏前缀缓存,
  * 让此后所有消息都得重新计费。cache 周期的范围因调用方而异:
- *   - 主 agent(main / power,走 create-agent-runtime):cache 周期 = 单个**注意力
+ *   - 主运行由 assembleSession 装配，cache 周期为单个**注意力
  *     窗口**;窗口内 byte-equal 不动,跨窗口边界(段切换 / compact / clear / resume)
  *     才允许按已投影的窗口内容重建；未变化的段逐字保留。
  *   - 子 agent(走 subagent/factory):不启用段切换、无窗口换代,整个子 agent 生命
