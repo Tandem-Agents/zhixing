@@ -174,6 +174,7 @@ export class LedgerProjectionHistoryStore {
   >();
   readonly #legacyHistories = new Map<string, Map<string, LegacyHistoryPage>>();
   #decisionSave: NodeJS.Timeout | undefined;
+  #unregisterDecisionFlush: (() => void) | undefined;
   #decisionWrite: Promise<void> = Promise.resolve();
 
   constructor(options: LedgerProjectionHistoryStoreOptions) {
@@ -1436,6 +1437,8 @@ export class LedgerProjectionHistoryStore {
       }
     }
     if (this.#decisionSave) return;
+    // The log owns shutdown even during the delay or an in-flight write.
+    this.#unregisterDecisionFlush ??= this.#log.registerCheckpointFlush?.(() => this.flushDecisionStates());
     this.#decisionSave = setTimeout(() => {
       this.#decisionSave = undefined;
       void this.#writeDecisionStates();
@@ -1519,7 +1522,12 @@ export class LedgerProjectionHistoryStore {
           ?.catch(() => {});
       }
     });
-    return this.#decisionWrite;
+    const pending = this.#decisionWrite;
+    return pending.finally(() => {
+      if (this.#decisionSave || this.#decisionWrite !== pending) return;
+      this.#unregisterDecisionFlush?.();
+      this.#unregisterDecisionFlush = undefined;
+    });
   }
 
   #leaseCompanions(

@@ -23,6 +23,37 @@ async function rejectedDispatch(h: Harness, assignmentId: string): Promise<void>
 
 describe("assignment ledger recovery directory", () => {
 
+  it.each(["queued", "writing"])("drains %s decision checkpoints before releasing executor storage", async mode => {
+    const h = await createFormalReceiptHarness({ startupProofs: true });
+    const prefix = "executor-assignment-decision";
+    const save = h.log.saveProjectionCheckpoint.bind(h.log);
+    let writes = 0, closed = false, late = 0, unblock!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { unblock = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(h.log, "saveProjectionCheckpoint").mockImplementation(async (key, cursor, state) => {
+      if (key.startsWith(prefix)) {
+        started();
+        if (mode === "writing") await gate;
+        writes++;
+        if (closed) late++;
+      }
+      await save(key, cursor, state);
+    });
+    await h.ledger.dispatch(h.envelope, h.activation, ownerContext(ASSIGNMENT_ID, "executor.dispatch"));
+    const pending = mode === "writing" ? h.ledger.flushDecisionStates() : undefined;
+    try {
+      if (pending) await entered;
+      const stop = h.log.stopStorageMaintenance().then(() => { closed = true; });
+      if (pending) await Promise.race([stop, new Promise(resolve => setTimeout(resolve, 150))]);
+      unblock();
+      await stop;
+      await pending;
+      await h.ledger.flushDecisionStates();
+      expect({ writes, late }).toEqual({ writes: 1, late: 0 });
+      expect(await h.log.listProjectionCheckpointKeys(prefix)).toHaveLength(1);
+    } finally { unblock(); await pending; }
+  }, 10000);
+
   it("keeps the runtime generation inside the original signature", async () => {
     const { dispatch, identity } = await createHarness();
     const { runtimeContract, ...withoutContract } = dispatch.envelope;
