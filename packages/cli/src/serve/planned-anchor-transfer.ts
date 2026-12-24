@@ -444,6 +444,7 @@ export interface PlannedAnchorJournalStorage {
 interface PlannedAnchorSourceAuthorityPort
   extends PlannedAnchorJournalStorage, PlannedAnchorAuthorityReadPort {
   installAppendAdmissionGuard(guard: AuthorityAppendAdmissionGuard): Promise<() => void>;
+  retainedArtifactReferences(): Promise<readonly ArtifactRef[]>;
 }
 
 /** Assembly-owned gate for every planned-transfer command and physical step. */
@@ -2027,10 +2028,12 @@ export class PlannedAnchorTransferTarget implements PlannedAnchorTransferTargetP
     origin: Extract<AnchorTransferCommand, { op: "freeze" }>,
     ref: ArtifactRef,
   ): Promise<void> {
-    const self = this;
-    async function* chunks(): AsyncGenerator<Uint8Array> {
-      for (let offset = 0; offset < ref.bytes;) {
-        const length = Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset);
+    let progress = await context.receiver.progress(ref);
+    while (!progress.complete) {
+      const offset = progress.receivedBytes;
+      // 零字节制品没有可请求的网络区间，仍由接收器核验摘要并耐久发布。
+      let bytes: Uint8Array = Buffer.alloc(0);
+      if (offset < ref.bytes) {
         const command = createSignedAnchorTransferCommand({
           v: 1,
           op: "read-range",
@@ -2038,33 +2041,26 @@ export class PlannedAnchorTransferTarget implements PlannedAnchorTransferTargetP
           transferId: origin.transferId,
           ref,
           offset,
-          length,
-        }, self.options.signer);
+          length: Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset),
+        }, this.options.signer);
         if (command.op !== "read-range") throw new TypeError("Migration range command changed operation");
         const result = await source.applyArtifactCommand(command);
         if (result.status !== "range") throw new Error("Migration source did not return an artifact range");
-        const bytes = Buffer.from(result.data, "base64");
-        const progress = await context.receiver.append(
-          ref,
-          offset,
-          bytes,
-          (_identity, operation) => runStorageMaintenanceStep(
-            self.options.storageMaintenance,
-            storageMaintenanceRequest(
-              "authority-checkpoint",
-              self.options.deviceId,
-              { transferId: origin.transferId, ref, offset },
-              { obligation: "pre-commit" },
-            ),
-            operation,
-          ),
-        );
-        offset = progress.receivedBytes;
+        bytes = Buffer.from(result.data, "base64");
       }
+      progress = await context.receiver.append(
+        ref, offset, bytes,
+        (_identity, operation) => runStorageMaintenanceStep(
+          this.options.storageMaintenance,
+          storageMaintenanceRequest(
+            "authority-checkpoint", this.options.deviceId,
+            { transferId: origin.transferId, ref, offset },
+            { obligation: "pre-commit" },
+          ),
+          operation,
+        ),
+      );
     }
-    const progress = await context.receiver.progress(ref);
-    if (progress.complete) return;
-    for await (const _ of chunks()) void _;
   }
 
   async #promote(
@@ -2076,7 +2072,7 @@ export class PlannedAnchorTransferTarget implements PlannedAnchorTransferTargetP
     let progress = await context.promotion.progress(ref);
     while (!progress.complete) {
       const offset = progress.receivedBytes;
-      const length = Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset);
+      const length = Math.max(1, Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset));
       const bytes = await runStorageMaintenanceStep(
         this.options.storageMaintenance,
         storageMaintenanceRequest(
@@ -2446,14 +2442,20 @@ export class PlannedAnchorTransferOwner {
       checkpoint,
     });
     const trust = await currentTrust(this.options.bootstrapStore);
-    const catalog = buildAuthorityCatalog({
-      state,
-      checkpoint,
+    const preparedCatalog = buildAuthorityCatalog({
+      transferId: state.identity.transferId,
+      sourceDeviceId: state.identity.sourceDeviceId,
+      targetDeviceId: state.identity.targetDeviceId,
+      sourceAnchorEpoch: state.identity.sourceAnchorEpoch,
+      source: checkpoint,
       streams: capture.streams,
       authorityRecords: capture.manifestRef,
       retainedArtifacts: capture.retainedArtifacts,
       pendingObligations: capture.pendingObligations,
-      trust,
+      trust: {
+        homeId: trust.homeId, trustEpoch: trust.trustEpoch, chainHead: trust.chainHead,
+        issuerDeviceId: trust.issuer.deviceId, issuerKeyId: trust.issuer.issuerKeyId,
+      },
     });
     if (
       canonicalize(capture.pendingObligations) !==
@@ -2461,7 +2463,7 @@ export class PlannedAnchorTransferOwner {
     ) {
       throw new Error("Migration pending obligations changed after accepted-work closure");
     }
-    const preparedCatalog = prepareAuthorityCatalog(catalog);
+    const catalog = preparedCatalog.catalog;
     if (preparedCatalog.bytes.byteLength > TRANSFER_HEADER_BYTES) {
       throw new Error("Migration authority catalog exceeds its fixed header budget");
     }
@@ -3323,7 +3325,7 @@ function uniqueRefs(refs: readonly ArtifactRef[]): readonly ArtifactRef[] {
     }
     unique.set(ref.digest, ref);
   }
-  return [...unique.values()].sort(compareRefs);
+  return [...unique.values()].sort(compareCanonicalValues);
 }
 
 function canonicalExport(value: PlannedAuthorityExport): string {
@@ -3425,7 +3427,6 @@ async function capturePlannedAuthority(input: {
   const retentionSnapshot = await input.retention.checkpointRetentionSnapshot();
   let cursor = await input.log.originCheckpoint();
   const pages: PlannedAuthorityExportPage[] = [];
-  const references = new Map<string, ArtifactRef>();
   const streams = new Map<string, CatalogStreamAccumulator>();
   const pending = new PendingObligationTracker();
   while (cursor.lsn < input.checkpoint.lsn) {
@@ -3474,13 +3475,6 @@ async function capturePlannedAuthority(input: {
     });
     for (const commit of page.commits) {
       pending.accept(commit);
-      for (const reference of collectArtifactRefs(commit.entries)) {
-        const existing = references.get(reference.digest);
-        if (existing && existing.bytes !== reference.bytes) {
-          throw new TypeError("Frozen authority contains a conflicting artifact identity");
-        }
-        references.set(reference.digest, reference);
-      }
       for (const entry of commit.entries) {
         const current = streams.get(entry.stream);
         streams.set(entry.stream, {
@@ -3504,10 +3498,11 @@ async function capturePlannedAuthority(input: {
   ) {
     throw new Error("Migration export did not end at its frozen authority checkpoint");
   }
-  const retained = await input.retention.retainedAtCheckpoint(
-    retentionSnapshot,
-    [...references.values()],
-  );
+  const candidates = await input.log.retainedArtifactReferences();
+  if (canonicalize(await input.log.checkpoint()) !== canonicalize(input.checkpoint)) {
+    throw new Error("Migration source changed while resolving retained references");
+  }
+  const retained = await input.retention.retainedAtCheckpoint(retentionSnapshot, candidates);
   if (retained.status !== "current") {
     throw new Error("Migration retention projection changed while freezing authority");
   }
@@ -3719,39 +3714,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function buildAuthorityCatalog(input: {
-  readonly state: PlannedAnchorTransferState;
-  readonly checkpoint: DurableLogCheckpoint;
-  readonly streams: readonly CatalogStreamAccumulator[];
-  readonly authorityRecords: ArtifactRef;
-  readonly retainedArtifacts: readonly ArtifactRef[];
-  readonly pendingObligations: AuthorityCatalog["pendingObligations"];
-  readonly trust: TrustProjection;
-}): AuthorityCatalog {
+/** 两种移交都按 AuthorityCatalog 的顺序构造新目录，原检查点及接收到的签名目录不重排。 */
+export function buildAuthorityCatalog(input: Omit<AuthorityCatalog, "v" | "coverage">) {
   return prepareAuthorityCatalog({
+    ...input,
     v: 1,
-    transferId: input.state.identity.transferId,
-    sourceDeviceId: input.state.identity.sourceDeviceId,
-    targetDeviceId: input.state.identity.targetDeviceId,
-    sourceAnchorEpoch: input.state.identity.sourceAnchorEpoch,
-    source: input.checkpoint,
-    trust: {
-      homeId: input.trust.homeId,
-      trustEpoch: input.trust.trustEpoch,
-      chainHead: input.trust.chainHead,
-      issuerDeviceId: input.trust.issuer.deviceId,
-      issuerKeyId: input.trust.issuer.issuerKeyId,
-    },
     coverage: [
       "conversation-authority", "conversation-content", "execution-assets",
       "global-authority", "pending-obligations", "trust-and-anchor",
     ],
-    streams: [...input.streams].sort((left, right) =>
-      left.stream.localeCompare(right.stream, "en-US")),
-    authorityRecords: input.authorityRecords,
-    retainedArtifacts: input.retainedArtifacts,
-    pendingObligations: input.pendingObligations,
-  }).catalog;
+    streams: [...input.streams].sort((left, right) => compareCanonicalStrings(left.stream, right.stream)),
+    retainedArtifacts: [...input.retainedArtifacts].sort(compareCanonicalValues),
+    pendingObligations: [...input.pendingObligations].sort(compareCanonicalValues),
+  });
 }
 
 function assertExportBinding(
@@ -3776,7 +3751,7 @@ function assertExportBinding(
   }
 }
 
-function compareRefs(left: ArtifactRef, right: ArtifactRef): number {
+function compareCanonicalValues(left: unknown, right: unknown): number {
   return compareCanonicalStrings(canonicalize(left), canonicalize(right));
 }
 

@@ -230,7 +230,7 @@ export class DisasterRecoveryTransferJournal {
 
 export interface DisasterRecoveryInstallAuthorityPort
   extends DisasterRecoveryAuthorityProjectionPort {
-  checkpoint?: import("@zhixing-ai/core/authority").AuthorityCommitLog["checkpoint"];
+  checkpoint: import("@zhixing-ai/core/authority").AuthorityCommitLog["checkpoint"];
   installPlannedAnchorPrefix<Body>(
     input: PlannedAnchorPrefixInstallation<Body>,
   ): Promise<CommitEnvelope<Body>>;
@@ -882,6 +882,8 @@ export class DisasterRecoveryTarget {
     readonly trustRecord: HomeTrustRecord;
     readonly installation: DisasterRecoveryInstallation;
   }> {
+    // 先固定待替换的本机日志头，避免并发重放把已安装的新一代当成原件保全。
+    const expectedTargetHead = await this.options.authorityLog.checkpoint();
     let installed = await loadCurrentDisasterRecoveryInstallation(this.options.authorityLog);
     if (installed) {
       if (
@@ -905,8 +907,14 @@ export class DisasterRecoveryTarget {
         canonicalize(stored.authorityRecords.source) !==
         canonicalize(input.decision.installation.sourceHead)
       ) throw new Error("Disaster authority source differs from its install decision");
-      await this.#preserveLiveRestorePoint(input.transferId);
+      await this.options.staging.preserveLiveRestorePoint({
+        transferId: input.transferId,
+        authorityLog: this.options.authorityLog,
+        expectedCheckpoint: expectedTargetHead,
+        now: this.options.now,
+      });
       await this.options.authorityLog.installPlannedAnchorPrefix({
+        expectedTargetHead,
         source: disasterAuthorityEnvelopes(input.context.artifacts, stored.authorityRecords),
         sourceHead: input.decision.installation.sourceHead,
         installationEntries: input.decision.installationEntries,
@@ -990,7 +998,7 @@ export class DisasterRecoveryTarget {
     while (!progress.complete) {
       if (signal?.aborted) throw signal.reason ?? new Error("Disaster recovery was cancelled");
       const offset = progress.receivedBytes;
-      const length = Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset);
+      const length = Math.max(1, Math.min(TRANSFER_CHUNK_BYTES, ref.bytes - offset));
       const bytes = await runStorageMaintenanceStep(
         this.options.storageMaintenance,
         storageMaintenanceRequest(
@@ -1017,23 +1025,6 @@ export class DisasterRecoveryTarget {
         ),
       );
     }
-  }
-
-  async #preserveLiveRestorePoint(transferId: string): Promise<void> {
-    const log = this.options.authorityLog;
-    if (!this.options.staging.preserveLiveRestorePoint || !log.checkpoint) {
-      return;
-    }
-    await this.options.staging.preserveLiveRestorePoint({
-      transferId,
-      authorityLog: {
-        checkpoint: log.checkpoint.bind(log),
-        originCheckpoint: log.originCheckpoint.bind(log),
-        rebuildProjection: log.rebuildProjection.bind(log),
-      },
-      sharedArtifacts: this.options.sharedArtifacts,
-      ...(this.options.now ? { now: this.options.now } : {}),
-    });
   }
 
   async #context(

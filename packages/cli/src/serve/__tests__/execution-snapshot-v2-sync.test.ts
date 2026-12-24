@@ -391,6 +391,7 @@ describe("ExecutionAssetSnapshotV2 sync, resume, fallback & cleanup", () => {
       openTarget() {
         throw new Error("unused");
       },
+      async preserveLiveRestorePoint() { throw new Error("unused"); },
       async cleanupPostInstall() {},
       async cleanupCurrentDevice() {},
       async close() {},

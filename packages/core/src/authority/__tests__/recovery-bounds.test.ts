@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import path from "node:path";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { canonicalize } from "../../protocol/index.js";
 import { FileArtifactStore } from "../artifact-store.js";
 import { FileAuthorityCommitLog } from "../commit-log.js";
 import { AuthorityCacheIntegrity } from "../startup-proofs.js";
@@ -83,6 +84,12 @@ it("resets every current version before installing a WAL and changes the identit
   const oldWal = await readFile(target.logPath);
   const input = () => ({ source: (async function* () { yield* records; })(), sourceHead,
     installationEntries: [{ stream: "job:installation", body: { installed: true } }], candidateReferences: [] });
+  for (const changed of [{ logId: sourceHead.logId }, { prefixDigest: sourceHead.prefixDigest },
+    { frameEndOffset: oldHead.frameEndOffset + 1 }, { lsn: oldHead.lsn - 1 }]) {
+    await expect(target.installPlannedAnchorPrefix({ ...input(), expectedTargetHead: { ...oldHead, ...changed } }))
+      .rejects.toThrow("Target authority changed");
+    expect(await readFile(target.logPath)).toEqual(oldWal);
+  }
   const reset = vi.spyOn(FileDurableProjectionIndex.prototype, "reset");
   reset.mockRejectedValueOnce(new Error("injected prepublication cache failure"));
   await expect(target.installPlannedAnchorPrefix(input())).rejects.toThrow("prepublication cache failure");
@@ -97,15 +104,46 @@ it("resets every current version before installing a WAL and changes the identit
     }
     return original.apply(this, args);
   });
-  await target.installPlannedAnchorPrefix(input());
+  await target.installPlannedAnchorPrefix({ ...input(), expectedTargetHead: oldHead });
   beforePublication.mockRestore();
   expect(versions.sort()).toEqual([2, 7]);
   expect((await target.checkpoint()).logId).toBe(oldHead.logId);
   expect(target.sourceIdentity()).not.toBe(oldIdentity);
   expect(await first.get("last")).toBe(1);
   expect(await second.get("last")).toBe(1);
-  const installed = await target.installPlannedAnchorPrefix(input());
+  const installed = await target.installPlannedAnchorPrefix({ ...input(), expectedTargetHead: oldHead });
   expect(installed.lsn).toBe(2);
+}, 60_000);
+
+it("rejects an undeclared registered dependency even if the target already holds its bytes", async () => {
+  const source = open(await createTempDir("prefix-dependency-source"));
+  const target = open(await createTempDir("prefix-dependency-target"));
+  const bytes = Buffer.from("required checkpoint chunk");
+  const chunk = await source.artifactStore.put(bytes);
+  const checkpointId = "01J000000000000000000000B1";
+  const envelope = Buffer.from(canonicalize({ v: 1, checkpointId, chunks: [{ ...chunk, seq: 0 }] }));
+  const envelopeRef = await source.artifactStore.put(envelope);
+  await source.append([{ stream: "checkpoint", body: { t: "checkpoint-created", checkpointId, envelopeRef } }]);
+  const sourceHead = await source.checkpoint();
+  const sourceRecords = await source.readAll();
+  await target.artifactStore.put(envelope);
+  await target.artifactStore.put(bytes);
+  await target.append([{ stream: "control", body: { old: true } }]);
+  const before = await target.checkpoint();
+  const install = (complete: boolean) => target.installPlannedAnchorPrefix({
+    sourceHead, source: (async function* () { yield* sourceRecords; })(),
+    installationEntries: [{ stream: "job:installation", body: { installed: true } }],
+    candidateReferences: complete ? [envelopeRef, chunk] : [envelopeRef],
+  });
+  await expect(install(false)).rejects.toThrow("undeclared artifact reference");
+  expect(await target.checkpoint()).toEqual(before);
+  await writeFile(target.artifactStore.pathFor(chunk), Buffer.alloc(bytes.length));
+  await expect(install(true)).rejects.toMatchObject({ code: "artifact-corrupt" });
+  expect(await target.checkpoint()).toEqual(before);
+  await writeFile(target.artifactStore.pathFor(chunk), bytes);
+  await install(true);
+  expect(await target.retainedArtifactReferences([chunk])).toEqual([chunk]);
+  expect((await readdir(target.rootDir)).some(name => name.startsWith(".authority-planned-"))).toBe(false);
 }, 60_000);
 
 it("releases the physical WAL lock between candidate pages even when ordinary operations retain their lock session", async () => {

@@ -9,6 +9,7 @@ import type {
   ArtifactReceiveProgress,
   ArtifactStore,
   AuthorityCommitLog,
+  DurableLogCheckpoint,
   IdentifiedPhysicalStepRunner,
   ProjectionReplayOptions,
   ProjectionReducer,
@@ -122,10 +123,10 @@ export interface DisasterRecoveryStagingArea {
   openTarget(input: Readonly<{
     sharedArtifacts: ArtifactStore;
   }>): DisasterRecoveryTargetStaging;
-  preserveLiveRestorePoint?(input: Readonly<{
+  preserveLiveRestorePoint(input: Readonly<{
     transferId: string;
-    authorityLog: Pick<AuthorityCommitLog, "checkpoint" | "originCheckpoint" | "rebuildProjection">;
-    sharedArtifacts: ArtifactStore;
+    authorityLog: Pick<AuthorityCommitLog, "checkpoint">;
+    expectedCheckpoint: DurableLogCheckpoint;
     now?: () => number;
   }>): Promise<void>;
   cleanupPostInstall(transferId: string): Promise<void>;

@@ -665,11 +665,23 @@ describe("planned anchor transfer prepared phase", {
     const fixture = await createFixture();
     const retainedBytes = Buffer.from("shared-retained-authority", "utf8");
     const retainedRef = await fixture.sourceStore.artifactStore().put(retainedBytes);
+    const source = fixture.sourceStore.artifactStore();
+    const chunk = await source.put(Buffer.from("checkpoint chunk"));
+    const empty = await source.put(Buffer.alloc(0));
+    const checkpointId = "01J000000000000000000000B1";
+    const envelopeRef = await source.put(Buffer.from(canonicalize({ v: 1, checkpointId, chunks: [{ ...chunk, seq: 0 }] })));
+    const expired = await source.put(Buffer.from("released before migration"));
+    await fixture.sourceStore.authorityLog().append<unknown>([
+      { stream: "checkpoint", body: { t: "checkpoint-created", checkpointId, envelopeRef, purpose: { kind: "periodic" } } },
+      { stream: "run:deleted", body: { t: "admitted", attachments: [expired] } },
+      { stream: "run:deleted", body: { t: "session-lifecycle", mutation: "delete" } },
+    ]);
+    await source.delete(expired);
     await fixture.targetStore.artifactStore().put(retainedBytes);
     await fixture.sourceStore.authorityLog().append([
       {
         stream: "control",
-        body: { t: "test-authority-base", value: "preserved", retainedRef },
+        body: { t: "test-authority-base", value: "preserved", retainedRef, empty },
       },
     ]);
     await fixture.owner.prepare({
@@ -705,6 +717,10 @@ describe("planned anchor transfer prepared phase", {
     expect(await fixture.targetStore.artifactStore().has(imported.checkpoint!)).toBe(true);
     expect(await fixture.targetStore.artifactStore().has(imported.catalogRef!)).toBe(true);
     expect(imported.catalog?.retainedArtifacts).toContainEqual(retainedRef);
+    expect(imported.catalog?.retainedArtifacts).toContainEqual(chunk);
+    expect(imported.catalog?.retainedArtifacts).not.toContainEqual(expired);
+    expect(await fixture.targetStore.artifactStore().get(chunk)).toEqual(Buffer.from("checkpoint chunk"));
+    expect(await fixture.targetStore.artifactStore().get(empty)).toEqual(Buffer.alloc(0));
     expect(await fixture.targetStore.artifactStore().has(retainedRef)).toBe(true);
     expect((await fixture.targetStore.authorityLog().readStream("control"))
       .some((entry) => (entry.body as { t?: string }).t === "test-authority-base"))

@@ -233,6 +233,8 @@ export interface FileAuthorityCommitLogOptions {
 }
 
 export interface PlannedAnchorPrefixInstallation<Body> {
+  /** 调用方已保全的本机日志头。发布新前缀前在同一写锁内确认未覆盖后续提交。 */
+  readonly expectedTargetHead?: DurableLogCheckpoint;
   readonly source: AsyncIterable<CommitEnvelope<Body>>;
   readonly sourceHead: DurableLogCheckpoint;
   readonly installationEntries: readonly LogicalRecord<Body>[];
@@ -795,7 +797,7 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
       }
 
       let replay: CommitEnvelope<Body> | undefined;
-      await this.#readAndRecover((envelope) => {
+      const targetLsn = await this.#readAndRecover((envelope) => {
         if (
           envelope.lsn === input.sourceHead.lsn + 1 &&
           canonicalize(envelope.entries) === canonicalize(installationEntries)
@@ -804,19 +806,22 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
         }
       });
       if (replay) return replay;
+      if (input.expectedTargetHead && !sameDurableCheckpoint(this.#durableCheckpoint(targetLsn), input.expectedTargetHead)) {
+        throw new Error("Target authority changed after restore point preservation");
+      }
 
       const logId = this.#requireLogId();
-      const temporaryPath = path.join(
-        this.rootDir,
-        `.authority-planned-${randomBytes(8).toString("hex")}.tmp`,
-      );
-      const target = await open(temporaryPath, "wx", 0o600);
+      const staging = path.join(this.rootDir, `.authority-planned-${randomBytes(8).toString("hex")}.tmp`);
+      await mkdir(staging, { mode: 0o700 });
+      const temporaryPath = path.join(staging, "authority.log");
+      let target: FileHandle | undefined;
       let sourcePrefix = emptyLogPrefix(input.sourceHead.logId);
       let targetPrefix = emptyLogPrefix(logId);
       let lastLsn = 0;
       let frameEndOffset = AUTHORITY_WAL_FILE_HEADER_BYTES;
       const installedPhysicalHash = createHash("sha256");
       try {
+        target = await open(temporaryPath, "wx", 0o600);
         await target.writeFile(encodeAuthorityWalFileHeader(
           Buffer.from(logId, "base64url"),
         ));
@@ -830,10 +835,6 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
               "Planned anchor source prefix is not contiguous",
             );
           }
-          assertTransactionReferencesProtected(
-            collectRetainedArtifactRefs(envelope.entries),
-            protectedReferences,
-          );
           sourcePrefix = advanceProjectionPrefix(
             input.sourceHead.logId,
             sourcePrefix,
@@ -863,10 +864,6 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
           this.#clock(),
           installationEntries,
         );
-        assertTransactionReferencesProtected(
-          collectRetainedArtifactRefs(installation.entries),
-          protectedReferences,
-        );
         targetPrefix = advanceProjectionPrefix(logId, targetPrefix, installation);
         const installationFrame = encodeAuthorityWalFrame(
           Buffer.from(canonicalize(installation), "utf8"),
@@ -879,12 +876,25 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
         const installedMetadata = await readWalVersion(target);
         await target.close();
 
+        const installedHead = { logId, lsn: installation.lsn, frameEndOffset, prefixDigest: targetPrefix };
+        // 以整段安装后的重放结果判定保留集。逐条查历史会要求已释放的叶，又漏掉外置根中的依赖。
+        const candidate = new FileAuthorityCommitLog(staging, new FileArtifactStore(this.artifactStore.rootDir), {
+          readOnly: true, owner: false,
+        });
+        try {
+          if (!sameDurableCheckpoint(await candidate.checkpoint(), installedHead)) {
+            throw new AuthorityStorageError("commit-log-corrupt", "Staged authority differs from the intended prefix");
+          }
+          assertTransactionReferencesProtected(await candidate.retainedArtifactReferences(), protectedReferences);
+        } finally {
+          await candidate.stopStorageMaintenance();
+        }
+
         // Prepare every fallible derived reset before publishing the new fact.
         // If admission/reset fails, the old WAL remains authoritative and these
         // empty projections can recover from it. A committed install is never
         // reported as uncommitted just because a derived cache is unavailable.
         const origin = this.#durableCheckpoint(0);
-        const installedHead = { logId, lsn: installation.lsn, frameEndOffset, prefixDigest: targetPrefix };
         for (const projection of this.#durableProjections.values()) {
           await projection.state.reset({ authority: origin }, { authority: installedHead });
           delete projection.synchronized;
@@ -905,10 +915,9 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
           modifiedAt: undefined, changedAt: undefined, physicalHash: installedPhysicalHash };
         await syncDirectory(this.rootDir);
         return installation;
-      } catch (error) {
-        await target.close().catch(() => undefined);
-        await unlink(temporaryPath).catch(() => undefined);
-        throw error;
+      } finally {
+        await target?.close().catch(() => undefined);
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined);
       }
     });
     return candidateReferences.length === 0

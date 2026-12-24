@@ -21,7 +21,6 @@ import {
 } from "@zhixing-ai/core/resources";
 import {
   canonicalize,
-  prepareAuthorityCatalog,
   protocolDigest,
 } from "@zhixing-ai/core/protocol";
 import type {
@@ -40,17 +39,8 @@ import {
   replayTrustChain,
   type TrustProjection,
 } from "@zhixing-ai/mesh/trust-chain";
-import { PendingObligationTracker } from "./planned-anchor-transfer.js";
+import { buildAuthorityCatalog, PendingObligationTracker } from "./planned-anchor-transfer.js";
 import type { DisasterRecoveryStagingReceiver } from "./disaster-recovery-staging.js";
-
-const COVERAGE: AuthorityCatalog["coverage"] = Object.freeze([
-  "conversation-authority",
-  "conversation-content",
-  "execution-assets",
-  "global-authority",
-  "pending-obligations",
-  "trust-and-anchor",
-]);
 
 export interface DisasterAuthorityRecordSet {
   readonly v: 1;
@@ -322,8 +312,7 @@ export async function buildDisasterRecoveryCatalog(input: {
   });
   const authorityBytes = Buffer.from(canonicalize(authorityRecords), "utf8");
   const authorityRecordsRef = await input.privateArtifacts.put(authorityBytes);
-  const prepared = prepareAuthorityCatalog({
-    v: 1,
+  const prepared = buildAuthorityCatalog({
     transferId: input.transferId,
     sourceDeviceId: input.payload.issuer.deviceId,
     targetDeviceId: input.targetDeviceId,
@@ -336,9 +325,7 @@ export async function buildDisasterRecoveryCatalog(input: {
       issuerDeviceId: input.baseline.issuer.deviceId,
       issuerKeyId: input.baseline.issuer.issuerKeyId,
     },
-    coverage: COVERAGE,
-    streams: [...streams.values()].sort((left, right) =>
-      left.stream.localeCompare(right.stream, "en-US")),
+    streams: [...streams.values()],
     authorityRecords: authorityRecordsRef,
     retainedArtifacts: [...input.payload.retainedArtifacts.entries],
     pendingObligations: pending.snapshot(),

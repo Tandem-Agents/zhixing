@@ -1459,7 +1459,7 @@
     },
     {
       "kind": "import",
-      "references": 402,
+      "references": 403,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },
@@ -1543,7 +1543,7 @@
     },
     {
       "kind": "type-import",
-      "references": 291,
+      "references": 290,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },
