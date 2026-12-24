@@ -44,7 +44,7 @@ import {
 } from "./access.js";
 import { configureLogs } from "./configuration.js";
 import { createTaskTool, bindTask } from "../../../orchestrator/src/tools/task.js";
-import { createToolSecurity } from "../../../orchestrator/src/security/secure-executor.js";
+import { createToolSecurity, type ToolSecurityOptions } from "../../../orchestrator/src/security/secure-executor.js";
 import { runContextStorage } from "../../../orchestrator/src/runtime/run-context.js";
 import {
   BoundaryRegistry,
@@ -161,6 +161,22 @@ async function fixture(overrides: Partial<LogPolicy> = {}) {
     scoped,
   };
 }
+function logSecurityOptions(tools: ToolDefinition[]): ToolSecurityOptions {
+  return {
+    pipeline: new SecurityPipeline({
+      sessionType: "ci",
+      toolBoundaryRegistry: BoundaryRegistry.fromTools(tools),
+    }),
+    securityApproval: {
+      contextId: { kind: "main" },
+      persistentApprovals: false,
+      recordApproval: async () => ({ kind: "recorded" }),
+    },
+    broker: new ConfirmationBroker(),
+    originalExecute: (tool, input, context) => tool.call(input, context),
+  };
+}
+
 function wire(
   api: ReturnType<typeof createLocalLogProductApi>,
   loopback = true,
@@ -312,17 +328,7 @@ describe("unified native log access", () => {
         ),
       );
     const tools = createLogQueryTools(f.access.api, () => LOCAL_LOG_OWNER);
-    const execute = invokeWithPolicy({
-      pipeline: new SecurityPipeline({
-        sessionType: "ci",
-        toolBoundaryRegistry: BoundaryRegistry.fromTools(tools),
-      }),
-      securityApproval: {
-        contextId: { kind: "main" },
-        recordApproval: () => ({ kind: "recorded" }),
-      },
-      originalExecute: (tool, input, context) => tool.call(input, context),
-    });
+    const execute = invokeWithPolicy(logSecurityOptions(tools));
     const result = await execute(tools[0]!, {}, { workingDirectory: f.home });
     expect(result.isError).not.toBe(true);
     expect(Buffer.byteLength(result.content as string)).toBeGreaterThan(
@@ -365,11 +371,13 @@ describe("unified native log access", () => {
       f.access.api,
       () => LOCAL_LOG_OWNER,
     );
+    let unauthorizedReads = 0;
     const dangerous: ToolDefinition = {
       name: "read",
       description: "read file",
       inputSchema: { type: "object" },
       call: async () => {
+        unauthorizedReads++;
         throw Error("must not execute");
       },
     };
@@ -380,16 +388,9 @@ describe("unified native log access", () => {
       { text: "finished" }, { text: "main done" },
     ]);
 
-    const securityApproval = {
-      contextId: { kind: "main" as const },
-      recordApproval: () => ({ kind: "recorded" as const }),
-    };
     const env = { workspace: f.home, childToolNames: ["read", "log_search", "log_read"], riskMaxTokens: 1_000_000 };
     const task = createTaskTool(env);
-    const security = createToolSecurity({
-      pipeline: new SecurityPipeline({ sessionType: "ci", toolBoundaryRegistry: BoundaryRegistry.fromTools([...parentTools,task]) }),
-      securityApproval, broker: new ConfirmationBroker(), originalExecute: (tool,args,ctx) => tool.call(args,ctx),
-    });
+    const security = createToolSecurity(logSecurityOptions([...parentTools, task]));
     const run = {
       bus: createEventBus<AgentEventMap>({ lineage: "main" }),
       lineage: "main",
@@ -406,10 +407,16 @@ describe("unified native log access", () => {
       "log_read",
       "log_search",
     ]);
-    const history = JSON.stringify(provider.calls.at(-2)!.messages);
-    expect(history).toContain("conversation:a");
-    expect(history).not.toContain("conversation:b");
-    expect(history).toContain("read");
+    const history = provider.calls.at(-2)!.messages;
+    const results = history
+      .flatMap(message => message.content)
+      .filter(block => block.type === "tool_result");
+    expect(results).toMatchObject([
+      { toolUseId: "query", content: expect.stringContaining("conversation:a") },
+      { toolUseId: "escape", isError: true },
+    ]);
+    expect(JSON.stringify(history)).not.toContain("conversation:b");
+    expect(unauthorizedReads).toBe(0);
     const absent = await runContextStorage.run(
       { ...run, conversationId: undefined },
       () =>
@@ -427,26 +434,22 @@ describe("unified native log access", () => {
 
   it("Security enforces object provenance and a live ceiling again at the effect boundary", async () => {
     const f = await fixture();
-    const tools = createLogQueryTools(f.access.api, () => LOCAL_LOG_OWNER);
+    const effects: string[] = [];
+    const tools = createLogQueryTools({
+      query(operation, input) {
+        effects.push(operation.identity);
+        return f.access.api.query(operation, input);
+      },
+    }, () => LOCAL_LOG_OWNER);
     const allowed = tools[0]!;
-    let executed = 0,
-      active = true,
-      admissionCount = 0;
+    let active = true, admissions = 0;
+    let revokeAt: "inspection" | "call" | "start" | undefined;
     const execute = invokeWithPolicy({
-      pipeline: new SecurityPipeline({
-        sessionType: "ci",
-        toolBoundaryRegistry: BoundaryRegistry.fromTools(tools),
-      }),
-      securityApproval: {
-        contextId: { kind: "main" },
-        recordApproval: () => ({ kind: "recorded" }),
-      },
-      originalExecute: async () => {
-        executed++;
-        return { content: "effect" };
-      },
+      ...logSecurityOptions(tools),
       authorizeToolExecution: async () => {
-        if (++admissionCount === 2) active = false;
+        admissions++;
+        if ((revokeAt === "inspection" && admissions === 2) ||
+            (revokeAt === "call" && admissions === 3)) active = false;
         return [];
       },
     });
@@ -458,26 +461,46 @@ describe("unified native log access", () => {
         Object.freeze({ permits: () => active }),
       ),
     };
+    const invoke = (tool: ToolDefinition) => runContextStorage.run(run, () =>
+      execute(tool, {}, {
+        workingDirectory: f.home,
+        atStart: revokeAt === "start" ? enter => {
+          active = false;
+          return enter();
+        } : undefined,
+      }),
+    );
     for (const name of ["read", "bash", "mcp__escape", "Task", "log_search"]) {
       const spoof = {
         ...allowed,
         name,
-        call: async () => ({ content: "escape" }),
+        call: async () => {
+          effects.push(name);
+          return { content: "escape" };
+        },
       };
-      await expect(
-        runContextStorage.run(run, () =>
-          execute(spoof, {}, { workingDirectory: f.home }),
-        ),
-      ).rejects.toThrow("受限运行");
+      await expect(invoke(spoof)).rejects.toThrow("受限运行");
     }
-    expect(admissionCount).toBe(0);
-    await expect(
-      runContextStorage.run(run, () =>
-        execute(allowed, {}, { workingDirectory: f.home }),
-      ),
-    ).rejects.toThrow("受限运行");
-    expect(admissionCount).toBe(2);
-    expect(executed).toBe(0);
+    expect(admissions).toBe(0);
+    expect(effects).toEqual([]);
+
+    // Two inspections precede the queued tool's own authorization and start.
+    for (const phase of ["inspection", "call", "start"] as const) {
+      revokeAt = phase;
+      active = true;
+      admissions = 0;
+      await expect(invoke(allowed), phase).rejects.toThrow("受限运行");
+      expect(admissions, phase).toBe(3);
+      expect(effects, phase).toEqual([]);
+    }
+    revokeAt = undefined;
+    active = true;
+    admissions = 0;
+    const result = await invoke(allowed);
+    expect(result.isError).not.toBe(true);
+    expect(JSON.parse(result.content).records).toMatchObject([{ id: f.records[0]!.record.id }]);
+    expect(admissions).toBe(3);
+    expect(effects).toEqual([LOG_SEARCH.identity]);
   }, 30_000);
 
   it("uses authenticated JSON-RPC and the same query/policy application; no query self-grant", async () => {

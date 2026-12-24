@@ -20,6 +20,9 @@ import {
   FileArtifactStore,
   FileAuthorityCommitLog,
 } from "@zhixing-ai/core/authority";
+import { encodeSkillPackageArchive } from "@zhixing-ai/core/skills/archive";
+import { SkillCatalogLoadApplicationService } from "@zhixing-ai/core/skills/catalog";
+import { AnchorSkillGlobalStateAdapter } from "@zhixing-ai/core/skills/global-state";
 import { isLocalConversationId, localConversationId } from "@zhixing-ai/core/conversation";
 import type {
   AssignmentGlobalQueryPort,
@@ -809,20 +812,32 @@ describe("Wave 5.3 integration invariants", () => {
         localDeviceId: targetIdentity.deviceId,
       });
 
-      // Populate LIVE target authority with BOTH contentRef AND packageRef artifacts prior to recovery
-      const contentRef = await targetStore.artifactStore().put(Buffer.from("live-skill-markdown-bytes", "utf8"));
-      const packageRef = await targetStore.artifactStore().put(Buffer.from("live-skill-archive-bytes", "utf8"));
-      await targetStore.authorityLog().append([
-        {
-          stream: "control",
-          body: {
-            t: "skill-create-v2",
-            skillId: "live-skill",
-            contentRef,
-            packageRef,
-          },
-        },
+      const skill = "live-skill";
+      const text = "---\nname: live-skill\ndescription: original\n---\noriginal body\n";
+      const archive = encodeSkillPackageArchive([
+        { path: "SKILL.md", content: text },
+        ...Array.from({ length: 63 }, (_, index) => ({
+          path: `a/b/c/d/e/member-${index + 1}.md`, content: `original resource ${index + 1}`,
+        })),
       ]);
+      const contentRef = await targetStore.artifactStore().put(Buffer.from(text));
+      const packageRef = await targetStore.artifactStore().put(archive.bytes);
+      const skillContext = (requestId: string) => ({
+        principal: { kind: "host" as const, component: "restore-point-test" },
+        requestId,
+        authority: { domain: "global" as const, anchorEpoch: 1 },
+        deadlineAt: "2026-08-10T02:00:00.000Z",
+      });
+      const live = targetStore.authorityLog();
+      const skillState = new AnchorSkillGlobalStateAdapter({ log: live, anchorEpoch: 1, clock: () => AT });
+      await skillState.mutate({
+        kind: "skill-create-v2",
+        mode: "work",
+        record: {
+          name: skill, description: "original", content: contentRef, packageRef,
+          visibility: { modelAutoIndex: true, userSlashCommand: true },
+        },
+      }, skillContext("create-live-skill"));
 
       await sourceStore.authorityLog().append([
         {
@@ -932,7 +947,14 @@ describe("Wave 5.3 integration invariants", () => {
         });
 
         await target.prepareAndImport({ prepare, checkpoint, recoveryRoot, trustEvidence });
+        const oldHead = await live.checkpoint();
+        const oldWal = await readFile(live.logPath);
+        const oldEnvelopes = await live.readAll();
         await target.commit({ transferId, recoveryRoot });
+        expect(await live.checkpoint()).not.toEqual(oldHead);
+        await staging.close();
+        await targetStore.stopStorageMaintenance();
+        await rm(path.join(targetRoot, "distributed-runtime"), { recursive: true, force: true });
 
         const preservedDir = path.join(restorePointsDir, transferId);
         const manifest = JSON.parse(await readFile(path.join(preservedDir, "restore-point.json"), "utf8")) as {
@@ -950,12 +972,36 @@ describe("Wave 5.3 integration invariants", () => {
         expect((await stat(path.join(preservedDir, "authority-envelopes.json"))).isFile()).toBe(true);
 
         const restoredArtifacts = new FileArtifactStore(path.join(preservedDir, "artifacts"));
-        const preservedContent = Buffer.from(await restoredArtifacts.get(contentRef)).toString("utf8");
-        const preservedPackage = Buffer.from(await restoredArtifacts.get(packageRef)).toString("utf8");
-        expect(preservedContent).toBe("live-skill-markdown-bytes");
-        expect(preservedPackage).toBe("live-skill-archive-bytes");
+        expect(Buffer.from(await restoredArtifacts.get(contentRef)).toString("utf8")).toBe(text);
+        expect(Buffer.from(await restoredArtifacts.get(packageRef))).toEqual(Buffer.from(archive.bytes));
+        expect(await readFile(path.join(preservedDir, "authority.log"))).toEqual(oldWal);
+        expect(JSON.parse(await readFile(path.join(preservedDir, "authority-envelopes.json"), "utf8")))
+          .toEqual(oldEnvelopes);
+        expect(manifest.artifacts).toEqual(expect.arrayContaining([contentRef, packageRef]));
+
+        const cold = new FileAuthorityCommitLog(preservedDir, restoredArtifacts, { readOnly: true, owner: false });
+        try {
+          expect(await cold.checkpoint()).toEqual(oldHead);
+          expect(await cold.readAll()).toEqual(oldEnvelopes);
+          const catalog = new AnchorSkillGlobalStateAdapter({ log: cold, anchorEpoch: 1, clock: () => AT });
+          const loader = new SkillCatalogLoadApplicationService({
+            async readScope(skillId) {
+              const result = await catalog.read({ kind: "skill-get-v2", skillId }, skillContext("recover-live-skill"));
+              return { kind: "assignment", entry: result.kind === "skill-get-v2" ? result.entry : null,
+                overlay: [], issuedAt: AT };
+            },
+            readContent: async (ref) => Buffer.from(await restoredArtifacts.get(ref)).toString("utf8"),
+            readByteRange: (ref, offset, length) => restoredArtifacts.readRange(ref, offset, length),
+            stageUsage: async () => {},
+          });
+          expect(await loader.readPackage({
+            id: `user:${skill}`, resource: "a/b/c/d/e/member-63.md", expectedVersion: archive.packageVersion,
+          })).toMatchObject({ content: "original resource 63", eof: true });
+        } finally {
+          await cold.stopStorageMaintenance();
+        }
       } finally {
-        await staging.close();
+        await Promise.all([staging.close(), sourceStore.stopStorageMaintenance(), targetStore.stopStorageMaintenance()]);
       }
     } finally {
       await rm(tempDir, { recursive: true, force: true });
