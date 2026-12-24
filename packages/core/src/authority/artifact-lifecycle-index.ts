@@ -30,9 +30,7 @@ import {
   type StorageMaintenanceGovernorPort,
 } from "../resources/index.js";
 import {
-  classifyRegisteredArtifactReferences,
-  classifyRetainedRecordReferences,
-  collectRegisteredArtifactRoots,
+  resolveRetainedRecord,
   deletedConversationOf,
 } from "./artifact-retention.js";
 import {
@@ -1585,7 +1583,7 @@ export class ArtifactLifecycleIndex {
           );
         }
         for (const envelope of page.commits) {
-          await this.#applyEnvelope(source.id, envelope, buffer);
+          await this.#applyEnvelope(source, envelope, buffer);
         }
         // Pure authority replay is reconstructible. Coalesce a short suffix
         // in the bounded overlay, but checkpoint at least each source page so
@@ -1629,7 +1627,7 @@ export class ArtifactLifecycleIndex {
   }
 
   async #applyEnvelope(
-    logId: string,
+    source: LifecycleSource,
     envelope: CommitEnvelope<JsonValue>,
     buffer: MutationBuffer,
   ): Promise<void> {
@@ -1658,7 +1656,7 @@ export class ArtifactLifecycleIndex {
           );
         }
       }
-      const factId = lifecycleFactId(logId, envelope.lsn, entryIndex);
+      const factId = lifecycleFactId(source.id, envelope.lsn, entryIndex);
       const deadOwner = deletedConversationOf(entry);
       if (deadOwner !== undefined) {
         await this.#recordDeadOwner(
@@ -1666,7 +1664,7 @@ export class ArtifactLifecycleIndex {
           buffer,
         );
       }
-      const classified = classifyRetainedRecordReferences(entry);
+      const classified = await source.log[resolveRetainedRecord](entry, envelope.lsn, this.#artifacts);
       for (const ref of classified.unconditional) {
         await this.#recordUnconditional(ref, factId, buffer);
       }
@@ -1677,23 +1675,6 @@ export class ArtifactLifecycleIndex {
           factId,
           buffer,
         );
-      }
-      for (const root of collectRegisteredArtifactRoots([entry])) {
-        const resolved = classifyRegisteredArtifactReferences(
-          root,
-          await this.#artifacts.get(root.ref),
-        );
-        for (const ref of resolved.unconditional) {
-          await this.#recordUnconditional(ref, factId, buffer);
-        }
-        for (const leaf of resolved.conversationLeaves) {
-          await this.#recordOwnership(
-            leaf.ref,
-            leaf.conversationId,
-            factId,
-            buffer,
-          );
-        }
       }
     }
   }

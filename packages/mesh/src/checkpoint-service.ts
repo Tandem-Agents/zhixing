@@ -38,7 +38,7 @@ export { CHECKPOINT_LIFECYCLE_PROJECTION_ID, CheckpointLifecycleView, registerCh
 export async function readCheckpointLifecycle<T>(log: AuthorityCommitLog, read: (view: CheckpointLifecycleView) => Promise<T>): Promise<T> {
   registerCheckpointLifecycleIndex(log);
   return (await log.transactDurableProjection<never, T>(CHECKPOINT_LIFECYCLE_PROJECTION_ID,
-    async (current) => ({ kind: "return", value: await read(new CheckpointLifecycleView(current)) }))).value;
+    async (current) => ({ kind: "return", value: await read(await CheckpointLifecycleView.local(current)) }))).value;
 }
 import { keyIdForPublicKey, RecoveryRoot } from "./recovery-root.js";
 import { currentRecoveryEligibility } from "./recovery-eligibility.js";
@@ -634,7 +634,7 @@ async function appendCheckpointRecords(
   await log.transactDurableProjection<CheckpointStreamRecord, void>(
     CHECKPOINT_LIFECYCLE_PROJECTION_ID,
     async (current) => {
-      const view = new CheckpointLifecycleView(current);
+      const view = await CheckpointLifecycleView.local(current);
       const batch = new Map<string, CheckpointStreamRecord>();
       const entries = [];
       for (const record of records) {

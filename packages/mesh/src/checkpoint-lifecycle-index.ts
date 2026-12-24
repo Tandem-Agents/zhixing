@@ -1,6 +1,6 @@
 import type { CheckpointStreamRecord, JsonValue, RecoveryCheckpointGeneration } from "@zhixing-ai/core/contracts";
 import {
-  DurableProjectionRecordBindingError, createDurableProjectionOverlay,
+  DurableProjectionRecordBindingError, createDurableProjectionOverlay, importedCheckpointThrough,
   type AuthorityCommitLog, type DurableProjectionReadContext, type DurableProjectionMutation,
 } from "@zhixing-ai/core/authority";
 import { canonicalize, protocolDigest } from "@zhixing-ai/core/protocol";
@@ -69,19 +69,45 @@ function sequenced<T extends CheckpointStreamRecord>(value: JsonValue | undefine
   return value as unknown as Sequenced<T>;
 }
 
+// 完整灾备包带回 checkpoint 历史事实，但不带回源设备待复制或清理的备份目录。
+const LOCAL_START = "local-start";
+async function localCheckpoints(current: DurableProjectionReadContext) {
+  const start = await current.get(LOCAL_START);
+  if (start === undefined) return { prefix: "", view: current };
+  if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 1) throw invalid();
+  const prefix = `local/${start}/`;
+  const view: DurableProjectionReadContext = {
+    get: key => current.get(prefix + key),
+    async scan(range, limit, continuation) {
+      const page = await current.scan({
+        ...(range.gt === undefined ? { gte: prefix + (range.gte ?? "") } : { gt: prefix + range.gt }),
+        lt: prefix + (range.lt ?? "￿"),
+      }, limit, continuation);
+      return { ...page, entries: page.entries.map(({ key, value }) => ({ key: key.slice(prefix.length), value })) };
+    },
+    releaseContinuation: token => current.releaseContinuation?.(token),
+  };
+  return { prefix, view };
+}
+
 /** 登记投影（重复登记同一定义幂等）：home 权威入口在首次写入前登记，其他打开权威日志的入口读取前也登记。 */
 export function registerCheckpointLifecycleIndex(log: AuthorityCommitLog): void {
   log.durableProjection<CheckpointStreamRecord>({
-    projectionId: CHECKPOINT_LIFECYCLE_PROJECTION_ID, reducerVersion: 2, authenticated: true, inputs: { streams: [STREAM] },
+    projectionId: CHECKPOINT_LIFECYCLE_PROJECTION_ID, reducerVersion: 3, authenticated: true,
+    inputs: { streams: [STREAM, "transfer:anchor-current"] },
     reduce: async (envelope, current) => {
+      if (envelope.entries.some(entry => importedCheckpointThrough(entry, envelope.lsn) !== undefined)) {
+        return [{ kind: "put", key: LOCAL_START, value: envelope.lsn }];
+      }
+      const local = await localCheckpoints(current);
       const changes = new Map<string, JsonValue | undefined>();
-      const view = createDurableProjectionOverlay(current, changes);
+      const view = createDurableProjectionOverlay(local.view, changes);
       for (const [ordinal, entry] of envelope.entries.entries()) {
         if (entry.stream !== STREAM) continue;
         await reduceCheckpointRecord(view, changes, entry.body, position(envelope.lsn, ordinal));
       }
       return [...changes].map(([key, value]): DurableProjectionMutation => value === undefined ?
-        { kind: "tombstone", key } : { kind: "put", key, value });
+        { kind: "tombstone", key: local.prefix + key } : { kind: "put", key: local.prefix + key, value });
     },
   });
 }
@@ -165,8 +191,10 @@ async function reduceCheckpointRecord(view: DurableProjectionReadContext, change
         continuation = page.continuation;
       }
       const created = await createdOf(record.checkpointId);
-      if (created?.record.targetId)
+      if (created?.record.targetId) {
+        changes.set(pendingReplication(record.checkpointId, created.record.targetId), undefined);
         changes.set(cleanupKey(record), { checkpointId: record.checkpointId, supersededBy: record.supersededBy, targetId: created.record.targetId } as unknown as JsonValue);
+      }
       break;
     }
     case "checkpoint-cleanup-progress": {
@@ -188,6 +216,9 @@ function cleanupKey(record: Superseded): string {
 
 /** 读取侧：都在同一个已验证视图上按键读或扫小前缀。 */
 export class CheckpointLifecycleView {
+  static async local(current: DurableProjectionReadContext): Promise<CheckpointLifecycleView> {
+    return new CheckpointLifecycleView((await localCheckpoints(current)).view);
+  }
   constructor(private readonly current: DurableProjectionReadContext) {}
   async fact<T extends CheckpointStreamRecord>(recordKey: string, t: T["t"]): Promise<T | undefined> {
     return sequenced<T>(await this.current.get(factKey(recordKey)), t)?.record;

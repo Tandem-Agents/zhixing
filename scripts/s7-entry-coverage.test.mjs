@@ -3264,16 +3264,17 @@ test("recovery backup stays bound to one current-anchor owner and finite paired 
     )).join("\n"),
     /verified replay, install decision or target-wide terminal order drifted/,
   );
-  assert.match(
-    inspectRecoveryBackupAssembly(mutate(
-      "packages/core/src/authority/commit-log.ts",
-      (text) => text.replace(
-        /(projectionId: RETAINED_REFERENCE_PROJECTION_ID,\r?\n\s+reducerVersion: )4,/,
-        (_match, prefix) => `${prefix}3,`,
-      ),
-    )).join("\n"),
-    /verified replay, install decision or target-wide terminal order drifted/,
-  );
+  for (const version of [3, 4, 6]) {
+    const changed = mutate("packages/core/src/authority/commit-log.ts", (text) => replaceExactlyOnce(
+      text,
+      /(projectionId:\s*RETAINED_REFERENCE_PROJECTION_ID,\s*reducerVersion:\s*)5,/u,
+      (match, prefix) => "/* " + match + " */ " + prefix + version + ",",
+      "retained-reference-reducer-version",
+    ));
+    assert.deepEqual(inspectRecoveryBackupAssembly(changed), [
+      "authority retained-reference projection reducer version drifted",
+    ]);
+  }
   assert.match(
     inspectRecoveryBackupAssembly(mutate(
       "packages/cli/src/serve/disaster-recovery-target.ts",

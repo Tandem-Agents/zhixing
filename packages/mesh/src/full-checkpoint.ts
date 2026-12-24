@@ -490,16 +490,18 @@ async function* fullPlaintextChunks(
     const ref = payload.retainedArtifacts.entries[index]!;
     const hash = createHash("sha256");
     let offset = 0;
-    while (offset < ref.bytes) {
+    do {
       throwIfAborted(abort);
+      // 空内容仍需从源文件仓核实，摘要相同不能代替实际在场。
+      const limit = Math.max(1, Math.min(CHECKPOINT_CHUNK_BYTES, ref.bytes - offset));
       const bytes = Buffer.from(await runStep(
         input,
         `artifact-pass-2:${index}:${offset}`,
-        Math.min(CHECKPOINT_CHUNK_BYTES, ref.bytes - offset),
-        () => input.artifacts.readRange(ref, offset, Math.min(CHECKPOINT_CHUNK_BYTES, ref.bytes - offset)),
+        limit,
+        () => input.artifacts.readRange(ref, offset, limit),
       ));
       try {
-        if (bytes.byteLength === 0) throw new TypeError("Retained artifact range made no progress");
+        if (!bytes.byteLength && offset < ref.bytes) throw new TypeError("Retained artifact range made no progress");
         hash.update(bytes);
         for (const ready of chunker.push(bytes)) {
           try {
@@ -512,7 +514,7 @@ async function* fullPlaintextChunks(
       } finally {
         bytes.fill(0);
       }
-    }
+    } while (offset < ref.bytes);
     if (`sha256:${hash.digest("hex")}` !== ref.digest) {
       throw new TypeError("Authority checkpoint retained artifact content is corrupt");
     }

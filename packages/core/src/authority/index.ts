@@ -46,6 +46,7 @@ export {
   type ArtifactReleaseCandidate,
 } from "./artifact-lifecycle-index.js";
 export {
+  importedCheckpointThrough,
   classifyRegisteredArtifactReferences,
   classifyRetainedRecordReferences,
   collectRegisteredArtifactRoots,

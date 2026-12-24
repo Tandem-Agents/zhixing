@@ -35,7 +35,8 @@ import {
   AuthorityStorageError,
   bindDurableProjectionMutations,
   collectArtifactRefs,
-  durableProjectionDirectoryName,
+  createBoundDurableProjectionReadContext,
+  durableProjectionVersionDirectoryName,
   FileArtifactStore,
   FileAuthorityCommitLog,
   FileDurableProjectionIndex,
@@ -111,16 +112,25 @@ async function replaceRetainedProjectionValue(
   key: string,
   value: unknown,
 ): Promise<void> {
-  const index = new FileDurableProjectionIndex({
-    rootDir: path.join(
-      log.rootDir,
-      "projections",
-      durableProjectionDirectoryName("authority-retained-references"),
-    ),
-    projectionId: "authority-retained-references",
-    reducerVersion: 3,
-  });
-  await index.initialize({ authority: await log.originCheckpoint() });
+  const projectionId = "authority-retained-references";
+  const reducerVersion = 5;
+  const origin = await log.originCheckpoint();
+  const head = await log.checkpoint();
+  await log.stopStorageMaintenance();
+  const open = async () => {
+    const index = new FileDurableProjectionIndex({
+      rootDir: path.join(log.rootDir, "projections", durableProjectionVersionDirectoryName(projectionId, reducerVersion)),
+      projectionId,
+      reducerVersion,
+    });
+    await index.initialize({ authority: origin });
+    expect(index.checkpoints().authority).toEqual(head);
+    return index;
+  };
+  const index = await open();
+  const original = await createBoundDurableProjectionReadContext(index).get(key);
+  expect(original).toBeDefined();
+  expect(original).not.toEqual(value);
   const prepared = await index.prepare(
     bindDurableProjectionMutations([{
       kind: "put",
@@ -130,6 +140,10 @@ async function replaceRetainedProjectionValue(
   );
   index.publish(prepared, index.checkpoints());
   await index.flush();
+  await index.stopStorageMaintenance();
+  const cold = await open();
+  expect(await createBoundDurableProjectionReadContext(cold).get(key)).toEqual(value);
+  await cold.stopStorageMaintenance();
 }
 
 describe("FileArtifactStore", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () => {
@@ -435,6 +449,7 @@ describe("FileArtifactStore", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () => {
           body: { t: "session-lifecycle", mutation: "delete" },
         },
       ]);
+      await recovered.stopStorageMaintenance();
       recovered = reopen();
       await expect(recovered.deadConversations()).resolves.toEqual(
         new Set(["conversation-first", "conversation-second"]),
@@ -446,9 +461,11 @@ describe("FileArtifactStore", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () => {
         }`,
         { conversationId: "conversation-second" },
       );
-      await expect(reopen().deadConversations()).resolves.toEqual(
+      recovered = reopen();
+      await expect(recovered.deadConversations()).resolves.toEqual(
         new Set(["conversation-first", "conversation-second"]),
       );
+      await recovered.stopStorageMaintenance();
     },
     DURABLE_IO_TEST_TIMEOUT_MS,
   );
@@ -841,14 +858,14 @@ describe("FileAuthorityCommitLog", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () =
       { lsn: 1, at: first.at, body: { t: "received", requestId: "req-1" } },
     ]);
     await expect(
-      log.rebuildProjection<string[]>(
+      log.rebuildProjection<string[], { t: string }>(
         [],
         (state, record) => [...state, record.body.t],
         { stream: "run:conv-1" },
       ),
     ).resolves.toEqual(["queued", "finished"]);
     await expect(
-      log.rebuildProjection<string[]>(
+      log.rebuildProjection<string[], { t: string }>(
         ["queued"],
         (state, record) => [...state, record.body.t],
         { stream: "run:conv-1", afterLsn: first.lsn },
@@ -879,7 +896,7 @@ describe("FileAuthorityCommitLog", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () =
     const { log, artifacts } = await createStores();
     const peer = new FileAuthorityCommitLog(log.rootDir, artifacts);
     await log.append([{ stream: "control", body: { t: "one" } }]);
-    const project = () => log.rebuildProjection<string[]>([], (state, record) => [...state, record.body.t]);
+    const project = () => log.rebuildProjection<string[], { t: string }>([], (state, record) => [...state, record.body.t]);
     expect(await project()).toEqual(["one"]);
     await peer.append([{ stream: "control", body: { t: "two" } }]);
     expect(await project()).toEqual(["one", "two"]);
@@ -1299,7 +1316,7 @@ describe("FileAuthorityCommitLog", { timeout: DURABLE_IO_TEST_TIMEOUT_MS }, () =
     await corruptHeader.log.append([{ stream: "control", body: { t: "three" } }]);
     const bytes = await readFile(corruptHeader.log.logPath);
     const second = frameBounds(bytes, walDataOffset(bytes)).nextOffset;
-    bytes[second + 12] ^= 0xff;
+    bytes.writeUInt8(bytes.readUInt8(second + 12) ^ 0xff, second + 12);
     await writeFile(corruptHeader.log.logPath, bytes);
     await expect(corruptHeader.log.readAll()).rejects.toBeInstanceOf(
       AuthorityStorageError,

@@ -1333,6 +1333,20 @@ function propertyInitializer(object, name) {
   const property = object?.properties?.find((item) => ts.isPropertyAssignment(item) && propertyNameText(item.name) === name);
   return property ? stripExpression(property.initializer) : undefined;
 }
+/** 只认日志构造器实际注册的版本。v5 重放时区分已导入的源历史和本机检查点。 */
+function hasCurrentRetainedProjection(text) {
+  const source = stepSource(text);
+  const owner = source.statements.find((node) => ts.isClassDeclaration(node) && node.name?.text === "FileAuthorityCommitLog");
+  const body = owner?.members.find(ts.isConstructorDeclaration)?.body;
+  if (!body) return false;
+  const calls = callsWithin(body, calleeIs(source, "this.durableProjection")).filter((call) =>
+    propertyInitializer(call.arguments[0], "projectionId")?.getText(source) === "RETAINED_REFERENCE_PROJECTION_ID");
+  if (calls.length !== 1 || !ts.isExpressionStatement(calls[0].parent) || calls[0].parent.parent !== body) return false;
+  const options = calls[0].arguments[0];
+  const version = propertyInitializer(options, "reducerVersion");
+  return !!version && ts.isNumericLiteral(version) && version.text === "5" &&
+    options.properties.every((item) => !ts.isSpreadAssignment(item) && !ts.isComputedPropertyName(item.name));
+}
 /**
  * 灾备安装回执经共享安装索引写入：回执函数里真实调用 `recordAnchorInstallationCompletion(第一个参数.log, {
  * stream: DISASTER_POST_INSTALL_STREAM, …, conflictMessage: … })`（参数名不限）。
@@ -12899,6 +12913,9 @@ export function inspectRecoveryBackupAssembly(records) {
   ) {
     failures.push("disaster pre-commit signal or authenticated candidate terminal order drifted");
   }
+  if (!hasCurrentRetainedProjection(authorityCommitLog)) {
+    failures.push("authority retained-reference projection reducer version drifted");
+  }
   const verifiedReplay = disasterTarget.indexOf("if (claimed.verified) {");
   const freshVerification = disasterTarget.indexOf(
     "verifyAndStageDisasterRecoveryAuthority({",
@@ -12968,9 +12985,6 @@ export function inspectRecoveryBackupAssembly(records) {
     !artifactRetention.includes('body.verifiedRef') ||
     !artifactRetention.includes('body.decisionRef') ||
     count(artifactRetention, "return unconditionalOnly(envelope)") < 2 ||
-    !/projectionId: RETAINED_REFERENCE_PROJECTION_ID,\r?\n\s+reducerVersion: 4,/.test(
-      authorityCommitLog,
-    ) ||
     !disasterCandidate.includes("Committed disaster candidate has no durable install decision") ||
     !disasterCandidate.includes("Install-decided disaster candidate cannot be aborted") ||
     installDecision < 0 || authorityInstall < installDecision ||

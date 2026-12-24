@@ -55,7 +55,12 @@ import {
 } from "../resources/index.js";
 import { collectArtifactRefs } from "./artifact-references.js";
 import {
+  type ClassifiedArtifactReferences,
+  type RegisteredArtifactRoot,
+  checkpointArtifactOwner,
   classifyRegisteredArtifactReferences,
+  importedCheckpointThrough,
+  resolveRetainedRecord,
   classifyRetainedRecordReferences,
   collectRegisteredArtifactRoots,
   deletedConversationOf,
@@ -88,6 +93,7 @@ import { AuthorityStorageError } from "./errors.js";
 import { ProtocolIdentityNotLoaded, untrustedProtocolSignature } from "../protocol/verification-identities.js";
 import type {
   ArtifactGarbageCollectionResult,
+  ArtifactStore,
   AuthorityCommitLog,
   AuthorityLogSnapshot,
   AuthorityGarbageCollectionOptions,
@@ -360,6 +366,7 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
   readonly #readOnly: boolean;
   readonly #owner: boolean;
   #readOnlyLegacyId: string | undefined;
+  #checkpointHistory?: { head: DurableLogCheckpoint; archivedThrough: number; released: Set<string> };
   readonly #acquireFileLock = createFileLockAcquirer();
   readonly #records: LogRecordPort | undefined;
   readonly #workObserver: AuthorityWorkObserver;
@@ -481,9 +488,9 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
     this.#runProjectionReadStep = options.runProjectionReadStep;
     this.durableProjection({
       projectionId: RETAINED_REFERENCE_PROJECTION_ID,
-      reducerVersion: 4,
+      reducerVersion: 5,
       reduce: (envelope, current) =>
-        reduceRetainedReferenceIndex(envelope, current, this.artifactStore),
+        reduceRetainedReferenceIndex(envelope, current, this),
     });
   }
 
@@ -1749,6 +1756,65 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
       loadRetainedReferences: (candidates) =>
         this.retainedArtifactReferences(candidates),
     });
+  }
+
+  // 只有重放旧 created 才需查后来的安装与取代事实。同一已验日志头共用一次筛选，
+  // 正常追加不回扫历史，当前设备新建的检查点继续按原 owner 计入。
+  async #checkpointDisposition(lsn: number, checkpointId: string) {
+    const inspect = async () => {
+      const head = this.#durableCheckpoint(await this.#loadLastLsn());
+      if (lsn >= head.lsn) return "local";
+      let history = this.#checkpointHistory;
+      if (!history || !sameDurableCheckpoint(history.head, head)) {
+        const released = new Set<string>();
+        let archivedThrough = 0;
+        await this.#scanLog(envelope => {
+          for (const entry of envelope.entries) {
+            const boundary = importedCheckpointThrough(entry, envelope.lsn);
+            if (boundary !== undefined) {
+              archivedThrough = boundary;
+              released.clear();
+            } else if (entry.stream === "checkpoint") {
+              const owner = deletedConversationOf(entry);
+              if (owner) released.add(owner);
+            }
+          }
+        }, 0, projectionEnvelopeSelection(new Set(["checkpoint", "transfer:anchor-current"])));
+        history = this.#checkpointHistory = { head, archivedThrough, released };
+      }
+      if (lsn <= history.archivedThrough) return "archived";
+      return history.released.has(checkpointArtifactOwner(checkpointId)) ? "released" : "local";
+    };
+    return this.holdsOperation() ? inspect() : this.#withLogLock("readStream", inspect);
+  }
+
+  async [resolveRetainedRecord](
+    record: LogicalRecord<unknown>, lsn: number, artifacts: ArtifactStore,
+    known?: (root: RegisteredArtifactRoot) => Promise<boolean>,
+  ): Promise<ClassifiedArtifactReferences> {
+    const direct = classifyRetainedRecordReferences(record);
+    const roots = collectRegisteredArtifactRoots([record]);
+    if (!roots.length) return direct;
+    const unconditional = [...direct.unconditional], conversationLeaves = [...direct.conversationLeaves];
+    for (const root of roots) {
+      const status = root.schema === "CheckpointEnvelope"
+        ? await this.#checkpointDisposition(lsn, root.checkpointId) : "local";
+      if (status === "archived") return { unconditional: [], conversationLeaves: [] };
+      if (await known?.(root)) continue;
+      let bytes: Uint8Array;
+      try {
+        bytes = await artifacts.get(root.ref);
+      } catch (error) {
+        // 已取代的本机包头也会被回收。尚存时仍展开分块，供 GC 重建释放候选。
+        if (status === "released" && error instanceof AuthorityStorageError &&
+          (error.code === "artifact-missing" || error.code === "artifact-corrupt")) continue;
+        throw error;
+      }
+      const resolved = classifyRegisteredArtifactReferences(root, bytes);
+      unconditional.push(...resolved.unconditional);
+      conversationLeaves.push(...resolved.conversationLeaves);
+    }
+    return { unconditional, conversationLeaves };
   }
 
   async retainedArtifactReferences(
@@ -4437,7 +4503,7 @@ function retainReference(
 async function reduceRetainedReferenceIndex(
   envelope: CommitEnvelope<JsonValue>,
   current: DurableProjectionReadContext,
-  artifactStore: FileArtifactStore,
+  log: FileAuthorityCommitLog,
 ): Promise<readonly DurableProjectionMutation[]> {
   try {
     const mutations = new RetainedReferenceMutationBuffer(current);
@@ -4449,31 +4515,18 @@ async function reduceRetainedReferenceIndex(
           retainedProjectionValue({ conversationId: deadConversation }),
         );
       }
-      if (!isRetainingAuthorityRecord(record)) continue;
-      const classified = classifyRetainedRecordReferences(record);
-      for (const ref of classified.unconditional) {
-        await mutations.retainUnconditional(ref);
-      }
-      for (const leaf of classified.conversationLeaves) {
-        await mutations.retainLeaf(leaf.ref, leaf.conversationId);
-      }
-      for (const root of collectRegisteredArtifactRoots([record])) {
+      const classified = await log[resolveRetainedRecord](record, envelope.lsn, log.artifactStore, async root => {
         const key = retainedRootKey(root);
         const existing = await mutations.get(key);
         if (existing !== undefined) {
           retainedRootMarker(existing, key);
-          continue;
-        }
-        const bytes = await artifactStore.get(root.ref);
-        const resolved = classifyRegisteredArtifactReferences(root, bytes);
-        for (const ref of resolved.unconditional) {
-          await mutations.retainUnconditional(ref);
-        }
-        for (const leaf of resolved.conversationLeaves) {
-          await mutations.retainLeaf(leaf.ref, leaf.conversationId);
+          return true;
         }
         mutations.put(key, retainedProjectionValue({ key }));
-      }
+        return false;
+      });
+      for (const ref of classified.unconditional) await mutations.retainUnconditional(ref);
+      for (const leaf of classified.conversationLeaves) await mutations.retainLeaf(leaf.ref, leaf.conversationId);
     }
     return mutations.values();
   } catch (error) {

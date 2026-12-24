@@ -20,6 +20,22 @@ import { isDeliveryItemId } from "../delivery/validation.js";
 
 type ExecutionKind = "conversation" | "job";
 
+/** 内部投影入口，生命周期索引和单日志保留索引共用同一份解引用结果。 */
+export const resolveRetainedRecord = Symbol("resolveRetainedRecord");
+
+/** 灾备恢复的是完整权威前缀，源设备历史备份的本机副本不递归迁入。 */
+export function importedCheckpointThrough(record: LogicalRecord<unknown>, lsn: number): number | undefined {
+  if (record.stream !== "transfer:anchor-current") return undefined;
+  const body = plainRecord(record.body);
+  if (body?.t !== "disaster-anchor-installed" || body.v !== 1) return undefined;
+  const commit = plainRecord(body.commit);
+  if (plainRecord(body.sourceHead)?.lsn !== lsn - 1 || commit?.mode !== "disaster-recovery" ||
+    typeof body.transferId !== "string" || commit.transferId !== body.transferId) {
+    throw new TypeError("Disaster installation does not identify its authority prefix");
+  }
+  return lsn - 1;
+}
+
 export type RegisteredArtifactRoot =
   | {
       readonly schema: "ControlEnvelope";
@@ -443,7 +459,7 @@ export function deletedConversationOf(
     : undefined;
 }
 
-function checkpointArtifactOwner(checkpointId: string): string {
+export function checkpointArtifactOwner(checkpointId: string): string {
   return `checkpoint:${checkpointId}`;
 }
 
