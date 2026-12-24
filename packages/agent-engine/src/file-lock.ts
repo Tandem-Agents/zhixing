@@ -293,13 +293,8 @@ async function acquireLock(
 
       let released = false;
       let currentAuxPid: number | undefined;
-      const heartbeatIntervalMs = Math.max(250, Math.min(1_000, Math.floor(staleLockAgeMs / 3)));
-      const heartbeat = setInterval(() => {
-        if (released) return;
-        const now = new Date();
-        void fs.utimes(lockFilePath, now, now).catch(() => undefined);
-      }, heartbeatIntervalMs);
-      heartbeat.unref?.();
+      // Populated locks use process and worker liveness. Only incomplete
+      // legacy records age out. A delayed path touch could hit the next owner.
 
       return {
         setAuxPid: async (auxPid: number | undefined): Promise<void> => {
@@ -310,7 +305,6 @@ async function acquireLock(
         release: async () => {
           if (released) return;
           released = true;
-          clearInterval(heartbeat);
           const releaseWaitReclaimMs = Math.min(80, Math.max(20, Math.floor(lockAcquireTimeoutMs / 2)));
           if (typeof currentAuxPid === "number" && isOsProcessAlive(currentAuxPid)) {
             const waitingAuxPid = currentAuxPid;

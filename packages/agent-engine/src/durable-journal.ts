@@ -1,5 +1,5 @@
 import { admitExecutionStart, backgroundPromotion } from "./start-admission.js";
-import { journalResources, localLockKeys, nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
+import { journalResources, onSlotGrant, trackRunIO, localLockKeys, nestedCycleError, verifiedAuthority, resourceKeySetsOverlap, resourcesConflict, writerKey } from "./resource-lock.js";
 import { RUN_LIMITS } from "./run-limits.js";
 import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -350,7 +350,7 @@ export class FileTransactionalJournal implements JournalPort {
         blocked = true;
       if (resources?.waiting && resources.segmentId && parentSegment?.resources?.segmentId) {
         const token = path.join(dir, "wait-" + fileKeyHash(resources.segmentId) + ".json");
-        const withdraw = () => this.releaseExecutionSlot(token);
+        const withdraw = this.slotWithdrawal(request.runId, token);
         if (blocked || resources.waiting.localBlockers) {
           const local = resources.waiting.localBlockers?.() ?? [];
           const order = own?.waiting.order ?? live.reduce((n, w) => Math.max(n, w.waiting.order + 1), 1);
@@ -367,8 +367,15 @@ export class FileTransactionalJournal implements JournalPort {
         if (own) await withdraw();
       } else if (blocked) return undefined;
       await atomicWriteJson(file, segment);
-      return () => this.releaseExecutionSlot(file);
+      const release = this.slotWithdrawal(request.runId, file);
+      if (onSlotGrant in request && typeof request[onSlotGrant] === "function") request[onSlotGrant](release);
+      return release;
     });
+  }
+
+  private slotWithdrawal(runId: string, file: string) {
+    let pending: Promise<void> | undefined;
+    return () => pending ??= trackRunIO(this, runId, this.releaseExecutionSlot(file));
   }
 
   private async releaseExecutionSlot(file: string): Promise<void> {
@@ -796,14 +803,7 @@ export class FileTransactionalJournal implements JournalPort {
   }
 
   async snapshot(runId: JournalAddress, options?: { readonly checkpoint?: boolean }): Promise<JournalRunSnapshot | undefined> {
-    // An authoritative cut of the affected run cannot straddle a file write
-    // and its receipt. Other runs and disjoint final targets remain independent.
-    if (typeof runId === "string") {
-      for (const file of await this.finalWriteLocks(runId)) {
-        await withCrossProcessFileLock(file, async () => {}, this.lockOptions());
-      }
-    }
-    const doc = await this.readCommittedRun(runId);
+    const doc = await this.readCommittedRun(runId, true);
     if (!doc) return undefined;
     return buildSnapshotFromReducedState(doc, { authorityId: this.authorityId, checkpoint: options?.checkpoint });
   }
@@ -1020,7 +1020,11 @@ export class FileTransactionalJournal implements JournalPort {
    * Stat-cached lightweight version hint: avoids `readdir` and `JSON.parse` whenever
    * `runs/<hash>.json` `(mtimeMs, size)` and `tx/` `mtimeMs` are unchanged since last poll.
    */
-  async peekRunVersionHint(runId: string): Promise<number | undefined> {
+  peekRunVersionHint(runId: string): Promise<number | undefined> {
+    return trackRunIO(this, runId, this.readVersionHint(runId));
+  }
+
+  private async readVersionHint(runId: string): Promise<number | undefined> {
     try {
       const runPath = this.runFilePath(runId);
       const [txStat, runStat] = await Promise.all([
@@ -1412,10 +1416,21 @@ export class FileTransactionalJournal implements JournalPort {
     return path.join(this.domainsDir, `${fileKeyHash(conflictDomain)}.json`);
   }
 
+  private readCommittedRun(key: JournalAddress, snapshot = false) {
+    const read = this.readPublishedRun(key, snapshot);
+    return typeof key === "string" ? trackRunIO(this, key, read) : read;
+  }
+
   // Read one published cut. Writers publish the redo marker before touching a run
   // and retire it only after all participants are durable. A concurrent writer,
   // missing opening, incomplete redo, or stale retirement needs the exclusive path.
-  private async readCommittedRun(key: JournalAddress): Promise<PersistedRunDoc | undefined> {
+  private async readPublishedRun(key: JournalAddress, snapshot: boolean): Promise<PersistedRunDoc | undefined> {
+    // An authoritative cut of the affected run cannot straddle a file write and its receipt.
+    if (snapshot && typeof key === "string") {
+      for (const file of await this.finalWriteLocks(key)) {
+        await withCrossProcessFileLock(file, async () => {}, this.lockOptions());
+      }
+    }
     const idle = async (): Promise<boolean> => {
       const locked = await fs.lstat(this.lockFilePath).then(
         () => true, (err: NodeJS.ErrnoException) => err.code !== "ENOENT",

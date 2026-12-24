@@ -52,14 +52,14 @@ import {
 } from "./contracts.js";
 import {
   type ActiveRunContext,
-  DurableControlPlane, syncCommittedDeadline,
+  DurableControlPlane, runVersionHint, syncCommittedDeadline,
   type ParkedRunWaiter,
   type SealTerminalParams,
 } from "./durable-control-plane.js";
 import { DualSpeedEventHub, serializeObservation, MemoryJournal, deepCloneAndFreeze, isDirectMemoryJournal } from "./memory-journal.js";
 import { openingItems, SendViewProjector } from "./projector.js";
 import type { DurableRecoveryOrchestrator } from "./recovery-orchestrator.js";
-import { journalAuthority, journalResources, registerPolicyReader, lockCoordinatorId, RunExecutionSlots, ResourceLockCoordinator } from "./resource-lock.js";
+import { journalAuthority, journalResources, drainRunIO, registerPolicyReader, lockCoordinatorId, RunExecutionSlots, ResourceLockCoordinator } from "./resource-lock.js";
 import {
   bindOpeningBudget,
   DefaultPolicyGate,
@@ -834,14 +834,21 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     let version = -1;
     let delay = 10;
     while (!signal?.aborted) {
-      const hint = version < 0 ? undefined : await journal.peekRunVersionHint?.(runId);
+      const hint = version < 0 ? undefined : await runVersionHint(journal, runId, signal);
+      if (signal?.aborted) return await drainRunIO(journal, runId);
       if (hint === undefined || hint > version) {
         const snapshot = await journal.snapshot(runId);
         if (!snapshot || signal?.aborted) return;
+        // A cold observer may only know the authority through its first receipt.
+        if (version < 0 && sharedJournal) journalResources(journal, snapshot.authorityId);
         if (snapshot.version > version) {
           version = snapshot.version;
           delay = 10;
-          yield snapshot;
+          try {
+            yield snapshot;
+          } finally {
+            if (snapshot.closed) await drainRunIO(journal, runId);
+          }
         }
         if (snapshot.closed) return;
       }
@@ -852,7 +859,13 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   }
 
   function sealedHandle(runId: string, inputId: string, terminal: RunTerminal, created = false): RunHandle {
-    return { runId, inputId, created, getSnapshot: () => journal.snapshot(runId), waitForTerminal: () => Promise.resolve(terminal) };
+    return {
+      runId, inputId, created, getSnapshot: () => journal.snapshot(runId),
+      async waitForTerminal() {
+        await drainRunIO(journal, runId);
+        return terminal;
+      },
+    };
   }
 
   function attachHandle(runId: string, inputId: string, initial: JournalRunSnapshot): RunHandle {
@@ -885,6 +898,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           activeRuns.delete(runId);
           recoveryOrchestrator?.releaseRun(runId);
         }
+        if (sharedJournal) durableControlPlane.resultDelivered(runId, hub);
         resolve(terminal);
       };
       rejectTerminal = reject;
@@ -1879,11 +1893,13 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
             const iter = local[Symbol.asyncIterator]();
             let offset = Math.max(0, Math.floor(cursor));
             let finalCut: readonly FactEvent[] | undefined;
-            let release: (() => void) | undefined;
+            let release: (() => Promise<void> | void) | undefined;
             return serializeObservation({
               async next() {
                 if (!release) {
-                  release = durableControlPlane.followCommittedResult(runId, reader);
+                  release = hub.hasTerminal
+                    ? () => drainRunIO(journal, runId)
+                    : durableControlPlane.followCommittedResult(runId, reader);
                   const snap = await journal.snapshot(runId);
                   if (snap) hub.catchUpAuthoritativeFacts(snap.facts, snap.version);
                 }
@@ -1901,10 +1917,10 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
                 const event = finalCut[offset++]!;
                 return { done: false, value: { cursor: offset, event } };
               },
-              return() {
+              async return() {
                 finalCut = [];
-                release?.();
-                return iter.return!();
+                const [done] = await Promise.all([iter.return!(), release?.()]);
+                return done;
               },
             });
           },

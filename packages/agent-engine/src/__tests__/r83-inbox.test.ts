@@ -1,7 +1,7 @@
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import {
-  createAgentEngine, FileTransactionalJournal, MemoryJournal,
+  createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, MemoryJournal,
   type EngineToolSpec, type JournalPort, type ModelPort, type PolicyGate,
 } from "../durable.js";
 
@@ -143,6 +143,230 @@ describe("committed control order", () => {
       await events.return!();
       expect((await Promise.all(reads)).map(r => r.done)).toEqual([true, true, true]);
     } finally { finish.release(); }
+    expect((await handle.waitForTerminal()).status).toBe("completed");
+  });
+  // Intercept only the poll that follows this hint. Foreground reads still use the real journal.
+  function pausePoll(journal: MemoryJournal, fail: boolean) {
+    const reading = signal(), release = signal();
+    const snapshot = journal.snapshot.bind(journal);
+    vi.spyOn(journal, "peekRunVersionHint").mockImplementationOnce(async () => {
+      vi.spyOn(journal, "snapshot").mockImplementationOnce(async (...args) => {
+        const stale = await snapshot(...args);
+        reading.release();
+        await release.ready;
+        if (fail) throw Object.assign(new Error("background snapshot"), { code: "EIO" });
+        return stale;
+      });
+      return undefined;
+    });
+    return { reading: reading.ready, release: release.release };
+  }
+
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  it.each(["wait", "break", "drain", "cancel"].flatMap(mode =>
+    ["success", "failure"].map(read => ({ mode, read }))))(
+    "finishes the outstanding journal read before handing back a terminal ($mode, $read)", async ({ mode, read }) => {
+      const journal = new MemoryJournal(), entered = signal(), finish = signal();
+      const engine = createAgentEngine({ journal, modelPort: model(async () => {
+        entered.release(); await finish.ready; return false;
+      }) });
+      const handle = await engine.open("r", spec, "i");
+      await entered.ready;
+      const observe = async () => {
+        for await (const { event } of engine.observe(handle)) {
+          if (event.type === "run_terminal" && mode === "break") return event.terminal;
+        }
+        return (await handle.getSnapshot())?.terminal;
+      };
+      const result = mode === "wait" || mode === "cancel" ? handle.waitForTerminal() : observe();
+      let returned = false;
+      const delivery = result.finally(() => { returned = true; });
+      const poll = pausePoll(journal, read === "failure");
+      try {
+        await poll.reading;
+        if (mode === "cancel") await engine.submit(handle, "stop", { type: "cancel" });
+        finish.release();
+        await vi.waitFor(async () => expect((await handle.getSnapshot())?.terminal?.status)
+          .toBe(mode === "cancel" ? "cancelled" : "completed"));
+        await turn();
+        expect(returned).toBe(false);
+      } finally { finish.release(); poll.release(); }
+      const terminal = (await handle.getSnapshot())!.terminal;
+      expect(await delivery).toEqual(terminal);
+      expect(await handle.waitForTerminal()).toEqual(terminal);
+    },
+  );
+
+  it.each(["success", "before", "after"])("delivers an anonymous write once across a poll error (%s)", async timing => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal();
+    const execute = vi.fn(async () => "saved");
+    const seen: boolean[] = [];
+    const engine = createAgentEngine({ journal, modelPort: model(async index => {
+      if (index === 1) return true;
+      entered.release(); await finish.ready; return false;
+    }, seen) });
+    const result = engine.run({
+      ...spec, tools: [{ ...work, effectClass: "stateful_local", conflictDomain: "doc", execute }],
+      governance: { policyGate: new DefaultPolicyGate({ allowedTools: ["work"] }) },
+    });
+    await entered.ready;
+    const poll = pausePoll(journal, timing !== "success");
+    try {
+      await poll.reading;
+      if (timing === "before") { poll.release(); await turn(); }
+      finish.release();
+      await turn();
+    } finally { finish.release(); poll.release(); }
+    const terminal = await result;
+    expect(terminal).toMatchObject({ status: "completed", finalOutputText: "ok", settlements: [{ status: "ok" }] });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveLength(2);
+    expect(await journal.snapshot(terminal.runId)).toBeUndefined();
+  });
+
+  it("joins the existing poll when reopening, resuming or observing a sealed run", async () => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal(), seen: boolean[] = [];
+    const engine = createAgentEngine({ journal, modelPort: model(async () => {
+      entered.release(); await finish.ready; return false;
+    }, seen) });
+    const handle = await engine.open("r", spec, "i");
+    await entered.ready;
+    const poll = pausePoll(journal, true);
+    const replay = async (stop: boolean) => {
+      let terminal;
+      for await (const { event } of engine.observe(handle)) if (event.type === "run_terminal") {
+        terminal = event.terminal;
+        if (stop) break;
+      }
+      return terminal;
+    };
+    try {
+      await poll.reading;
+      finish.release();
+      await vi.waitFor(async () => expect((await handle.getSnapshot())?.terminal?.status).toBe("completed"));
+      const sealed = (await handle.getSnapshot())!.terminal;
+      const reopened = await engine.open("r", spec, "i"), resumed = await engine.resume("r");
+      let returned = 0;
+      const pending = [reopened.waitForTerminal(), resumed.waitForTerminal(), replay(true), replay(false)]
+        .map(result => result.finally(() => { returned++; }));
+      await turn();
+      const early = returned;
+      poll.release();
+      expect(await Promise.all(pending)).toEqual(pending.map(() => sealed));
+      expect(early).toBe(0);
+      expect(seen).toHaveLength(1);
+    } finally { finish.release(); poll.release(); }
+  });
+
+  it("stops polling after delivery while slow readers retain their own cursors", async () => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal();
+    const engine = createAgentEngine({ journal, modelPort: model(async () => {
+      entered.release(); await finish.ready; return false;
+    }) });
+    const handle = await engine.open("r", spec, "i");
+    await entered.ready;
+    const slow = engine.observe(handle)[Symbol.asyncIterator]();
+    const late = engine.observe(handle)[Symbol.asyncIterator]();
+    await slow.next();
+    const poll = pausePoll(journal, true);
+    try {
+      await poll.reading;
+      finish.release();
+      await vi.waitFor(async () => expect((await handle.getSnapshot())?.terminal?.status).toBe("completed"));
+      const result = handle.waitForTerminal();
+      poll.release();
+      const terminal = await result;
+      await late.next();
+      const hints = vi.spyOn(journal, "peekRunVersionHint").mockClear();
+      await new Promise(resolve => setTimeout(resolve, 125));
+      expect(hints).not.toHaveBeenCalled();
+      for (const reader of [slow, late]) {
+        const seen = [];
+        for await (const { event } of { [Symbol.asyncIterator]: () => reader })
+          if (event.type === "run_terminal") seen.push(event.terminal);
+        expect(seen).toEqual([terminal]);
+      }
+    } finally {
+      poll.release(); finish.release();
+      await Promise.all([slow.return!(), late.return!()]);
+    }
+  });
+
+  it("preserves a required final snapshot error while draining a failed poll", async () => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal();
+    const engine = createAgentEngine({ journal, modelPort: model(async () => {
+      entered.release(); await finish.ready; return false;
+    }) });
+    const handle = await engine.open("r", spec, "i");
+    await entered.ready;
+    const events = engine.observe(handle)[Symbol.asyncIterator]();
+    await events.next();
+    const poll = pausePoll(journal, true);
+    try {
+      await poll.reading;
+      finish.release();
+      for (;;) {
+        const item = await events.next();
+        if (item.done) throw new Error("missing terminal");
+        if (item.value.event.type === "run_terminal") break;
+      }
+      const failure = new Error("required final snapshot");
+      vi.spyOn(journal, "snapshot").mockRejectedValueOnce(failure);
+      const check = expect(events.next()).rejects.toBe(failure);
+      await turn();
+      poll.release();
+      await check;
+      expect((await handle.waitForTerminal()).status).toBe("completed");
+    } finally { finish.release(); poll.release(); }
+  });
+
+  it("ignores a delayed optional hint once the last reader and driver have left", async () => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal(), checking = signal(), release = signal();
+    const engine = createAgentEngine({ journal, modelPort: model(async () => {
+      entered.release(); await finish.ready; return false;
+    }) });
+    const handle = await engine.open("r", spec, "i");
+    await entered.ready;
+    const terminal = handle.waitForTerminal();
+    vi.spyOn(journal, "peekRunVersionHint").mockImplementationOnce(async () => {
+      checking.release(); await release.ready; return undefined;
+    });
+    try {
+      await checking.ready;
+      finish.release();
+      expect((await terminal).status).toBe("completed");
+      const reads = vi.spyOn(journal, "snapshot");
+      release.release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(reads).not.toHaveBeenCalled();
+    } finally { finish.release(); release.release(); }
+  });
+
+  it.each(["local", "peer"])("return joins its own in-flight snapshot without waiting for the live driver (%s)", async mode => {
+    const journal = new MemoryJournal(), entered = signal(), finish = signal(), reading = signal(), release = signal();
+    const modelPort = model(async () => { entered.release(); await finish.ready; return false; });
+    const engine = createAgentEngine({ journal, modelPort });
+    const reader = mode === "peer" ? createAgentEngine({ journal, modelPort }) : engine;
+    const handle = await engine.open("r", spec, "i");
+    await entered.ready;
+    const events = reader.observe(handle)[Symbol.asyncIterator]();
+    const snapshot = journal.snapshot.bind(journal);
+    vi.spyOn(journal, "snapshot").mockImplementationOnce(async (...args) => {
+      reading.release(); await release.ready; return snapshot(...args);
+    });
+    const reads = [events.next(), events.next()];
+    try {
+      await reading.ready;
+      let returned = false;
+      const closed = events.return!().then(() => { returned = true; });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(returned).toBe(false);
+      release.release();
+      await closed;
+      expect((await Promise.all(reads)).map(r => r.done)).toEqual([true, true]);
+      expect((await snapshot("r"))?.terminal).toBeUndefined();
+    } finally { release.release(); finish.release(); }
     expect((await handle.waitForTerminal()).status).toBe("completed");
   });
 });

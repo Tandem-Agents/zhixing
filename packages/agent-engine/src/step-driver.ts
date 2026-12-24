@@ -84,7 +84,9 @@ import {
 } from "./schema-validator.js";
 import { consumeModelAttemptStream, racePromiseWithAbortSignal, readWhileActive } from "./stream-consumer.js";
 
-import { RUN_LIMITS, scheduleDeadline, usageLimit, NON_COOPERATIVE_ABORT_GRACE_MS, waitForPort } from "./run-limits.js";
+import { RUN_LIMITS, scheduleDeadline, usageLimit } from "./run-limits.js";
+import { trackRunIO } from "./resource-lock.js";
+import { runVersionHint } from "./durable-control-plane.js";
 import { isDirectMemoryJournal } from "./memory-journal.js";
 import { directVisibility, releaseProjection } from "./strategy-binding.js";
 import { freezeCatalog, stepPolicy, verifiedPricing } from "./run-spec.js";
@@ -771,19 +773,13 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     // sync; once an authoritative change is applied it belongs to the run.
     const checkControl = sharedJournal && !isDirectMemoryJournal(journal) ? async (signal: AbortSignal) => {
       const head = await readWhileActive(signal, async () => {
-        let hint: number | undefined;
-        try {
-          // Active admission cannot depend on an optional observer hint.
-          const read = journal.peekRunVersionHint?.(ctx.runId);
-          if (read && await waitForPort(read, { signal, timeoutMs: NON_COOPERATIVE_ABORT_GRACE_MS })) hint = await read;
-        }
-        catch { /* An optional hint cannot replace the original ledger. */ }
-        if (signal.aborted || hint === ctx.commitChannel.version) return;
-        const snapshot = await deps.budgetCoordinator.readLineageSnapshot(ctx.runId);
+        const hint = await runVersionHint(journal, ctx.runId, signal);
+        if (signal.aborted || ctx.terminal || hint === ctx.commitChannel.version) return;
+        const snapshot = await trackRunIO(journal, ctx.runId, deps.budgetCoordinator.readLineageSnapshot(ctx.runId));
         if (snapshot?.runId !== ctx.runId) throw new JournalOperationFailure(new Error("Missing run control."));
         return snapshot;
       });
-      if (head && !signal.aborted && (head.version > ctx.commitChannel.version || !isCurrentWriter(head, ctx.commitChannel.writerEpoch)))
+      if (head && !signal.aborted && !ctx.terminal && (head.version > ctx.commitChannel.version || !isCurrentWriter(head, ctx.commitChannel.writerEpoch)))
         await durableControlPlane.syncActiveRunWithExternalJournal(ctx, head);
     } : undefined;
 

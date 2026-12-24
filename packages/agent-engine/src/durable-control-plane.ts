@@ -37,12 +37,12 @@ import {
 import type { DualSpeedEventHub } from "./memory-journal.js";
 import type { SendViewProjector } from "./projector.js";
 import type { DurableRecoveryOrchestrator } from "./recovery-orchestrator.js";
-import { journalResources, RunExecutionSlots, type ResourceLockCoordinator } from "./resource-lock.js";
+import { journalResources, drainRunIO, trackRunIO, RunExecutionSlots, type ResourceLockCoordinator } from "./resource-lock.js";
 import {
   unwrapInMemoryBudgetLease,
 } from "./retry-and-budget.js";
 import { assertInputCapacity, inputAdmission, readQueuedInput } from "./run-inbox.js";
-import { RUN_LIMITS } from "./run-limits.js";
+import { NON_COOPERATIVE_ABORT_GRACE_MS, RUN_LIMITS, waitForPort } from "./run-limits.js";
 import type {
   CommandReceiptStore,
   RunInboxCoordinator,
@@ -298,9 +298,22 @@ type RunListener = (snapshot?: JournalRunSnapshot, promoted?: boolean) => void;
 interface RunWatcher {
   wake(waiter: ParkedRunWaiter): void;
   drive(ctx: ActiveRunContext): () => void;
-  follow(reader: RunResultReader): () => void;
+  follow(reader: RunResultReader): () => Promise<void> | void;
+  delivered(hub: DualSpeedEventHub): void;
   track(listener: RunListener): () => void;
   rescan(): void;
+}
+
+/** A missing, failed or stalled hint always falls back to the authority.
+ * File reads register at their source, even through an async port wrapper. */
+export async function runVersionHint(journal: JournalPort, runId: string, signal?: AbortSignal) {
+  try {
+    const hint = journal.peekRunVersionHint?.(runId);
+    if (!hint) return;
+    if ((!signal && journalResources(journal).pendingIO?.get(runId)?.has(hint)) ||
+        await waitForPort(hint, signal && { signal, timeoutMs: NON_COOPERATIVE_ABORT_GRACE_MS }))
+      return await hint;
+  } catch { /* Optional acceleration only. */ }
 }
 
 export class DurableControlPlane {
@@ -535,7 +548,13 @@ export class DurableControlPlane {
     target.abortController.abort(new DOMException(reason ?? "Run cancelled", "AbortError"));
   }
 
-  followCommittedResult(runId: string, reader: RunResultReader): () => void {
+  // An idle iterator can still consume the hub's facts, but cannot keep polling
+  // for a result already delivered to this hub. Other epochs may still need catch-up.
+  resultDelivered(runId: string, hub: DualSpeedEventHub): void {
+    if (hub.hasTerminal) this.runWatchers.get(runId)?.delivered(hub);
+  }
+
+  followCommittedResult(runId: string, reader: RunResultReader): () => Promise<void> | void {
     return this.deps.externalWritesPossible ? this.runWatcher(runId).follow(reader) : () => {};
   }
 
@@ -587,6 +606,8 @@ export class DurableControlPlane {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let checking = false;
     let disposed = false;
+    // Join only the poll's reads. Applying controls may wait on the driver.
+    const read = <T>(work: Promise<T>) => trackRunIO(journal, runId, work);
     // The child may close in another process without changing the parent version.
     const childVersions = new Map<string, number>();
     const polling = () => (!!parkCheck?.waiter.waitingFor?.length && this.deps.parkedWaiters.get(runId) === parkCheck.waiter) ||
@@ -596,8 +617,8 @@ export class DurableControlPlane {
     const schedule = (): void => {
       if (disposed) return;
       if (!needed()) {
-        disposed = true;
         if (timer) clearTimeout(timer);
+        disposed = true;
         this.runWatchers.delete(runId);
         return;
       }
@@ -620,18 +641,22 @@ export class DurableControlPlane {
       for (const item of readers.values()) known = Math.min(known, item.version);
       let completedChild: string | undefined;
       for (const id of waiter?.waitingFor ?? []) {
-        const hint = await journal.peekRunVersionHint?.(id);
+        const hint = await runVersionHint(journal, id);
+        if (disposed || !needed()) return;
         if (hint !== undefined && hint === childVersions.get(id)) continue;
-        const child = await journal.snapshot(id);
+        const child = await read(journal.snapshot(id));
+        if (disposed || !needed()) return;
         if (child?.terminal) { completedChild = id; break; }
         if (child) childVersions.set(id, child.version);
       }
       const expired = completedChild !== undefined || (wake?.checkAt != null && wake.checkAt > 0 && wake.checkAt <= Date.now());
       if (expired) known = -1;
-      const hint = expired ? undefined : await journal.peekRunVersionHint?.(runId);
+      const hint = expired ? undefined : await runVersionHint(journal, runId);
+      if (disposed || !needed()) return;
       if (hint !== undefined && hint <= known) return release?.();
-      const head = await journal.snapshot(runId, wake ? { checkpoint: true } : undefined);
-      const snap = head && links.size ? await readDecisionSnapshot(journal, runId, head) : head;
+      const head = await read(journal.snapshot(runId, wake ? { checkpoint: true } : undefined));
+      if (disposed || !needed()) return;
+      const snap = head && links.size ? await read(readDecisionSnapshot(journal, runId, head)) : head;
       if (!snap) for (const end of links) end();
       if (!snap || disposed || !needed()) return;
       if (snap.version <= known) return release?.();
@@ -640,10 +665,7 @@ export class DurableControlPlane {
         // The live commit channel already publishes its own versioned facts and progress.
         if (!live || snap.closed || hub !== live.eventHub || snap.writerEpoch !== live.commitChannel.writerEpoch) hub.catchUpAuthoritativeFacts(snap.facts, snap.version);
         item.version = snap.version;
-        if (snap.terminal) {
-          item.reader.resolveTerminal(snap.terminal);
-          readers.delete(hub);
-        }
+        if (snap.terminal) item.reader.resolveTerminal(snap.terminal);
       }
       if (snap.terminal) {
         this.finalizeParkedWaiterOnClosedRun(runId, snap.facts, snap.version, snap.terminal);
@@ -681,7 +703,7 @@ export class DurableControlPlane {
         for (const observe of links) observe(snap, !!promotion);
       }
       if (wake && parkCheck === wake && (expired || snap.version > wake.through)) {
-        const current = await readParkedWake(journal, wake.waiter, snap);
+        const current = await read(readParkedWake(journal, wake.waiter, snap));
         wake.checkAt = current?.at ?? null;
         if (current && this.deps.parkedWaiters.get(runId) === wake.waiter &&
             ((current.at !== null && current.at <= Date.now()) ||
@@ -702,6 +724,9 @@ export class DurableControlPlane {
       void check().catch(() => undefined).finally(() => { checking = false; schedule(); });
     };
     const watcher: RunWatcher = {
+      delivered(hub) {
+        if (readers.delete(hub)) schedule();
+      },
       wake(waiter) {
         parkCheck = { waiter, through: -1, checkAt: 0 };
         if (!checking) {
@@ -725,6 +750,7 @@ export class DurableControlPlane {
           if (!released && readers.get(hub) === item && --item.references === 0) readers.delete(hub);
           released = true;
           schedule();
+          if (hub.hasTerminal || !needed()) return drainRunIO(journal, runId);
         };
       },
       track(listener) {

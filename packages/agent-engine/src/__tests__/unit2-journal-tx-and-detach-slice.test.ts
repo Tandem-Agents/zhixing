@@ -867,11 +867,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const cId = `r10-6-c-${mode}`;
       const txId = `tx-r10-6-${mode}`;
 
+      // Suppress observer updates. A stalled hint would trigger an authoritative fallback.
       let peekPaused = true;
-      let releasePeek!: () => void;
-      const peekGate = new Promise<void>((r) => {
-        releasePeek = r;
-      });
       let armMidReadInjection = false;
       let injectedMidReadY = false;
 
@@ -903,9 +900,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           return jPrimaryReal.read(r, afterVer);
         },
         peekRunVersionHint: async (runId) => {
-          if (peekPaused) {
-            await peekGate;
-          }
+          if (peekPaused) return -1;
           return jPrimaryReal.peekRunVersionHint(runId);
         },
       };
@@ -1005,7 +1000,6 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       }
 
       peekPaused = false;
-      releasePeek();
       releasePTurn1();
       releaseC();
       await Promise.all([hP.waitForTerminal(), hC.waitForTerminal(), liveObsDone]);
@@ -1324,11 +1318,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         maxTotalTokens: 500,
         hardBudget: true,
       });
+      // Suppress observer updates. A stalled hint would trigger an authoritative fallback.
       let peekPaused = true;
-      let releasePeek!: () => void;
-      const peekGate = new Promise<void>((r) => {
-        releasePeek = r;
-      });
       const jPrimary: JournalPort = {
         isDurable: jReal.isDurable,
         authorityId: jReal.authorityId,
@@ -1343,7 +1334,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         read: (r, v) => jReal.read(r, v),
         snapshot: (r) => jReal.snapshot(r),
         peekRunVersionHint: async (runId) => {
-          if (peekPaused) await peekGate;
+          if (peekPaused) return -1;
           return jReal.peekRunVersionHint(runId);
         },
       };
@@ -1453,7 +1444,6 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       ).toBe(440);
 
       peekPaused = false;
-      releasePeek();
       releaseP();
       await hP.waitForTerminal();
     }
@@ -2325,11 +2315,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       const cId = `r12-4a2-c-${faultMode}`;
       const gId = `r12-4a2-g-${faultMode}`;
 
+      // Suppress observer updates. A stalled hint would trigger an authoritative fallback.
       let peekPaused = true;
-      let releasePeek!: () => void;
-      const peekGate = new Promise<void>((r) => {
-        releasePeek = r;
-      });
       let markGMetering!: () => void;
       const gMetering = new Promise<void>((r) => {
         markGMetering = r;
@@ -2362,7 +2349,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
           return jReal.snapshot(r);
         },
         peekRunVersionHint: async (runId) => {
-          if (peekPaused) await peekGate;
+          if (peekPaused) return -1;
           return jReal.peekRunVersionHint(runId);
         },
       };
@@ -2471,7 +2458,6 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
 
       eioRemaining = 0;
       peekPaused = false;
-      releasePeek();
       releaseHold();
       await Promise.all([hC.waitForTerminal(), hP.waitForTerminal()]);
     }
@@ -4405,10 +4391,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       };
       const jReal = new FileTransactionalJournal({ rootDir: jDir });
       let failPrimarySnapshotOnce = false;
-      // Exercise replay's own EIO retry while the independent observer has not yet received the terminal hint.
-      let releaseHint!: () => void;
-      const delayedHint = new Promise<void>(resolve => { releaseHint = resolve; });
-      onTestFinished(releaseHint);
+      let replayReads = 0;
       const jPrimaryWrapped: JournalPort = {
         isDurable: jReal.isDurable,
         authorityId: jReal.authorityId,
@@ -4418,11 +4401,13 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         append: (r, v, e, entries) => jReal.append(r, v, e, entries),
         commitMultiRun: (ops) => jReal.commitMultiRun(ops),
         claimRun: (r, ep) => jReal.claimRun(r, ep),
-        peekRunVersionHint: async r => { await delayedHint; return jReal.peekRunVersionHint(r); },
+        // Only replay can wake the original waiter, even after a slow hint would time out.
+        peekRunVersionHint: async () => -1,
         getCurrentWriterEpoch: (r) => jReal.getCurrentWriterEpoch(r),
         getCommandReceipt: (r, c) => jReal.getCommandReceipt(r, c),
         read: (r, v) => jReal.read(r, v),
         snapshot: async (r) => {
+          if (r === runId && (failPrimarySnapshotOnce || replayReads)) replayReads++;
           if (failPrimarySnapshotOnce && r === runId) {
             failPrimarySnapshotOnce = false;
             const e = new Error("injected transient waiter-sync snapshot EIO") as NodeJS.ErrnoException;
@@ -4495,7 +4480,8 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
 
       // Replay already-consumed `cmd-x-68b` on primary with single transient snapshot EIO during waiter sync!
       failPrimarySnapshotOnce = true;
-      const replayRec = await engPrimary.submit(runId, "cmd-x-68b", cmdX).finally(releaseHint);
+      const replayRec = await engPrimary.submit(runId, "cmd-x-68b", cmdX);
+      expect(replayReads).toBeGreaterThanOrEqual(2);
       expect(failPrimarySnapshotOnce).toBe(false);
       expect(replayRec.status).toBe("consumed");
 

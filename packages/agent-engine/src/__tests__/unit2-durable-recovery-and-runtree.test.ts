@@ -8943,11 +8943,8 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
     const run48Scenario = async (ctrlCmd: "append_input" | "cancel") => {
       const jDir = path.join(tmpDir, `journal-r9-6-${ctrlCmd}`);
       const jPrimaryReal = new FileTransactionalJournal({ rootDir: jDir });
+      // Suppress observer updates. A stalled hint would trigger an authoritative fallback.
       let peekPaused = true;
-      let releasePeek!: () => void;
-      const peekGate = new Promise<void>((r) => {
-        releasePeek = r;
-      });
       const jPrimary: JournalPort = {
         isDurable: jPrimaryReal.isDurable,
         authorityId: jPrimaryReal.authorityId,
@@ -8962,9 +8959,7 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
         read: (r, v) => jPrimaryReal.read(r, v),
         snapshot: (r) => jPrimaryReal.snapshot(r),
         peekRunVersionHint: async (runId) => {
-          if (peekPaused) {
-            await peekGate;
-          }
+          if (peekPaused) return -1;
           return jPrimaryReal.peekRunVersionHint(runId);
         },
       };
@@ -9064,7 +9059,6 @@ describe("Unit 2: Durable Journal, Artifact Spill, 4-Cutpoint Crash Recovery, La
 
       // Release version poller & Turn 1 stream.
       peekPaused = false;
-      releasePeek();
       releasePTurn1();
       releaseC();
 

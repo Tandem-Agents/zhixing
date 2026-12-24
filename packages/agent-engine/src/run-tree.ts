@@ -26,7 +26,7 @@ import {
   type SubRunSpec,
 } from "./contracts.js";
 import { deepCloneAndFreeze } from "./memory-journal.js";
-import { journalResources, verifiedAuthority, resourceKeysWithin } from "./resource-lock.js";
+import { journalResources, inheritRunIO, verifiedAuthority, resourceKeysWithin } from "./resource-lock.js";
 import {
   type InMemoryBudgetLease,
   DefaultPolicyGate,
@@ -654,6 +654,7 @@ export class RunTreeCoordinator {
   }
 
   private settleForeground(parent: ForegroundOwner, id: string, result: RunTerminal | "detached"): void {
+    if (result !== "detached") inheritRunIO(this.journal, parent.runId, id);
     releaseForeground(parent, id);
     if (result !== "detached" && result.unconfirmedEffects.length) {
       const seen = new Set(parent.unconfirmedEffects.map(effect => effect.callKey));
@@ -698,10 +699,10 @@ export class RunTreeCoordinator {
 
     void link.observation.result.then(terminal => {
       if (this.linksByChildId.get(link.childRunId) !== link) return;
+      if (!link.detached && terminal?.runId === link.childRunId && !terminal.unconfirmedEffects.length)
+        return this.settleForeground(parent, link.childRunId, terminal);
       this.dropLink(link);
-      if (link.detached || (terminal?.runId === link.childRunId && !terminal.unconfirmedEffects.length)) {
-        releaseForeground(parent, link.childRunId);
-      }
+      if (link.detached) releaseForeground(parent, link.childRunId);
     });
   }
 

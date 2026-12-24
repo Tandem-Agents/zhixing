@@ -24,6 +24,7 @@ type PolicyReader = WeakRef<(id: string) => import("./run-spec.js").ParentAuthor
 
 interface JournalResources {
   authorityId?: string;
+  pendingIO?: Map<string, Set<Promise<unknown>>>;
   /** Only live submissions, shared by local drivers of the same ledger. */
   pendingControls?: Map<string, Set<Promise<void>>>;
   /** Route a committed control to its in-process driver even while an acknowledgement is pending. */
@@ -85,6 +86,33 @@ export function journalResources(journal: JournalPort, confirmedId?: string): Jo
   return shared;
 }
 
+/** A read or slot withdrawal can outlive the driver that started it.
+ * Keep it with its ledger and run, independently of the driver and its observers. */
+export function trackRunIO<T>(journal: JournalPort, runId: string, work: Promise<T>): Promise<T> {
+  const runs = journalResources(journal).pendingIO ??= new Map();
+  let pending = runs.get(runId);
+  if (!pending) runs.set(runId, pending = new Set());
+  if (pending.has(work)) return work;
+  pending.add(work);
+  const done = () => {
+    pending.delete(work);
+    if (!pending.size) runs.delete(runId);
+  };
+  void work.then(done, done);
+  return work;
+}
+
+/** The issuer consumes the operation's value or error. Handback only joins its lifetime. */
+export async function drainRunIO(journal: JournalPort, runId: string): Promise<void> {
+  const pending = ports.get(journal)?.pendingIO?.get(runId);
+  if (pending) await Promise.allSettled(pending);
+}
+
+export function inheritRunIO(journal: JournalPort, parentId: string, childId: string): void {
+  const pending = ports.get(journal)?.pendingIO?.get(childId);
+  if (pending) for (const work of pending) trackRunIO(journal, parentId, work);
+}
+
 export function journalAuthority(journal: JournalPort): string | JournalPort {
   return ports.get(journal)?.authorityId ?? journal.authorityId ?? journal;
 }
@@ -132,6 +160,9 @@ export function localLockKeys(scope: {
 }
 
 const executingCalls = new WeakMap<ResourceLockLease, string>();
+// A file grant exists before the port's acknowledgement. Publish its idempotent
+// withdrawal to the pending claimant without waiting for that acknowledgement.
+export const onSlotGrant = Symbol("onSlotGrant");
 
 /** The ordinary execution slot ends independently of a late writer's data lease. */
 export async function acquireExecution(
@@ -179,6 +210,7 @@ export async function acquireExecution(
       let lease: ResourceLockLease | undefined;
       let releaseLocal: (() => void) | undefined;
       let granted = false;
+      let unclaimed: (() => Promise<void>) | undefined;
       try {
         const held = options.retained?.();
         if (held) {
@@ -205,8 +237,12 @@ export async function acquireExecution(
         signal.throwIfAborted();
         let releaseShared: (() => Promise<void>) | undefined;
         if (tryAcquireExecutionSlot && !covered) {
-          const probe = tryAcquireExecutionSlot({
-            kind: "tool", runId, callKey, writerEpoch, toolName,
+          const request = {
+            kind: "tool" as const, runId, callKey, writerEpoch, toolName,
+            [onSlotGrant](release: () => Promise<void>) {
+              if (signal.aborted) void release().catch(() => undefined);
+              else unclaimed = release;
+            },
             // A lock-free segment still owns capacity and can lend it to its child.
             resources: {
               keys, mode, conflictDomain: options.conflictDomain, parentCallKey, replay: options.replay, segmentId,
@@ -216,10 +252,11 @@ export async function acquireExecution(
                 ...(!lease ? { localBlockers: () => coordinator.localBlockers(keys, mode, parentLease!) } : {}),
               } } : {}),
             },
-          });
+          };
+          const probe = tryAcquireExecutionSlot(request);
           const result = await racePromiseWithAbortSignal(probe, signal);
           if (result.aborted || signal.aborted) {
-            void probe.then(release => release?.()).catch(() => undefined);
+            if (!unclaimed) void probe.then(release => release?.()).catch(() => undefined);
             signal.throwIfAborted();
           }
           if (!result.aborted) releaseShared = result.value;
@@ -244,6 +281,7 @@ export async function acquireExecution(
         }
       } finally {
         if (!granted) {
+          void unclaimed?.().catch(() => undefined);
           lease?.release();
           releaseLocal?.();
         }

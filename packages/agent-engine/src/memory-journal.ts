@@ -570,33 +570,41 @@ export function serializeObservation(
 ): AsyncIterator<ObservedEventEnvelope> {
   type Result = IteratorResult<ObservedEventEnvelope>;
   const done: Result = { done: true, value: undefined };
-  const pending: Array<{ resolve: (item: Result) => void; reject: (error: unknown) => void }> = [];
-  let closed = false;
-  function close(): void {
-    if (closed) return;
-    closed = true;
-    for (const reader of pending) reader.resolve(done);
+  const pending: Array<(item: Result | PromiseLike<Result>) => void> = [];
+  let closing: Promise<Result> | undefined;
+  let current: Promise<Result> | undefined;
+  function close(): Promise<Result> {
+    if (closing) return closing;
+    // Cancel the subscription immediately, then join both the current pull
+    // and its release before reporting completion to any queued reader.
+    closing = Promise.allSettled([source.return?.(), current]).then(results => {
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      return done;
+    });
+    for (const reader of pending) reader(closing);
     pending.length = 0;
-    void source.return?.().catch(() => undefined);
+    return closing;
   }
   async function read(): Promise<void> {
     while (pending.length) {
       try {
-        const item = await source.next();
-        pending.shift()?.resolve(item);
-        if (item.done) close();
+        const item = await (current = source.next());
+        current = undefined;
+        if (item.done) { close(); return; }
+        pending.shift()?.(item);
       } catch (error) {
-        pending.shift()?.reject(error);
-        close();
+        current = undefined;
+        const first = pending.shift();
+        first?.(close().then(() => { throw error; }));
       }
     }
   }
   return {
-    next: () => closed ? Promise.resolve(done) : new Promise<Result>((resolve, reject) => {
-      pending.push({ resolve, reject });
+    next: () => closing ?? new Promise<Result>(resolve => {
+      pending.push(resolve);
       if (pending.length === 1) void read();
     }),
-    async return() { close(); return done; },
+    return: close,
   };
 }
 
@@ -667,6 +675,7 @@ export class DualSpeedEventHub {
     };
   }
   private finished = false;
+  get hasTerminal(): boolean { return this.finished; }
   private maxProgressBufferSize: number;
   private maxProgressEventBytes: number;
   private maxProgressBufferBytes: number;
