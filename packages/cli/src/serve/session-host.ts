@@ -16,7 +16,6 @@ import { createSessionSegmentDeps } from "./segment-deps.js";
 
 export interface SessionHostInput extends Pick<RuntimeHostOptions,
   "systemProtectedPaths" | "createLogRecords" | "subAgentSkillIndex" | "subAgentSupplementalTools"> {
-  readonly zhixingHome: string;
   readonly modelConfiguration: RuntimeModelConfigurationProjection;
   readonly kernelEnvironmentConfiguration: RuntimeKernelEnvironmentConfigurationProjection;
   readonly credentials: ProviderCredentialProjection;
@@ -38,30 +37,37 @@ export function createSessionFeedback(forward?: DecorateRunBusFn) {
   return { decorateRunBus, onSecurityBlocked: createBlockedRenderer(writer) };
 }
 
-/** Both roles consume the signed assignment. Only an owner has live, unassigned views. */
-export function createSessionHost(
-  options: SessionHostInput,
-  live?: BuiltinTurnContextDeps,
-  feedback = createSessionFeedback(),
-) {
-  return new RuntimeHost({
-    execution: bindHostExecution(options.zhixingHome),
-    modelProvider: createHostKernelModelProviderFactory({
-      configuration: options.modelConfiguration, credentials: options.credentials,
-      modelRuntimePort: options.modelRuntimePort,
-    }),
-    runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({
-      zhixingHome: options.zhixingHome, configuration: options.kernelEnvironmentConfiguration,
-    }),
-    createLogRecords: options.createLogRecords,
-    deviceCapacity: options.deviceCapacity,
-    confirmationLifecycleObserver: options.interactions,
-    systemProtectedPaths: options.systemProtectedPaths,
-    subAgentSkillIndex: options.subAgentSkillIndex,
-    subAgentSupplementalTools: options.subAgentSupplementalTools,
-    turnContextProviders: () => createCliTurnContextProviders(live),
-    segmentDeps: createSessionSegmentDeps(live),
-    decorateRunBus: feedback.decorateRunBus,
-    onSecurityBlocked: feedback.onSecurityBlocked,
-  });
+/** 会话账本先取得执行权威，宿主在会话服务装配完成后用同一执行对象发放运行体。 */
+export function bindSessionHost(zhixingHome: string) {
+  const execution = bindHostExecution(zhixingHome);
+
+  /** Both roles consume the signed assignment. Only an owner has live, unassigned views. */
+  function createSessionHost(
+    options: SessionHostInput,
+    live?: BuiltinTurnContextDeps,
+    feedback = createSessionFeedback(),
+  ) {
+    return new RuntimeHost({
+      execution,
+      modelProvider: createHostKernelModelProviderFactory({
+        configuration: options.modelConfiguration, credentials: options.credentials,
+        modelRuntimePort: options.modelRuntimePort,
+      }),
+      runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({
+        zhixingHome, configuration: options.kernelEnvironmentConfiguration,
+      }),
+      createLogRecords: options.createLogRecords,
+      deviceCapacity: options.deviceCapacity,
+      confirmationLifecycleObserver: options.interactions,
+      systemProtectedPaths: options.systemProtectedPaths,
+      subAgentSkillIndex: options.subAgentSkillIndex,
+      subAgentSupplementalTools: options.subAgentSupplementalTools,
+      turnContextProviders: () => createCliTurnContextProviders(live),
+      segmentDeps: createSessionSegmentDeps(live),
+      decorateRunBus: feedback.decorateRunBus,
+      onSecurityBlocked: feedback.onSecurityBlocked,
+    });
+  }
+
+  return { engineAuthority: execution.authority, createSessionHost };
 }

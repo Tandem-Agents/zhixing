@@ -8,6 +8,9 @@ describe("Host static construction graph", () => {
   it("connects all fourteen factories directly, before their consumers become reachable", async () => {
     const command = await read("command.ts");
     const calls = [
+      "const { engineAuthority, createSessionHost } = bindSessionHost(zhixingHome);",
+      "executor?.createExecutorRole({",
+      "createAgentJobRuntimePort({",
       "prepareAuthorityServices({",
       "await observeLogPhase(startupRecords, \"create-conversation-services\", () => createConversationServices({",
       "const runtimeHost = createSessionHost({",
@@ -50,15 +53,22 @@ describe("Host static construction graph", () => {
 
   it("builds local and executor sessions through one execution-bound host factory", async () => {
     const [anchor, executor, factory] = await Promise.all(
-      ["command.ts", "executor-role-runtime.ts", "session-host.ts"].map(read),
+      [read("command.ts"), read("executor-role-runtime.ts"), read("session-host.ts")],
     );
     for (const role of [anchor, executor]) {
-      expect(role).toMatch(/import \{[^}]*\bcreateSessionHost\b[^}]*\} from "\.\/session-host\.js"/u);
+      expect(role).toMatch(/import \{[^}]*\bbindSessionHost\b[^}]*\} from "\.\/session-host\.js"/u);
+      expect(role.match(/\bbindSessionHost\s*\(/gu)).toHaveLength(1);
       expect(role.match(/\bcreateSessionHost\s*\(/gu)).toHaveLength(1);
       expect(role).not.toMatch(/new\s+RuntimeHost\s*\(/u);
     }
     expect(factory.match(/new\s+RuntimeHost\s*\(/gu)).toHaveLength(1);
-    expect(factory).toMatch(/export function createSessionHost\([^{}]*\)\s*\{\s*return new RuntimeHost\(\{\s*execution: bindHostExecution\(options.zhixingHome\)/u);
+    expect(factory.match(/\bbindHostExecution\s*\(/gu)).toHaveLength(1);
+    expect(factory).toContain("const execution = bindHostExecution(zhixingHome)");
+    expect(factory).toMatch(/return new RuntimeHost\(\{\s*execution,/u);
+    expect(factory).toContain("return { engineAuthority: execution.authority, createSessionHost }");
+    expect(anchor).toMatch(/createExecutorRole\(\{\s*engineAuthority,/u);
+    expect(anchor).toMatch(/createAgentJobRuntimePort\(\{\s*engineAuthority,/u);
+    expect(executor).toContain("const { createSessionHost } = bindSessionHost(options.zhixingHome)");
     expect(executor).toContain("this.#host = createSessionHost(options)");
     const substrate = executor.indexOf("const runtime = new ExecutorRuntimeSubstrate({");
     expect(substrate).toBeGreaterThanOrEqual(0);
@@ -72,7 +82,7 @@ describe("Host static construction graph", () => {
   });
 
   it("counts the Host's peer mesh requests as this device's foreground, like RPC requests", async () => {
-    const [command, factories, mesh] = await Promise.all(["command.ts", "access-surfaces.ts", "mesh-runtime-assembly.ts"].map(read));
+    const [command, factories, mesh] = await Promise.all([read("command.ts"), read("access-surfaces.ts"), read("mesh-runtime-assembly.ts")]);
     const segment = (source: string, start: string, end: string) => {
       const from = source.indexOf(start);
       expect(from, start).toBeGreaterThanOrEqual(0);

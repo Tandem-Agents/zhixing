@@ -6394,10 +6394,20 @@ test("Kernel model providers are concrete only at the Host edge", async () => {
     )).join("\n"),
     /Executor production issuance/,
   );
-  for (const entry of ["new RuntimeHost(", "execution: bindHostExecution(", "configuration: options.modelConfiguration,"]) {
+  for (const entry of ["new RuntimeHost(", "const execution = bindHostExecution(", "engineAuthority: execution.authority", "configuration: options.modelConfiguration,"]) {
     assert.match(inspectKernelProviderDependencyInversion(mutate(
       "packages/cli/src/serve/session-host.ts", text => text.replace(entry, "bypass"),
     )).join("\n"), /one concrete Kernel provider edge/);
+  }
+  for (const entry of ["createExecutorRole", "createAgentJobRuntimePort"]) {
+    const broken = mutate("packages/cli/src/serve/command.ts", (text) => {
+      const start = text.indexOf(entry + "({");
+      assert.ok(start >= 0);
+      return text.slice(0, start) + text.slice(start).replace(
+        "engineAuthority,", "get engineAuthority() { return runtimeHost.engineAuthority; },",
+      );
+    });
+    assert.match(inspectKernelProviderDependencyInversion(broken).join("\n"), /one concrete Kernel provider edge/);
   }
   assert.match(
     inspectProductionManifest("packages/orchestrator/package.json", {

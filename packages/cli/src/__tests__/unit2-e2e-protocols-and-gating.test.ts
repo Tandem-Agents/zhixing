@@ -3,7 +3,7 @@ import { mainProfile } from "@zhixing-ai/orchestrator/profile";
 import { createConversationRuntimeProjection, createRuntimeToolProjection } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
 import { ConfirmationBroker } from "@zhixing-ai/core/confirmation";
 import { createAgentJobRuntimePort } from "../serve/agent-job-runtime.js";
-import { createSessionHost } from "../serve/session-host.js";
+import { bindSessionHost } from "../serve/session-host.js";
 import { DurableConversationInteractionObserver } from "../serve/durable-conversation-interactions.js";
 import { executionTurnContext } from "../serve/execution-turn-context.js";
 import { projectRuntimeConfiguration } from "../runtime/runtime-configuration-projections.js";
@@ -299,8 +299,9 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
 
     const capacity = createDeviceCapacityRuntime(zhixingHome);
     let liveReads = 0;
+    const { engineAuthority, createSessionHost } = bindSessionHost(zhixingHome);
+    expect(engineAuthority).toBeDefined();
     const host = createSessionHost({
-      zhixingHome,
       modelConfiguration: projected.model, kernelEnvironmentConfiguration: projected.kernelEnvironment,
       credentials, modelRuntimePort: port, interactions: new DurableConversationInteractionObserver(),
       systemProtectedPaths: [],
@@ -328,6 +329,8 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
     });
     const runtime = await host.createConversationRuntime(projection);
     cleanups.push(() => runtime.dispose("session-dispose"));
+    expect(host.engineAuthority).toBe(engineAuthority);
+    expect(runtime.engineAuthority).toBe(engineAuthority);
 
     const completion = await runtime.run({
       identity: { conversationId, turnIndex: 0, source: "interactive", turnContext },
@@ -395,13 +398,16 @@ describe("Unit 2 E2E · real runtime + ModelRuntimePort + TranscriptShardStore +
 
     // The same host can serve an unassigned local read and an assigned job.
     const readsBeforeJob = liveReads;
-    const handle = await createAgentJobRuntimePort({
+    const jobRuntime = createAgentJobRuntimePort({
+      engineAuthority,
       create: (_instruction, confirmationBroker) => host.createJobRuntime({
         confirmationBroker, profile: projection.profile,
         runtimeTools: createRuntimeToolProjection({ ...projection.runtimeTools, extraTools: [] }),
         securityExecution: projection.securityExecution, windowPrompt: projection.windowPrompt,
       }),
-    }).create({
+    });
+    expect(jobRuntime.engineAuthority).toBe(engineAuthority);
+    const handle = await jobRuntime.create({
       confirmationBroker: new ConfirmationBroker(), capabilities: { tools: [], mcpServers: [] },
       jobRunId: "job-1", taskId: "task-1",
     });

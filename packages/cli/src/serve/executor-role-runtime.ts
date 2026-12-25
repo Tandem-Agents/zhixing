@@ -1,5 +1,5 @@
 import type { RuntimeHost } from "@zhixing-ai/runtime-host";
-import { createSessionHost, type SessionHostInput } from "./session-host.js";
+import { bindSessionHost, type SessionHostInput } from "./session-host.js";
 import { createConversationRuntimeProjection, createRuntimeToolProjection } from "@zhixing-ai/runtime-host/conversation-runtime-projection";
 import { resolveAgentIdentity } from "@zhixing-ai/core/identity";
 import { resolvePlatformProcessStartTime } from '../platform/secret-platform.js';
@@ -1345,6 +1345,7 @@ export class ExecutorRuntimeSubstrate {
   get engineAuthority() { return this.#host.engineAuthority; }
 
   constructor(private readonly options: SessionHostInput & {
+    readonly zhixingHome: string;
     readonly communicationTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly extensionTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly logTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
@@ -1358,6 +1359,7 @@ export class ExecutorRuntimeSubstrate {
     readonly mcpProductTools?: readonly import("@zhixing-ai/core").ToolDefinition[];
     readonly artifactStore: () => ArtifactStore;
   }) {
+    const { createSessionHost } = bindSessionHost(options.zhixingHome);
     this.#host = createSessionHost(options);
   }
 

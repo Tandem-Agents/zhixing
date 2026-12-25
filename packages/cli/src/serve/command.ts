@@ -157,7 +157,7 @@ import { loadCredentials, ModelCatalogManager, ModelDiscoveryCache, resolveModel
 import chalk from "chalk";
 import { ExecutionStatusHub, FirstPartyFinalitySession } from "./first-party-finality-session.js";
 import { isProcessAlive } from "@zhixing-ai/server";
-import { createSessionFeedback, createSessionHost } from "./session-host.js";
+import { bindSessionHost, createSessionFeedback } from "./session-host.js";
 import { createBuiltinExtraToolsAssembly } from "./builtin-extra-tools.js";
 import {
   createConversationAgentTurnAdmissionPort,
@@ -1055,13 +1055,10 @@ async function runServerProcess(
     },
   });
 
-  // RuntimeFactory —— 会话执行面（接入面）建 per-session runtime 的工厂。schedule 档无
-  //   会话执行面，工厂作无副作用留位（不连接、不建目录）。
-  //   注：工厂内实例发放是 lazy（session 调用时才建），那时 Host MCP 前置 connectAll
-  //   早已完成，故工厂装配可前置、不受 connectAll 时序约束（与 eager 的
-  //   ephemeralRuntime 不同——后者须排在接入面之后，见下）。
+  // 账本在组装会话时就读取执行权威。对话与作业在宿主发布后才请求运行体。
+  const { engineAuthority, createSessionHost } = bindSessionHost(zhixingHome);
   const executorRole = executor?.createExecutorRole({
-    get engineAuthority() { return runtimeHost.engineAuthority; },
+    engineAuthority,
     createAgentRuntime: createConversationAgentRuntime,
   });
   const runtimeFactory = executorRole && executor
@@ -1076,7 +1073,7 @@ async function runServerProcess(
     : runtimeFactory;
   const jobRuntime = executor
     ? createAgentJobRuntimePort({
-      get engineAuthority() { return runtimeHost.engineAuthority; },
+        engineAuthority,
         create: async (instruction, confirmationBroker, capabilities, workspaceBinding, modelSelection) => {
           await modelRuntimePort.ensureFreshBeforeAdmission();
           const projection = anchorRuntimeProjections.job(instruction, capabilities, workspaceBinding ?? null, modelSelection);
@@ -1223,10 +1220,7 @@ async function runServerProcess(
       modelRuntimePort.prepareAfterUsable());
   };
 
-  // Runtime factories are dormant during Conversation construction. Close the
-  // one RuntimeHost/Advancement cycle before any owner starts executing work.
   const runtimeHost = createSessionHost({
-    zhixingHome,
     createLogRecords: bootstrap.bindLogs ? createKernelLogFactory(bootstrap.bindLogs, MCP_LOG_SOURCE) : undefined,
     subAgentSupplementalTools,
     subAgentSkillIndex,

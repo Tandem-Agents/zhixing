@@ -4687,11 +4687,17 @@ export function inspectKernelProviderDependencyInversion(records) {
   }
   if (
     (assembly.match(/new RuntimeHost\s*\(/gu) ?? []).length !== 1 ||
+    (assembly.match(/\bbindHostExecution\s*\(/gu) ?? []).length !== 1 ||
     !assembly.includes("modelProvider: createHostKernelModelProviderFactory({") ||
     !assembly.includes("configuration: options.modelConfiguration,") ||
     !assembly.includes("runtimeEnvironment: createHostKernelRuntimeEnvironmentFactory({") ||
     !assembly.includes("configuration: options.kernelEnvironmentConfiguration,") ||
-    !assembly.includes("execution: bindHostExecution(options.zhixingHome)") ||
+    !assembly.includes("const execution = bindHostExecution(zhixingHome)") ||
+    !/return new RuntimeHost\(\{\s*execution,/u.test(assembly) ||
+    !assembly.includes("return { engineAuthority: execution.authority, createSessionHost }") ||
+    !command.includes("const { engineAuthority, createSessionHost } = bindSessionHost(zhixingHome)") ||
+    !/createExecutorRole\(\{\s*engineAuthority,/u.test(command) ||
+    !/createAgentJobRuntimePort\(\{\s*engineAuthority,/u.test(command) ||
     !command.includes("const runtimeHost = createSessionHost({") ||
     !/modelConfiguration,\s*kernelEnvironmentConfiguration,\s*credentials: providerCredentials,/u.test(command) ||
     command.includes("providerConfiguration:") || command.includes("new RuntimeHost(")
@@ -4699,6 +4705,7 @@ export function inspectKernelProviderDependencyInversion(records) {
     failures.push("Anchor composition does not inject the one concrete Kernel provider edge");
   }
   if (
+    !executor.includes("const { createSessionHost } = bindSessionHost(options.zhixingHome)") ||
     !executor.includes("this.#host = createSessionHost(options)") ||
     !executor.includes("this.#host.createConversationRuntime(createConversationRuntimeProjection({") ||
     !executor.includes("this.#host.createJobRuntime({") ||
