@@ -33,6 +33,7 @@ import {
   type ProtocolSignatureVerifier,
 } from "@zhixing-ai/core/protocol";
 import { SerialTaskQueue } from "@zhixing-ai/core/persistence";
+import { retryMaintenanceAdmission } from "@zhixing-ai/core/resources";
 import type { AssignmentStreamSpool } from "./assignment-stream-spool.js";
 
 const MAINTENANCE_REVOCATION_BATCH = 8;
@@ -258,13 +259,18 @@ export class DataPlaneTicketRegistry {
     this.#projectionId = dataPlaneTicketProjectionId(this.#executorId);
   }
 
+  /** spool 在登记表串行段内只尝试一次。退出队列后重驱请求，重读当前票据、绑定及期限。 */
+  #request<T>(operation: () => Promise<T>): Promise<T> {
+    return retryMaintenanceAdmission(() => this.#operations.run(operation), { signal: this.#quiet.signal });
+  }
+
   async accept(input: unknown): Promise<DataPlaneTicket> {
-    await this.maintain(undefined, 0, 0, 0);
+    await this.#request(() => this.#flushRevocations());
     const ticket = (await verifyProtocolStep(() => validateDataPlaneTicket(input, this.#verifier)));
     if (ticket.executorId !== this.#executorId) {
       throw new TypeError("Data-plane ticket targets a different executor");
     }
-    await this.#operations.run(async () => {
+    await this.#request(async () => {
       await this.#boundUnconfirmed();
       const projected = await this.#read(async view => ({ existing: await view.ticket(ticket.ticketId), frontier: await view.frontier(), at: this.#nowIso() }));
       const existing = projected.existing;
@@ -421,10 +427,11 @@ export class DataPlaneTicketRegistry {
     readonly assignmentId: string;
     readonly ticketId: string;
   }): Promise<boolean> {
-    await this.maintain(undefined, 0, 0, 0);
+    await this.#request(() => this.#flushRevocations());
     assertProtocolIdentifier(input.assignmentId, "Ticket revocation assignment id");
     assertProtocolIdentifier(input.ticketId, "Ticket revocation ticket id");
-    return this.#operations.run(async () => {
+    let changed = false;
+    return this.#request(async () => {
       let ticket: DataPlaneTicket | undefined;
       const transaction = await this.#transact<boolean>(async (view) => {
         const current = await view.ticket(input.ticketId);
@@ -455,6 +462,7 @@ export class DataPlaneTicketRegistry {
           value: true,
         };
       });
+      changed ||= transaction.value;
       this.#forgetRetired([input.ticketId]);
       if (ticket?.kind !== "abort") {
         await this.#revokeConsumerIdentity(
@@ -462,7 +470,7 @@ export class DataPlaneTicketRegistry {
           input.ticketId,
         );
       }
-      return transaction.value;
+      return changed;
     });
   }
 
@@ -472,7 +480,7 @@ export class DataPlaneTicketRegistry {
     binding: DataPlaneTicketBinding,
   ): Promise<AuthorizedDataPlaneTicket> {
     assertProtocolIdentifier(ticketId, "Authorized data-plane ticket id");
-    return this.#operations.run(async () => {
+    return this.#request(async () => {
       const result = await this.#authorizeUnlocked(ticketId, use, binding);
       if (result.kind === "authorized") return result.value;
       if (result.kind === "retired") {
@@ -491,7 +499,7 @@ export class DataPlaneTicketRegistry {
     assignmentId: string,
     surfacePrincipal: string,
   ): Promise<AuthorizedDataPlaneTicket> {
-    const ticket = await this.#operations.run(() => this.#currentTicket(ticketId));
+    const ticket = await this.#request(() => this.#currentTicket(ticketId));
     if (!ticket) throw new Error("Data-plane ticket is unknown");
     return this.authorize(ticketId, use, {
       assignmentId,
@@ -513,7 +521,7 @@ export class DataPlaneTicketRegistry {
     use: DataPlaneTicketUse,
     assignmentId: string,
   ): Promise<AuthorizedDataPlaneTicket> {
-    const ticket = await this.#operations.run(() => this.#currentTicket(ticketId));
+    const ticket = await this.#request(() => this.#currentTicket(ticketId));
     if (!ticket) throw new Error("Data-plane ticket is unknown");
     return this.authorize(ticketId, use, {
       assignmentId,
@@ -614,7 +622,7 @@ export class DataPlaneTicketRegistry {
   /**
    * 退休已过期票据并推进退休前沿：`expiryBatches` 限定本轮过期退休的批数（每批至多 EXPIRY_RETIREMENT_BATCH 张），
    * `physicalRevocations` 限定本轮补做的 spool 资格撤销数，`frontierSteps` 限定本轮推进前沿的步数（每步至多剪除
-   * RETIREMENT_FRONTIER_BATCH 张）。签发、撤销与恢复路径内联调用时都传 0：访问由授权按有效时钟与耐久退休判定，
+   * RETIREMENT_FRONTIER_BATCH 张）。恢复路径内联调用时传 0；签发、撤销仅冲刷未完成的撤销回执。访问由授权按有效时钟与耐久退休判定，
    * 过期票据即时拒绝；过期退休、资格撤销与已退休历史的剪除只影响回收，交给有界的周期维护按耐久状态续做，
    * 不随过期或已退休票据数拖慢就绪或首次签发。
    */

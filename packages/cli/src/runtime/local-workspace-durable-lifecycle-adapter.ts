@@ -2,6 +2,7 @@ import type { WorkspaceAdministrationDurableInfrastructureFailure } from "@zhixi
 import { WorkspaceBindingCancelledError } from "@zhixing-ai/core/environment";
 import {
   DeviceCapacityAdmissionError,
+  maintenanceRetryDelayMs,
   StorageMaintenanceAdmissionError,
   StorageMaintenanceCancelledError,
   ExecutorResourceAdmissionExpiredError,
@@ -36,22 +37,15 @@ function retryDelayFrom(error: unknown): number | undefined {
     error instanceof ExecutorResourceAdmissionPendingError ||
     error instanceof ExecutorResourceAdmissionExpiredError ||
     error instanceof WorkspaceBindingCancelledError ||
-    error instanceof StorageMaintenanceCancelledError ||
     (error instanceof Error && error.name === "AbortError")
   ) {
     return 0;
   }
   if (error instanceof DeviceCapacityAdmissionError) {
-    return "retryAfterMs" in error.admission &&
-      typeof error.admission.retryAfterMs === "number"
-      ? error.admission.retryAfterMs
-      : 0;
+    return error.admission.kind === "backpressured" ? error.admission.retryAfterMs : undefined;
   }
   if (error instanceof StorageMaintenanceAdmissionError) {
-    return "retryAfterMs" in error.admission &&
-      typeof error.admission.retryAfterMs === "number"
-      ? error.admission.retryAfterMs
-      : 0;
+    return maintenanceRetryDelayMs(error);
   }
   if (error instanceof Error && "code" in error) {
     const code = (error as NodeJS.ErrnoException).code;

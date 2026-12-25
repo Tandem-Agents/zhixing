@@ -1,5 +1,11 @@
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  createDefaultDeviceCapacityPolicy,
+  DefaultDeviceCapacityArbiter,
+  DefaultStorageMaintenanceGovernor,
+  emptyDeviceCapacityBudget,
+} from "@zhixing-ai/core/resources";
 import { protocolDigest } from "@zhixing-ai/core/protocol";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it } from "vitest";
@@ -88,9 +94,31 @@ describe("LocalWorkspaceOperationOutbox", () => {
     })).rejects.toThrow("hole");
   });
 
-  it("recovers a checkpoint rollback only from the complete causally confirmed log", async () => {
+  it("admits establishment, confirmation and rollback recovery before touching either durable file", async () => {
     const root = await createRoot();
-    const outbox = new LocalWorkspaceOperationOutbox({ rootDir: root });
+    const policy = createDefaultDeviceCapacityPolicy();
+    const capacity = new DefaultDeviceCapacityArbiter({
+      policy, now: () => 0,
+      probe: () => ({ cpuBusyRatio: 0, availableMemoryBytes: 2 ** 32, processRssBytes: 2 ** 20, temporaryBytesAvailable: 2 ** 34 }),
+    });
+    const storageMaintenance = new DefaultStorageMaintenanceGovernor({ capacity });
+    const outbox = new LocalWorkspaceOperationOutbox({ rootDir: root, storageMaintenance });
+    const denyWrites = async (check: () => Promise<void>) => {
+      const bound = emptyDeviceCapacityBudget();
+      bound.occupancy.slots = 1;
+      bound.quantum.ioOperations = capacity.snapshot().quantumAvailable.ioOperations;
+      const held = await capacity.acquire({
+        admissionId: "pressure", serviceClass: "storage-foreground",
+        atomic: bound, preferred: bound, maxWaitMs: 0,
+      }, new AbortController().signal);
+      if (held.kind !== "granted") throw Error("Could not reserve fixture I/O");
+      try { await check(); } finally { held.permit.release(); }
+    };
+    const denied = { admission: { kind: "backpressured", blockedBy: "ioOperations" } };
+    await denyWrites(async () => {
+      await expect(outbox.initialize()).rejects.toMatchObject(denied);
+      expect.soft(await stat(root).then(() => "created", (error: NodeJS.ErrnoException) => error.code)).toBe("ENOENT");
+    });
     const prepared = await outbox.prepare({ kind: "remove", name: "one", expectedRevision: 1 });
     const committed = await outbox.commit(prepared);
     const completed = await outbox.complete(committed, { ok: true, value: null });
@@ -107,17 +135,29 @@ describe("LocalWorkspaceOperationOutbox", () => {
       previous: page.confirmation.prefixDigest,
       ...entry,
     });
-    await outbox.acknowledge({
-      outboxId: page.outboxId,
-      throughSeq: 1,
-      prefixDigest,
-      entries: [entry],
+    const confirmation = { outboxId: page.outboxId, throughSeq: 1, prefixDigest, entries: [entry] };
+    const marker = root + ".established";
+    const original = await readFile(marker, "utf8");
+    await denyWrites(async () => {
+      await expect(outbox.acknowledge(confirmation)).rejects.toMatchObject(denied);
+      expect.soft(await readFile(marker, "utf8")).toBe(original);
+      expect(await readFile(file, "utf8")).toBe(beforeCheckpoint);
+      expect(await outbox.pending()).toEqual(page);
+      expect.soft(await new LocalWorkspaceOperationOutbox({ rootDir: root }).pending()).toEqual(page);
     });
+    await outbox.acknowledge(confirmation);
 
     await writeFile(file, beforeCheckpoint, "utf8");
-    const recovered = new LocalWorkspaceOperationOutbox({ rootDir: root });
-    await recovered.initialize();
-    expect((await recovered.pending()).operations).toEqual([]);
+    const recovered = new LocalWorkspaceOperationOutbox({ rootDir: root, storageMaintenance });
+    await denyWrites(async () => {
+      await expect(recovered.initialize()).rejects.toMatchObject(denied);
+      await expect(recovered.pending()).rejects.toMatchObject(denied);
+      expect(await readFile(file, "utf8")).toBe(beforeCheckpoint);
+    });
+    expect(await recovered.pending()).toMatchObject({ operations: [], confirmation: { throughSeq: 1, prefixDigest } });
+    expect(capacity.snapshot().occupancyInUse.slots).toBe(0);
+    expect(capacity.snapshot().quantumAvailable.writeBytes).toBeLessThan(policy.quantum.writeBytes);
+    expect(capacity.snapshot().quantumAvailable.ioOperations).toBeLessThan(policy.quantum.ioOperations);
   });
 
   it("fails closed when established storage is missing or its hash chain is damaged", async () => {
@@ -256,6 +296,7 @@ describe("LocalWorkspaceOperationOutbox", () => {
         permit: {
           granted: { occupancy: { memoryReservationBytes: 0, temporaryBytes: 0, slots: 0 }, quantum: { readBytes: 0, writeBytes: 0, ioOperations: 0 } },
           tryBegin: () => ({
+            claim: () => undefined,
             complete: () => {
               if (failAfterWrite) {
                 failAfterWrite = false;
@@ -276,9 +317,18 @@ describe("LocalWorkspaceOperationOutbox", () => {
     // 内存态已按磁盘重读：看到推进已落盘，原样返回；后续追加接在真实链尾
     expect(outbox.operation(committed).executionAttempt).toBe(2);
     await expect(outbox.advanceExecutionAttempt(committed, 1)).resolves.toMatchObject({ executionAttempt: 2 });
-    await outbox.complete(committed, { ok: true, value: null });
+    const completed = await outbox.complete(committed, { ok: true, value: null });
     await expect(new LocalWorkspaceOperationOutbox({ rootDir: root }).pending()).resolves.toMatchObject({
       operations: [expect.objectContaining({ state: "completed", executionAttempt: 2 })],
     });
+    const page = await outbox.pending();
+    const entry = { localSeq: completed.localSeq, operationId: completed.operationId,
+      inputDigest: completed.inputDigest, resultDigest: completed.resultDigest! };
+    const prefixDigest = protocolDigest("LocalWorkspaceOperationPrefix", 1, { previous: page.confirmation.prefixDigest, ...entry });
+    const ack = { outboxId: page.outboxId, throughSeq: completed.localSeq, prefixDigest, entries: [entry] };
+    failAfterWrite = true;
+    await expect(outbox.acknowledge(ack)).rejects.toThrow("write outcome unknown");
+    expect(await outbox.pending()).toMatchObject({ operations: [], confirmation: { throughSeq: 1, prefixDigest } });
+    await expect(outbox.acknowledge(ack)).resolves.toMatchObject({ throughSeq: 1, prefixDigest });
   });
 });

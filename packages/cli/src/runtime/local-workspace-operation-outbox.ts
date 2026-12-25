@@ -9,8 +9,10 @@ import {
   type WorkspaceAdministrationDurableOperationRecord,
   validateWorkspaceAdministrationDurableOperation,
 } from "@zhixing-ai/core/environment/workspace-administration";
+import { SerialTaskQueue } from "@zhixing-ai/core/persistence";
 import type { StorageMaintenanceGovernorPort } from "@zhixing-ai/core/resources";
 import {
+  claimDeviceCapacity,
   runStorageMaintenanceStep,
   storageMaintenanceRequest,
 } from "@zhixing-ai/core/resources";
@@ -112,7 +114,7 @@ export class LocalWorkspaceOperationOutbox {
   readonly #storage?: StorageMaintenanceGovernorPort;
   readonly #clock: () => string;
   #state: PersistedState | undefined;
-  #tail = Promise.resolve();
+  readonly #queue = new SerialTaskQueue();
 
   constructor(input: {
     readonly rootDir: string;
@@ -127,9 +129,8 @@ export class LocalWorkspaceOperationOutbox {
   }
 
   async initialize(): Promise<void> {
-    await this.#serial(async () => {
+    await this.#queue.run(async () => {
       if (this.#state) return;
-      await mkdir(this.#rootDir, { recursive: true, mode: 0o700 });
       const [hasMarker, hasFile] = await Promise.all([
         exists(this.#markerPath),
         exists(this.#filePath),
@@ -140,6 +141,7 @@ export class LocalWorkspaceOperationOutbox {
       if (!hasMarker && hasFile) {
         throw new Error("Local workspace outbox has data without its establishment marker");
       }
+      let state: PersistedState;
       if (!hasFile) {
         const checkpoint: Checkpoint = {
           v: VERSION,
@@ -148,15 +150,17 @@ export class LocalWorkspaceOperationOutbox {
           confirmedThroughSeq: 0,
           confirmedPrefixDigest: EMPTY_PREFIX,
         };
-        await this.#replace(checkpoint, []);
-        await durableCreate(
-          this.#markerPath,
-          `${canonicalize(markerFromCheckpoint(checkpoint))}\n`,
-        );
+        state = await this.#replace(checkpoint, [], "establish");
+      } else {
+        state = await this.#read();
       }
-      this.#state = await this.#read();
-      await this.#recoverEstablishmentMarker();
-      await this.#expirePrepared();
+      this.#state = await this.#recoverEstablishmentMarker(state);
+      try {
+        await this.#expirePrepared();
+      } catch (error) {
+        this.#state = undefined;
+        throw error;
+      }
     });
   }
 
@@ -168,7 +172,7 @@ export class LocalWorkspaceOperationOutbox {
     input: WorkspaceAdministrationDurableOperation,
   ): Promise<WorkspaceAdministrationDurableOperationRecord> {
     await this.initialize();
-    return this.#serial(async () => {
+    return this.#queue.run(async () => {
       await this.#expirePrepared();
       const normalized = validateWorkspaceAdministrationDurableOperation(input);
       const inputDigest = protocolDigest("LocalWorkspaceOperationInput", 1, normalized);
@@ -204,7 +208,7 @@ export class LocalWorkspaceOperationOutbox {
     confirmation?: { readonly impact: string },
   ): Promise<WorkspaceAdministrationDurableOperationRecord> {
     await this.initialize();
-    return this.#serial(async () => {
+    return this.#queue.run(async () => {
       await this.#expirePrepared();
       const operation = this.#requireOperation(identity);
       if (operation.state === "abandoned") {
@@ -244,7 +248,7 @@ export class LocalWorkspaceOperationOutbox {
     result: unknown,
   ): Promise<WorkspaceAdministrationDurableOperationRecord> {
     await this.initialize();
-    return this.#serial(async () => {
+    return this.#queue.run(async () => {
       const operation = this.#requireOperation(identity);
       const persistedResult = result ?? null;
       const resultDigest = protocolDigest("LocalWorkspaceOperationResult", 1, persistedResult);
@@ -304,7 +308,7 @@ export class LocalWorkspaceOperationOutbox {
     }[];
   }): Promise<{ outboxId: string; throughSeq: number; prefixDigest: string }> {
     await this.initialize();
-    return this.#serial(async () => {
+    return this.#queue.run(async () => {
       const state = this.#requireState();
       if (input.outboxId !== state.checkpoint.outboxId) {
         throw new LocalWorkspaceOperationIdentityMismatchError(
@@ -372,12 +376,7 @@ export class LocalWorkspaceOperationOutbox {
       const remaining = [...state.operations.values()].filter(
         (operation) => operation.localSeq > input.throughSeq,
       );
-      await durableReplace(
-        this.#markerPath,
-        `${canonicalize(markerFromCheckpoint(checkpoint))}\n`,
-      );
-      await this.#replace(checkpoint, remaining);
-      this.#state = await this.#read();
+      this.#state = await this.#replace(checkpoint, remaining, "confirm");
       return {
         outboxId: state.checkpoint.outboxId,
         throughSeq: input.throughSeq,
@@ -391,7 +390,7 @@ export class LocalWorkspaceOperationOutbox {
     observed: number,
   ): Promise<WorkspaceAdministrationDurableOperationRecord> {
     await this.initialize();
-    return this.#serial(async () => {
+    return this.#queue.run(async () => {
       const operation = this.#requireOperation(identity);
       if (operation.state !== "committed") {
         throw new Error("Only a committed local workspace operation may start another execution attempt");
@@ -447,8 +446,7 @@ export class LocalWorkspaceOperationOutbox {
     }
   }
 
-  async #recoverEstablishmentMarker(): Promise<void> {
-    const state = this.#requireState();
+  async #recoverEstablishmentMarker(state: PersistedState): Promise<PersistedState> {
     let marker: EstablishmentMarker;
     try {
       marker = validateMarker(JSON.parse(await readFile(this.#markerPath, "utf8")));
@@ -474,7 +472,7 @@ export class LocalWorkspaceOperationOutbox {
           "Local workspace outbox establishment marker digest conflicts with its checkpoint",
         );
       }
-      return;
+      return state;
     }
 
     let expectedSeq = state.checkpoint.confirmedThroughSeq + 1;
@@ -506,13 +504,13 @@ export class LocalWorkspaceOperationOutbox {
       confirmedThroughSeq: marker.confirmedThroughSeq,
       confirmedPrefixDigest: marker.confirmedPrefixDigest,
     };
-    await this.#replace(
+    return this.#replace(
       checkpoint,
       [...state.operations.values()].filter(
         (operation) => operation.localSeq > marker.confirmedThroughSeq,
       ),
+      "recover",
     );
-    this.#state = await this.#read();
   }
 
   async #append(
@@ -529,17 +527,25 @@ export class LocalWorkspaceOperationOutbox {
       ...body,
       digest: protocolDigest("LocalWorkspaceOperationEvent", 1, body),
     };
+    let started = false;
     try {
       await this.#storageStep({ eventSeq: event.eventSeq, localSeq: operation.localSeq }, async () => {
+        const line = canonicalize(event) + "\n";
+        if (this.#storage) {
+          claimDeviceCapacity("writeBytes", Buffer.byteLength(line));
+          claimDeviceCapacity("ioOperations", 4); // open, write, sync, close
+        }
+        started = true;
         const handle = await open(this.#filePath, "a", 0o600);
         try {
-          await handle.writeFile(`${canonicalize(event)}\n`, "utf8");
+          await handle.writeFile(line, "utf8");
           await handle.sync();
         } finally {
           await handle.close();
         }
       });
     } catch (error) {
+      if (!started) throw error;
       // 写入结果不明：这一行可能已落盘。按磁盘重读，下一次决定与下一次追加都以磁盘为准；
       // 重读不出（如半行）就清空内存态，下一次调用重新初始化并如实报出损坏
       this.#state = await this.#read().catch(() => undefined);
@@ -553,7 +559,8 @@ export class LocalWorkspaceOperationOutbox {
   async #replace(
     checkpoint: Checkpoint,
     operations: readonly WorkspaceAdministrationDurableOperationRecord[],
-  ): Promise<void> {
+    action: "establish" | "confirm" | "recover",
+  ): Promise<PersistedState> {
     const checkpointDigest = protocolDigest("LocalWorkspaceOperationCheckpoint", 1, checkpoint);
     const lines = [canonicalize({ checkpoint, digest: checkpointDigest })];
     let previousDigest = checkpointDigest;
@@ -565,26 +572,32 @@ export class LocalWorkspaceOperationOutbox {
       previousDigest = event.digest;
       eventSeq += 1;
     }
-    await this.#storageStep({ compactThrough: checkpoint.confirmedThroughSeq }, async () => {
-      const temp = `${this.#filePath}.tmp-${process.pid}-${randomUUID()}`;
-      const handle = await open(temp, "wx", 0o600);
-      try {
-        await handle.writeFile(`${lines.join("\n")}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await rename(temp, this.#filePath);
-      await syncDirectory(this.#rootDir);
-    }).catch(async (error) => {
-      const candidates = await import("node:fs/promises").then(({ readdir }) =>
-        readdir(this.#rootDir).catch(() => []),
-      );
-      await Promise.all(candidates
-        .filter((name) => name.startsWith("operations.ndjson.tmp-"))
-        .map((name) => rm(path.join(this.#rootDir, name), { force: true })));
+    const marker = canonicalize(markerFromCheckpoint(checkpoint)) + "\n";
+    let started = false;
+    try {
+      // 首建先写日志再发布标记。确认先推进标记，崩溃后只能按同一前缀向前恢复。
+      await this.#storageStep({ compactThrough: checkpoint.confirmedThroughSeq }, async () => {
+        const body = lines.join("\n") + "\n";
+        if (this.#storage) {
+          // 按整次发布计量，任何越界都在推进标记前报出。两个临时文件按顺序替换。
+          const bytes = Buffer.byteLength(body);
+          const markerBytes = action === "recover" ? 0 : Buffer.byteLength(marker);
+          claimDeviceCapacity("temporaryBytes", Math.max(bytes, markerBytes));
+          claimDeviceCapacity("writeBytes", bytes + markerBytes);
+          claimDeviceCapacity("ioOperations", action === "recover" ? 8 : 16);
+        }
+        started = true;
+        if (action === "establish") await mkdir(this.#rootDir, { recursive: true, mode: 0o700 });
+        if (action === "confirm") await durableReplace(this.#markerPath, marker);
+        await durableReplace(this.#filePath, body);
+        if (action === "establish") await durableCreate(this.#markerPath, marker);
+      });
+      return await this.#read();
+    } catch (error) {
+      // 准入拒绝不改变状态。已动盘但结果不明时，下一次必须从标记与日志重新核验。
+      if (started) this.#state = undefined;
       throw error;
-    });
+    }
   }
 
   async #read(): Promise<PersistedState> {
@@ -642,7 +655,7 @@ export class LocalWorkspaceOperationOutbox {
         "local-workspace-operation-outbox",
         this.#rootDir,
         { kind: "local-workspace-operation-outbox", identity },
-        { obligation: "committed", maxWaitMs: 0 },
+        { obligation: "committed" },
       ),
       operation,
     );
@@ -667,12 +680,6 @@ export class LocalWorkspaceOperationOutbox {
       );
     }
     return operation;
-  }
-
-  #serial<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.#tail.then(operation, operation);
-    this.#tail = run.then(() => undefined, () => undefined);
-    return run;
   }
 }
 
@@ -845,12 +852,17 @@ async function durableReplace(filePath: string, body: string): Promise<void> {
   const temp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   const handle = await open(temp, "wx", 0o600);
   try {
-    await handle.writeFile(body, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
+    try {
+      await handle.writeFile(body, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, filePath);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
   }
-  await rename(temp, filePath);
   await syncDirectory(path.dirname(filePath));
 }
 

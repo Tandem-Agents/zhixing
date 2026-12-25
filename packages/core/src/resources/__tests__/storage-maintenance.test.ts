@@ -18,6 +18,7 @@ import {
 } from "../maintenance-context.js";
 import {
   DefaultStorageMaintenanceGovernor,
+  retryMaintenanceAdmission,
   runStorageMaintenanceStep,
   StorageMaintenanceAdmissionError,
   StorageMaintenanceCancelledError,
@@ -785,6 +786,36 @@ describe("runStorageMaintenanceStep foreground yield", () => {
     await runWithMaintenanceUrgency(() => "background", new AbortController().signal, () => step("plain"));
     expect(calls.at(-1)).toBe("plain");
     expect(yieldToForeground).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("retryMaintenanceAdmission", () => {
+  it("does not hold a physical permit across a retry or start a fresh step after cancellation or expiry", async () => {
+    const pressure = new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "slots", retryAfterMs: 100 });
+    const attempt = vi.fn(async () => { throw pressure; });
+    const port = governor();
+    await expect(runStorageMaintenanceStep(port, stepRequest("held"), () => retryMaintenanceAdmission(attempt)))
+      .rejects.toBe(pressure);
+    expect(port.snapshot().capacity.occupancyInUse.slots).toBe(0);
+    await expect(retryMaintenanceAdmission(attempt, { windowMs: 0 })).rejects.toBe(pressure);
+    const stop = new AbortController();
+    const cancelled = runWithMaintenanceUrgency(() => "foreground", stop.signal, () => retryMaintenanceAdmission(attempt));
+    await Promise.resolve();
+    stop.abort();
+    await expect(cancelled).rejects.toBe(pressure);
+    expect(attempt).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns a hard capacity gap, cancellation or I/O failure without retry", async () => {
+    for (const error of [
+      new StorageMaintenanceAdmissionError({ kind: "capacity-gap", blockedBy: "readBytes", required: 2, available: 1 }),
+      new StorageMaintenanceCancelledError(),
+      new Error("disk failed"),
+    ]) {
+      const attempt = vi.fn(async () => { throw error; });
+      await expect(retryMaintenanceAdmission(attempt)).rejects.toBe(error);
+      expect(attempt).toHaveBeenCalledOnce();
+    }
   });
 });
 

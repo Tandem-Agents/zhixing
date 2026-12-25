@@ -22,8 +22,6 @@ import { LocalWorkspaceOperationOutbox } from "./local-workspace-operation-outbo
 import { acquireLocalWorkspaceOwner } from "./local-workspace-owner.js";
 import { useLocalWorkspaceClient } from "./workspace-command.js";
 
-vi.setConfig({ testTimeout: 120_000 });
-
 // 治理器只给自己的执行器签发租约，宿主装配要用同一个执行器身份
 const EXECUTOR_ID = "executor:workspace-attempt-test";
 
@@ -281,7 +279,7 @@ async function workspaceDir(home: string, name: string): Promise<string> {
   return dir;
 }
 
-describe("本机工作区已提交操作的耐久执行尝试（真实装配）", () => {
+describe("本机工作区已提交操作的耐久执行尝试（真实装配）", { timeout: 120_000 }, () => {
   it("四个中断点各自重启恢复：效果只一次、各尝试资源根收敛、恢复结果先交付、后续写入成功", async () => {
     const home = await createTempDir("workspace-attempt-cuts");
     const secretStore = new MemorySecretStore();

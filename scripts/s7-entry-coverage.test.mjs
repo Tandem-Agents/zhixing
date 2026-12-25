@@ -7368,6 +7368,17 @@ test("Workspace Administration CRUD, reset, durable lifecycle and result deliver
   assert.match(
     inspectWorkspaceAdministrationOwnership(mutate(
       "packages/cli/src/runtime/local-workspace-management-host.ts",
+      (text) => replaceOnce(
+        text,
+        "return retryMaintenanceAdmission(() => this.#lifecycle.acknowledge(request), options);",
+        "return this.#lifecycle.acknowledge(request);",
+      ),
+    )).join("\n"),
+    /second durable\/result-delivery lifecycle owner/,
+  );
+  assert.match(
+    inspectWorkspaceAdministrationOwnership(mutate(
+      "packages/cli/src/runtime/local-workspace-management-host.ts",
       (text) => text.replace(
         "this.#lifecycle.prepare(request.input)",
         "this.#applications.create(request.input)",

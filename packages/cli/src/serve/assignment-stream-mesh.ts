@@ -10,6 +10,7 @@ import type {
 } from "@zhixing-ai/core/contracts";
 import { assertArtifactRef } from "@zhixing-ai/core/authority";
 import { runWithLogAttribution } from "@zhixing-ai/core/logging";
+import { retryMaintenanceAdmission, runHoldingMaintenanceExclusion } from "@zhixing-ai/core/resources";
 import {
   canonicalize,
   streamConsumerKey,
@@ -361,7 +362,10 @@ export function createAssignmentStreamServiceHandler(
     signal.throwIfAborted();
     const request = decodeRequest(payload);
     // 订阅、读工件与确认的存储工作按请求类型归组（固定标签，只观测）
-    return runWithLogAttribution(`stream:${request.t}`, () => serve(request, connection, signal));
+    // 验权到使用属于同一次尝试。中途受阻须退出授权范围，重查票据与当前租约后才能继续。
+    return runWithLogAttribution(`stream:${request.t}`, () => retryMaintenanceAdmission(
+      () => runHoldingMaintenanceExclusion(() => serve(request, connection, signal)), { signal },
+    ));
   };
 }
 

@@ -3,6 +3,16 @@ import { writeFile } from "node:fs/promises";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import { ExecutorResourceBackpressureError } from "@zhixing-ai/executor";
+import {
+  createDefaultDeviceCapacityPolicy,
+  DefaultDeviceCapacityArbiter,
+  DefaultStorageMaintenanceGovernor,
+  DeviceCapacityAdmissionError,
+  isHoldingMaintenanceExclusion,
+  StorageMaintenanceAdmissionError,
+  StorageMaintenanceCancelledError,
+  type StorageMaintenanceGovernorPort,
+} from "@zhixing-ai/core/resources";
 import { protocolDigest } from "@zhixing-ai/core/protocol";
 import {
   WorkspaceBindingCancelledError,
@@ -100,6 +110,79 @@ function createTestLocalWorkspaceManagementHost(input: {
 }
 
 describe("LocalWorkspaceManagementHost", () => {
+  it("leaves hard storage gaps and cancellation out of the recovery retry loop", () => {
+    const gap = new StorageMaintenanceAdmissionError({
+      kind: "capacity-gap", blockedBy: "slots", required: 1, available: 0,
+    });
+    for (const error of [gap, new StorageMaintenanceCancelledError(),
+      new DeviceCapacityAdmissionError(gap.admission), new DeviceCapacityAdmissionError({ kind: "cancelled" })]) {
+      expect(observeLocalWorkspaceDurableInfrastructureFailure(error).retryAfterMs).toBeUndefined();
+    }
+  });
+
+  it("retries only the refused workspace step outside both queues and delivers one result", async () => {
+    const home = await createTempDir("workspace-host-pressure");
+    const rootDir = path.join(home, "outbox");
+    let available = true;
+    const capacity = new DefaultDeviceCapacityArbiter({
+      policy: createDefaultDeviceCapacityPolicy(),
+      probe: () => ({ cpuBusyRatio: 0, availableMemoryBytes: 2 ** 32, processRssBytes: 2 ** 20,
+        ...(available ? { temporaryBytesAvailable: 2 ** 34 } : {}) }),
+    });
+    const storage = new DefaultStorageMaintenanceGovernor({ capacity });
+    const denied = new Set<string>();
+    const storageMaintenance: StorageMaintenanceGovernorPort = {
+      snapshot: () => storage.snapshot(),
+      async acquire(request, signal) {
+        expect(request.maxWaitMs).toBe(0);
+        expect.soft(isHoldingMaintenanceExclusion()).toBe(true);
+        const admission = await storage.acquire(request, signal);
+        if (admission.kind === "backpressured") {
+          denied.add(request.workKey);
+          available = true;
+        }
+        return admission;
+      },
+    };
+    const outbox = new LocalWorkspaceOperationOutbox({ rootDir, storageMaintenance });
+    const create = vi.fn(async () => ({
+      name: "paper", path: "C:\\paper", revision: 1, workspaceBindingRevision: 1,
+    }));
+    const lease = await acquireLocalWorkspaceOwner(home);
+    const host = createTestLocalWorkspaceManagementHost({
+      lease, outbox,
+      applications: testWorkspaceApplications({
+        status: vi.fn(), previewReset: vi.fn(), list: vi.fn(), viewByReference: vi.fn(), viewByName: vi.fn(),
+        create, authorizeForControl: vi.fn(), rename: vi.fn(), repath: vi.fn(), remove: vi.fn(), reset: vi.fn(),
+      }),
+    });
+    try {
+      await host.start();
+      const prepare = outbox.prepare.bind(outbox);
+      vi.spyOn(outbox, "prepare").mockImplementation(async input => {
+        const prepared = await prepare(input);
+        available = false; // commit must reuse this reservation
+        return prepared;
+      });
+      const client = createLocalWorkspaceClient(home);
+      available = false;
+      expect(await client.create("paper", "C:\\paper")).toMatchObject({ name: "paper" });
+      expect((await outbox.pending()).operations).toMatchObject([{ state: "completed", localSeq: 1 }]);
+      available = false;
+      await client.confirmDelivered();
+      expect(denied.size).toBe(3);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(outbox.prepare).toHaveBeenCalledTimes(2);
+      expect(await new LocalWorkspaceOperationOutbox({ rootDir }).pending()).toMatchObject({
+        operations: [], confirmation: { throughSeq: 1 },
+      });
+      expect(capacity.snapshot().occupancyInUse.slots).toBe(0);
+    } finally {
+      await host.close();
+      await lease.release();
+    }
+  });
+
   it("owns side effects after commit and replays one result to concurrent clients", async () => {
     const home = await createTempDir("workspace-host");
     const create = vi.fn(async ({ displayName, absolutePath }: {

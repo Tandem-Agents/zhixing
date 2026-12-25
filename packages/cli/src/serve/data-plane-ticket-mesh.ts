@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { TextDecoder } from "node:util";
+import { retryMaintenanceAdmission, runHoldingMaintenanceExclusion } from "@zhixing-ai/core/resources";
 import type {
   DataPlaneTicket,
   ExecutionAbortRequest,
@@ -119,19 +120,21 @@ export function createDataPlaneTicketServiceHandler(
   return async (payload, connection, signal) => {
     signal.throwIfAborted();
     const request = decodeRequest(payload, options.verifier);
-    if (request.t === "accept") {
-      if (!options.authorizeOwner(connection, request.ticket.assignmentId)) {
-        throw new Error("Ticket delivery requires the assignment owner");
-      }
-      await options.tickets.accept(request.ticket);
-    } else if (request.t === "revoke") {
-      if (!options.authorizeOwner(connection, request.assignmentId)) {
-        throw new Error("Ticket revocation requires the assignment owner");
-      }
-      await options.tickets.revoke({
-        assignmentId: request.assignmentId,
-        ticketId: request.ticketId,
-      });
+    if (request.t === "accept" || request.t === "revoke") {
+      // 准入重试必须重新验权，不能延用等待前的 owner 身份。
+      await retryMaintenanceAdmission(() => runHoldingMaintenanceExclusion(async () => {
+        if (request.t === "accept") {
+          if (!options.authorizeOwner(connection, request.ticket.assignmentId)) {
+            throw new Error("Ticket delivery requires the assignment owner");
+          }
+          await options.tickets.accept(request.ticket);
+        } else {
+          if (!options.authorizeOwner(connection, request.assignmentId)) {
+            throw new Error("Ticket revocation requires the assignment owner");
+          }
+          await options.tickets.revoke({ assignmentId: request.assignmentId, ticketId: request.ticketId });
+        }
+      }), { signal });
     } else if (request.t === "answer") {
       try {
         await options.operations.answerInteractionWithTicket({

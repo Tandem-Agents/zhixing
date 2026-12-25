@@ -1,4 +1,5 @@
 import type { DataPlaneTicket, ExecutionAbortRequest } from "@zhixing-ai/core/contracts";
+import { StorageMaintenanceAdmissionError } from "@zhixing-ai/core/resources";
 import {
   canonicalize,
   createSignedDataPlaneTicket,
@@ -37,6 +38,22 @@ const ref = {
 };
 
 describe("data-plane ticket mesh adapter", () => {
+  it("rejects a former owner when ticket delivery has to wait for storage", async () => {
+    const accept = vi.fn().mockRejectedValueOnce(
+      new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "slots", retryAfterMs: 1 }),
+    );
+    const authorizeOwner = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const handler = createDataPlaneTicketServiceHandler({
+      verifier: identity, authorizeOwner, tickets: { accept, revoke: vi.fn() },
+      operations: { answerInteractionWithTicket: vi.fn(), resolveNoInteractiveSurface: vi.fn(), abortWithTicket: vi.fn() },
+      surfacePrincipalFor: () => "surface:user-fixed",
+    });
+    const owner = new DataPlaneTicketMeshClient(directClient(handler, connection("owner-fixed")));
+    await expect(owner.accept(ticket("run-interact", "surface:user-fixed"))).rejects.toThrow("requires the assignment owner");
+    expect(authorizeOwner).toHaveBeenCalledTimes(2);
+    expect(accept).toHaveBeenCalledOnce();
+  });
+
   it("separates owner delivery from surface use and preserves principal binding", async () => {
     const accepted: DataPlaneTicket[] = [];
     const revoked: string[] = [];
@@ -105,6 +122,7 @@ describe("data-plane ticket mesh adapter", () => {
     ]);
 
     const abortTicket = ticket("abort", "surface:user-fixed");
+    if (abortTicket.kind !== "abort") throw Error("Expected an abort ticket");
     const abortRequest: ExecutionAbortRequest = {
       v: 1,
       assignmentId: abortTicket.assignmentId,

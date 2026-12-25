@@ -23,7 +23,7 @@ import {
   validateWorkspaceAdministrationDurableResult,
   workspaceAdministrationResultValue,
 } from "@zhixing-ai/core/environment/workspace-administration";
-import type { StorageMaintenanceGovernorPort } from "@zhixing-ai/core/resources";
+import { retryMaintenanceAdmission, type StorageMaintenanceGovernorPort } from "@zhixing-ai/core/resources";
 import type {
   ResourceReservationPort,
   WorkspaceBindingResetReceipt,
@@ -142,7 +142,7 @@ export class LocalWorkspaceManagementHost {
   readonly #transport: LocalWorkspaceTransportServer;
   readonly #recoveryWaitMs: number;
   #started = false;
-  #closed = false;
+  readonly #stop = new AbortController();
 
   constructor(input: {
     readonly lease: LocalWorkspaceOwnerLease;
@@ -157,13 +157,13 @@ export class LocalWorkspaceManagementHost {
   }
 
   async start(): Promise<void> {
-    if (this.#started || this.#closed) return;
+    if (this.#started || this.#stop.signal.aborted) return;
     try {
       await this.#transport.start();
       this.#started = true;
       await this.#lifecycle.start();
     } catch (error) {
-      this.#closed = true;
+      this.#stop.abort();
       const lifecycleClose = this.#lifecycle.close();
       await this.#transport.close().catch(() => undefined);
       await lifecycleClose;
@@ -172,8 +172,8 @@ export class LocalWorkspaceManagementHost {
   }
 
   async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
+    if (this.#stop.signal.aborted) return;
+    this.#stop.abort();
     const lifecycleClose = this.#lifecycle.close();
     if (!this.#started) {
       await this.#transport.close();
@@ -186,7 +186,7 @@ export class LocalWorkspaceManagementHost {
   }
 
   async #handle(request: HostRequest): Promise<unknown> {
-    if (!this.#started || this.#closed) {
+    if (!this.#started || this.#stop.signal.aborted) {
       throw new Error("Local workspace management host is shutting down");
     }
     if (request.kind === "host-status") return this.#lifecycle.hostStatus();
@@ -203,13 +203,18 @@ export class LocalWorkspaceManagementHost {
     if (request.kind === "pending") {
       return this.#lifecycle.pending(request.afterSeq);
     }
+    // 此处已退出生命周期写队列和 outbox 队列。只重试受阻的一步，提交沿用原预留身份。
+    const options = { signal: this.#stop.signal };
     if (request.kind === "acknowledge") {
-      return this.#lifecycle.acknowledge(request);
+      return retryMaintenanceAdmission(() => this.#lifecycle.acknowledge(request), options);
     }
-    if (request.kind === "commit") return this.#lifecycle.commit(request.identity, request.confirmation);
-    // The host owns an issued write through its receipt. Only an explicit preview stops at preparation.
-    const prepared = await this.#lifecycle.prepare(request.input);
-    return request.kind === "prepare" ? prepared : this.#lifecycle.commit(identityOf(prepared));
+    if (request.kind === "commit") {
+      return retryMaintenanceAdmission(() => this.#lifecycle.commit(request.identity, request.confirmation), options);
+    }
+    const prepared = await retryMaintenanceAdmission(() => this.#lifecycle.prepare(request.input), options);
+    if (request.kind === "prepare") return prepared;
+    const identity = identityOf(prepared);
+    return retryMaintenanceAdmission(() => this.#lifecycle.commit(identity), options);
   }
 }
 

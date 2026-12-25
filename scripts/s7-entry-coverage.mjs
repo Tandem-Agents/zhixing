@@ -7438,7 +7438,7 @@ export function inspectWorkspaceAdministrationOwnership(records) {
     !host.includes("this.#lifecycle.commit(request.identity, request.confirmation)") ||
     !host.includes("this.#lifecycle.assertDeliveryMechanismReady()") ||
     !host.includes("return this.#lifecycle.pending(request.afterSeq)") ||
-    !host.includes("return this.#lifecycle.acknowledge(request)") ||
+    !host.includes("return retryMaintenanceAdmission(() => this.#lifecycle.acknowledge(request), options)") ||
     !host.includes("return this.#lifecycle.viewByName(request.displayName)") ||
     !host.includes("validateWorkspaceAdministrationDurableResult(") ||
     !host.includes("workspaceAdministrationResultValue(input, completed.result)") ||

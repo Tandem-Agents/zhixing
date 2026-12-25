@@ -48,9 +48,7 @@ import {
   syncDirectory,
 } from "@zhixing-ai/core/persistence";
 import {
-  isHoldingMaintenanceExclusion,
-  maintenanceRetryDelayMs,
-  waitForMaintenanceRetry,
+  retryMaintenanceAdmission,
   type StorageMaintenanceGovernorPort,
 } from "@zhixing-ai/core/resources";
 
@@ -84,7 +82,7 @@ export interface AssignmentStreamSpoolOptions {
     store: FileArtifactStore,
     ref: ArtifactRef,
   ) => Promise<void>;
-  /** 追加连续遇存储维护背压、始终没有进展时的最长等待；超过即交出最后一次背压错误，不永久占住生产者。 */
+  /** 单步连续遇到存储维护背压时的等待上限，超过即交回最后一次背压错误。 */
   readonly maintenancePressureWindowMs?: number;
 }
 
@@ -534,7 +532,7 @@ export class AssignmentStreamSpool {
   >;
   readonly #handles = new Map<string, AssignmentHandle>();
   readonly #maintenancePressureWindowMs: number;
-  /** spool 停止时结束所有在队列外等待维护背压的追加 */
+  /** spool 停止时唤醒所有队列外的背压等待 */
   readonly #stopped = new AbortController();
   #assignmentScan: Dir | undefined;
 
@@ -569,7 +567,7 @@ export class AssignmentStreamSpool {
     ref: ExecutionRef,
   ): Promise<StreamSpoolSnapshot> {
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => snapshotOf(await this.#openUnlocked(handle, ref)));
+    return this.#queued(handle, async () => snapshotOf(await this.#openUnlocked(handle, ref)));
   }
 
   /** Only called while this assignment's queue is held. */
@@ -626,7 +624,7 @@ export class AssignmentStreamSpool {
   ): Promise<number> {
     await this.open(assignmentId, ref);
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       const result = await this.#transact(handle, (state) => {
         assertOpen(state);
         assertSameExecution(state, ref);
@@ -660,7 +658,7 @@ export class AssignmentStreamSpool {
   async qualifyConsumers(input: ConsumerQualificationBatch): Promise<StreamSpoolSnapshot> {
     validateConsumerQualifications(input);
     const handle = this.#handle(input.assignmentId);
-    return handle.queue.run(() => this.#qualifyConsumersUnlocked(handle, input));
+    return this.#queued(handle, () => this.#qualifyConsumersUnlocked(handle, input));
   }
 
   /** The registry has verified the durable tickets. Hold their retention
@@ -729,7 +727,7 @@ export class AssignmentStreamSpool {
     readonly consumer: StreamConsumerAuth;
   }): Promise<StreamSpoolSnapshot | undefined> {
     const handle = this.#handle(input.assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       handle.deferredConsumers?.consumers.delete(streamConsumerKey(input.consumer));
       // Permanent reclamation already removed every consumer. Retirement replay
       // must remain idempotent, without recreating the spool or its index.
@@ -773,51 +771,32 @@ export class AssignmentStreamSpool {
     input: Omit<AppendStreamFrameInput, "payload">,
     data?: { payload: StreamDataFramePayload; recordSeq?: number },
   ): Promise<Extract<AppendAttempt, { kind: "appended" }>> {
-    await this.open(input.assignmentId, input.ref);
     const handle = this.#handle(input.assignmentId);
-    return this.#withProducer(handle, async () => {
+    return this.#withProducer(handle, input, async () => {
       const target = data?.recordSeq === undefined ? handle.frames : this.#sourceArtifacts;
       const prepare = data && (() => prepareStreamDataPayload(data.payload, this.#sourceArtifacts, target));
-      const prepared = prepare ? await prepare() : null;
-      const pressure: { since?: number } = {};
+      const prepared = prepare ? await this.#retry(prepare, input.signal) : null;
       for (;;) {
         throwIfAborted(input.signal);
-        const attempt = await this.#queuedAttempt(handle, () =>
+        const attempt = await this.#queued(handle, () =>
           this.#tryAppend(handle, input, prepared, prepare, data?.recordSeq),
-        input.signal, pressure);
+        input.signal);
         if (attempt.kind === "appended") return attempt;
         if (attempt.kind === "full") await this.#waitForCapacity(handle, input.signal);
       }
     });
   }
 
-  /**
-   * 队列内的一次追加尝试。尝试里的存储维护步骤（如提交前的投影落盘）拿不到读写配额时会以背压失败：
-   * 维护步骤在产生副作用之前取得准入，这次事务没有提交、校验链没有推进。维护契约要求背压由调用方
-   * 在锁外重试——按给出的间隔在队列外等待后重来，不把生产者（运行）判死；持有维护栅栏时照原样上抛。
-   */
-  async #queuedAttempt(
-    handle: AssignmentHandle,
-    attempt: () => Promise<AppendAttempt>,
-    signal: AbortSignal | undefined,
-    pressure: { since?: number },
-  ): Promise<AppendAttempt> {
-    try {
-      const result = await handle.queue.run(attempt);
-      pressure.since = undefined;
-      return result;
-    } catch (error) {
-      const delay = maintenanceRetryDelayMs(error);
-      if (delay === undefined || isHoldingMaintenanceExclusion()) throw error;
-      // 退路：调用方取消、spool 停止，或连续背压超过无进展截止，都把这次背压错误交回，不再等待
-      pressure.since ??= Date.now();
-      if (signal?.aborted || this.#stopped.signal.aborted ||
-          Date.now() - pressure.since >= this.#maintenancePressureWindowMs) throw error;
-      const waiting = signal ? AbortSignal.any([signal, this.#stopped.signal]) : this.#stopped.signal;
-      await waitForMaintenanceRetry(Math.max(1, Math.min(delay, 250)), waiting);
-      if (signal?.aborted || this.#stopped.signal.aborted) throw error;
-      return { kind: "retry" };
-    }
+  /** 开流、恢复资格与后续操作使用同一队列。重入时重新检查执行身份、消费资格和水位。 */
+  #queued<T>(handle: AssignmentHandle, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.#retry(() => handle.queue.run(operation, signal), signal);
+  }
+
+  #retry<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return retryMaintenanceAdmission(operation, {
+      windowMs: this.#maintenancePressureWindowMs,
+      signal: signal ? AbortSignal.any([signal, this.#stopped.signal]) : this.#stopped.signal,
+    });
   }
 
   /**
@@ -878,7 +857,7 @@ export class AssignmentStreamSpool {
     if (input.expiresAt !== undefined) assertCanonicalTime(input.expiresAt);
 
     const handle = this.#handle(request.assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const selected = await this.#transact(handle, (state) => {
@@ -965,7 +944,7 @@ export class AssignmentStreamSpool {
     const ack = validateStreamAck(input);
     assertPositiveInteger(streamEpoch, "Stream acknowledgment epoch");
     const handle = this.#handle(ack.assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const before = await this.#select(handle);
@@ -1039,7 +1018,7 @@ export class AssignmentStreamSpool {
     finalSeq: number,
   ): Promise<StreamSpoolSnapshot> {
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const result = await this.#transact(handle, (state, at) => {
@@ -1216,7 +1195,7 @@ export class AssignmentStreamSpool {
 
   async snapshot(assignmentId: string): Promise<StreamSpoolSnapshot> {
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       return snapshotOf(await this.#select(handle));
@@ -1227,7 +1206,7 @@ export class AssignmentStreamSpool {
     assignmentId: string,
   ): Promise<readonly ArtifactRef[]> {
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const state = await this.#select(handle);
@@ -1246,7 +1225,7 @@ export class AssignmentStreamSpool {
       throw new TypeError("Stream content artifact byte count is invalid");
     }
     const handle = this.#handle(assignmentId);
-    return handle.queue.run(async () => {
+    return this.#queued(handle, async () => {
       await this.#assertNotReclaimed(handle);
       await this.#drainPendingDeletes(handle);
       const state = await this.#select(handle);
@@ -1664,13 +1643,18 @@ export class AssignmentStreamSpool {
   /** Payload preparation writes content before its stream record exists. Own
    * that interval, including capacity waits, before leaving the same queue as
    * reclamation. No physical permit is held while waiting for capacity. */
-  async #withProducer<T>(handle: AssignmentHandle, operation: () => Promise<T>): Promise<T> {
-    await handle.queue.run(async () => {
+  async #withProducer<T>(
+    handle: AssignmentHandle,
+    input: Pick<AppendStreamFrameInput, "ref" | "signal">,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    await this.#queued(handle, async () => {
       if (this.#handles.get(handle.assignmentId) !== handle || handle.cache?.state.reclaimed) {
         throw new StreamReclaimedError();
       }
+      await this.#openUnlocked(handle, input.ref);
       handle.producers++;
-    });
+    }, input.signal);
     let value: T;
     try { value = await operation(); }
     catch (error) {

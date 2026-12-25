@@ -17,7 +17,12 @@ import {
   streamLogicalFrameDigest,
 } from "@zhixing-ai/core/protocol";
 import {
+  createDefaultDeviceCapacityPolicy,
+  DefaultDeviceCapacityArbiter,
+  DefaultStorageMaintenanceGovernor,
   emptyDeviceCapacityBudget,
+  isHoldingMaintenanceExclusion,
+  runHoldingMaintenanceExclusion,
   StorageMaintenanceAdmissionError,
   type DeviceCapacityAdmission,
   type DeviceCapacityDimension,
@@ -125,6 +130,55 @@ describe(
     expect(frames).toHaveLength(1);
     expect((await readFile(filename)).byteLength).toBeGreaterThan(32000);
   });
+  it.each(["open", "append", "qualify", "restore", "outer-lock"] as const)(
+    "resumes first %s after a late disk sample without advancing the stream twice", async cut => {
+      const root = await createTempDir("first-stream-pressure");
+      const artifacts = new FileArtifactStore(path.join(root, "artifacts"));
+      let sampled = false;
+      const capacity = new DefaultDeviceCapacityArbiter({
+        policy: createDefaultDeviceCapacityPolicy(),
+        probe: () => ({ cpuBusyRatio: 0, availableMemoryBytes: 2 ** 32, processRssBytes: 2 ** 20,
+          ...(sampled ? { temporaryBytesAvailable: 2 ** 34 } : {}) }),
+      });
+      const governor = new DefaultStorageMaintenanceGovernor({ capacity });
+      const storageMaintenance: StorageMaintenanceGovernorPort = {
+        snapshot: () => governor.snapshot(),
+        async acquire(request, signal) {
+          const admission = await governor.acquire(request, signal);
+          if (!sampled && request.kind === "projection-scrub") {
+            expect(request.maxWaitMs).toBe(0);
+            expect(isHoldingMaintenanceExclusion()).toBe(true);
+            expect(admission).toMatchObject({ kind: "backpressured", blockedBy: "probe-unavailable" });
+            sampled = true;
+          }
+          return admission;
+        },
+      };
+      const spool = trackTestSpoolResources().spool(new AssignmentStreamSpool(path.join(root, "spool"), artifacts,
+        { storageMaintenance, clock: () => "2026-07-23T00:00:00.000Z" }));
+      const assignmentId = "child";
+      const ticket = { consumer: surface, expiresAt: SURFACE_EXPIRY };
+      if (cut === "outer-lock") {
+        await expect(runHoldingMaintenanceExclusion(() => spool.open(assignmentId, ref)))
+          .rejects.toMatchObject({ admission: { kind: "backpressured", blockedBy: "probe-unavailable" } });
+      }
+      if (cut === "open" || cut === "outer-lock") await spool.open(assignmentId, ref);
+      if (cut === "append") await spool.append({ assignmentId, ref, payload: {
+        kind: "agent-yield", yield: { type: "text_delta", text: "first" },
+      } });
+      if (cut === "qualify") await spool.qualifyConsumer({ assignmentId, ref, ...ticket });
+      if (cut === "restore") {
+        await spool.deferRecoveredConsumers({ assignmentId, ref, consumers: [ticket] });
+        expect(sampled).toBe(false);
+      }
+      const state = await spool.snapshot(assignmentId);
+      expect(sampled).toBe(true);
+      expect(state.lastSeq).toBe(cut === "append" ? 1 : 0);
+      expect(state.consumers).toHaveLength(cut === "qualify" || cut === "restore" ? 1 : 0);
+      expect(capacity.snapshot()).toMatchObject({ occupancyInUse: { slots: 0 } });
+      expect(capacity.snapshot().lastViolation).toBeUndefined();
+    },
+  );
   it('waits outside the queue and retries when a storage maintenance step is backpressured, committing the frame once', async () => {
     // Z104：投影落盘等维护步骤拿不到读写配额时以背压失败；生产者（运行）不应被判死，也不能重复提交
     const fixture = await createFixture();

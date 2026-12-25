@@ -1285,7 +1285,7 @@
     },
     {
       "kind": "import",
-      "references": 77,
+      "references": 79,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1369,7 +1369,7 @@
     },
     {
       "kind": "type-import",
-      "references": 60,
+      "references": 59,
       "sourceZone": "cli/runtime",
       "target": "package:@zhixing-ai/core"
     },
@@ -1459,7 +1459,7 @@
     },
     {
       "kind": "import",
-      "references": 403,
+      "references": 405,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },
@@ -1693,7 +1693,7 @@
     },
     {
       "kind": "import",
-      "references": 44,
+      "references": 45,
       "sourceZone": "executor",
       "target": "package:@zhixing-ai/core"
     },

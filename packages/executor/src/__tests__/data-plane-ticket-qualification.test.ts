@@ -7,6 +7,7 @@ import path from "node:path";
 import { FileArtifactStore, FileAuthorityCommitLog, FileDurableProjectionIndex } from "@zhixing-ai/core/authority";
 import type { DataPlaneTicket, ExecutionRef } from "@zhixing-ai/core/contracts";
 import { createSignedDataPlaneTicket, protocolDigest, type ProtocolSignatureVerifier, type ProtocolSigner } from "@zhixing-ai/core/protocol";
+import { StorageMaintenanceAdmissionError } from "@zhixing-ai/core/resources";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import type { AssignmentStreamSpool } from "../assignment-stream-spool.js";
@@ -63,6 +64,49 @@ const qualificationRecords = async (log: FileAuthorityCommitLog) => (await log.r
   .map(entry => entry.body as { t?: string; tickets?: { ticketId: string }[] }).filter(body => body.t === "data-plane-ticket-qualified");
 
 describe("data-plane ticket qualification obligations", { timeout: 30_000 }, () => {
+  it.each([true, false])("rechecks a durable acceptance after spool pressure (binding still active: %s)", async active => {
+    const { log, spool, assignments, open } = await setup("ticket-qualification-pressure");
+    const registry = open();
+    const input = ticket("pressure");
+    spool.qualifyConsumer.mockImplementationOnce(async () => {
+      if (!active) assignments.dataPlaneBinding.mockResolvedValue({ ...binding, ownerKeyId: "new-owner" });
+      throw new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "probe-unavailable", retryAfterMs: 1 });
+    });
+    try {
+      await registry.accept(input);
+      expect(assignments.dataPlaneBinding).toHaveBeenCalledTimes(2);
+      expect(spool.qualifyConsumer).toHaveBeenCalledTimes(active ? 2 : 1);
+      if (!active) {
+        expect(spool.revokeConsumer).toHaveBeenCalledOnce();
+        await expect(registry.authorizeSurface(input.ticketId, "observe", input.assignmentId, input.surfacePrincipal))
+          .rejects.toThrow("retired");
+      }
+      await registry.flushQualifications();
+      expect(await qualificationRecords(log)).toHaveLength(active ? 1 : 0);
+    } finally {
+      await log.stopStorageMaintenance();
+    }
+  });
+
+  it("keeps one revocation receipt when the stream first refuses retirement", async () => {
+    const { log, spool, open } = await setup("ticket-revocation-pressure");
+    const registry = open();
+    const input = ticket("pressure");
+    try {
+      await registry.accept(input);
+      spool.revokeConsumer.mockRejectedValueOnce(new StorageMaintenanceAdmissionError({
+        kind: "backpressured", blockedBy: "ioOperations", retryAfterMs: 1,
+      }));
+      const revoke = () => registry.revoke({ assignmentId: input.assignmentId, ticketId: input.ticketId });
+      await expect(revoke()).resolves.toBe(true);
+      await expect(revoke()).resolves.toBe(false);
+      expect(spool.revokeConsumer).toHaveBeenCalledTimes(2);
+    } finally {
+      await registry.flushQualifications();
+      await log.stopStorageMaintenance();
+    }
+  });
+
   it("leaves no recovery obligation after a normal accept is confirmed", async () => {
     const { spool, assignments, open, recovered } = await setup("ticket-qualified-normal");
     const registry = open();

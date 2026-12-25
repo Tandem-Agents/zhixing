@@ -6,6 +6,7 @@ import type {
   StreamSubscribe,
 } from "@zhixing-ai/core/contracts";
 import { canonicalize } from "@zhixing-ai/core/protocol";
+import { StorageMaintenanceAdmissionError } from "@zhixing-ai/core/resources";
 import {
   AssignmentStreamSpool,
   AssignmentStreamWriter,
@@ -83,6 +84,22 @@ describe("assignment stream mesh adapter", () => {
     },
     DURABLE_IO_TEST_TIMEOUT_MS,
   );
+
+  it("checks the caller again if admission failed after authorization", async () => {
+    const root = await createTempDir("stream-authorization-pressure");
+    const artifacts = new FileArtifactStore(path.join(root, "artifacts"));
+    const spool = new AssignmentStreamSpool(path.join(root, "spool"), artifacts);
+    const epoch = vi.spyOn(spool, "beginConnection").mockRejectedValueOnce(
+      new StorageMaintenanceAdmissionError({ kind: "backpressured", blockedBy: "ioOperations", retryAfterMs: 1 }),
+    );
+    const authorize = vi.fn().mockResolvedValueOnce({ expiresAt: "2026-07-24T00:00:00.000Z" })
+      .mockRejectedValue(new Error("ticket retired"));
+    const handler = createAssignmentStreamServiceHandler({ spool, authorize });
+    const client = createInProcessAssignmentStreamClient(handler, connection("surface"));
+    await expect(client.subscribe(subscribe(0))).rejects.toThrow("ticket retired");
+    expect(epoch).toHaveBeenCalledOnce();
+    expect(authorize).toHaveBeenCalledTimes(2);
+  });
 
   it("binds authorization, fences the old path and preserves absolute sequence", async () => {
     const root = await createTempDir("assignment-stream-mesh");

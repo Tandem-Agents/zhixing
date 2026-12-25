@@ -1,6 +1,7 @@
 import type { Digest, IsoTime } from "../contracts/index.js";
 import { protocolDigest } from "../protocol/canonical.js";
 import {
+  currentDeviceCapacityStep,
   deviceCapacityAdmissionId,
   emptyDeviceCapacityBudget,
   type DeviceCapacityAdmission,
@@ -713,7 +714,40 @@ export function maintenanceRetryDelayMs(error: unknown): number | undefined {
     : undefined;
 }
 
-/** 段外等待。必须在互斥区之外调用,否则等待又落回区内。 */
+/**
+ * 重试可安全重入的单步。每次重新取得串行权并核对当前事实；外层仍持锁或物理许可时由它重驱。
+ * 窗口从首次背压算起，不中断已开始的写入。等待被取消或到期时交回原背压。
+ */
+export async function retryMaintenanceAdmission<T>(
+  operation: () => Promise<T>,
+  options: { readonly signal?: AbortSignal; readonly windowMs?: number } = {},
+): Promise<T> {
+  const windowMs = options.windowMs ?? 5_000;
+  if (!Number.isSafeInteger(windowMs) || windowMs < 0) throw new RangeError("Invalid maintenance retry window");
+  let deadline: number | undefined;
+  let abort: AbortSignal | undefined;
+  for (;;) {
+    try {
+      return await operation();
+    } catch (error) {
+      const delay = maintenanceRetryDelayMs(error);
+      if (delay === undefined || isHoldingMaintenanceExclusion()) throw error;
+      const owner = currentDeviceCapacityStep();
+      if (owner?.kind === "physical") throw error;
+      deadline ??= performance.now() + windowMs;
+      const remaining = deadline - performance.now();
+      abort ??= AbortSignal.any([
+        currentMaintenanceAbortSignal(),
+        ...(options.signal ? [options.signal] : []),
+        ...(owner ? [owner.abort] : []),
+      ]);
+      if (abort.aborted || remaining <= 0) throw error;
+      await waitForMaintenanceRetry(Math.min(remaining, Math.max(1, Math.min(delay, 250))), abort);
+      if (abort.aborted || performance.now() >= deadline) throw error;
+    }
+  }
+}
+
 /** 背压后的等待：给了取消信号时，已取消即返回、等待中取消即提前醒来（调用方醒来后自行检查取消与期限）。 */
 export function waitForMaintenanceRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
