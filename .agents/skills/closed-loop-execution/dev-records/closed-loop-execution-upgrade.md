@@ -2,7 +2,7 @@
 
 ## 一、核心目标、现状病灶与基础设施边界
 
-这里聚焦的核心任务是：**结合[智能体的底层特性](../../../../docs/thoughts/agent-fundamentals.md)（五大底层特性）与已定稿的[闭环节点拆分核心原则](closed-loop-node-granularity.md)，对 `E:\guild\.agents\skills\closed-loop-execution\` 全部 4 个文件（`SKILL.md`、`references/workflow-rules.md`、`references/review-prompt.md`、`references/multi-stage-workflow.md`）做整体概念梳理与原位减法重构。**
+这里聚焦的核心任务是：**结合《智能体的底层特性》（五大底层特性）与已定稿的[闭环节点拆分核心原则](closed-loop-node-granularity.md)，对 `E:\guild\.agents\skills\closed-loop-execution\` 全部 4 个文件（`SKILL.md`、`references/workflow-rules.md`、`references/review-prompt.md`、`references/multi-stage-workflow.md`）做整体概念梳理与原位减法重构。**
 
 ### 1. 现有基线版本的三大真实病灶
 
