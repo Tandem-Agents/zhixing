@@ -12,7 +12,7 @@ import { ConversationRunJournal, emptySubmissionGuardProjection, reduceConversat
 import { emptyConversationRunProjection } from '../conversation-assignment.js';
 import { CONVERSATION_RUN_STATE_PROJECTION_ID, conversationReductionContexts } from '../conversation-run-state-index.js';
 import { ADVANCEMENT_RECOVERY_PROJECTION_ID, registerAdvancementRecoveryProjection } from '../advancement-recovery-index.js';
-import { partitionedDecisionReducer, setDecisionMigrationMaxWaitForTesting, setDecisionMigrationMinSourceLsnForTesting } from '../conversation-decision-partitions.js';
+import { type DecisionMigrationIdle, partitionedDecisionReducer, setDecisionMigrationMaxWaitForTesting, setDecisionMigrationMinSourceLsnForTesting } from '../conversation-decision-partitions.js';
 import { DECISION_INDEXED_THROUGH, DECISION_MIGRATION_COMPLETE, DECISION_MIGRATION_START, TRANSFER_PARTITION, decisionConversationKey,
   decisionMigrationActive, decisionPartitionKey } from '../conversation-decision-partition-keys.js';
 import { DecisionRows, logDecisionSource, migrateConversationDecisionState, type DecisionSourceReader } from '../conversation-decision-migration.js';
@@ -204,6 +204,18 @@ async function fullRebuild(root: string): Promise<{ canonical: Map<string, strin
   } finally { restore(); }
 }
 
+function startPacedMigration(log: FileAuthorityCommitLog, idle: DecisionMigrationIdle) {
+  const background = startConversationDecisionMigration(log, { idle })!;
+  // 中途断言失败也要先停迁移，再关日志、删临时目录。立即接住后台错误，收尾时如实报告。
+  const settled = Promise.allSettled([background]);
+  onTestFinished(async () => {
+    await stopConversationDecisionMigration(log);
+    const [result] = await settled;
+    if (result.status === 'rejected') throw result.reason;
+  });
+  return background;
+}
+
 it('pauses background migration while the foreground is busy and migrates a conversation a caller waits for at once', async () => {
   // 本例观察“前台忙时暂停”：让路下限设得足够长，不在观察窗口内触发。
   const restoreWait = setDecisionMigrationMaxWaitForTesting(60_000);
@@ -229,17 +241,24 @@ it('pauses background migration while the foreground is busy and migrates a conv
     paused.add(done);
     signal.addEventListener('abort', () => { woken++; done(); }, { once: true });
   });
-  const background = startConversationDecisionMigration(upgraded.log, { idle })!;
-  await new Promise(resolve => setTimeout(resolve, 200));
-  expect(paused.size).toBe(1);
+  // 首次读投影可能尚未结束。等真正让路后再观察，整个窗口内应仍是同一次暂停。
+  const expectPausedFor = async (ms: number) => {
+    const waiting = await vi.waitFor(() => {
+      expect(paused.size).toBe(1);
+      return [...paused];
+    }, { timeout: 30_000, interval: 10 });
+    await new Promise(resolve => setTimeout(resolve, ms));
+    expect([...paused]).toEqual(waiting);
+  };
+  const background = startPacedMigration(upgraded.log, idle);
+  await expectPausedFor(200);
   expect(await conversationDecisionReady(upgraded.log, CONVERSATION)).toBe(false);
   // 调用方在等这个会话：暂停中的共享扫描被唤醒，该会话随即按前台迁移完成，不等前台安静。
   expect(await journal.currentState('run-5')).toBe('queued');
   expect(woken).toBeGreaterThan(0);
   expect(await conversationDecisionReady(upgraded.log, CONVERSATION)).toBe(true);
   // 其余会话仍在等待前台安静；安静后迁移完成，结果与完整重建一致，并写完成标记。
-  await new Promise(resolve => setTimeout(resolve, 100));
-  expect(paused.size).toBe(1);
+  await expectPausedFor(100);
   expect(await conversationDecisionReady(upgraded.log, 'background-conversation')).toBe(false);
   quiet = true;
   for (const resume of [...paused]) resume();
@@ -276,7 +295,7 @@ it('cancels a paused background migration on host stop, drains it without record
   const upgraded = open(root);
   upgraded.journal();
   const foreground = busyForeground();
-  const background = startConversationDecisionMigration(upgraded.log, { idle: foreground.idle })!;
+  const background = startPacedMigration(upgraded.log, foreground.idle);
   // 等迁移真正停在让路点上，不以固定时长猜测（负载下会误报）。
   await vi.waitFor(() => expect(foreground.paused.size).toBe(1), { timeout: 30_000, interval: 10 });
   // 停止取消暂停中的等待并等后台退出：不等前台安静，也不把取消记成迁移失败。
@@ -334,7 +353,7 @@ it('keeps migrating conversations with advancement facts under a foreground that
   };
   const foreground = busyForeground();
   let quiet = false;
-  const background = startConversationDecisionMigration(upgraded.log, { idle: signal => quiet ? Promise.resolve() : foreground.idle(signal) })!;
+  const background = startPacedMigration(upgraded.log, signal => quiet ? Promise.resolve() : foreground.idle(signal));
   // 前台一直不安静：全库扫描与带推进事实的会话按下限推进，其余会话不迁移（不让大规模迁移抢占交互）。
   const deadline = Date.now() + 60_000;
   while (!await conversationDecisionReady(upgraded.log, 'advancing-conversation')) {

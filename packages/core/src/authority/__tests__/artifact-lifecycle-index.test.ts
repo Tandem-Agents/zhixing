@@ -53,7 +53,7 @@ import {
   FileDurableProjectionIndex,
 } from "../durable-projection-index.js";
 import type { DurableLogCheckpoint } from "../interfaces.js";
-import { maximumAuthorityRecoveryTailBytes } from "../recovery-work.js";
+import { AUTHORITY_RECOVERY_BUDGET, maximumAuthorityRecoveryTailBytes } from "../recovery-work.js";
 import { AuthorityCacheIntegrity } from "../startup-proofs.js";
 import { SerialTaskQueue } from "../../persistence/serial-task-queue.js";
 
@@ -2701,15 +2701,12 @@ describe("ArtifactLifecycleIndex", () => {
       try {
         await index.catchUp();
         for (let n = 0; n < 3; n += 1) {
-          const before = await log.checkpoint();
-          await log.append(largeFrame(n));
-          // 内存已追平、尚未发布的上一帧：大帧只在它落盘发布之后接纳
-          expect(consumer.coveredThrough(before.logId)).toEqual(before);
-          await index.catchUp();
+          await fixture.appendLargeWithPendingTail(n);
         }
         const head = await log.checkpoint();
+        const debt = head.frameEndOffset - consumer.coveredThrough(head.logId)!.frameEndOffset;
         const maximum = maximumAuthorityRecoveryTailBytes();
-        expect(head.frameEndOffset - consumer.coveredThrough(head.logId)!.frameEndOffset).toBeLessThanOrEqual(maximum);
+        expect(debt).toBeLessThanOrEqual(maximum);
         await fixture.close();
         // 冷重开实际回放的字节就是耐久欠账，不能因为上次运行已在内存追平就少算
         coldLog = fixture.createLog();
@@ -2722,6 +2719,7 @@ describe("ArtifactLifecycleIndex", () => {
           return page;
         }) as never);
         await cold.catchUp();
+        expect(replayed).toBe(debt);
         expect(replayed).toBeGreaterThan(0);
         expect(replayed).toBeLessThanOrEqual(maximum);
       } finally {
@@ -2768,9 +2766,7 @@ describe("ArtifactLifecycleIndex", () => {
       );
       try {
         await index.catchUp();
-        await log.append(largeFrame(0));
-        await index.catchUp();
-        const head = await log.checkpoint();
+        const head = await fixture.appendLargeWithPendingTail(0);
         failing = true;
         const refused = log.append(largeFrame(1));
         await expect(refused).rejects.toBeInstanceOf(StorageMaintenanceAdmissionError);
@@ -3268,6 +3264,24 @@ async function durableTailFixture(name: string) {
     derivedRoot,
     createLog,
     createIndex,
+    async appendLargeWithPendingTail(n: number) {
+      const before = await log.checkpoint();
+      const frame = largeFrame(n);
+      await log.append(frame);
+      // 大帧只在前一轮欠账全部落盘后接纳。
+      expect(consumer.coveredThrough(before.logId)).toEqual(before);
+      await index.catchUp();
+      const large = await log.checkpoint();
+      expect(large.frameEndOffset - before.frameEndOffset).toBeGreaterThan(AUTHORITY_RECOVERY_BUDGET.hardBytes);
+      expect(consumer.coveredThrough(large.logId)).toEqual(large);
+      // 大帧追平即发布。再写一条短帧，让内存追平、清单仍落后一帧。
+      await log.append(frame.slice(0, 1));
+      await index.catchUp();
+      const head = await log.checkpoint();
+      expect(head.lsn).toBe(large.lsn + 1);
+      expect(consumer.coveredThrough(head.logId)).toEqual(large);
+      return head;
+    },
     enableRefresh() {
       consumer.refresh = refresh;
     },

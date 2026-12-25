@@ -28,7 +28,7 @@ function atCurrentRevision(original: ReturnType<typeof createUnsignedEnvelope>) 
   return { ...original, manifest: { ...manifest, digest: protocolDigest('ExecutionManifest', 1, manifest) }, work: { ...original.work, baseRevision: 8 } };
 }
 
-async function fixture(command: Command, options: { earlierQueued?: boolean; channel?: boolean; submission?: typeof submission } = {}) {
+async function fixture(command: Command, options: { earlierQueued?: boolean; channel?: boolean; submission?: typeof submission; lockSessionLingerMs?: number } = {}) {
   const h = await createHarness({ integrity: integrity(), ...(options.submission ? { submission: options.submission } : {}) });
   const adapter = new InProcessAssignmentSubmission({ ledger: h.ledger, owner: h.journal });
   expect(await h.ledger.dispatch(h.dispatch.envelope, h.dispatch.activation, ownerContext(ASSIGNMENT_ID, 'executor.dispatch')))
@@ -54,7 +54,9 @@ async function fixture(command: Command, options: { earlierQueued?: boolean; cha
     if (command === 'openRunInput') await h.journal.reportStarted(NEXT_ASSIGNMENT, submissionContext(unsigned));
   }
   await h.log.stopStorageMaintenance();
-  const log = new FileAuthorityCommitLog(h.log.rootDir, h.artifacts, { clock: () => NOW, integrity: integrity(), lockWaitMs: 2000 });
+  const log = new FileAuthorityCommitLog(h.log.rootDir, h.artifacts, {
+    clock: () => NOW, integrity: integrity(), lockWaitMs: 2000, lockSessionLingerMs: options.lockSessionLingerMs,
+  });
   onTestFinished(() => log.stopStorageMaintenance());
   const deliveryInputs: unknown[] = [];
   const journalAt = (sourceLog = log) => {
@@ -109,8 +111,10 @@ async function measured(h: Awaited<ReturnType<typeof fixture>>, command: Command
 
 describe('exact command working set', { timeout: 60_000 }, () => {
   it.each(['reportStarted', 'openRunInput', 'assign'] as const)('preserves the full %s result and effects while reducing preparation reads', async command => {
-    const wide = await measured(await fixture(command), command, 'wide');
-    const narrow = await measured(await fixture(command), command, 'native');
+    // 两侧每次操作都重新取锁并计入全部 I/O，避免仅一侧恰好跨过空闲锁释放时限。
+    const locks = { lockSessionLingerMs: 0 };
+    const wide = await measured(await fixture(command, locks), command, 'wide');
+    const narrow = await measured(await fixture(command, locks), command, 'native');
     expect(narrow.value).toEqual(wide.value);
     expect(canonicalize(narrow.entries)).toBe(canonicalize(wide.entries));
     expect(narrow.notices).toEqual(wide.notices);
