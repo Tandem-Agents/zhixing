@@ -1423,7 +1423,7 @@
     },
     {
       "kind": "dynamic-import",
-      "references": 3,
+      "references": 4,
       "sourceZone": "cli/serve",
       "target": "package:@zhixing-ai/core"
     },

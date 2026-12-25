@@ -101,7 +101,7 @@ export interface PersistentApplicationHostDependencies<Options> {
   /** 设备受限状态的呈现标记：拉起方据此如实显示，不等成泛化的启动超时；不注入时不写。 */
   readonly publishDeviceRestriction?: (zhixingHome: string, restriction: DeviceRestriction | undefined) => Promise<void>;
   /** 受限长等待的停止信号（zz stop 的协作请求与进程信号）；不注入时只响应进程信号。 */
-  readonly watchRestrictedStop?: (zhixingHome: string) => { readonly signal: AbortSignal; dispose(): void };
+  readonly watchRestrictedStop?: (zhixingHome: string) => { readonly signal: AbortSignal; dispose(): void | Promise<void> };
   readonly acquireLocalWorkspaceOwner: typeof acquireExecutorLocalWorkspaceOwner;
   readonly defineLocalWorkspaceIdentity: typeof defineLocalWorkspaceAssemblyIdentity;
   readonly importAnchorRole: () => Promise<AnchorRoleModule<Options>>;
@@ -238,7 +238,7 @@ export class PersistentApplicationHost<Options> {
         } catch (error) {
           if (!stop.signal.aborted) throw error;
         } finally {
-          stop.dispose();
+          await stop.dispose();
         }
         // 取回中被 zz stop 或进程信号停止：清掉提示，按正常停止收尾；取回进度已耐久，下次启动接着做
         if (stop.signal.aborted) {
@@ -297,7 +297,7 @@ export class PersistentApplicationHost<Options> {
       } catch (error) {
         if (!stop.signal.aborted) throw error;
       } finally {
-        stop.dispose();
+        await stop.dispose();
         // 离开等待（建根完成、被停止或失败）即清掉提示；清不掉不影响后续，存活核验会判它已失效
         await publishRestriction(undefined).catch(() => undefined);
       }
@@ -430,7 +430,7 @@ export class PersistentApplicationHost<Options> {
     this.#localWorkspaceOwner = own(lease, () => lease.release());
   }
 
-  #watchRestrictedStop(): { readonly signal: AbortSignal; dispose(): void } {
+  #watchRestrictedStop(): { readonly signal: AbortSignal; dispose(): void | Promise<void> } {
     if (this.#dependencies.watchRestrictedStop) return this.#dependencies.watchRestrictedStop(this.#input.zhixingHome);
     // 测试与未注入的装配：只把进程中断、终止转成停止信号
     const controller = new AbortController();

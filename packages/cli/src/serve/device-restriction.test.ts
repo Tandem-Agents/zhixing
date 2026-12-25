@@ -1,5 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { describe, expect, it } from "vitest";
+import { open, readFile, writeFile } from "node:fs/promises";
+import { describe, expect, it, vi } from "vitest";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { readPlatformProcessBirth } from "../platform/secret-platform.js";
 import {
@@ -131,28 +131,44 @@ describe("device restriction host identity", () => {
   it("处理过的停止请求若已换成发给继任宿主的请求，不被旧宿主清掉", async () => {
     const home = await createTempDir("restricted-stop-successor");
     const self = watchRestrictedHostStop(home, Promise.resolve(123), 5);
-    await requestRestrictedHostStop(home, { pid: process.pid, startTime: 123, publishedAt: 1, restriction: { kind: "recovery-root-pending" } });
-    for (let i = 0; i < 40 && !self.signal.aborted; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(self.signal.aborted).toBe(true);
-    await requestRestrictedHostStop(home, { pid: process.pid + 100000, startTime: 456, publishedAt: 2, restriction: { kind: "recovery-root-pending" } });
-    self.dispose();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(JSON.parse(await readFile(restrictedStopRequestPath(home), "utf8"))).toMatchObject({ pid: process.pid + 100000, startTime: 456 });
+    const target = restrictedStopRequestPath(home);
+    const successor = { pid: process.pid + 100000, startTime: 456, publishedAt: 2, restriction: { kind: "recovery-root-pending" as const } };
+    try {
+      await requestRestrictedHostStop(home, { ...successor, pid: process.pid, startTime: 123, publishedAt: 1 });
+      await vi.waitFor(() => expect(self.signal.aborted).toBe(true));
+      // Windows 在旧读句柄关闭前拒绝替换。请求仍应原子发布，旧宿主退出时不得删掉它。
+      const reader = await open(target, "r");
+      await Promise.all([
+        requestRestrictedHostStop(home, successor),
+        new Promise((resolve) => setTimeout(resolve, 60)).then(() => reader.close()),
+      ]);
+    } finally { await self.dispose(); }
+    expect(JSON.parse(await readFile(target, "utf8"))).toMatchObject({ v: 1, pid: successor.pid, startTime: successor.startTime });
   });
 
   it("受限宿主只响应与自己进程身份相符的停止请求，处理后清掉请求", async () => {
     const home = await createTempDir("restricted-stop-request");
-    const other = watchRestrictedHostStop(home, Promise.resolve(123), 5);
-    await requestRestrictedHostStop(home, { pid: process.pid, startTime: 999, publishedAt: 1, restriction: { kind: "recovery-root-pending" } });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    expect(other.signal.aborted).toBe(false);
-    other.dispose();
+    const marker = { pid: process.pid, startTime: 123, publishedAt: 1, restriction: { kind: "recovery-root-pending" as const } };
     const self = watchRestrictedHostStop(home, Promise.resolve(123), 5);
-    await requestRestrictedHostStop(home, { pid: process.pid, startTime: 123, publishedAt: 1, restriction: { kind: "recovery-root-pending" } });
-    for (let i = 0; i < 40 && !self.signal.aborted; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(self.signal.aborted).toBe(true);
-    self.dispose();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await expect(readFile(restrictedStopRequestPath(home), "utf8")).rejects.toThrow();
+    try {
+      await requestRestrictedHostStop(home, { ...marker, startTime: 999 });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(self.signal.aborted).toBe(false);
+      await Promise.all([requestRestrictedHostStop(home, marker), requestRestrictedHostStop(home, marker)]);
+      await vi.waitFor(() => expect(self.signal.aborted).toBe(true));
+    } finally { await self.dispose(); }
+    await expect(readFile(restrictedStopRequestPath(home), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("双方出生时间都不可证时不能误认成同一个进程", async () => {
+    const home = await createTempDir("restricted-stop-unknown");
+    const target = restrictedStopRequestPath(home);
+    await writeFile(target, JSON.stringify({ v: 1, pid: process.pid, startTime: null }));
+    const self = watchRestrictedHostStop(home, Promise.resolve(null), 5);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(self.signal.aborted).toBe(false);
+    } finally { await self.dispose(); }
+    expect(JSON.parse(await readFile(target, "utf8"))).toMatchObject({ pid: process.pid, startTime: null });
   });
 });

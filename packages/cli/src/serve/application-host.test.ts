@@ -1,11 +1,21 @@
 import type { DeviceRole } from "@zhixing-ai/core/contracts";
 import type { PairedCheckpointCommandReceiver } from "@zhixing-ai/mesh/paired-checkpoint-target";
+import { access } from "node:fs/promises";
+import { createTempDir } from "@zhixing-ai/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PersistentApplicationHost,
   type PersistentApplicationHostDependencies,
   type PersistentApplicationHostInput,
 } from "./application-host.js";
+import {
+  deviceRestrictionMarkerPath,
+  publishDeviceRestriction,
+  readDeviceRestriction,
+  requestRestrictedHostStop,
+  restrictedStopRequestPath,
+  watchRestrictedHostStop,
+} from "./device-restriction.js";
 import type { DeviceCapacityRuntime } from "./device-capacity-runtime.js";
 import type { MeshRuntimeBootstrap } from "./mesh-runtime-bootstrap.js";
 import type { HostProcessMode } from "./self-exec.js";
@@ -221,6 +231,34 @@ describe("persistent ApplicationHost outer lifecycle", () => {
     expect(harness.prepareMesh).toHaveBeenCalledOnce();
     expect(harness.roleInvocations()).toBe(0);
     expect(harness.meshStops[0]).toHaveBeenCalledOnce();
+  });
+
+  it.each(["removal-retrieving", "recovery-root-pending"])("%s 真实停止请求交接完成后再退出，两份文件均清掉", async (kind) => {
+    const home = await createTempDir("restricted-stop-host");
+    const retrieval = kind === "removal-retrieving";
+    const harness = createHarness({ roles: ["executor"], removalRetrieval: retrieval, recoveryRequired: !retrieval });
+    const birth = Promise.resolve(123);
+    const wait = vi.fn(async ({ signal }: { signal?: AbortSignal }) => {
+      const marker = await readDeviceRestriction(home);
+      expect(marker?.restriction.kind).toBe(kind);
+      await requestRestrictedHostStop(home, marker!);
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      throw signal?.reason;
+    });
+    const host = new PersistentApplicationHost({ ...createInput("on-demand"), zhixingHome: home }, {
+      ...harness.dependencies,
+      publishDeviceRestriction: (root, restriction) => publishDeviceRestriction(root, restriction, birth),
+      watchRestrictedStop: (root) => watchRestrictedHostStop(root, birth, 5),
+      runRemovalRetrieval: wait,
+      runRecoveryRoot: wait,
+    });
+
+    await expect(host.run()).resolves.toBeUndefined();
+    expect(wait).toHaveBeenCalledOnce();
+    expect(harness.roleInvocations()).toBe(0);
+    expect(harness.meshStops[0]).toHaveBeenCalledOnce();
+    await expect(access(restrictedStopRequestPath(home))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(deviceRestrictionMarkerPath(home))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("仅本机拓扑从未建立恢复根时不进入等待配对设备的根建立通道，普通本机运行照常装配", async () => {

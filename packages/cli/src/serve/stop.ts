@@ -110,12 +110,13 @@ export async function runStopCommand(opts: StopOptions = {}): Promise<StopResult
       return { status: "nothing-to-stop" };
     }
     // 长等待中的受限宿主（移除取回、等配对设备协助建恢复根）还没有进程锁：按受限标记里的进程身份找到它，协作式请它退出
-    const restricted = await (deps.readRestrictionFn ?? readDeviceRestriction)(zhixingHome);
+    const readRestriction = deps.readRestrictionFn ?? readDeviceRestriction;
+    const restricted = await readRestriction(zhixingHome);
     const birth = deps.readProcessBirthFn ??
       ((pid: number) => readPlatformProcessBirth(pid, resolveProcessStartTime, undefined, isAlive));
     if (restricted && await retrievingHostAlive(restricted, birth)) {
       return stopRestrictedHost(restricted, {
-        zhixingHome, verbose, con, birth,
+        zhixingHome, verbose, con, birth, readRestriction,
         clock: deps.clock ?? Date.now,
         sleep: deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
         timeoutMs: opts.timeoutMs ?? 30_000,
@@ -379,6 +380,7 @@ async function stopRestrictedHost(marker: DeviceRestrictionMarker, input: {
   readonly verbose: boolean;
   readonly con: Pick<Console, "log" | "warn" | "error">;
   readonly birth: ProcessBirthReader;
+  readonly readRestriction: typeof readDeviceRestriction;
   readonly clock: () => number;
   readonly sleep: (ms: number) => Promise<void>;
   readonly timeoutMs: number;
@@ -386,7 +388,13 @@ async function stopRestrictedHost(marker: DeviceRestrictionMarker, input: {
 }): Promise<StopResult> {
   const startedAt = input.clock();
   if (input.verbose) input.con.log(chalk.dim("正在请等待中的知行退出..."));
-  await requestRestrictedHostStop(input.zhixingHome, marker);
+  try {
+    await requestRestrictedHostStop(input.zhixingHome, marker, input.readRestriction);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (input.verbose) input.con.error(chalk.red(`无法发送停止请求：${reason}`));
+    return { status: "error", pid: marker.pid, reason };
+  }
   while (input.clock() - startedAt < input.timeoutMs) {
     const current = await input.birth(marker.pid).catch((): PlatformProcessBirth => ({ kind: "unknown" }));
     // 进程已不在、或同一 PID 已换成别的进程：原宿主已经退出

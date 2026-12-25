@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import path from "node:path";
-import { writeFile, access, readFile } from "node:fs/promises";
+import { writeFile, access, readFile, rm } from "node:fs/promises";
 import { createTempDir } from "@zhixing-ai/test-utils";
+import { deviceRestrictionMarkerPath, restrictedStopRequestPath } from "../device-restriction.js";
 import { StopRefusedError, runStopCommand, type StopDeps } from "../stop.js";
 
 const LOCK = {
@@ -91,6 +92,38 @@ describe("runStopCommand durable safety boundary", () => {
     });
     await expect(runStopCommand({ zhixingHome: home, deps: stuck, timeoutMs: 500 })).resolves.toMatchObject({ status: "error", pid: 4242 });
     expect(stuck.killFn).not.toHaveBeenCalled();
+  });
+
+  it.each(["继任宿主已接手", "标记已撤下", "原宿主不再等待"])("验活期间%s，迟到的旧命令不再发布", async (change) => {
+    const home = await createTempDir("stop-restricted-handoff");
+    const marker = { v: 2, pid: 4242, startTime: 7, publishedAt: 1, restriction: { kind: "removal-retrieving" } };
+    const successorRequest = { v: 1, pid: marker.pid, startTime: 8, requestedAt: 3 };
+    const markerPath = deviceRestrictionMarkerPath(home);
+    const requestPath = restrictedStopRequestPath(home);
+    await writeFile(markerPath, JSON.stringify(marker));
+    let changed = false;
+    const input = deps({
+      readLockFn: async () => null,
+      readProcessBirthFn: async () => {
+        if (changed) return { kind: "absent" };
+        changed = true;
+        if (change === "继任宿主已接手") {
+          await writeFile(markerPath, JSON.stringify({ ...marker, startTime: 8, publishedAt: 2 }));
+          await writeFile(requestPath, JSON.stringify(successorRequest));
+        } else if (change === "标记已撤下") {
+          await rm(markerPath);
+        } else {
+          await writeFile(markerPath, JSON.stringify({ ...marker, restriction: { kind: "removed" } }));
+        }
+        return { kind: "present", startTime: 7 };
+      },
+    });
+    await expect(runStopCommand({ zhixingHome: home, deps: input })).resolves.toMatchObject({ status: "error", pid: marker.pid });
+    if (change === "继任宿主已接手") expect(JSON.parse(await readFile(requestPath, "utf8"))).toEqual(successorRequest);
+    else await expect(access(requestPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(input.sleep).not.toHaveBeenCalled();
+    expect(input.killFn).not.toHaveBeenCalled();
+    expect(input.taskkillFn).not.toHaveBeenCalled();
   });
 
   it("指定旧实例时不把停止转移到继任的受限宿主；同 PID 出生时间已变或身份未知时也不停", async () => {

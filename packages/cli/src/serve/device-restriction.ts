@@ -1,8 +1,8 @@
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 // 本模块也被终端监督进程 S 引用：S 的启动包只内联小而纯 ESM 的依赖，这里不引入 @zhixing-ai/server/client 等重依赖；
 // 非原生平台的出生时间回退由宿主与拉起方按需注入
-import { readPlatformProcessBirth, resolvePlatformProcessStartTime, type PlatformProcessBirth } from "../platform/secret-platform.js";
+import { nativeSecretPlatform, readPlatformProcessBirth, resolvePlatformProcessStartTime, type PlatformProcessBirth } from "../platform/secret-platform.js";
 import type { ExecutorRemovalDomainState, ExecutorRemovalLostCleanup } from "./device-removal.js";
 
 /**
@@ -61,34 +61,69 @@ export function deviceRestrictionHostStartTime(fallback: (pid: number) => Promis
   return hostStartTime ??= resolvePlatformProcessStartTime(process.pid, fallback).catch(() => null);
 }
 
+// 提示与停止请求跨进程交接。写者在同一把锁内重读归属再改动；监督进程只读，不加载写入依赖。
+async function withRestrictionLock(
+  zhixingHome: string,
+  action: (publish: (target: string, value: object) => Promise<void>) => Promise<void>,
+): Promise<void> {
+  const { acquireFileLock, replaceFile } = await import("@zhixing-ai/core/persistence");
+  const release = await acquireFileLock(`${deviceRestrictionMarkerPath(zhixingHome)}.lock`, {
+    staleMs: 30_000,
+    waitMs: 5_000,
+    processIdentityResolver: nativeSecretPlatform().processIdentityResolver,
+  });
+  async function publish(target: string, value: object): Promise<void> {
+    const pending = `${target}.${process.pid}.pending`;
+    try {
+      await writeFile(pending, JSON.stringify(value), { mode: 0o600 });
+      await replaceFile(pending, target);
+    } catch (error) {
+      await rm(pending, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+  try { await action(publish); }
+  finally { await release(); }
+}
+
 export async function publishDeviceRestriction(
   zhixingHome: string,
   restriction: DeviceRestriction | undefined,
   startTime: Promise<number | null> = deviceRestrictionHostStartTime(),
 ): Promise<void> {
+  // 正常启动时没有提示就不取锁、不落盘。
+  if (!restriction && !await readDeviceRestriction(zhixingHome)) return;
   const target = deviceRestrictionMarkerPath(zhixingHome);
-  if (!restriction) {
-    // 外来标记只有确证原进程已退出（PID 不在）或 PID 已被复用（出生时间不同）才清；
-    // 身份不可证（读不到出生、标记没有出生时间而 PID 仍在）一律留着。本进程的标记照常清
+  const birthTime = restriction ? await startTime : undefined;
+  await withRestrictionLock(zhixingHome, async (publish) => {
+    if (restriction) {
+      await publish(target, { v: 2, pid: process.pid, startTime: birthTime, publishedAt: Date.now(), restriction });
+      return;
+    }
     const current = await readDeviceRestriction(zhixingHome);
-    if (current && current.pid !== process.pid) {
+    if (!current) return;
+    // 外来标记只有确证原进程已退出或 PID 已被复用才清；身份不可证时保留。
+    if (current.pid !== process.pid) {
       const birth = await readBirth(current.pid).catch((): PlatformProcessBirth => ({ kind: "unknown" }));
       const exited = birth.kind === "absent" ||
         (birth.kind === "present" && current.startTime !== null && birth.startTime !== current.startTime);
       if (!exited) return;
     }
     await rm(target, { force: true });
-    return;
-  }
-  const pending = `${target}.${process.pid}.pending`;
-  await writeFile(pending, JSON.stringify({ v: 2, pid: process.pid, startTime: await startTime, publishedAt: Date.now(), restriction }), { mode: 0o600 });
-  await rename(pending, target);
+  });
 }
 
 export async function readDeviceRestriction(zhixingHome: string): Promise<DeviceRestrictionMarker | undefined> {
+  return loadDeviceRestriction(zhixingHome).catch(() => undefined);
+}
+
+async function loadDeviceRestriction(zhixingHome: string): Promise<DeviceRestrictionMarker | undefined> {
   let value: unknown;
   try { value = JSON.parse(await readFile(deviceRestrictionMarkerPath(zhixingHome), "utf8")); }
-  catch { return undefined; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
   if (!value || typeof value !== "object") return undefined;
   const { v, pid, startTime, publishedAt, restriction } = value as { v?: unknown; pid?: unknown; startTime?: unknown; publishedAt?: unknown; restriction?: unknown };
   if (v !== 2 || !Number.isSafeInteger(pid) || (pid as number) <= 0 || !Number.isSafeInteger(publishedAt) ||
@@ -101,14 +136,16 @@ export type ProcessBirthReader = (pid: number) => Promise<PlatformProcessBirth>;
 /** 默认读取器只用原生进程身份；没有原生能力时按未知处理（拉起方可注入带回退的读取器）。 */
 const readBirth: ProcessBirthReader = pid => readPlatformProcessBirth(pid, noFallback, undefined, processAlive);
 
+function isWaitingRestriction(restriction: DeviceRestriction): boolean {
+  return restriction.kind === "removal-retrieving" || restriction.kind === "recovery-root-pending";
+}
+
 /**
  * 正在取回的宿主是否仍是写标记的那个进程：PID 的出生时间与标记一致才算。
  * 读不到出生时间（任一侧）按未知处理，不冒称正在取回，调用方照常拉起或预拉起。
  */
 export async function retrievingHostAlive(marker: DeviceRestrictionMarker | undefined, birth: ProcessBirthReader = readBirth): Promise<boolean> {
-  // 两种长等待的受限宿主都在运行并占着这个 home：移除取回、等配对设备协助建恢复根
-  const waiting = marker?.restriction.kind === "removal-retrieving" || marker?.restriction.kind === "recovery-root-pending";
-  if (!marker || !waiting || marker.startTime === null) return false;
+  if (!marker || !isWaitingRestriction(marker.restriction) || marker.startTime === null) return false;
   const current = await birth(marker.pid).catch((): PlatformProcessBirth => ({ kind: "unknown" }));
   return current.kind === "present" && current.startTime === marker.startTime;
 }
@@ -187,47 +224,69 @@ export function restrictedStopRequestPath(zhixingHome: string): string {
 }
 
 /** 向标记里那台受限宿主提出停止：请求绑定它的进程身份，宿主核对是自己才退出，不杀进程。 */
-export async function requestRestrictedHostStop(zhixingHome: string, marker: DeviceRestrictionMarker): Promise<void> {
-  const target = restrictedStopRequestPath(zhixingHome);
-  const pending = `${target}.${process.pid}.pending`;
-  await writeFile(pending, JSON.stringify({ v: 1, pid: marker.pid, startTime: marker.startTime, requestedAt: Date.now() }), { mode: 0o600 });
-  await rename(pending, target);
+export async function requestRestrictedHostStop(
+  zhixingHome: string,
+  marker: DeviceRestrictionMarker,
+  readCurrent?: typeof readDeviceRestriction,
+): Promise<void> {
+  if (marker.startTime === null) throw new Error("无法核实受限宿主的进程身份");
+  await withRestrictionLock(zhixingHome, async (publish) => {
+    // zz stop 依赖标记定位，验活后标记可能已撤。直接持身份发送时也要让位于已出现的新标记。
+    const current = readCurrent ? await readCurrent(zhixingHome) : await loadDeviceRestriction(zhixingHome) ?? marker;
+    if (!current || !isWaitingRestriction(current.restriction) || current.pid !== marker.pid || current.startTime !== marker.startTime) {
+      throw new Error("受限宿主已变化，跳过本次停止");
+    }
+    await publish(restrictedStopRequestPath(zhixingHome), {
+      v: 1, pid: marker.pid, startTime: marker.startTime, requestedAt: Date.now(),
+    });
+  });
 }
 
-/**
- * 受限宿主长等待期间的停止信号：进程中断、终止，或收到与本进程身份相符的停止请求即中止。
- * dispose 撤掉监听与轮询，并清掉已处理的请求。
- */
+/** 只响应发给本进程的请求。离开等待时先收回轮询，再核对并清理自己的请求。 */
 export function watchRestrictedHostStop(
   zhixingHome: string,
   startTime: Promise<number | null> = deviceRestrictionHostStartTime(),
   pollMs = 250,
-): { readonly signal: AbortSignal; dispose(): void } {
+): { readonly signal: AbortSignal; dispose(): Promise<void> } {
   const controller = new AbortController();
-  const stop = () => controller.abort(new Error("Restricted host stop requested"));
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  const requestPath = restrictedStopRequestPath(zhixingHome);
+  const matches = async (): Promise<boolean> => {
+    try {
+      const value = JSON.parse(await readFile(requestPath, "utf8"));
+      const birth = await startTime;
+      return birth !== null && value?.v === 1 && value.pid === process.pid && value.startTime === birth;
+    } catch { return false; }
+  };
+  let disposed = false;
+  let reading: Promise<void> | undefined;
+  const stop = () => {
+    clearInterval(timer);
+    controller.abort(new Error("Restricted host stop requested"));
+  };
   const timer = setInterval(() => {
-    void (async () => {
-      let value: { v?: unknown; pid?: unknown; startTime?: unknown } | undefined;
-      try { value = JSON.parse(await readFile(restrictedStopRequestPath(zhixingHome), "utf8")); } catch { return; }
-      if (value?.v === 1 && value.pid === process.pid && value.startTime === await startTime) stop();
-    })();
+    if (reading) return;
+    reading = matches().then((matched) => {
+      if (!disposed && matched) stop();
+      reading = undefined;
+    });
   }, pollMs);
   timer.unref?.();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
   return {
     signal: controller.signal,
-    dispose: () => {
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
       clearInterval(timer);
       process.removeListener("SIGINT", stop);
       process.removeListener("SIGTERM", stop);
-      // 只清发给本进程身份的请求：若已换成发给继任宿主的请求，留给它处理
-      if (controller.signal.aborted) void (async () => {
-        const requestPath = restrictedStopRequestPath(zhixingHome);
-        let value: { pid?: unknown; startTime?: unknown } | undefined;
-        try { value = JSON.parse(await readFile(requestPath, "utf8")); } catch { return; }
-        if (value?.pid === process.pid && value.startTime === await startTime) await rm(requestPath, { force: true });
-      })().catch(() => undefined);
+      await reading;
+      if (controller.signal.aborted) {
+        await withRestrictionLock(zhixingHome, async () => {
+          if (await matches()) await rm(requestPath, { force: true });
+        }).catch(() => undefined);
+      }
     },
   };
 }
