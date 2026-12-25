@@ -146,6 +146,35 @@ async function churnHistory(frames: number, perFrame: number) {
 
 const item = (n: number) => "item/" + String(n).padStart(6, "0");
 
+it("publishes a balanced base for an existing log and serves every row after a cold open without replay", async () => {
+  // 第 41 个基段就能让逐段插入时复制的目录路径累计超过 256 页。末段故意不满。
+  const fixture = await churnHistory(43, 501);
+  let seen = 0;
+  const projection = {
+    projectionId: "memory-rebuild", reducerVersion: 1, authenticated: true, inputs: { streams: ["control"] },
+    reduce: (envelope: CommitEnvelope<JsonValue>) => envelope.entries.map(entry => {
+      const { n } = entry.body as { n: number };
+      seen++;
+      return { kind: "put" as const, key: item(n), value: n };
+    }),
+  };
+  const building = open(fixture);
+  building.durableProjection(projection);
+  await building.prepareProjections(["memory-rebuild"]);
+  await building.stopStorageMaintenance();
+  const published = await manifest(fixture.root);
+  expect(published.baseRoot).toMatchObject({ count: 43, height: 6 });
+  expect(published.deltaSegments).toEqual([]);
+  expect(published.rebuilding).toBeUndefined();
+
+  const cold = open(fixture);
+  cold.durableProjection(projection);
+  const rows = await dump(cold) as { key: string; value: number }[];
+  expect(rows).toHaveLength(43 * 501);
+  expect(rows.every((row, i) => row.key === item(i + 1) && row.value === i + 1)).toBe(true);
+  expect(seen).toBe(rows.length);
+}, 60_000);
+
 function churn(seen: number[] = []) {
   return {
     projectionId: "memory-rebuild", reducerVersion: 1, authenticated: true, inputs: { streams: ["control"] },

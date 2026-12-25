@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { createTempDir } from "@zhixing-ai/test-utils";
@@ -8,6 +8,67 @@ import {
   DefaultStorageMaintenanceGovernor, maintenanceRetryDelayMs,
   type DeviceCapacityDimension, type StorageMaintenanceGovernorPort,
 } from "../../resources/index.js";
+
+const checkpointAt = (lsn: number) => ({ source: { logId: "rebuild-source", lsn, frameEndOffset: 64 + lsn,
+  prefixDigest: `sha256:${lsn.toString(16).padStart(64, "0")}` as const } });
+
+it("keeps a failed base publication in recovery and retries from the same in-memory state", async () => {
+  const rootDir = await createTempDir("base-publication-failure");
+  const index = new FileDurableProjectionIndex({ rootDir, projectionId: "retry", reducerVersion: 1, managedRecovery: true });
+  try {
+    await index.initialize(checkpointAt(0), checkpointAt(1));
+    index.publish(await index.prepare([{ kind: "put", key: "key", value: 1 }]), checkpointAt(1));
+    // 所有新文件已经生成，清单尚未发布。
+    const blocker = path.join(rootDir, ".manifest.tmp");
+    await mkdir(blocker);
+    await expect(index.completeRebuild(checkpointAt(1), false)).rejects.toThrow();
+    await rmdir(blocker);
+    expect(await readdir(rootDir)).toEqual(["manifest.json"]);
+    expect(index.readiness()).toBe("building");
+    expect(index.recoveryTarget()).toEqual(checkpointAt(1));
+    expect(index.publishedCheckpoints()).toEqual(checkpointAt(0));
+    expect(await index.completeRebuild(checkpointAt(1), false)).toBe(true);
+    expect(index.publishedCheckpoints()).toEqual(checkpointAt(1));
+    expect(await index.get("key")).toBe(1);
+  } finally { await index.stopStorageMaintenance(); }
+});
+
+it("publishes more than one directory batch under the real single-slot flush limits", async () => {
+  const rootDir = await createTempDir("base-directory-capacity");
+  const { capacity, governor, steps } = meteredSingleSlot();
+  const options = { rootDir, projectionId: "directory", reducerVersion: 1, managedRecovery: true, authenticated: true,
+    integrity: new AuthorityCacheIntegrity(Buffer.alloc(32, 47)) };
+  const index = new FileDurableProjectionIndex({ ...options, storageMaintenance: governor });
+  // 左半树单独超过 256 页。右半树各段首尾用最长且需转义的键，先到 2 MiB。全部条目仍在 16 MiB 内。
+  const segments = 514;
+  const key = (n: number) => n.toString(36).padStart(4, "0") +
+    (n >= 257 * 512 && (n % 512 === 0 || n % 512 === 511) ? "\\".repeat(2044) : "");
+  try {
+    await index.initialize(checkpointAt(0), checkpointAt(segments));
+    for (let batch = 0; batch < segments; batch++) {
+      const mutations = Array.from({ length: 512 }, (_, i) => ({ kind: "put" as const, key: key(batch * 512 + i), value: i % 10 }));
+      index.publish(await index.prepare(mutations), checkpointAt(batch + 1));
+    }
+    expect(await index.completeRebuild(checkpointAt(segments), false)).toBe(true);
+    const published = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
+    expect(published.baseRoot).toMatchObject({ count: segments, height: 10 });
+    expect(published.deltaSegments).toEqual([]);
+    const flushes = steps.filter(step => step.kind === "projection-flush");
+    expect(flushes).toHaveLength(1);
+    expect(flushes[0]!.used.ioOperations).toBeLessThanOrEqual(16_384);
+    expect(flushes[0]!.used.temporaryBytes).toBeLessThanOrEqual(64 * 1024 ** 2);
+    expect(capacity.snapshot().lastViolation).toBeUndefined();
+    expect(capacity.snapshot().occupancyInUse.slots).toBe(0);
+  } finally { await index.stopStorageMaintenance(); }
+
+  const cold = new FileDurableProjectionIndex({ ...options, readOnly: true });
+  try {
+    await cold.initialize(checkpointAt(0));
+    expect(cold.readiness()).toBe("ready");
+    const sample = [0, 256 * 512 - 1, 257 * 512, 400 * 512 + 17, segments * 512 - 1];
+    expect(await cold.getMany(sample.map(key))).toEqual(sample.map(n => n % 512 % 10));
+  } finally { await cold.stopStorageMaintenance(); }
+}, 60_000);
 
 function meteredSingleSlot() {
   const policy = createDefaultDeviceCapacityPolicy();

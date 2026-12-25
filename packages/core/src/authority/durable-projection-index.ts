@@ -42,7 +42,7 @@ import type { DurableLogCheckpoint } from "./interfaces.js";
 import { PersistentSortedMap } from "./persistent-sorted-map.js";
 import { projectionIndexMac, type AuthorityCacheIntegrity } from "./startup-proofs.js";
 
-const INDEX_FORMAT_VERSION = 3;
+const INDEX_FORMAT_VERSION = 4;
 const SEGMENT_FORMAT_VERSION = 1;
 const DIRECTORY_PAGE_FORMAT_VERSION = 1;
 const RETIREMENT_PAGE_FORMAT_VERSION = 1;
@@ -341,6 +341,11 @@ interface StoredMutation {
   readonly bytes: number;
 }
 
+/** 首条可独占一段。其后遇到的第一个超限项必须留给下一段。 */
+function startsNextBaseSegment(count: number, bytes: number, entry: StoredMutation): boolean {
+  return count > 0 && (count >= BASE_SEGMENT_ENTRIES || bytes + entry.bytes > BASE_SEGMENT_BYTES);
+}
+
 interface SegmentDescriptor {
   readonly authenticated?: true;
   readonly id: string;
@@ -350,6 +355,10 @@ interface SegmentDescriptor {
   readonly minKey: string;
   readonly maxKey: string;
   readonly level: 0 | 1;
+}
+
+function segmentFiles(id: string) {
+  return [`segment-${id}.data`, `segment-${id}.offsets`] as const;
 }
 
 interface DirectoryPagePointer {
@@ -403,8 +412,10 @@ const COMPACTION_STEP_MUTATIONS = 2 * 512;
 const COMPACTION_DIRECTORY_BYTES = 2 * 1024 * 1024;
 const COMPACTION_DIRECTORY_PAGES = 256;
 
-interface ProjectionManifest {
-  readonly formatVersion: 3;
+type StoredProjectionManifest = ProjectionManifest | ProjectionManifest<3>;
+
+interface ProjectionManifest<Version extends number = typeof INDEX_FORMAT_VERSION> {
+  readonly formatVersion: Version;
   readonly projectionId: string;
   readonly reducerVersion: number;
   readonly generation: number;
@@ -760,7 +771,7 @@ export class FileDurableProjectionIndex {
   #authenticated: boolean | undefined;
   /** 按目录记住最近一次验证通过的清单原字节与解码结果：再次读到逐字节相同、且认证模式相同的清单时，复用解码与认证结果，
    * 只省计算、不省读盘。结果是独立副本，不与发布流程会修改的清单对象共享；字节不同、文件不存在或读失败都照原路径处理。 */
-  readonly #verifiedManifests = new Map<string, { readonly bytes: Buffer; readonly authenticated: boolean; readonly manifest: ProjectionManifest }>();
+  readonly #verifiedManifests = new Map<string, { readonly bytes: Buffer; readonly authenticated: boolean; readonly manifest: StoredProjectionManifest }>();
   /** 同一源锁会话内为紧接的重新采纳预读的当前清单（见 prefetchPublishedManifest）；被一次重新采纳消费或由调用方丢弃。 */
   #prefetchedManifest: { readonly value: ProjectionManifest | undefined } | undefined;
   readonly projectionId: string;
@@ -780,7 +791,7 @@ export class FileDurableProjectionIndex {
   #rebuildCache: { entries: PersistentSortedMap<StoredMutation>; bytes: number; complete: boolean } | undefined;
   /** 针对某个覆盖层快照预先编码好的段内容；只在落盘时覆盖层仍是同一快照才使用。 */
   #preEncoded: { readonly active: PersistentSortedMap<StoredMutation>; readonly id: string;
-    readonly sorted: readonly StoredMutation[]; readonly encoded: readonly Buffer[] } | undefined;
+    readonly encoded: readonly Buffer[] } | undefined;
   // 读视图只需在本实例内唯一且不可预测地复用；随机前缀每实例一次，序号递增。
   readonly #readViewPrefix = randomBytes(8).toString("hex");
   #readViewSequence = 0;
@@ -913,10 +924,7 @@ export class FileDurableProjectionIndex {
     if (this.#legacyRootDir && this.#legacyRootDir !== this.rootDir) {
       const present = await stat(this.rootDir).catch((error: unknown) => { if (isNodeError(error, "ENOENT")) return undefined; throw error; });
       if (!present) {
-        const legacy = await this.#readManifest(this.#legacyRootDir).catch((error: unknown) => {
-          if (error instanceof DurableProjectionStorageError) return undefined;
-          throw error;
-        });
+        const legacy = await this.#readRecoveryManifest(this.#legacyRootDir);
         if (legacy?.projectionId === this.projectionId && legacy.reducerVersion === this.reducerVersion) {
           this.#rootDir = this.#legacyRootDir;
           // C8 readers did not register version-directory lifetimes.
@@ -927,7 +935,9 @@ export class FileDurableProjectionIndex {
     this.#directorySelected = true;
   }
 
-  readiness(): "building" | "ready" { return this.#rebuilding ? "building" : "ready"; }
+  readiness(): "building" | "ready" {
+    return (this.#persistent ? this.#manifest?.rebuilding : this.#rebuilding) ? "building" : "ready";
+  }
   recoveryTarget(): DurableProjectionCheckpoints | undefined { return this.#recoveryTarget && cloneCheckpoints(this.#recoveryTarget); }
   unrelatedThrough(): DurableProjectionCheckpoints { return cloneCheckpoints(this.#unrelatedThrough ?? this.#currentCheckpoints!); }
   coverRecoveryGap(checkpoints: DurableProjectionCheckpoints): void { this.#unrelatedThrough = checkpoints; this.#activePublicationCount++; }
@@ -1008,18 +1018,32 @@ export class FileDurableProjectionIndex {
     await this.flush({ compact: false });
   }
   #recoveryMatches(manifest: ProjectionManifest): boolean {
-    return this.#rebuilding === (manifest.rebuilding === true) &&
+    if (!this.#rebuilding) return !manifest.rebuilding;
+    return manifest.rebuilding === true &&
       sameOptionalCheckpoints(this.#recoveryTarget, manifest.recoveryTarget) &&
       sameOptionalCheckpoints(this.#unrelatedThrough, manifest.unrelatedThrough);
   }
   async finishRebuild(checkpoints?: DurableProjectionCheckpoints): Promise<void> {
     if (this.#writeIntent) await this.refreshPublishedState();
+    const previous = this.#currentCheckpoints;
+    const adoptions = this.#adoptions;
     this.#rebuilding = false;
     if (checkpoints) this.#currentCheckpoints = checkpoints;
-    this.#recoveryTarget = undefined;
-    this.#unrelatedThrough = undefined;
-    await this.flush({ compact: false });
-    this.#rebuildCache = undefined;
+    try {
+      await this.flush({ compact: false });
+    } catch (error) {
+      // 清单仍在重建中时，本实例也必须保留原进度，锁外重试才能再次进入收尾。
+      if (this.#manifest?.rebuilding && this.#adoptions === adoptions) {
+        this.#rebuilding = true;
+        this.#currentCheckpoints = previous;
+      }
+      throw error;
+    }
+    if (!this.#rebuilding) {
+      this.#recoveryTarget = undefined;
+      this.#unrelatedThrough = undefined;
+      this.#rebuildCache = undefined;
+    }
   }
 
   /**
@@ -1032,7 +1056,7 @@ export class FileDurableProjectionIndex {
     if (this.#writeIntent) await this.refreshPublishedState();
     if (this.#rebuildStructureReadable()) {
       await this.finishRebuild(checkpoints);
-      return true;
+      return this.readiness() === "ready";
     }
     if (!step) return false;
     if (this.#requireManifest().compaction) await this.#rebuildCompactionStep();
@@ -1322,7 +1346,6 @@ export class FileDurableProjectionIndex {
         return true;
       } catch (error) {
         if (!(error instanceof DurableProjectionStorageError)) throw error;
-        this.#manifest = manifest;
         // The index is derived state. Invalid storage is replaced and rebuilt
         // from the authority log by the owning commit log.
       }
@@ -1622,6 +1645,10 @@ export class FileDurableProjectionIndex {
         entries,
         continuation: encodeContinuation(view.id, lastKey),
       };
+    } catch (error) {
+      // 首页失败时没有任何调用方拿到续读标记，不能留下阻挡旧段回收的视图。
+      if (!resumed) this.#readViews.delete(view.id);
+      throw error;
     } finally {
       this.#releaseReadView(view);
       if (this.#retirementWorkPending()) await this.#runRetirementCleanup();
@@ -1816,19 +1843,18 @@ export class FileDurableProjectionIndex {
     const active = this.#active;
     if (this.#preEncoded?.active === active) return;
     this.#preEncoded = undefined;
-    const sorted = sortedSegmentEntries([...active.values()]);
-    const id = randomBytes(16).toString("hex"), dataFile = `segment-${id}.data`;
+    const id = randomBytes(16).toString("hex"), [dataFile] = segmentFiles(id);
     const encoded: Buffer[] = [];
     let sliceEnd = performance.now() + LARGE_BATCH_SLICE_MS;
-    for (let ordinal = 0; ordinal < sorted.length; ordinal++) {
+    for (const entry of active.values()) {
       if (performance.now() >= sliceEnd) {
         await yieldEventLoop();
         if (this.#active !== active) return;
         sliceEnd = performance.now() + LARGE_BATCH_SLICE_MS;
       }
-      encoded.push(encodeSegmentEntry(sorted[ordinal]!, ordinal, dataFile, this.#authenticated === true, this.#integrity));
+      encoded.push(encodeSegmentEntry(entry, encoded.length, dataFile, this.#authenticated === true, this.#integrity));
     }
-    if (this.#active === active) this.#preEncoded = { active, id, sorted, encoded };
+    if (this.#active === active) this.#preEncoded = { active, id, encoded };
   }
 
   /** Checkpoint count alone must not force a rewrite of scattered history.
@@ -2150,28 +2176,11 @@ export class FileDurableProjectionIndex {
     await this.#beginWriteIntent(manifest.generation + 1);
     let committed = false;
     try {
-      const state = cache.entries.withEntries(this.#active);
-      const live = [...state.values()].filter(entry => !entry.tombstone);
-      const segments = live.length ? await this.#writeBaseSegments(live) : [];
-      this.#stagedDirectory = new Map();
-      this.#stagedDirectoryBytes = 0;
-      const obsoleteFiles = new Set<string>(manifest.deltaSegments.flatMap(segment => [segment.dataFile, segment.offsetsFile]));
-      let baseRoot: DirectoryPagePointer | undefined;
-      for (const segment of segments) baseRoot = await this.#setDirectoryDescriptor(baseRoot, segment, obsoleteFiles);
-      for (const id of this.#stagedDirectory.keys()) obsoleteFiles.delete(directoryPageFile(id));
-      const reachable = new Map<string, { page: DirectoryPage; bytes: Buffer }>();
-      const visit = (pointer?: DirectoryPagePointer): void => {
-        if (!pointer || reachable.has(pointer.id)) return;
-        const item = this.#stagedDirectory!.get(pointer.id);
-        if (!item) return;
-        visit(item.page.left); visit(item.page.right); reachable.set(pointer.id, item);
-      };
-      visit(baseRoot);
-      await this.#planCreatedFiles([...reachable.keys()].map(directoryPageFile));
-      for (const [id, item] of reachable) await this.#persistDirectoryPage(id, item.page, item.bytes, true);
-      if (reachable.size) { claimStorageIo("ioOperations", 1); await syncDirectory(this.rootDir); }
-      const created = new Set(this.#requireWriteIntent().createdFiles);
-      let retirementRoot = await this.#prependRetirementPages([...obsoleteFiles].filter(file => !created.has(file)), manifest.generation + 1, manifest.retirementRoot);
+      const state = cache.entries.size ? cache.entries.withEntries(this.#active) : this.#active;
+      const segments = await this.#writeBaseSegments(state.values());
+      const baseRoot = await this.#writeCompleteDirectory(segments);
+      const retired = manifest.deltaSegments.flatMap(segment => [segment.dataFile, segment.offsetsFile]);
+      let retirementRoot = await this.#prependRetirementPages(retired, manifest.generation + 1, manifest.retirementRoot);
       if (manifest.baseRoot) retirementRoot = await this.#writeRetirementPage({
         formatVersion: RETIREMENT_PAGE_FORMAT_VERSION, retiredAtGeneration: manifest.generation + 1, files: [], tree: manifest.baseRoot,
         ...(retirementRoot ? { next: retirementRoot } : {}),
@@ -2188,7 +2197,7 @@ export class FileDurableProjectionIndex {
         ...(retirementRoot === undefined ? {} : { retirementRoot }),
         ...(manifest.retirementCleanup === undefined ? {} : { retirementCleanup: manifest.retirementCleanup }),
       };
-      await this.#finalizeWriteIntent(next, [...obsoleteFiles].filter(file => created.has(file)));
+      await this.#finalizeWriteIntent(next, []);
       await this.#writeManifest(next);
       this.#manifest = next;
       committed = true;
@@ -2212,7 +2221,7 @@ export class FileDurableProjectionIndex {
           throw error;
         }
       }
-    } finally { this.#stagedDirectory = undefined; this.#stagedDirectoryBytes = 0; }
+    }
     await this.#completeWriteIntent(true).catch(() => undefined);
   }
 
@@ -2268,16 +2277,11 @@ export class FileDurableProjectionIndex {
       if (consolidated) {
         // These sorted ranges are disjoint, so their relative precedence is
         // immaterial. Tombstones remain in the tail and still mask the base.
-        for (const entries of consolidated) deltaSegments.push(await this.#writeSortedEntries(entries, 0));
+        for (const entries of consolidated) deltaSegments.push(await this.#writeSortedEntries(entries));
       } else if (this.#active.size > 0) {
         const prepared = this.#preEncoded?.active === this.#active ? this.#preEncoded : undefined;
         this.#preEncoded = undefined;
-        const newest = prepared
-          ? await this.#writeSortedEntries(prepared.sorted, 0, prepared)
-          : await this.#writeSegment(
-            [...this.#active.values()],
-            0,
-          );
+        const newest = await this.#writeSortedEntries(this.#active.values(), prepared);
         deltaSegments = [newest, ...deltaSegments];
       }
       const mergedCacheBytes = this.#mergedRebuildCacheBytes();
@@ -2517,8 +2521,9 @@ export class FileDurableProjectionIndex {
       }
       return output;
     } finally {
-      await Promise.all(deltaCursors.map(({ reader }) => reader.close()));
-      await baseCursor?.reader.close();
+      const readers = deltaCursors.map(cursor => cursor.reader);
+      if (baseCursor) readers.push(baseCursor.reader);
+      await closeAll(readers);
     }
   }
 
@@ -2627,55 +2632,40 @@ export class FileDurableProjectionIndex {
     return retryAt;
   }
 
-  async #writeSegment(
-    mutations: readonly StoredMutation[],
-    level: 0 | 1,
-  ): Promise<SegmentDescriptor> {
-    const sorted = sortedSegmentEntries(mutations);
-    if (sorted.length === 0) {
-      throw new TypeError("Cannot write an empty projection segment");
-    }
-    return this.#writeSortedEntries(sorted, level);
-  }
-
   async #writeSortedEntries(
-    entries: Iterable<StoredMutation> | AsyncIterable<StoredMutation>,
-    level: 0 | 1,
-    /** 维护步骤之外为这些条目预先编码的结果（同一段编号、同一顺序）。 */
-    prepared?: { readonly id: string; readonly encoded: readonly Buffer[] },
+    entries: Iterable<StoredMutation>,
+    target?: { readonly id: string; readonly encoded: readonly Buffer[] } | { readonly plannedBaseId: string },
   ): Promise<SegmentDescriptor> {
-    const id = prepared?.id ?? randomBytes(16).toString("hex");
-    const dataFile = `segment-${id}.data`;
-    const offsetsFile = `segment-${id}.offsets`;
-    await this.#planCreatedFiles([dataFile, offsetsFile]);
+    const prepared = target && "encoded" in target ? target : undefined;
+    const baseId = target && "plannedBaseId" in target ? target.plannedBaseId : undefined;
+    const id = baseId ?? prepared?.id ?? randomBytes(16).toString("hex");
+    const [dataFile, offsetsFile] = segmentFiles(id);
+    if (!baseId) await this.#planCreatedFiles([dataFile, offsetsFile]);
     const dataTemporary = path.join(this.rootDir, `.${dataFile}.tmp`);
     const offsetsTemporary = path.join(this.rootDir, `.${offsetsFile}.tmp`);
-    claimStorageIo("ioOperations", 2);
-    const data = await open(dataTemporary, "wx", 0o600);
-    const offsets = await open(offsetsTemporary, "wx", 0o600);
     let count = 0;
-    let position = 0;
     let minKey: string | undefined;
     let maxKey: string | undefined;
-    let previousKey: string | undefined;
-    const dataBatch: Buffer[] = [];
-    const offsetBatch: Buffer[] = [];
-    let batchBytes = 0;
-    const writeBatch = async () => {
-      if (dataBatch.length === 0) return;
+    // 写意图负责回收临时文件。每次打开即登记关闭，两个句柄都归还后才可发布。
+    {
       claimStorageIo("ioOperations", 2);
-      await offsets.writeFile(Buffer.concat(offsetBatch));
-      await data.writeFile(dataBatch.length === 1 ? dataBatch[0]! : Buffer.concat(dataBatch, batchBytes));
-      dataBatch.length = 0;
-      offsetBatch.length = 0;
-      batchBytes = 0;
-    };
-    try {
+      await using data = await open(dataTemporary, "wx", 0o600);
+      await using offsets = await open(offsetsTemporary, "wx", 0o600);
+      let position = 0;
+      const dataBatch: Buffer[] = [];
+      const offsetBatch: Buffer[] = [];
+      let batchBytes = 0;
+      const writeBatch = async () => {
+        if (dataBatch.length === 0) return;
+        claimStorageIo("ioOperations", 2);
+        await offsets.writeFile(Buffer.concat(offsetBatch));
+        await data.writeFile(dataBatch.length === 1 ? dataBatch[0]! : Buffer.concat(dataBatch, batchBytes));
+        dataBatch.length = 0;
+        offsetBatch.length = 0;
+        batchBytes = 0;
+      };
       for await (const entry of entries) {
-        if (
-          previousKey !== undefined &&
-          compareKeys(previousKey, entry.key) >= 0
-        ) {
+        if (maxKey !== undefined && compareKeys(maxKey, entry.key) >= 0) {
           throw new TypeError("Projection segment entries are not strictly ordered");
         }
         const encoded = prepared ? prepared.encoded[count] : encodeSegmentEntry(entry, count, dataFile, this.#authenticated === true, this.#integrity);
@@ -2695,7 +2685,6 @@ export class FileDurableProjectionIndex {
         count += 1;
         minKey ??= entry.key;
         maxKey = entry.key;
-        previousKey = entry.key;
       }
       if (count === 0 || minKey === undefined || maxKey === undefined) {
         throw new TypeError("Cannot write an empty projection segment");
@@ -2705,21 +2694,13 @@ export class FileDurableProjectionIndex {
       claimStorageIo("ioOperations", 2);
       await data.sync();
       await offsets.sync();
-    } catch (error) {
-      await data.close().catch(() => undefined);
-      await offsets.close().catch(() => undefined);
-      await unlink(dataTemporary).catch(() => undefined);
-      await unlink(offsetsTemporary).catch(() => undefined);
-      throw error;
     }
-    await data.close();
-    await offsets.close();
     claimStorageIo("ioOperations", 2);
     await rename(dataTemporary, path.join(this.rootDir, dataFile));
     await rename(offsetsTemporary, path.join(this.rootDir, offsetsFile));
     claimStorageIo("ioOperations", 1);
     await syncDirectory(this.rootDir);
-    return { id, dataFile, offsetsFile, count, minKey, maxKey, level,
+    return { id, dataFile, offsetsFile, count, minKey, maxKey, level: baseId ? 1 : 0,
       ...(this.#authenticated ? { authenticated: true as const } : {}) };
   }
 
@@ -2780,7 +2761,7 @@ export class FileDurableProjectionIndex {
                 else values.set(mutation.key, mutation);
               }
               replacements.push(
-                ...(await this.#writeBaseSegments([...values.values()])),
+                ...(await this.#writeBaseSegments([...values.values()].sort((a, b) => compareKeys(a.key, b.key)))),
               );
               // Most updates retain the range's first key. Replace its descriptor
               // directly; deleting and reinserting it rebuilds unchanged branches
@@ -2835,9 +2816,7 @@ export class FileDurableProjectionIndex {
           visit(item.page.left); visit(item.page.right); reachable.set(pointer.id, item);
         };
         visit(baseRoot);
-        await this.#planCreatedFiles([...reachable.keys()].map(directoryPageFile));
-        for (const [id, item] of reachable) await this.#persistDirectoryPage(id, item.page, item.bytes, true);
-        if (reachable.size) { claimStorageIo("ioOperations", 1); await syncDirectory(this.rootDir); }
+        await this.#persistDirectoryBatch(reachable);
       }
 
       const created = new Set(this.#requireWriteIntent().createdFiles);
@@ -2916,9 +2895,7 @@ export class FileDurableProjectionIndex {
       }
       const reader = await SegmentReader.open(this.rootDir, delta, this.#runReadStep, this.#segmentEntries, this.#integrity);
       try {
-        let index = afterKey === undefined || afterKey < delta.minKey
-          ? 0
-          : await reader.lowerBound(afterKey);
+        let index = await reader.lowerBound(afterKey);
         let entry = await reader.storedEntry(index);
         if (entry?.key === afterKey) entry = await reader.storedEntry(++index);
         if (
@@ -2956,28 +2933,19 @@ export class FileDurableProjectionIndex {
         await reader.close();
       }
     }
-    let mutations = [...latest.values()].sort((left, right) =>
-      compareKeys(left.key, right.key)
-    );
-    // 同一基段范围内的增量很多时只合并前一部分，其余由后续步骤从 afterKey 继续（之后的键仍由增量段覆盖）。
-    if (base && mutations.length > COMPACTION_STEP_MUTATIONS) mutations = mutations.slice(0, COMPACTION_STEP_MUTATIONS);
-    if (!base) {
+    const mutations = [...latest.values()].sort((left, right) => compareKeys(left.key, right.key));
+    // afterKey 只能越过已合并的连续前缀。无基段时取第一段，已有基段时限制本次合并的增量数。
+    if (base) {
+      if (mutations.length > COMPACTION_STEP_MUTATIONS) mutations.length = COMPACTION_STEP_MUTATIONS;
+    } else {
       let count = 0;
       let bytes = 0;
-      mutations = mutations.filter((mutation) => {
-        if (
-          count > 0 &&
-          (
-            count >= BASE_SEGMENT_ENTRIES ||
-            bytes + mutation.bytes > BASE_SEGMENT_BYTES
-          )
-        ) {
-          return false;
-        }
-        count += 1;
+      for (const mutation of mutations) {
+        if (startsNextBaseSegment(count, bytes, mutation)) break;
+        count++;
         bytes += mutation.bytes;
-        return true;
-      });
+      }
+      mutations.length = count;
     }
     const last = mutations.at(-1);
     if (!last) {
@@ -3009,36 +2977,60 @@ export class FileDurableProjectionIndex {
     }
   }
 
-  async #writeBaseSegments(
-    values: readonly StoredMutation[],
-  ): Promise<SegmentDescriptor[]> {
-    const live = values
-      .filter((entry) => !entry.tombstone)
-      .sort((left, right) => compareKeys(left.key, right.key));
-    const segments: SegmentDescriptor[] = [];
-    let batch: StoredMutation[] = [];
+  /** 输入已按键去重排序。基段文件一次登记，避免每写一段都重写增长中的整份意图。 */
+  async #writeBaseSegments(values: Iterable<StoredMutation>): Promise<SegmentDescriptor[]> {
+    const batches: { id: string; entries: StoredMutation[] }[] = [];
+    let batch: StoredMutation[] | undefined;
     let bytes = 0;
-    const flush = async (): Promise<void> => {
-      if (batch.length === 0) return;
-      segments.push(await this.#writeSortedEntries(batch, 1));
-      batch = [];
-      bytes = 0;
-    };
-    for (const entry of live) {
-      if (
-        batch.length > 0 &&
-        (
-          batch.length >= BASE_SEGMENT_ENTRIES ||
-          bytes + entry.bytes > BASE_SEGMENT_BYTES
-        )
-      ) {
-        await flush();
+    for (const entry of values) {
+      if (entry.tombstone) continue;
+      if (!batch || startsNextBaseSegment(batch.length, bytes, entry)) {
+        batch = [];
+        batches.push({ id: randomBytes(16).toString("hex"), entries: batch });
+        bytes = 0;
       }
       batch.push(entry);
       bytes += entry.bytes;
     }
-    await flush();
+    if (!batches.length) return [];
+    await this.#planCreatedFiles(batches.flatMap(({ id }) => segmentFiles(id)));
+    const segments: SegmentDescriptor[] = [];
+    for (const { id, entries } of batches) segments.push(await this.#writeSortedEntries(entries, { plannedBaseId: id }));
     return segments;
+  }
+
+  /** 完整基段已有序。子树先写、取中点作根，每段只生成一个最终页。整批页都可达，暂存满即可落盘。 */
+  async #writeCompleteDirectory(segments: readonly SegmentDescriptor[]): Promise<DirectoryPagePointer | undefined> {
+    const pages = new Map<string, { page: DirectoryPage; bytes: Buffer }>();
+    this.#stagedDirectory = pages;
+    const build = async (start: number, end: number): Promise<DirectoryPagePointer | undefined> => {
+      if (start >= end) return undefined;
+      const middle = Math.floor((start + end) / 2);
+      const left = await build(start, middle);
+      const right = await build(middle + 1, end);
+      if (pages.size >= COMPACTION_DIRECTORY_PAGES || this.#stagedDirectoryBytes + MAX_DIRECTORY_PAGE_BYTES > COMPACTION_DIRECTORY_BYTES) {
+        await this.#persistDirectoryBatch(pages);
+        pages.clear();
+        this.#stagedDirectoryBytes = 0;
+      }
+      return this.#writeDirectoryPage(segments[middle]!, left, right);
+    };
+    try {
+      const root = await build(0, segments.length);
+      await this.#persistDirectoryBatch(pages);
+      return root;
+    } finally {
+      this.#stagedDirectory = undefined;
+      this.#stagedDirectoryBytes = 0;
+    }
+  }
+
+  async #persistDirectoryBatch(pages: ReadonlyMap<string, { page: DirectoryPage; bytes: Buffer }>): Promise<void> {
+    if (!pages.size) return;
+    await this.#planCreatedFiles([...pages.keys()].map(directoryPageFile));
+    for (const [id, item] of pages) await this.#persistDirectoryPage(id, item.page, item.bytes, true);
+    claimStorageIo("ioOperations", 1);
+    await syncDirectory(this.rootDir);
   }
 
   async #baseSegmentForKey(
@@ -3376,33 +3368,40 @@ export class FileDurableProjectionIndex {
     return this.#writeDirectoryPage(descriptor, left, right);
   }
 
-  async #newestKnownManifest(): Promise<ProjectionManifest | undefined> {
+  async #newestKnownManifest(): Promise<StoredProjectionManifest | undefined> {
     const memory = this.#manifest;
     if (!this.#persistent) return memory;
     // 只有确证损坏（或缺失，读取返回 undefined）才退回进程内清单；临时 I/O、权限、取消、资源准入等读不到当前
     // 清单的失败保留原因并停止这次发布，不能拿旧的内存信息覆盖已发布代次与未完的退役义务
-    const published = await this.#readManifest().catch((error: unknown) => {
-      if (error instanceof DurableProjectionStorageError) return undefined;
-      throw error;
-    });
+    const published = await this.#readRecoveryManifest();
     if (!published || published.projectionId !== this.projectionId || published.reducerVersion !== this.reducerVersion) return memory;
     return !memory || published.generation > memory.generation ? published : memory;
   }
 
-  async #readManifest(directory = this.rootDir): Promise<ProjectionManifest | undefined> {
-    return this.#readStep("manifest", () => this.#readManifestBytes(directory));
+  /** v3 压实可能跳过中间键，校验正确也不能采用其进度。只取目录身份、代次与待清理文件。 */
+  async #readRecoveryManifest(directory = this.rootDir): Promise<StoredProjectionManifest | undefined> {
+    return this.#readStep("manifest", () => this.#readManifestBytes(directory)).catch((error: unknown) => {
+      if (error instanceof DurableProjectionStorageError) return undefined;
+      throw error;
+    });
+  }
+
+  async #readManifest(onBytes?: (bytes: Buffer) => void): Promise<ProjectionManifest | undefined> {
+    const manifest = await this.#readStep("manifest", () => this.#readManifestBytes(this.rootDir, onBytes));
+    if (manifest && manifest.formatVersion !== INDEX_FORMAT_VERSION) throw projectionCorrupt("Projection manifest requires rebuild");
+    return manifest;
   }
 
   /** 读清单并给出原字节的 SHA-256，供正常打开比对两次读之间清单逐字节未变。 */
   async #readManifestWithDigest(): Promise<{ manifest: ProjectionManifest; digest: string } | undefined> {
     let digest = "";
-    const manifest = await this.#readStep("manifest", () => this.#readManifestBytes(this.rootDir, bytes => {
+    const manifest = await this.#readManifest(bytes => {
       digest = createHash("sha256").update(bytes).digest("hex");
-    }));
+    });
     return manifest && { manifest, digest };
   }
 
-  async #readManifestBytes(directory: string, onBytes?: (bytes: Buffer) => void): Promise<ProjectionManifest | undefined> {
+  async #readManifestBytes(directory: string, onBytes?: (bytes: Buffer) => void): Promise<StoredProjectionManifest | undefined> {
     const file = path.join(directory, "manifest.json");
     let handle: FileHandle;
     try {
@@ -3766,8 +3765,8 @@ export class FileDurableProjectionIndex {
 
   async #planCreatedFiles(files: readonly string[]): Promise<void> {
     const intent = this.#requireWriteIntent();
-    const createdFiles = [...new Set([...intent.createdFiles, ...files])]
-      .sort(compareKeys);
+    // 区间回退按已登记文件数截取本区间的临时文件，必须维持追加顺序。
+    const createdFiles = [...new Set([...intent.createdFiles, ...files])];
     this.#writeIntent = { ...intent, createdFiles };
     await this.#writeIntentFile(this.#writeIntent);
   }
@@ -3823,10 +3822,7 @@ export class FileDurableProjectionIndex {
       );
       return;
     }
-    const manifest = await this.#readManifest().catch((error: unknown) => {
-      if (error instanceof DurableProjectionStorageError) return undefined;
-      throw error;
-    });
+    const manifest = await this.#readRecoveryManifest();
     this.#writeIntent = intent;
     const committed = manifest !== undefined && isCommittedIntent(intent, manifest);
     if (committed) await syncDirectory(this.rootDir);
@@ -3945,6 +3941,13 @@ export class FileDurableProjectionIndex {
   }
 }
 
+/** 一个关闭失败时，仍须等其余段和句柄全部完成关闭再释放读视图。 */
+async function closeAll(resources: readonly { close(): Promise<void> }[]): Promise<void> {
+  const results = await Promise.allSettled(resources.map(async resource => resource.close()));
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+}
+
 /** 内存中的条目：undefined 表示须继续查盘，null 表示完整内存状态里确实没有。 */
 function memoryEntry(view: ReadView, key: string): StoredMutation | null | undefined {
   const active = view.active.get(key);
@@ -4010,7 +4013,7 @@ class SegmentReader {
           // 以已打开句柄的身份登记，之后缓存的条目都来自这一份文件。
           this.cache.bind(this.descriptor.dataFile, segmentFileIdentity(await files.data.stat({ bigint: true })));
         } catch (error) {
-          await Promise.all([files.data.close(), files.offsets.close()]);
+          await closeAll([files.data, files.offsets]);
           throw error;
         }
         this.#cacheChecked = true;
@@ -4300,7 +4303,7 @@ class SegmentReader {
     const files = this.#files ?? await this.#opening?.catch(() => undefined);
     this.#files = undefined;
     this.#opening = undefined;
-    if (files) await Promise.all([files.data.close(), files.offsets.close()]);
+    if (files) await closeAll([files.data, files.offsets]);
   }
 }
 
@@ -4336,12 +4339,6 @@ function normalizeMutations(
   return normalized;
 }
 
-/** 一个段的条目：同键取最后一次写入，按键排序（预编码与写段共用，序号因此一致）。 */
-function sortedSegmentEntries(mutations: readonly StoredMutation[]): StoredMutation[] {
-  const latest = new Map<string, StoredMutation>();
-  for (const mutation of mutations) latest.set(mutation.key, mutation);
-  return [...latest.values()].sort((left, right) => compareKeys(left.key, right.key));
-}
 
 function encodeSegmentEntry(entry: StoredMutation, ordinal: number, dataFile: string, authenticated: boolean, integrity?: AuthorityCacheIntegrity): Buffer {
   const key = Buffer.from(entry.key, "utf8");
@@ -4359,10 +4356,10 @@ function encodeSegmentEntry(entry: StoredMutation, ordinal: number, dataFile: st
   return Buffer.concat([header, payload]);
 }
 
-function validateManifest(value: unknown): ProjectionManifest {
+function validateManifest(value: unknown): StoredProjectionManifest {
   const record = plainRecord(value);
   if (
-    record?.formatVersion !== INDEX_FORMAT_VERSION ||
+    (record?.formatVersion !== INDEX_FORMAT_VERSION && record?.formatVersion !== 3) ||
     typeof record.projectionId !== "string" ||
     !Number.isSafeInteger(record.reducerVersion) ||
     !Number.isSafeInteger(record.generation) ||
@@ -4424,7 +4421,7 @@ function validateManifest(value: unknown): ProjectionManifest {
     throw new Error("Projection manifest retirement cleanup is invalid");
   }
   return {
-    formatVersion: 3,
+    formatVersion: record.formatVersion,
     projectionId: record.projectionId,
     reducerVersion: record.reducerVersion as number,
     generation: record.generation as number,
@@ -4516,7 +4513,7 @@ function cloneCheckpoints(
  */
 function isCommittedIntent(
   intent: ProjectionWriteIntent,
-  manifest: ProjectionManifest,
+  manifest: StoredProjectionManifest,
 ): boolean {
   return (
     intent.manifestDigest !== undefined &&
