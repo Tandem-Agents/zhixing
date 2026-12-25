@@ -1,24 +1,22 @@
 # Codex 接收说明
 
-## 接收入口与结果
+原生会话工具可直达时直接调用。外部客户端向既有 Windows Codex 桌面会话投递消息时，使用内置脚本 [`scripts/codex-delivery.mjs`](../scripts/codex-delivery.mjs)：自动发现唯一的 `\\.\pipe\codex-app-tools-*` 桌面命名管道，读取工具列表，通过 `read_thread` 严格校验固定 `threadId`、`hostId: "local"`、`kind: "codex"` 与工作目录 `cwd` 一致后，调用原生 `send_message_to_thread`。
 
-原生会话工具可直接完成时直接使用。外部发送者使用[投递脚本](../scripts/codex-delivery.mjs)：Windows上发现唯一的 `codex-app-tools-*` 桌面管道，读取宿主公布的工具列表，核对固定thread UUID、local宿主及cwd，再调用原生 `send_message_to_thread`。不启动第二个执行者，不读取凭据，不修改模型或权限；发现多个桌面实例时失败关闭，不凭最近活跃或第一个管道猜目标。
+## 命令行调用
 
-回执 `mode: native-follow-up` 表示当前桌面接受后续消息，由宿主安排投递；实际收到关联正文才算接收完成，不据此声称某个turnId或恰好一次。本机适配调用使用目标会话上下文，因此原生包装的source_thread_id可能等于目标ID；外部发送者身份必须保留在正文，包装不把代理消息变成用户指令。发送后丢失回执记为unknown，不自动转另一入口重投。
+```text
+node "<skill-dir>/scripts/codex-delivery.mjs" send --thread <UUID> --cwd <目标工作目录> --file <正文.md> [--id <消息ID>] [--queue-exe <已确认codex可执行路径>]
+```
 
-没有新版入口时，保留旧 `codex-ipc` 协议；显式 `pipePath` 也用于旧协议。以下steer/queue规则仅适用于该旧入口：
+- 返回 JSON `{ id, phase, mode, ... }`（仅 `phase === "submitted"` 时退出码为 `0`）；也支持以 ES Module 导入 `deliverCodex` 调用。
+- 检测到多个 `codex-app-tools-*` 桌面实例时直接失败关闭（`code: "multiple-app-tools-instances"`），不凭最近活跃或首个管道猜目标；目标线程或 `cwd` 不匹配时返回 `app-tools-target-mismatch` 且不发起投递。
 
-回执的`mode: steer`和`turnId`表示宿主接受了回合内引导，实际在回合结束前读到消息才证明效果。`mode: queue-idle`只用于宿主明确拒绝引导且说明会话已空闲的情况。管道不可达或找不到所属客户端，并不能证明所有运行环境中的目标会话都空闲；此时保留原信并报告失败，不静默退回排队。桌面未运行或尚未持有目标会话时，本通道等待它恢复，不另外启动会话。
+## 回执语义与旧协议回退
 
-未知结果重试保持同一消息标识；监听进程或发送方换代不改变消息身份。宿主未承诺用`clientUserMessageId`保证恰好一次，因此业务仍以信件ID、receive和ack确认幂等处理，不能仅凭投递标识相同声称无重复。
+- **当前桌面协议（`mode: "native-follow-up"`）**：表示桌面宿主已受理后续消息并安排投递；对端实际读到并返回关联内容才算接收完成，不据此声称特定 `turnId` 或恰好一次语义。本机适配借用目标会话上下文发起调用，宿主原生包装的 `source_thread_id` 可能等于目标 `threadId`，因此正文顶部必须写明真实外部发送方身份，包装不把代理消息变成用户授权。请求写出后连接断开或回执丢失记为 `phase: "unknown"`，绝不自动回退到旧排队入口重发。
+- **旧桌面协议回退（仅当无 `codex-app-tools-*` 管道或显式指定旧 `pipePath` 时启用）**：走 `\\.\pipe\codex-ipc`。`mode: "steer"` 附带 `turnId` 表示活动回合已受理引导（实际在回合结束前读到才证明引导生效）；仅当宿主明确拒绝引导并报告当前无活动流式回合时，才允许用 `--queue-exe` 执行 `codex queue`（`mode: "queue-idle"`）。管道不可达、找不到所属客户端或版本失配均不能证明目标会话空闲，直接报 `failed` 并保留原信，不静默转排队；桌面未运行或未持有目标会话时等待恢复，不以 `resume`、`exec` 或新建会话替代。
+- **幂等边界**：宿主未承诺 `clientUserMessageId` 恰好一次去重；未知结果重试沿用同一 `--id`，业务侧按消息 ID 与实际读取记录保证幂等。
 
-已验证环境：2026-11-20，Windows Codex桌面版 `26.1117.3838.0` 已无旧管道；通过新版入口，Antigravity在原会话实际读取测试信并回信，Codex在当前活动回合收到关联标记 `AGY-CODEX-ROUNDTRIP-20261120`，回执为native-follow-up。证据在 `collab/validation/communication-20261120/result.json`；当前版本空闲时序未另做专项验证。旧版 `26.1103.4239.0` 的steer及turnId一致证据仍只代表旧协议。宿主升级后出现协议不匹配时重新核验。
+## 验证边界与自测
 
-## 现有本机调用
-
-原生会话工具可直接完成时直接使用；需要适配时，选用已部署实例或其中复用的[投递脚本](../scripts/codex-delivery.mjs)，不能把本机配置当成其他环境现成可用。
-
-- [会话信箱](local-adapters.md#会话信箱)：接收别名 `controller`，具体 ID 在 `collab/mailbox/tool/config.json`。
-- [本机文件桥](local-adapters.md#本机文件桥)：Codex 身份在 `collab/bridge/config.json` 的 `controller.thread`。保留消息 ID、模式与活动 turnId；空闲投递使用本机已确认版本的 `codex queue`，不盲用 PATH 中另一版本。
-
-不得以 resume、exec、新会话或第二个执行者替代原会话接收。实例与角色发生变化时重新核对绑定，不按旧岗位别名误投。
+2026-11-20 已在 Windows Codex Desktop `26.1117.3838.0`（已移除旧 `codex-ipc` 管道）验证跨客户端原会话活动回合往返，回执 `native-follow-up`（该版本空闲唤醒时序未单独专项实测）；旧版 `26.1103.4239.0` 的 `steer` 与 `turnId` 证据仅适用旧协议。客户端大版本升级后若报协议失配需重新核验；修改脚本后运行隔离单测 `node --test "<skill-dir>/tests/codex-delivery.test.mjs"`。

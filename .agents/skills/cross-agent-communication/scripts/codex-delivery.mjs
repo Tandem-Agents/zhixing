@@ -31,18 +31,19 @@ function queueIdle(exe, threadId, message) {
 
 /** Use the current desktop's native follow-up tool. Explicit pipePath retains the legacy protocol. */
 export async function deliverCodex(options = {}) {
-  if (!options.threadId || !options.message || !options.cwd) return { phase: 'failed', code: 'missing-delivery-input' };
-  if (options.pipePath) return deliverLegacyCodex(options);
+  const withId = result => (options.deliveryId && !result.id ? { id: options.deliveryId, ...result } : result);
+  if (!options.threadId || !options.message || !options.cwd) return withId({ phase: 'failed', code: 'missing-delivery-input' });
+  if (options.pipePath) return withId(await deliverLegacyCodex(options));
   let pipePath = options.appToolsPipePath;
   if (!pipePath && process.platform === 'win32') {
     let names;
     try { names = fs.readdirSync('\\\\.\\pipe\\').filter(name => /^codex-app-tools-[a-f0-9-]+$/i.test(name)); }
-    catch (error) { return { phase: 'failed', code: error.code || 'desktop-pipe-discovery-failed' }; }
+    catch (error) { return withId({ phase: 'failed', code: error.code || 'desktop-pipe-discovery-failed' }); }
     // Never choose a different desktop instance by recency or by an arbitrary first match.
-    if (names.length > 1) return { phase: 'failed', code: 'multiple-app-tools-instances' };
+    if (names.length > 1) return withId({ phase: 'failed', code: 'multiple-app-tools-instances' });
     if (names.length === 1) pipePath = '\\\\.\\pipe\\' + names[0];
   }
-  return pipePath ? deliverAppToolsCodex({ ...options, pipePath }) : deliverLegacyCodex(options);
+  return withId(await (pipePath ? deliverAppToolsCodex({ ...options, pipePath }) : deliverLegacyCodex(options)));
 }
 
 /** Protocol comes from the installed codex-app-tools MCP, without extracting host credentials. */
@@ -110,9 +111,9 @@ export async function deliverAppToolsCodex({ threadId, message, cwd, deliveryId,
     const sent = await call(send, { threadId, hostId: 'local', prompt: message }, true);
     if (sent.error) return { phase: 'failed', code: 'app-tools-send-rejected' };
     if (contents(sent.result)?.threadId !== threadId) return { phase: 'unknown', code: 'app-tools-send-not-confirmed' };
-    return { phase: 'submitted', mode: 'native-follow-up', clientUserMessageId: id };
+    return { id, phase: 'submitted', mode: 'native-follow-up', clientUserMessageId: id };
   } catch (error) {
-    return { phase: sendWritten ? 'unknown' : 'failed', code: error.code || error.message || 'app-tools-error' };
+    return { id, phase: sendWritten ? 'unknown' : 'failed', code: error.code || error.message || 'app-tools-error' };
   } finally { socket.destroy(); }
 }
 
@@ -161,7 +162,7 @@ export async function deliverLegacyCodex({ threadId, message, cwd, queueExe, del
       socket.once('connect', () => { clearTimeout(timer); resolve(); });
       socket.once('error', error => { clearTimeout(timer); reject(error); });
     });
-    const initialized = await request('initialize', { clientType: 'zhixing-mailbox' }, 0);
+    const initialized = await request('initialize', { clientType: 'collab-mailbox' }, 0);
     if (initialized.resultType !== 'success' || !initialized.result?.clientId) throw new Error('ipc-initialize-rejected');
     clientId = initialized.result.clientId;
     const owner = await request('thread-owner-discovery', { hostId: 'local', conversationId: threadId }, 1);
@@ -180,20 +181,21 @@ export async function deliverLegacyCodex({ threadId, message, cwd, queueExe, del
       return { phase: 'failed', code: reply.error || 'steer-rejected' };
     }
     const turnId = reply.result?.result?.turnId;
-    if (!turnId) return { phase: 'unknown', code: 'steer-reply-missing-turn-id' };
-    return { phase: 'submitted', mode: 'steer', turnId, clientUserMessageId: id };
+    if (!turnId) return { id, phase: 'unknown', code: 'steer-reply-missing-turn-id' };
+    return { id, phase: 'submitted', mode: 'steer', turnId, clientUserMessageId: id };
   } catch (error) {
-    return { phase: steerWritten && !steerRejected ? 'unknown' : 'failed', code: error.code || error.message || 'desktop-ipc-error' };
+    return { id, phase: steerWritten && !steerRejected ? 'unknown' : 'failed', code: error.code || error.message || 'desktop-ipc-error' };
   } finally { socket.destroy(); }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2), options = {};
+  if (args[0] === 'send') args.shift();
   for (let i = 0; i < args.length; i += 2) {
     if (!args[i].startsWith('--') || args[i + 1] === undefined) throw new Error('Use --name value arguments');
     options[args[i].slice(2)] = args[i + 1];
   }
-  const message = options.file ? fs.readFileSync(options.file, 'utf8') : options.message;
+  const message = options.file ? fs.readFileSync(path.resolve(options.file), 'utf8') : options.message;
   const result = await deliverCodex({ threadId: options.thread, message, cwd: options.cwd,
     queueExe: options['queue-exe'], deliveryId: options.id });
   console.log(JSON.stringify(result));
