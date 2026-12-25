@@ -159,6 +159,8 @@ const STREAM_PATTERN =
   /^(?:control|publish|governor|final-outbox|trust|exposure|delivery|pairing|checkpoint|device-lifecycle|extensions|member-connection|home-route-material|superseded-trust|discovery-progress|(?:run|job|transfer|intent|assignment|executor|session-activity):[^\u0000-\u001f\u007f]{1,480})$/u;
 const LOG_ID_BYTES = 32;
 const RETAINED_REFERENCE_PROJECTION_ID = "authority-retained-references";
+const CHECKPOINT_RETENTION_ID = "authority-checkpoint-retention";
+const IMPORTED_THROUGH = "imported-through";
 const RETAINED_REFERENCE_PREFIX = "retention/reference/";
 const RETAINED_UNCONDITIONAL_PREFIX = "retention/unconditional/";
 const RETAINED_LEAF_PREFIX = "retention/leaf/";
@@ -368,7 +370,6 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
   readonly #readOnly: boolean;
   readonly #owner: boolean;
   #readOnlyLegacyId: string | undefined;
-  #checkpointHistory?: { head: DurableLogCheckpoint; archivedThrough: number; released: Set<string> };
   readonly #acquireFileLock = createFileLockAcquirer();
   readonly #records: LogRecordPort | undefined;
   readonly #workObserver: AuthorityWorkObserver;
@@ -488,11 +489,31 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
     );
     this.#storageMaintenance = options.storageMaintenance;
     this.#runProjectionReadStep = options.runProjectionReadStep;
+    // 重放 created 需要其后才成立的取代和灾备边界。这个投影只读 WAL 事实，
+    // 可先于包头解引用独立追到同一日志头，两个引用索引都按键查它。
+    this.durableProjection({
+      projectionId: CHECKPOINT_RETENTION_ID,
+      reducerVersion: 1,
+      authenticated: true,
+      inputs: { streams: ["checkpoint", "transfer:anchor-current"] },
+      reduce: envelope => {
+        const positions = new Map<string, number>();
+        for (const entry of envelope.entries) {
+          const through = importedCheckpointThrough(entry, envelope.lsn);
+          if (through !== undefined) positions.set(IMPORTED_THROUGH, through);
+          if (entry.stream === "checkpoint") {
+            const owner = deletedConversationOf(entry);
+            if (owner) positions.set(owner, envelope.lsn);
+          }
+        }
+        return Array.from(positions, ([key, value]) => ({ kind: "put" as const, key, value }));
+      },
+    });
     this.durableProjection({
       projectionId: RETAINED_REFERENCE_PROJECTION_ID,
       reducerVersion: 5,
-      reduce: (envelope, current) =>
-        reduceRetainedReferenceIndex(envelope, current, this),
+      reduce: (envelope, current, source) =>
+        reduceRetainedReferenceIndex(envelope, current, this, source.candidate ? undefined : source.checkpoint),
     });
   }
 
@@ -1181,6 +1202,7 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
     limit: number,
     runPhysicalStep: PhysicalStorageStepRunner = async (operation) =>
       operation(),
+    mode?: "recovery",
   ): Promise<{
     readonly commits: readonly CommitEnvelope<Body>[];
     readonly checkpoints: readonly DurableLogCheckpoint[];
@@ -1190,7 +1212,11 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
     if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 256) {
       throw new RangeError("Authority log tail limit must be 1-256");
     }
-    return this.#withLogLock("readTail", () =>
+    // 跨日志恢复与单日志恢复共用页预算和页间放锁语义。普通按条读尾部仍由调用者指定上限。
+    const recovery = mode === "recovery";
+    const frames = recovery ? Math.min(limit, AUTHORITY_RECOVERY_BUDGET.pageFrames) : limit;
+    const bytes = recovery ? AUTHORITY_RECOVERY_BUDGET.pageBytes : Number.MAX_SAFE_INTEGER;
+    return this.#withLogLock(recovery ? "projection.prepare" : "readTail", () =>
       runPhysicalStep(async () => {
         await this.#validateDurableCheckpoint(checkpoint);
         const commits: Array<CommitEnvelope<JsonValue>> = [];
@@ -1202,13 +1228,12 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
           (envelope, boundary) => {
             commits.push(envelope);
             checkpoints.push(boundary);
-            return commits.length < limit;
+            return commits.length < frames && boundary.frameEndOffset - checkpoint.frameEndOffset < bytes;
           },
           0,
           undefined,
           undefined,
-          // 只要 limit 帧：扫描范围随之收紧，读窗口不为其后的帧读满；只限帧数、不另限字节
-          { frames: limit, bytes: Number.MAX_SAFE_INTEGER },
+          { frames, bytes },
         );
         if (scanned.incompleteTail) {
           await this.#quarantineTail(
@@ -1767,48 +1792,47 @@ export class FileAuthorityCommitLog implements AuthorityCommitLog {
     });
   }
 
-  // 只有重放旧 created 才需查后来的安装与取代事实。同一已验日志头共用一次筛选，
-  // 正常追加不回扫历史，当前设备新建的检查点继续按原 owner 计入。
-  async #checkpointDisposition(lsn: number, checkpointId: string) {
-    const inspect = async () => {
-      const head = this.#durableCheckpoint(await this.#loadLastLsn());
-      if (lsn >= head.lsn) return "local";
-      let history = this.#checkpointHistory;
-      if (!history || !sameDurableCheckpoint(history.head, head)) {
-        const released = new Set<string>();
-        let archivedThrough = 0;
-        await this.#scanLog(envelope => {
-          for (const entry of envelope.entries) {
-            const boundary = importedCheckpointThrough(entry, envelope.lsn);
-            if (boundary !== undefined) {
-              archivedThrough = boundary;
-              released.clear();
-            } else if (entry.stream === "checkpoint") {
-              const owner = deletedConversationOf(entry);
-              if (owner) released.add(owner);
-            }
-          }
-        }, 0, projectionEnvelopeSelection(new Set(["checkpoint", "transfer:anchor-current"])));
-        history = this.#checkpointHistory = { head, archivedThrough, released };
+  async #checkpointDisposition(lsn: number, owner: string, page: DurableLogCheckpoint) {
+    const projection = this.#durableProjections.get(CHECKPOINT_RETENTION_ID)!;
+    const inspect = async (head: DurableLogCheckpoint) => this.#withDurableProjectionRecovery(projection, async () => {
+      await this.#openDurableProjection(projection, head);
+      if (projection.failure !== undefined) throw projection.failure;
+      if (!projection.synchronized) {
+        // 归约已占用本次源页，补齐依赖须先放锁。只读快照无法发布进度，在同一次严格核验中重放。
+        if (!this.#readOnly) throw this.#preparationRequired([CHECKPOINT_RETENTION_ID], "checkpoint-retention", head.lsn);
+        await this.#synchronizeDurableProjection(projection);
       }
-      if (lsn <= history.archivedThrough) return "archived";
-      return history.released.has(checkpointArtifactOwner(checkpointId)) ? "released" : "local";
-    };
-    return this.holdsOperation() ? inspect() : this.#withLogLock("readStream", inspect);
+      const [through, released] = await projection.read.getMany([IMPORTED_THROUGH, owner]);
+      for (const position of [through, released]) {
+        if (position !== undefined && (typeof position !== "number" || !Number.isSafeInteger(position) ||
+          position < 0 || position > head.lsn)) throw new DurableProjectionStorageError("Invalid checkpoint retention position");
+      }
+      if (typeof through === "number" && lsn <= through) return "archived";
+      return typeof released === "number" && lsn <= released ? "released" : "local";
+    });
+    if (this.holdsOperation()) return inspect(this.#durableCheckpoint(this.#verifiedTail!.lastLsn));
+    return this.#withLogLock("readStream", async () => {
+      const head = this.#durableCheckpoint(await this.#loadLastLsn());
+      // 生命周期索引已放过源锁，整段安装可以保留 logId 和 LSN，须核对整页前缀。
+      await this.#validateDurableCheckpoint(page);
+      return inspect(head);
+    });
   }
 
   async [resolveRetainedRecord](
-    record: LogicalRecord<unknown>, lsn: number, artifacts: ArtifactStore,
+    record: LogicalRecord<unknown>, lsn: number, artifacts: ArtifactStore, replayPage: DurableLogCheckpoint | undefined,
     known?: (root: RegisteredArtifactRoot) => Promise<boolean>,
-  ): Promise<ClassifiedArtifactReferences> {
+  ): Promise<ClassifiedArtifactReferences & { readonly deadOwner?: string }> {
     const direct = classifyRetainedRecordReferences(record);
     const roots = collectRegisteredArtifactRoots([record]);
-    if (!roots.length) return direct;
+    const deadOwner = deletedConversationOf(record);
+    const owner = roots[0]?.schema === "CheckpointEnvelope" ? checkpointArtifactOwner(roots[0].checkpointId)
+      : record.stream === "checkpoint" ? deadOwner : undefined;
+    const status = replayPage && owner ? await this.#checkpointDisposition(lsn, owner, replayPage) : "local";
+    if (status === "archived") return { unconditional: [], conversationLeaves: [] };
+    if (!roots.length) return deadOwner ? { ...direct, deadOwner } : direct;
     const unconditional = [...direct.unconditional], conversationLeaves = [...direct.conversationLeaves];
     for (const root of roots) {
-      const status = root.schema === "CheckpointEnvelope"
-        ? await this.#checkpointDisposition(lsn, root.checkpointId) : "local";
-      if (status === "archived") return { unconditional: [], conversationLeaves: [] };
       if (await known?.(root)) continue;
       let bytes: Uint8Array;
       try {
@@ -4513,18 +4537,12 @@ async function reduceRetainedReferenceIndex(
   envelope: CommitEnvelope<JsonValue>,
   current: DurableProjectionReadContext,
   log: FileAuthorityCommitLog,
+  checkpoint: DurableLogCheckpoint | undefined,
 ): Promise<readonly DurableProjectionMutation[]> {
   try {
     const mutations = new RetainedReferenceMutationBuffer(current);
     for (const record of envelope.entries) {
-      const deadConversation = deletedConversationOf(record);
-      if (deadConversation !== undefined) {
-        mutations.put(
-          retainedDeadKey(deadConversation),
-          retainedProjectionValue({ conversationId: deadConversation }),
-        );
-      }
-      const classified = await log[resolveRetainedRecord](record, envelope.lsn, log.artifactStore, async root => {
+      const classified = await log[resolveRetainedRecord](record, envelope.lsn, log.artifactStore, checkpoint, async root => {
         const key = retainedRootKey(root);
         const existing = await mutations.get(key);
         if (existing !== undefined) {
@@ -4534,6 +4552,12 @@ async function reduceRetainedReferenceIndex(
         mutations.put(key, retainedProjectionValue({ key }));
         return false;
       });
+      if (classified.deadOwner !== undefined) {
+        mutations.put(
+          retainedDeadKey(classified.deadOwner),
+          retainedProjectionValue({ conversationId: classified.deadOwner }),
+        );
+      }
       for (const ref of classified.unconditional) await mutations.retainUnconditional(ref);
       for (const leaf of classified.conversationLeaves) await mutations.retainLeaf(leaf.ref, leaf.conversationId);
     }

@@ -29,10 +29,8 @@ import {
   yieldMaintenanceToForeground,
   type StorageMaintenanceGovernorPort,
 } from "../resources/index.js";
-import {
-  resolveRetainedRecord,
-  deletedConversationOf,
-} from "./artifact-retention.js";
+import { resolveRetainedRecord } from "./artifact-retention.js";
+import { AUTHORITY_RECOVERY_BUDGET, awaitAuthorityPreparation } from "./recovery-work.js";
 import {
   bindDurableProjectionMutations,
   createBoundDurableProjectionReadContext,
@@ -431,6 +429,10 @@ export class ArtifactLifecycleIndex {
             more = await step();
             admissionDeadline = Date.now() + LIFECYCLE_ADMISSION_DEADLINE_MS;
           } catch (error) {
+            if (await awaitAuthorityPreparation(error)) {
+              admissionDeadline = Date.now() + LIFECYCLE_ADMISSION_DEADLINE_MS;
+              continue;
+            }
             const retryAfterMs = maintenanceRetryDelayMs(error);
             // `#synchronizeBounded` 已退出自己的串行区，正常调用可在这里等待后
             // 重驱同一 committed 义务。若调用方仍持有更外层互斥区，则继续上抛，
@@ -1566,7 +1568,7 @@ export class ArtifactLifecycleIndex {
         const remaining = sourceHead.lsn - checkpoint.lsn;
         const page = await source.log.readTail<JsonValue>(
           checkpoint,
-          Math.min(SOURCE_PAGE_SIZE, remaining),
+          Math.min(AUTHORITY_RECOVERY_BUDGET.pageFrames, remaining),
           (operation) =>
             this.#runLifecycleStep(
               {
@@ -1576,6 +1578,7 @@ export class ArtifactLifecycleIndex {
               },
               operation,
             ),
+          "recovery",
         );
         if (page.commits.length === 0) {
           throw new Error(
@@ -1583,16 +1586,16 @@ export class ArtifactLifecycleIndex {
           );
         }
         for (const envelope of page.commits) {
-          await this.#applyEnvelope(source, envelope, buffer);
+          await this.#applyEnvelope(source, envelope, page.checkpoint, buffer);
         }
-        // Pure authority replay is reconstructible. Coalesce a short suffix
-        // in the bounded overlay, but checkpoint at least each source page so
-        // a crash never turns this optimization into an unbounded replay.
+        // 只有末页的短尾可留在覆盖层。字节先到上限的页也要发布，崩溃后才不必重做多页。
+        const shortTail = page.checkpoint.lsn === sourceHead.lsn &&
+          page.checkpoint.frameEndOffset - checkpoint.frameEndOffset < AUTHORITY_RECOVERY_BUDGET.pageBytes;
         try {
           await this.#commit(buffer, {
             ...checkpoints,
             [source.id]: page.checkpoint,
-          }, false, page.commits.length);
+          }, false, shortTail ? page.commits.length : 0);
         } catch (error) {
           // 换底：本页（连同此前未落盘的页）没有留下，下一轮从当前实际覆盖位置重读。
           if (!(error instanceof LifecycleBaseReplaced)) throw error;
@@ -1629,6 +1632,7 @@ export class ArtifactLifecycleIndex {
   async #applyEnvelope(
     source: LifecycleSource,
     envelope: CommitEnvelope<JsonValue>,
+    checkpoint: DurableLogCheckpoint,
     buffer: MutationBuffer,
   ): Promise<void> {
     buffer.put(
@@ -1657,14 +1661,13 @@ export class ArtifactLifecycleIndex {
         }
       }
       const factId = lifecycleFactId(source.id, envelope.lsn, entryIndex);
-      const deadOwner = deletedConversationOf(entry);
-      if (deadOwner !== undefined) {
+      const classified = await source.log[resolveRetainedRecord](entry, envelope.lsn, this.#artifacts, checkpoint);
+      if (classified.deadOwner !== undefined) {
         await this.#recordDeadOwner(
-          { owner: deadOwner, factId, at: envelope.at },
+          { owner: classified.deadOwner, factId, at: envelope.at },
           buffer,
         );
       }
-      const classified = await source.log[resolveRetainedRecord](entry, envelope.lsn, this.#artifacts);
       for (const ref of classified.unconditional) {
         await this.#recordUnconditional(ref, factId, buffer);
       }

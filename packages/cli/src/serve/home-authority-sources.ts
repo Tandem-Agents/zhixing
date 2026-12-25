@@ -53,7 +53,7 @@ const writers = new Map<string, OwnerSlot>();
 
 // The composition root names the finite dependencies of each ready boundary.
 // Short-lived writers register all definitions but prepare only what they use.
-const CORE_WRITE_REQUIRED = ["authority-retained-references"] as const;
+const CORE_WRITE_REQUIRED = ["authority-checkpoint-retention", "authority-retained-references"] as const;
 const SHARED_REQUIRED = [...CORE_WRITE_REQUIRED, "device-lifecycle-state-v1", "control-admission-v1", "conversation-identities-v1",
   "deferred-global-intents-v1", "conversation-transfer-current-v1", "conversation-transfer-sources-v1", "resource-governor-index-v1",
   "resource-capability-activation-v1"] as const;
@@ -213,9 +213,8 @@ export class HomeAuthoritySources {
       }
       if (!readOnly) {
         await sources.#registerDefinitions(localExecutorId);
-        // Core registers retention in the FileLog constructor. Every write
-        // consumes it, including short management commands and unrelated streams.
-        // Prepare it before any caller can enter a domain queue.
+        // 每次写入都维护制品引用，重放时还要按同一日志头判定检查点是否已被取代或归档。
+        // 两个投影都在进入领域队列前准备好，短管理命令也一样。
         await Promise.all([
           sources.authority.prepareProjections(CORE_WRITE_REQUIRED, "writer-ready"),
           sources.executor.prepareProjections(CORE_WRITE_REQUIRED, "writer-ready"),
