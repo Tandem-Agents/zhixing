@@ -52,11 +52,16 @@ describe("@zhixing-ai/agent-engine architectural boundaries", () => {
     // An isolated module cache catches transitive barrel exports in the packaged ESM graph.
     const script = `
       import { registerHooks } from "node:module";
+      import { readFileSync } from "node:fs";
       const modules = new Set();
       const hook = registerHooks({ load(url, context, next) {
         const result = next(url, context);
-        if (url.startsWith("file:") && result.source) {
-          for (const match of Buffer.from(result.source).toString().matchAll(/^\\/\\/ src\\/(.+)\\.ts$/gm)) modules.add(match[1]);
+        if (url.startsWith("file:") && url.endsWith(".js")) {
+          const map = JSON.parse(readFileSync(new URL(url + ".map"), "utf8"));
+          for (const source of map.sources) {
+            const name = source.split("/src/").at(-1);
+            if (name.endsWith(".ts")) modules.add(name.slice(0, -3));
+          }
         }
         return result;
       }});

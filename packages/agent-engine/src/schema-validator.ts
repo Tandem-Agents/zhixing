@@ -70,6 +70,10 @@ export interface ParsedToolArgsResult {
  * declarations and runtime validation are strictly equivalent.
  */
 export function assertSupportedToolSchema(schema: JsonSchemaProperty): void {
+  validatedDefinitions(schema);
+}
+
+function validatedDefinitions(schema: JsonSchemaProperty) {
   if (!isPlainObject(schema)) {
     throw new UnsupportedSchemaKeywordError("<root>", "$", "Tool schema must be a JSON object.");
   }
@@ -78,6 +82,7 @@ export function assertSupportedToolSchema(schema: JsonSchemaProperty): void {
     validateSchemaStructure(defSchema, refKey, schema, new Set([refKey]), 0);
   }
   validateSchemaStructure(schema, "$", schema, new Set(), 0);
+  return defs;
 }
 
 function validateSchemaStructure(
@@ -134,19 +139,10 @@ function validateSchemaStructure(
     if (typeof node.pattern !== "string") {
       throw new UnsupportedSchemaKeywordError("pattern", `${schemaPath}.pattern`, `pattern must be a string at ${schemaPath}.pattern.`);
     }
-    try {
-      // Validate ECMA-262 regular expression syntax eagerly at registration time.
-      new RegExp(node.pattern, "u");
-    } catch {
-      try {
-        new RegExp(node.pattern);
-      } catch (err) {
-        throw new UnsupportedSchemaKeywordError(
-          "pattern",
-          `${schemaPath}.pattern`,
-          `Invalid regex pattern "${node.pattern}" at ${schemaPath}.pattern: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    try { compileSchemaPattern(node.pattern); }
+    catch (err) {
+      throw new UnsupportedSchemaKeywordError("pattern", schemaPath + ".pattern",
+        "Invalid regex pattern \"" + node.pattern + "\" at " + schemaPath + ".pattern: " + (err instanceof Error ? err.message : String(err)));
     }
   }
 
@@ -160,76 +156,33 @@ function validateSchemaStructure(
     }
   }
 
+  const visit = (child: JsonSchemaProperty, key: string) =>
+    validateSchemaStructure(child, schemaPath + "." + key, root, visitingRefs, depth + 1);
+  const visitList = (key: "prefixItems" | "allOf" | "anyOf" | "oneOf") => {
+    const list = node[key];
+    if (list === undefined) return;
+    if (!Array.isArray(list) || (!list.length && key !== "prefixItems"))
+      throw new UnsupportedSchemaKeywordError(key, schemaPath + "." + key);
+    for (const [index, item] of list.entries()) visit(item, key + "[" + index + "]");
+  };
+
   if (node.items !== undefined) {
-    if (!isPlainObject(node.items)) {
-      throw new UnsupportedSchemaKeywordError(
-        "items",
-        `${schemaPath}.items`,
-        `items must be a schema object at ${schemaPath}.items (use prefixItems for tuple schemas).`,
-      );
-    }
-    validateSchemaStructure(node.items, `${schemaPath}.items`, root, visitingRefs, depth + 1);
+    if (!isPlainObject(node.items)) throw new UnsupportedSchemaKeywordError("items", schemaPath + ".items",
+      "items must be a schema object at " + schemaPath + ".items (use prefixItems for tuple schemas).");
+    visit(node.items, "items");
   }
-
-  if (node.prefixItems !== undefined) {
-    if (!Array.isArray(node.prefixItems)) {
-      throw new UnsupportedSchemaKeywordError("prefixItems", `${schemaPath}.prefixItems`);
-    }
-    for (let i = 0; i < node.prefixItems.length; i++) {
-      validateSchemaStructure(
-        node.prefixItems[i]!,
-        `${schemaPath}.prefixItems[${i}]`,
-        root,
-        visitingRefs,
-        depth + 1,
-      );
-    }
-  }
-
+  visitList("prefixItems");
   if (node.properties !== undefined) {
-    if (!isPlainObject(node.properties)) {
-      throw new UnsupportedSchemaKeywordError("properties", `${schemaPath}.properties`);
-    }
-    for (const [k, v] of Object.entries(node.properties)) {
-      validateSchemaStructure(v, `${schemaPath}.properties.${k}`, root, visitingRefs, depth + 1);
-    }
+    if (!isPlainObject(node.properties)) throw new UnsupportedSchemaKeywordError("properties", schemaPath + ".properties");
+    for (const [key, child] of Object.entries(node.properties)) visit(child, "properties." + key);
   }
-
-  if (node.additionalProperties !== undefined && typeof node.additionalProperties !== "boolean") {
-    validateSchemaStructure(
-      node.additionalProperties,
-      `${schemaPath}.additionalProperties`,
-      root,
-      visitingRefs,
-      depth + 1,
-    );
-  }
-
-  if (node.propertyNames !== undefined) {
-    validateSchemaStructure(
-      node.propertyNames,
-      `${schemaPath}.propertyNames`,
-      root,
-      visitingRefs,
-      depth + 1,
-    );
-  }
-
-  if (node.not !== undefined) {
-    validateSchemaStructure(node.not, `${schemaPath}.not`, root, visitingRefs, depth + 1);
-  }
-
-  for (const comb of ["allOf", "anyOf", "oneOf"] as const) {
-    if (node[comb] !== undefined) {
-      const branches = node[comb];
-      if (!Array.isArray(branches) || branches.length === 0) {
-        throw new UnsupportedSchemaKeywordError(comb, `${schemaPath}.${comb}`);
-      }
-      for (let i = 0; i < branches.length; i++) {
-        validateSchemaStructure(branches[i]!, `${schemaPath}.${comb}[${i}]`, root, visitingRefs, depth + 1);
-      }
-    }
-  }
+  if (node.additionalProperties !== undefined && typeof node.additionalProperties !== "boolean")
+    visit(node.additionalProperties, "additionalProperties");
+  if (node.propertyNames !== undefined) visit(node.propertyNames, "propertyNames");
+  if (node.not !== undefined) visit(node.not, "not");
+  visitList("allOf");
+  visitList("anyOf");
+  visitList("oneOf");
 }
 
 /**
@@ -291,8 +244,7 @@ export function validateToolArgsObject(
 export function normalizeJsonSchemaDeterministically<T extends JsonSchemaProperty>(
   schema: T,
 ): T {
-  assertSupportedToolSchema(schema);
-  const definitionsByRef = collectLocalDefs(schema);
+  const definitionsByRef = validatedDefinitions(schema);
   // Inlining may move constraints into allOf. Keep the document's
   // original structure whenever a pointer depends on a nested location.
   const defs = containsRef(schema, ref => !definitionsByRef.has(ref))
@@ -393,34 +345,17 @@ function validateAgainstSchema(
       validateAgainstSchema(value, sub, path, root, issues, depth + 1);
     }
   }
-  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
-    const matched = schema.anyOf.some((sub) => {
-      const subIssues: string[] = [];
-      validateAgainstSchema(value, sub, path, root, subIssues, depth + 1);
-      return subIssues.length === 0;
-    });
-    if (!matched) {
-      issues.push(`${path}: did not match anyOf branch`);
-    }
+  const matches = (sub: JsonSchemaProperty) => {
+    const subIssues: string[] = [];
+    validateAgainstSchema(value, sub, path, root, subIssues, depth + 1);
+    return !subIssues.length;
+  };
+  if (schema.anyOf?.length && !schema.anyOf.some(matches)) issues.push(path + ": did not match anyOf branch");
+  if (schema.oneOf?.length) {
+    const count = schema.oneOf.reduce((n, sub) => n + Number(matches(sub)), 0);
+    if (count !== 1) issues.push(path + ": expected exactly one oneOf match, got " + count);
   }
-  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
-    let matches = 0;
-    for (const sub of schema.oneOf) {
-      const subIssues: string[] = [];
-      validateAgainstSchema(value, sub, path, root, subIssues, depth + 1);
-      if (subIssues.length === 0) matches += 1;
-    }
-    if (matches !== 1) {
-      issues.push(`${path}: expected exactly one oneOf match, got ${matches}`);
-    }
-  }
-  if (schema.not !== undefined) {
-    const notIssues: string[] = [];
-    validateAgainstSchema(value, schema.not, path, root, notIssues, depth + 1);
-    if (notIssues.length === 0) {
-      issues.push(`${path}: matched forbidden "not" schema`);
-    }
-  }
+  if (schema.not !== undefined && matches(schema.not)) issues.push(path + ': matched forbidden "not" schema');
 
   if (schema.type !== undefined) {
     const allowedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
@@ -480,16 +415,10 @@ function validateAgainstSchema(
         }
       }
     }
-    const prefixCount = Array.isArray(schema.prefixItems) ? schema.prefixItems.length : 0;
-    if (Array.isArray(schema.prefixItems)) {
-      for (let i = 0; i < Math.min(value.length, prefixCount); i++) {
-        validateAgainstSchema(value[i], schema.prefixItems[i]!, `${path}[${i}]`, root, issues, depth + 1);
-      }
-    }
-    if (schema.items) {
-      for (let i = prefixCount; i < value.length; i++) {
-        validateAgainstSchema(value[i], schema.items, `${path}[${i}]`, root, issues, depth + 1);
-      }
+    for (let i = 0; i < value.length; i++) {
+      const item = schema.prefixItems?.[i] ?? schema.items;
+      if (!item) break;
+      validateAgainstSchema(value[i], item, path + "[" + i + "]", root, issues, depth + 1);
     }
   } else if (isPlainObject(value)) {
     const entries = Object.entries(value);
@@ -511,23 +440,11 @@ function validateAgainstSchema(
         validateAgainstSchema(key, schema.propertyNames, `${path}.<key:${key}>`, root, issues, depth + 1);
       }
     }
-    const props = schema.properties ?? {};
+    const props = schema.properties;
     for (const [key, propVal] of entries) {
-      const propSchema = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : undefined;
-      if (propSchema) {
-        validateAgainstSchema(propVal, propSchema, `${path}.${key}`, root, issues, depth + 1);
-      } else if (schema.additionalProperties === false) {
-        issues.push(`${path}.${key}: additional property not allowed`);
-      } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
-        validateAgainstSchema(
-          propVal,
-          schema.additionalProperties,
-          `${path}.${key}`,
-          root,
-          issues,
-          depth + 1,
-        );
-      }
+      const prop = props && Object.hasOwn(props, key) ? props[key] : schema.additionalProperties;
+      if (prop === false) issues.push(path + "." + key + ": additional property not allowed");
+      else if (prop && typeof prop === "object") validateAgainstSchema(propVal, prop, path + "." + key, root, issues, depth + 1);
     }
   }
 }

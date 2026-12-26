@@ -25,7 +25,7 @@ import {
   type ProgressEvent,
 } from "./contracts.js";
 import {
-  applyJournalEntriesToState,
+  acceptPublication, applyJournalEntriesToState,
   chargesAt,
   outcomeDigest, readRunRecords,
   applyRunOpening,
@@ -109,20 +109,8 @@ export class MemoryJournal implements JournalPort {
       owners.retryRetirement ??= () => this.retryRetirement();
       return owners;
     };
-    this.maxClosedRuns =
-      options.maxClosedRuns === undefined
-        ? DEFAULT_MAX_CLOSED_RUNS
-        : options.maxClosedRuns === Number.POSITIVE_INFINITY
-          ? Number.POSITIVE_INFINITY
-          : Math.max(0, Math.floor(options.maxClosedRuns));
-    const compactedSlots =
-      options.maxCompactedClosedRuns !== undefined
-        ? options.maxCompactedClosedRuns === Number.POSITIVE_INFINITY
-          ? Number.POSITIVE_INFINITY
-          : Math.max(0, Math.floor(options.maxCompactedClosedRuns))
-        : this.maxClosedRuns === Number.POSITIVE_INFINITY
-          ? Number.POSITIVE_INFINITY
-          : Math.max(2, this.maxClosedRuns * 2);
+    this.maxClosedRuns = Math.max(0, Math.floor(options.maxClosedRuns ?? DEFAULT_MAX_CLOSED_RUNS));
+    const compactedSlots = Math.max(0, Math.floor(options.maxCompactedClosedRuns ?? Math.max(2, this.maxClosedRuns * 2)));
     this.capacity = this.maxClosedRuns + compactedSlots;
     if (Number.isNaN(this.capacity)) throw new RangeError("Invalid memory journal capacity");
   }
@@ -434,7 +422,7 @@ export class MemoryJournal implements JournalPort {
     if (writerEpoch < state.writerEpoch) {
       throw new StaleWriterEpochError(runId, writerEpoch, state.writerEpoch);
     }
-    entries = deepCloneAndFreeze(entries);
+    entries = acceptPublication(entries);
     if (state.coordination) this.checkReservation(entries);
     assertJournalPreconditions(state, entries, writerEpoch);
     if (state.version !== expectedVersion) {
@@ -763,7 +751,7 @@ export class DualSpeedEventHub {
       }
       this.publishedVersionedFactKeys.add(vKey);
     }
-    this.facts.push(deepCloneAndFreeze(fact));
+    this.facts.push(acceptPublication(fact));
     if (fact.type === "run_terminal") {
       this.modelProgress = undefined;
       this.finished = true;

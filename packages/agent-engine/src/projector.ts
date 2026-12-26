@@ -273,32 +273,9 @@ export class SendViewProjector {
    */
   clone(): SendViewProjector {
     const copy = new SendViewProjector(this.openingIndex);
-    if (this.anchor) {
-      copy.anchor = {
-        cacheKey: this.anchor.cacheKey,
-        targetIdConstraintKey: this.anchor.targetIdConstraintKey,
-        ...(this.anchor.modelPort ? { modelPort: this.anchor.modelPort } : {}),
-        activeItems: [...this.anchor.activeItems],
-        itemCount: this.anchor.itemCount,
-        containsMedia: this.anchor.containsMedia,
-        compactionSeq: this.anchor.compactionSeq,
-        projectedMessages: [...this.anchor.projectedMessages],
-        idMapForward: new Map(this.anchor.idMapForward),
-        idMapReverse: new Map(this.anchor.idMapReverse),
-      };
-    }
-    if (this.lastPreview) {
-      copy.lastPreview = {
-        targetIdConstraintKey: this.lastPreview.targetIdConstraintKey,
-        ...(this.lastPreview.modelPort ? { modelPort: this.lastPreview.modelPort } : {}),
-        compactionSeq: this.lastPreview.compactionSeq,
-        priorItems: [...this.lastPreview.priorItems],
-        turnAttemptId: this.lastPreview.turnAttemptId,
-        turnCallIdsKey: this.lastPreview.turnCallIdsKey,
-        idMapForward: new Map(this.lastPreview.idMapForward),
-        idMapReverse: new Map(this.lastPreview.idMapReverse),
-      };
-    }
+    // Both producers replace these records. A projection copies only the maps it will extend.
+    copy.anchor = this.anchor;
+    copy.lastPreview = this.lastPreview;
     return copy;
   }
 
@@ -639,8 +616,7 @@ export class SendViewProjector {
       priorItems: [...activePrior],
       turnAttemptId: item.attemptId,
       turnCallIdsKey: computeTurnCallIdsKey(item),
-      idMapForward: new Map(idMapForward),
-      idMapReverse: new Map(idMapReverse),
+      idMapForward, idMapReverse,
     };
 
     return outBlocks.length > 0 ? { role: "assistant", blocks: outBlocks } : undefined;
@@ -762,122 +738,45 @@ function remapToolCallIdDeterministically(
   const existing = idMapForward.get(callKey);
   if (existing !== undefined) return existing;
 
-  const { fitsTarget, maxLen, pattern } = targetCallIdRules(target);
-  if (fitsTarget(rawId) && !idMapReverse.has(rawId)) {
-    idMapForward.set(callKey, rawId);
-    idMapReverse.set(rawId, callKey);
-    return rawId;
-  }
-
-  // Optional adapter-owned deterministic encoder (validated against exact length, stateless pattern, and bijection).
+  const rules = targetCallIdRules(target);
+  const free = (id: string) => rules.fitsTarget(id) && !idMapReverse.has(id);
+  const bind = (id: string) => {
+    idMapForward.set(callKey, id);
+    idMapReverse.set(id, callKey);
+    return id;
+  };
+  if (free(rawId)) return bind(rawId);
   if (modelPort?.formatToolCallId) {
     for (let attempt = 0; attempt < 128; attempt++) {
       const custom = modelPort.formatToolCallId({ rawId, attempt, target });
-      if (typeof custom === "string" && fitsTarget(custom) && !idMapReverse.has(custom)) {
-        idMapForward.set(callKey, custom);
-        idMapReverse.set(custom, callKey);
-        return custom;
-      }
+      if (typeof custom === "string" && free(custom)) return bind(custom);
     }
   }
+  return bind(constrainedId(rawId, target, idMapReverse, rules));
+}
 
+function constrainedId(rawId: string, target: ModelTargetDescriptor, idMapReverse: ReadonlyMap<string, string>,
+  { fitsTarget, maxLen, pattern }: ReturnType<typeof targetCallIdRules>) {
   const maxTotalLen = Math.min(maxLen ?? 64, 64);
-  const extractedPrefix = extractAnchoredLiteralPrefix(pattern);
-  const prefixes: string[] = [];
-  const pushPrefix = (pfx: string): void => {
-    if (pfx.length >= maxTotalLen) return;
-    if (!prefixes.includes(pfx)) prefixes.push(pfx);
-  };
-  if (extractedPrefix !== undefined) {
-    pushPrefix(extractedPrefix);
-  }
-  for (const std of ["", "call_", "tc_", "toolu_", "id_"]) {
-    pushPrefix(std);
-  }
-
-  const extractedSuffix = extractAnchoredLiteralSuffix(pattern);
-  const suffixes: string[] = [];
-  if (extractedSuffix !== undefined && extractedSuffix.length < maxTotalLen) {
-    suffixes.push(extractedSuffix);
-  }
-  if (!suffixes.includes("")) {
-    suffixes.push("");
-  }
-
-  const buildBodyLengths = (maxBody: number): number[] => {
-    const out: number[] = [];
-    const pushLen = (len: number): void => {
-      if (len < 1 || len > maxBody) return;
-      if (!out.includes(len)) out.push(len);
-    };
-    for (const preferred of [8, 9, 12, 16, 24, 32, maxBody, 6, 4]) {
-      pushLen(preferred);
-    }
-    for (let len = 1; len <= maxBody; len++) {
-      pushLen(len);
-    }
-    return out;
+  const affixes = (literal: string | undefined, common: string[]) =>
+    [...new Set([literal, ...common])].filter((text): text is string => text !== undefined && text.length < maxTotalLen);
+  const prefixes = affixes(extractAnchoredLiteralPrefix(pattern), ["", "call_", "tc_", "toolu_", "id_"]);
+  const suffixes = affixes(extractAnchoredLiteralSuffix(pattern), [""]);
+  const buildBodyLengths = (maxBody: number) => {
+    const sizes = new Set([8, 9, 12, 16, 24, 32, maxBody, 6, 4].filter(n => n >= 1 && n <= maxBody));
+    for (let length = 1; length <= maxBody; length++) sizes.add(length);
+    return sizes;
   };
 
-  type SuffixMode =
-    | "alpha_base62"
-    | "upper_alpha_base62"
-    | "base62"
-    | "lower_alnum"
-    | "upper_alnum"
-    | "lower_alpha"
-    | "upper_alpha"
-    | "hex_lower"
-    | "hex_upper"
-    | "digits";
-  const modes: readonly SuffixMode[] = [
-    "alpha_base62",
-    "upper_alpha_base62",
-    "base62",
-    "lower_alnum",
-    "upper_alnum",
-    "lower_alpha",
-    "upper_alpha",
-    "hex_lower",
-    "hex_upper",
-    "digits",
-  ];
-
-  const makeBody = (mode: SuffixMode, seed: string, len: number): string => {
-    switch (mode) {
-      case "alpha_base62": {
-        const body = encodeAlphabetDeterministic(seed, len, BASE62_ALPHABET);
-        const leadByte = crypto.createHash("sha256").update(`lead|${seed}`, "utf8").digest()[0]!;
-        return `${LOWER_ALPHA_ALPHABET[leadByte % LOWER_ALPHA_ALPHABET.length]!}${body.slice(1)}`;
-      }
-      case "upper_alpha_base62": {
-        const body = encodeAlphabetDeterministic(seed, len, BASE62_ALPHABET);
-        const leadByte = crypto.createHash("sha256").update(`ulead|${seed}`, "utf8").digest()[0]!;
-        return `${UPPER_ALPHA_ALPHABET[leadByte % UPPER_ALPHA_ALPHABET.length]!}${body.slice(1)}`;
-      }
-      case "base62":
-        return encodeAlphabetDeterministic(seed, len, BASE62_ALPHABET);
-      case "lower_alnum":
-        return encodeAlphabetDeterministic(`lan|${seed}`, len, LOWER_ALNUM_ALPHABET);
-      case "upper_alnum":
-        return encodeAlphabetDeterministic(`uan|${seed}`, len, UPPER_ALNUM_ALPHABET);
-      case "lower_alpha":
-        return encodeAlphabetDeterministic(`la|${seed}`, len, LOWER_ALPHA_ALPHABET);
-      case "upper_alpha":
-        return encodeAlphabetDeterministic(`ua|${seed}`, len, UPPER_ALPHA_ALPHABET);
-      case "hex_lower":
-        return crypto
-          .createHash("sha256")
-          .update(`hex|${seed}`, "utf8")
-          .digest("hex")
-          .repeat(Math.ceil(len / 64))
-          .slice(0, len);
-      case "hex_upper":
-        return encodeAlphabetDeterministic(`uhex|${seed}`, len, HEX_UPPER_ALPHABET);
-      case "digits":
-        return encodeAlphabetDeterministic(`dig|${seed}`, len, DIGITS_ALPHABET);
-    }
-  };
+  // Mode order, spelling and salts are part of the stable wire identity.
+  const modes = [
+    ["alpha_base62", "", BASE62_ALPHABET, "lead|", LOWER_ALPHA_ALPHABET],
+    ["upper_alpha_base62", "", BASE62_ALPHABET, "ulead|", UPPER_ALPHA_ALPHABET],
+    ["base62", "", BASE62_ALPHABET], ["lower_alnum", "lan|", LOWER_ALNUM_ALPHABET],
+    ["upper_alnum", "uan|", UPPER_ALNUM_ALPHABET], ["lower_alpha", "la|", LOWER_ALPHA_ALPHABET],
+    ["upper_alpha", "ua|", UPPER_ALPHA_ALPHABET], ["hex_lower", "hex|", ""],
+    ["hex_upper", "uhex|", HEX_UPPER_ALPHABET], ["digits", "dig|", DIGITS_ALPHABET],
+  ] as const;
 
   for (const prefix of prefixes) {
     for (const suffix of suffixes) {
@@ -885,22 +784,20 @@ function remapToolCallIdDeterministically(
       if (maxBody < 1) continue;
       const bodyLengths = buildBodyLengths(maxBody);
       for (const bodyLen of bodyLengths) {
-        for (const mode of modes) {
-          const probe0 = `${prefix}${makeBody(mode, `${rawId}|p=${prefix}|s=${suffix}|l=${bodyLen}|m=${mode}|try=0`, bodyLen)}${suffix}`;
-          if (!fitsTarget(probe0)) continue;
-          if (!idMapReverse.has(probe0)) {
-            idMapForward.set(callKey, probe0);
-            idMapReverse.set(probe0, callKey);
-            return probe0;
-          }
-          // Collision resolution under tight length constraints while preserving target regex compliance.
-          for (let attempt = 1; attempt < 128; attempt++) {
-            const cand = `${prefix}${makeBody(mode, `${rawId}|p=${prefix}|s=${suffix}|l=${bodyLen}|m=${mode}|try=${attempt}`, bodyLen)}${suffix}`;
-            if (fitsTarget(cand) && !idMapReverse.has(cand)) {
-              idMapForward.set(callKey, cand);
-              idMapReverse.set(cand, callKey);
-              return cand;
+        for (const [mode, salt, alphabet, lead, letters] of modes) {
+          const basis = rawId + "|p=" + prefix + "|s=" + suffix + "|l=" + bodyLen + "|m=" + mode + "|try=";
+          for (let attempt = 0; attempt < 128; attempt++) {
+            const seed = basis + attempt;
+            let body = alphabet ? encodeAlphabetDeterministic(salt + seed, bodyLen, alphabet)
+              : crypto.createHash("sha256").update(salt + seed, "utf8").digest("hex").slice(0, bodyLen);
+            if (lead && letters) {
+              const byte = crypto.createHash("sha256").update(lead + seed, "utf8").digest()[0]!;
+              body = letters[byte % letters.length]! + body.slice(1);
             }
+            const candidate = prefix + body + suffix;
+            if (!fitsTarget(candidate)) {
+              if (attempt === 0) break;
+            } else if (!idMapReverse.has(candidate)) return candidate;
           }
         }
       }
@@ -927,7 +824,7 @@ function estimateMediaTokens(byteLength: number): number {
 function sanitizePartsForTokenEstimate(
   parts: readonly InputPart[],
   mediaTokenAcc: { total: number },
-): readonly unknown[] {
+): readonly InputPart[] {
   return parts.map((part) => {
     if (part.type !== "media") return part;
     mediaTokenAcc.total += estimateMediaTokens(part.media.byteLength);
@@ -967,15 +864,9 @@ function estimateCanonicalItemsTokens(items: readonly CanonicalItem[]): number {
  * fullProjectedMessages, visible tools, inlineToolDeltas, toolChoice). Strips raw inline Base64
  * bytes and prices each media attachment with a bounded per-media token cost.
  */
-export function estimateProjectedRequestTokens(input: {
-  readonly systemPrompt?: string;
-  readonly fullProjectedMessages: readonly ProjectedModelMessage[];
-  readonly tools: readonly ProjectedToolDeclaration[];
-  readonly inlineToolDeltas?: readonly InlineToolDelta[];
-  readonly toolChoice?: "auto" | "none" | "any" | { readonly type: "tool"; readonly name: string };
-}): number {
+export function estimateProjectedRequestTokens(input: Parameters<typeof computeFrozenRequestUpperBoundTokens>[0]): number {
   const mediaTokenAcc = { total: 0 };
-  const sanitizedMessages = input.fullProjectedMessages.map((msg) => ({
+  const sanitizedMessages: ProjectedModelMessage[] = input.fullProjectedMessages.map((msg) => ({
     role: msg.role,
     blocks: msg.blocks.map((block) => {
       if (block.type === "media") {
@@ -992,22 +883,9 @@ export function estimateProjectedRequestTokens(input: {
       return block;
     }),
   }));
-  const payload = canonicalJsonStringify({
-    systemPrompt: input.systemPrompt ?? "",
-    messages: sanitizedMessages,
-    tools: input.tools,
-    ...(input.inlineToolDeltas && input.inlineToolDeltas.length > 0
-      ? { inlineToolDeltas: input.inlineToolDeltas }
-      : {}),
-    ...(input.toolChoice !== undefined ? { toolChoice: input.toolChoice } : {}),
-  });
-  const textBytes = Buffer.byteLength(payload, "utf8");
-  const framingOverhead =
-    16 +
-    input.fullProjectedMessages.length * 4 +
-    input.tools.length * 8 +
-    (input.inlineToolDeltas?.length ?? 0) * 8;
-  return Math.max(1, Math.ceil(textBytes / 4) + mediaTokenAcc.total + framingOverhead);
+  // A byte of payload and its framing have the same 4:1 conversion in the estimate.
+  const bytes = computeFrozenRequestUpperBoundTokens({ ...input, fullProjectedMessages: sanitizedMessages });
+  return Math.max(1, Math.ceil(bytes / 4) + mediaTokenAcc.total);
 }
 
 function findLatestCompaction(items: readonly CanonicalItem[]): CompactionCheckpointItem | undefined {

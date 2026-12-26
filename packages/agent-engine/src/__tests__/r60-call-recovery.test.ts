@@ -135,8 +135,12 @@ describe("Call identity across a closed turn and a writer change", () => {
       }),
     };
     const first = createAgentEngine({ journal, lockCoordinator, modelPort: toolTurn(["save"]), autoResumeParked: false });
-    await first.open(runId, { target, tools, input: "go", governance: { policyGate } }, "input");
-    await expect.poll(async () => (await journal.snapshot(runId))?.parked).toBe(true);
+    const handle = await first.open(runId, { target, tools, input: "go", governance: { policyGate } }, "input");
+    for await (const { event } of first.observe(handle)) {
+      if (event.type === "run_parked" || event.type === "run_terminal") break;
+    }
+    expect((await journal.snapshot(runId))?.parked).toBe(true);
+    expect(starts).toBe(0);
     expect(lockCoordinator.activeHoldCount).toBe(0);
     const cold = createAgentEngine({
       journal: new FileTransactionalJournal({ rootDir }), lockCoordinator, modelPort: toolTurn([]), autoResumeParked: false,

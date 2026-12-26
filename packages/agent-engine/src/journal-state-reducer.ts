@@ -42,13 +42,40 @@ export function deepCloneAndFreeze<T>(value: T): T {
   return deepFreezeInPlace(cloned);
 }
 
-export function deepFreezeInPlace<T>(value: T): T {
+// Only detached, recursively frozen plain data may have multiple owners.
+// A caller's frozen shell, a Date or a Map cannot establish that property.
+const detached = new WeakSet<object>();
+export function acceptPublication<T extends object>(data: T): T {
+  return detached.has(data) ? data : deepCloneAndFreeze(data);
+}
+
+export function publicationBatch<T extends readonly JournalRecord["entry"][]>(entries: T): T {
+  const batch = structuredClone(entries);
+  const check = { plain: true };
+  freeze(batch, check);
+  if (check.plain) {
+    detached.add(batch);
+    for (const entry of batch) {
+      if (entry.kind === "canonical") detached.add(entry.item);
+      if (entry.kind === "fact") {
+        detached.add(entry.event);
+        if (entry.event.type === "run_terminal") detached.add(entry.event.terminal);
+      }
+    }
+  }
+  return batch;
+}
+
+export function deepFreezeInPlace<T>(value: T): T { return freeze(value); }
+
+function freeze<T>(value: T, check?: { plain: boolean }): T {
   if (value === null || typeof value !== "object") return value;
+  if (check && !Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) check.plain = false;
   if (value instanceof RegExp) return value;
   if (Object.isFrozen(value)) return value;
   Object.freeze(value);
   for (const prop of Object.values(value as Record<string, unknown>)) {
-    deepFreezeInPlace(prop);
+    freeze(prop, check);
   }
   return value;
 }
@@ -2185,7 +2212,15 @@ export function buildSnapshotFromReducedState(
   };
 
   const projected = projectRunControls(snap);
-  return options?.cloneAndFreeze !== false ? deepCloneAndFreeze(projected) : projected;
+  if (options?.cloneAndFreeze === false) return projected;
+  if (!detached.has(projected.facts.at(-1)!)) return deepCloneAndFreeze(projected);
+  // A snapshot owns its lists and mutable control state. Accepted data records are immutable.
+  const { items, facts, terminal, ...control } = projected;
+  return Object.freeze({
+    ...deepCloneAndFreeze(control), items: Object.freeze(items.map(acceptPublication)),
+    facts: Object.freeze(facts.map(acceptPublication)),
+    ...(terminal && { terminal: acceptPublication(terminal) }),
+  });
 }
 
 export function formatExposedBufferedNotifications(

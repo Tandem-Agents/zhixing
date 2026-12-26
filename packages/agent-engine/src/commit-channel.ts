@@ -1,5 +1,5 @@
 import { setImmediate as yieldTurn, setTimeout as wait } from "node:timers/promises";
-import { UnconfirmedJournalAppend, appendCommandBatch, checkCommandAdmission, definitiveAppendError, inspectOutcome, JournalOperationFailure, nextControlSeq, readDecisionSnapshot, type JournalAppendAttempt } from "./journal-state-reducer.js";
+import { acceptPublication, publicationBatch, UnconfirmedJournalAppend, appendCommandBatch, checkCommandAdmission, definitiveAppendError, inspectOutcome, JournalOperationFailure, nextControlSeq, readDecisionSnapshot, type JournalAppendAttempt } from "./journal-state-reducer.js";
 import { journalResources } from "./resource-lock.js";
 import {
   VersionConflictError,
@@ -12,7 +12,7 @@ import {
   type RunTerminal,
   type ToolSettlementItem,
 } from "./contracts.js";
-import type { DualSpeedEventHub } from "./memory-journal.js";
+import { type DualSpeedEventHub, isDirectMemoryJournal } from "./memory-journal.js";
 import { paymentReceipt } from "./attempt-state.js";
 
 export { CommandAlreadyAdmittedExternallyError } from "./contracts.js";
@@ -451,7 +451,7 @@ export class RunCommitChannel {
     for (const entry of entries) {
       if (entry.kind === "canonical") {
         this.observeSequence(entry.item.seq);
-        onCanonical?.(entry.item);
+        onCanonical?.(acceptPublication(entry.item));
       } else if (entry.kind === "fact") {
         this.observeSequence(entry.event.seq);
         this._eventHub?.publishFact(entry.event);
@@ -534,12 +534,13 @@ export class RunCommitChannel {
       validateAdmission?.();
       const baseVersion = retry?.version ?? this._version;
       // A previously attempted batch keeps its exact payload and CAS position through readback.
-      const stampedEntries = retry ? retry.entries.slice() : this.stampBatch(entries, baseVersion);
+      let stampedEntries = retry ? retry.entries.slice() : this.stampBatch(entries, baseVersion);
       if (!retry && outcome && stampedEntries.some(e => e.kind !== "fact" && e.kind !== "canonical") &&
           stampedEntries.some(e => e.kind !== "parked_state" && e.kind !== "in_flight_turn" && e.kind !== "pending_terminal_after_turn")) {
         // A confirmed result can include removable state transitions. A checkpoint alone has no such result.
         stampedEntries[0] = { ...stampedEntries[0]!, confirmOutcome: true };
       }
+      if (!outcome?.commitWith && isDirectMemoryJournal(this.journal)) stampedEntries = publicationBatch(stampedEntries);
       const actual = { version: baseVersion, epoch: this._writerEpoch, entries: stampedEntries };
       const confirmOriginal = outcome !== undefined || stampedEntries.some(entry => entry.confirmOutcome);
       const retryingOriginal = retry !== undefined;
@@ -595,28 +596,12 @@ export class RunCommitChannel {
 
         await checkCommandAdmission(this.journal, this.runId, entries);
 
-        // If this batch was attempting to seal `run_terminal` and external same-epoch state (in
-        // `delta` OR surviving in `snap` after `compactRun`!) invalidated the draft, NEVER commit!
-        const terminalEntry = entries.find(
-          (
-            entry,
-          ): entry is {
-            readonly kind: "fact";
-            readonly event: Extract<FactEvent, { type: "run_terminal" }>;
-          } => entry.kind === "fact" && entry.event.type === "run_terminal",
-        );
-        const deltaInvalidatesTerminal = delta.some(
-          (rec) =>
-            rec.entry.kind === "fact" &&
-            (rec.entry.event.type === "cancel_accepted" ||
-              rec.entry.event.type === "input_accepted"),
-        );
-        if (
-          terminalEntry &&
-          (deltaInvalidatesTerminal ||
-            this._shouldInvalidateTerminal?.(snap, terminalEntry.event.terminal) === true)
-        ) {
-          throw new ExternalStateInvalidatedTerminalError(this.runId);
+        for (const entry of entries) {
+          if (entry.kind !== "fact" || entry.event.type !== "run_terminal") continue;
+          const intervening = delta.some(({ entry: change }) => change.kind === "fact" &&
+            (change.event.type === "cancel_accepted" || change.event.type === "input_accepted"));
+          if (intervening || this._shouldInvalidateTerminal?.(snap, entry.event.terminal))
+            throw new ExternalStateInvalidatedTerminalError(this.runId);
         }
 
         continue;

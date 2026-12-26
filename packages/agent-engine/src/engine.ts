@@ -6,7 +6,7 @@ import {
   acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeCatalog,
   ForegroundPolicy, claimPolicy, idleWarningRatio, enforceRecordedRules, matchBudgetAuthority, requireRunHeader, runSpecSettings, serializeRunSpecHeader, verifiedPricing,
 } from "./run-spec.js";
-import { recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure,
+import { acceptPublication, recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure,
   readParkedWake, readRecoveryView, jobBindingEvidence, lateEffectEntries, type RunControlSnapshot } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import { setTimeout as waitMs } from "node:timers/promises";
@@ -48,7 +48,6 @@ import {
   type RunHandle,
   type RunTerminal,
   type SubRunSpec,
-  type UnconsumedInputRecord,
 } from "./contracts.js";
 import {
   type ActiveRunContext,
@@ -314,7 +313,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     return true;
   };
 
+  const compactedCap = Math.max(2, maxRetainedClosedRuns * 2);
   const pruneRetainedClosedRuns = (): void => {
+    if (closedRunOrder.size <= maxRetainedClosedRuns && compactedClosedRunOrder.size <= compactedCap) return;
     if (closedRunOrder.size > maxRetainedClosedRuns) {
       for (const oldRunId of [...closedRunOrder]) {
         if (closedRunOrder.size <= maxRetainedClosedRuns) break;
@@ -324,7 +325,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         writerLiveness.deleteRun(oldRunId);
       }
     }
-    const compactedCap = Math.max(2, maxRetainedClosedRuns * 2);
     if (compactedClosedRunOrder.size > compactedCap) {
       for (const evictedId of [...compactedClosedRunOrder]) {
         if (compactedClosedRunOrder.size <= compactedCap) break;
@@ -375,12 +375,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     // A committed proof can become applicable when the holder learns its job ID, without a new journal version.
     if (changedHolderRunId !== undefined) durableControlPlane.watchReconstructedWriter(changedHolderRunId);
     for (const runId of completedAutoIds.keys()) void releaseCompletedAutoRun(runId).catch(() => undefined);
-    if (
-      closedRunOrder.size > maxRetainedClosedRuns ||
-      compactedClosedRunOrder.size > Math.max(2, maxRetainedClosedRuns * 2)
-    ) {
-      pruneRetainedClosedRuns();
-    }
+    pruneRetainedClosedRuns();
   });
   // An in-flight transaction keeps its turn. Withdrawals take the next one,
   // before any ordinary inputs which have not begun their admission.
@@ -402,12 +397,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         runControlQueues.delete(runId);
         await releaseCompletedAutoRun(runId);
       }
-      if (
-        closedRunOrder.size > maxRetainedClosedRuns ||
-        compactedClosedRunOrder.size > Math.max(2, maxRetainedClosedRuns * 2)
-      ) {
-        pruneRetainedClosedRuns();
-      }
+      pruneRetainedClosedRuns();
     }
   };
 
@@ -441,7 +431,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   ): Promise<number> => {
     const res = await ctx.commitChannel.commitEntries(entries, {
       ...commitOpts,
-      onCanonical: (item) => ctx.items.push(deepCloneAndFreeze(item)),
+      onCanonical: item => ctx.items.push(item),
     });
     return res.version;
   };
@@ -519,17 +509,14 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     }
     const effectiveParams = isIrrevocable ? (ctx.closingTerminalParams ?? params) : params;
 
-    let unconsumedInputs: UnconsumedInputRecord[] = [];
-    let draftTerminal!: RunTerminal;
-    let terminalSeq = 0;
-    let finalVersion = 0;
+    let terminal!: RunTerminal;
     let observed: JournalRunSnapshot | undefined;
     const maxExternalResealRetries = isIrrevocable ? 4 : 0;
 
     for (let resealAttempt = 0; resealAttempt <= maxExternalResealRetries; resealAttempt++) {
       if (ctx.finishingReads?.size) await Promise.all(ctx.finishingReads);
       await ctx.commitChannel.flushPendingOutcomes();
-      unconsumedInputs = isIrrevocable ? ctx.inbox.peekUnconsumedLocked() : [];
+      const unconsumedInputs = isIrrevocable ? ctx.inbox.peekUnconsumedLocked() : [];
 
       const status = resolveTerminalStatus({
         unconfirmedEffects: ctx.unconfirmedEffects,
@@ -540,8 +527,8 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       // only serve as partial output when the run did not complete.
       const answer = status === "completed"
         ? ctx.items.findLast(item => item.kind === "assistant_turn") : undefined;
-      terminalSeq = ctx.commitChannel.nextSeq();
-      draftTerminal = {
+      const terminalSeq = ctx.commitChannel.nextSeq();
+      const draftTerminal: RunTerminal = {
         runId: ctx.runId,
         terminalSeq,
         version: 0,
@@ -581,9 +568,14 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       if (privateAuto && !releaseAfterSeal) entries.push({ kind: "release_ephemeral" });
       entries.push({ kind: "fact", event: terminalFact });
       try {
-        finalVersion = await commitJournal(ctx, entries, { validateAdmission() {
-          if (jobs && ctx.commitChannel.version > jobs.version) throw new ExternalStateInvalidatedTerminalError(ctx.runId);
-        } });
+        await ctx.commitChannel.commitEntries(entries, {
+          validateAdmission() {
+            if (jobs && ctx.commitChannel.version > jobs.version) throw new ExternalStateInvalidatedTerminalError(ctx.runId);
+          },
+          onFactCommitted(event) {
+            if (event.type === "run_terminal") terminal = acceptPublication(event.terminal);
+          },
+        });
       } catch (err) {
         if (
           err instanceof ExternalStateInvalidatedTerminalError &&
@@ -596,6 +588,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         try { observed = await journal.snapshot(ctx.runId); } catch { throw err; }
         if (!observed?.closed || !observed.terminal) throw err;
         ctx.eventHub.catchUpAuthoritativeFacts(observed.facts, observed.version);
+        terminal = deepCloneAndFreeze(observed.terminal);
       }
       if (releaseAfterSeal) autoIds.set(ctx.runId, () => true);
       break;
@@ -609,11 +602,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     ctx.approvalWaiters.clear();
     ctx.activeScheduler = undefined;
 
-    const terminal: RunTerminal = deepCloneAndFreeze(observed?.terminal ?? {
-      ...draftTerminal,
-      terminalSeq: Math.max(terminalSeq, ctx.commitChannel.nextSeqValue),
-      version: finalVersion,
-    });
+
     ctx.terminal = terminal;
     receipts.markSealedUnconsumed(ctx.runId, terminal.unconsumedInputs, terminal.terminalSeq);
 
@@ -622,12 +611,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     if (observed) durableControlPlane.finalizeParkedWaiterOnClosedRun(ctx.runId, observed.facts, observed.version, terminal);
     else parkedWaiters.delete(ctx.runId);
     ctx.resolveTerminal(terminal);
-    if (
-      closedRunOrder.size > maxRetainedClosedRuns ||
-      compactedClosedRunOrder.size > Math.max(2, maxRetainedClosedRuns * 2)
-    ) {
-      pruneRetainedClosedRuns();
-    }
+    pruneRetainedClosedRuns();
 
     return terminal;
   };
