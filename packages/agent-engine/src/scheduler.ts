@@ -49,6 +49,7 @@ import {
   bindInspectedResourceVersionToTicket,
   buildNestedBatchWrapperSettlement, nestedBatchFields,
   dispatchApproval,
+  sameDispatchApproval,
   type DispatchInfo,
   computeFrozenToolSnapshot,
   FirstApprovalRequired,
@@ -1691,7 +1692,7 @@ export class CausalToolScheduler {
       conflictDomain, targetResources, args, argsDigest };
     const requested = restored?.record ?? requestedOnAcquire;
     const grant = requested
-      ? { blocked: false as const, authorization: {
+      ? { blocked: false as const, approvedTicket: undefined, authorization: {
           decision: "require_approval" as const, ticket: requested.ticket, terminateAfterCall: requested.terminateAfterCall,
         } }
       : await admission.prepare(presented);
@@ -1710,9 +1711,9 @@ export class CausalToolScheduler {
     const authDecision = grant.authorization;
 
     let terminateAfterCall = effectClass !== "pure_read" && authDecision.terminateAfterCall === true;
-    let approvedTicket: ApprovalTicketSpec | undefined;
+    let approvedTicket = grant.approvedTicket;
     let approvalRecord: DurableParkedApprovalRecord | undefined;
-    let expectedResourceVersion: string | undefined;
+    let expectedResourceVersion = approvedTicket?.expectedResourceVersion;
     if (authDecision.decision === "require_approval") {
       if (
         !this.ctx.isDurableJournal &&
@@ -1887,13 +1888,15 @@ export class CausalToolScheduler {
                 slots: mode.execSlots, parentLease: mode.parentDataLease, conflictDomain,
                 // A ticket already covers admission. If it would have to wait for
                 // capacity, check it before queuing; an immediate grant rechecks it on acquisition.
-                beforeWait: approvedTicket && (async () => {
+                beforeWait: approvedTicket && !approvedTicket.automatic ? async () => {
                   const current = await admissionFor(startSignal).prepare({
                     ...presented, args, argsDigest, targetResources, expectedResourceVersion,
                   }, { approvedTicket });
                   if (current.blocked) throw refusal(current);
+                  approvedTicket = current.approvedTicket;
+                  expectedResourceVersion = approvedTicket?.expectedResourceVersion;
                   terminateAfterCall ||= effectClass !== "pure_read" && current.authorization.terminateAfterCall === true;
-                }),
+                } : undefined,
                 prepare: this.ctx.ensureDomainLocksReconstructed ? () => this.ctx.ensureDomainLocksReconstructed!(conflictDomain) : undefined,
                 tryAcquireExecutionSlot: this.ctx.tryAcquireExecutionSlot,
                 ownsPendingStart: key => this.slots.some(({ pendingStart }) =>
@@ -1929,7 +1932,8 @@ export class CausalToolScheduler {
           }, { argsDigest, targetResources, conflictDomain, terminateAfterCall, approvedTicket }, async (decision, shouldAbort) => {
             if (shouldAbort()) return false;
             if (dispatched) {
-              if (decision.terminateAfterCall !== terminateAfterCall || decision.expectedResourceVersion !== expectedResourceVersion) {
+              if (decision.terminateAfterCall !== terminateAfterCall || decision.expectedResourceVersion !== expectedResourceVersion ||
+                  !sameDispatchApproval(approvedTicket, decision.effectiveApprovalTicket)) {
                 throw new ExecutionStartRefusedError("dispatch_superseded", "denied", "The approved dispatch binding changed.");
               }
               return;

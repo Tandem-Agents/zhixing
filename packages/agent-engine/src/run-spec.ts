@@ -5,10 +5,11 @@ import type {
 import { assertCeiling } from "./run-limits.js";
 import { deepCloneAndFreeze } from "./memory-journal.js";
 import { DefaultPolicyGate, ExternalBudgetLease, budgetScope, narrowsBudget, recordedBudgetScopes, unwrapInMemoryBudgetLease } from "./retry-and-budget.js";
-import { policyDeclaration, IntersectedSubRunPolicyGate, wrapPolicyGateWithUnattendedPolicy } from "./policy.js";
+import { approvalScope, policyDeclaration, policyIssuer, IntersectedSubRunPolicyGate, wrapPolicyGateWithUnattendedPolicy } from "./policy.js";
+import { approvalSources } from "./policy-terms.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { type AuthorityView, type ToolStartControl, composed, composedPolicy, recheckPolicy, resolveAuthority } from "./tool-invocation-pipeline.js";
-import { describeVisibility, textActionBinding } from "./strategy-binding.js";
+import { describeVisibility, legacyStrategySettings, textActionBinding } from "./strategy-binding.js";
 import { assertSupportedToolSchema } from "./schema-validator.js";
 
 /** An unverified estimate is neither a reservation bound nor a settlement rate. */
@@ -178,7 +179,14 @@ export function requireRunHeader(header: PersistedRunSpecHeader | undefined): Pe
 
 export { policyDeclaration };
 
-export function acceptedGovernance(gate: PolicyGate, lease: BudgetLease) {
+function approvalRequirement(policy?: EngineRunSpec["unattendedPolicy"]) {
+  if (!policy) return "pending";
+  if (policy.mode === "narrow_allow_within_profile" && policy.approval === "interactive") return "interactive";
+}
+
+export function acceptedGovernance(
+  gate: PolicyGate, lease: BudgetLease, unattended?: EngineRunSpec["unattendedPolicy"],
+): PolicyTerms & { budgetSpec: PersistedBudgetSpec } {
   const external = lease instanceof ExternalBudgetLease ? lease : undefined;
   const inner = unwrapInMemoryBudgetLease(external?.meter ?? lease);
   const lineageScopes = inner?.getLineageScopes();
@@ -195,7 +203,7 @@ export function acceptedGovernance(gate: PolicyGate, lease: BudgetLease) {
       ...(external && (external.meter || external.payer !== external.root) && { externalRoot: external.terms }),
     }),
   };
-  return { ...policyDeclaration(gate), budgetSpec };
+  return { ...policyDeclaration(gate, false, approvalRequirement(unattended)), budgetSpec };
 }
 
 /** Only explicit declarations are request data. Live balances and generated
@@ -236,6 +244,7 @@ export interface ParentAuthority {
   readonly runId: string;
   readonly writerEpoch: number;
   readonly gate: PolicyGate;
+  readonly unattended: EngineRunSpec["unattendedPolicy"];
   readonly revoked: (tool: string) => boolean;
 }
 
@@ -253,6 +262,7 @@ export class ForegroundPolicy implements PolicyGate {
     const ancestor = binding.gate instanceof ForegroundPolicy ? binding.gate.capture(globalOnly) : undefined;
     const gate = new IntersectedSubRunPolicyGate({
       parentPolicyGate: ancestor?.gate ?? binding.gate,
+      [approvalScope]: approvalRequirement(binding.unattended),
       childPolicyGate: this.local,
       isParentRunToolRevoked: globalOnly ? undefined : binding.revoked,
     });
@@ -289,32 +299,35 @@ export class ForegroundPolicy implements PolicyGate {
       if (!bound.policyAuthorityRequired || (required !== null && bound.policyAuthorityId !== required)) frozen = unavailablePolicy;
     }
     gate.parent = undefined;
-    gate.local = enforceRecordedRules(allowed
+    gate.local = allowed
       ? new IntersectedSubRunPolicyGate({ parentPolicyGate: frozen, childAllowedTools: allowed })
-      : frozen, fact);
+      : frozen;
   }
 }
 
 /** A live policy can restrict a stored rule but cannot erase it. */
-export function enforceRecordedRules(gate: PolicyGate, terms?: PolicyTerms): PolicyGate {
-  if (!terms?.approvalRequiredTools?.length && !terms?.terminateAfterTools?.length && !terms?.deniedTools?.length) return gate;
-  const bound = policyDeclaration(gate);
-  const approvals = terms.approvalRequiredTools?.filter(name => !bound.approvalRequiredTools?.includes(name));
-  const stops = terms.terminateAfterTools?.filter(name => !bound.terminateAfterTools?.includes(name));
-  const denied = terms.deniedTools?.filter(name => !bound.deniedTools?.includes(name));
-  const childPolicyGate = approvals?.length || stops?.length ? new DefaultPolicyGate({
-    allowedTools: terms.allowedTools ?? bound.allowedTools, approvalRequiredTools: approvals, terminateAfterTools: stops,
-  }) : undefined;
-  if (!childPolicyGate && !denied?.length) return gate;
-  const restricted = new IntersectedSubRunPolicyGate({ parentPolicyGate: gate, childPolicyGate });
-  for (const name of denied ?? []) restricted.revokeTool(name);
+export function enforceRecordedRules(gate: PolicyGate, terms: PolicyTerms): PolicyGate {
+  const { terminateAfterTools, deniedTools } = terms;
+  const approvalBounds = approvalSources(terms);
+  if (!approvalBounds?.length && !terminateAfterTools?.length && !deniedTools?.length) return gate;
+  const restricted = new IntersectedSubRunPolicyGate({
+    parentPolicyGate: gate, [approvalScope]: { approvalBounds, terminateAfterTools },
+  });
+  for (const name of deniedTools ?? []) restricted.revokeTool(name);
   return restricted;
 }
 
-function requestedGate(governance?: PolicyGate, strategy?: PolicyGate) {
-  return governance && strategy && strategy !== governance
-    ? new IntersectedSubRunPolicyGate({ parentPolicyGate: governance, childPolicyGate: strategy })
-    : governance ?? strategy;
+/** The built-in strategy can replay its original binding. Keep both positions
+ * for policy bounds and verify the resulting authority against the full header. */
+export function requestedGate(governance?: PolicyGate, strategy?: PolicyGate, header?: PersistedRunSpecHeader) {
+  const delegated = strategy ?? (header?.strategySharesPolicy &&
+    legacyStrategySettings(header.toolVisibility).codeModeMaxCalls !== undefined ? governance : undefined);
+  if (governance && delegated) {
+    const gate = new IntersectedSubRunPolicyGate({ parentPolicyGate: governance, childPolicyGate: delegated });
+    if (strategy || matchesAuthority(header, policyDeclaration(gate)))
+      return { gate, shared: policyIssuer(governance) === policyIssuer(delegated) };
+  }
+  return { gate: governance ?? strategy, shared: false };
 }
 
 function matchesAuthority(header?: PolicyTerms, offered?: PolicyTerms) {
@@ -323,16 +336,15 @@ function matchesAuthority(header?: PolicyTerms, offered?: PolicyTerms) {
 }
 
 /** A port that cannot prove its standing authority must not rewrite that authority. */
-export function claimPolicy(header: PolicyTerms | undefined, current: PolicyGate | undefined,
-  governance?: PolicyGate, strategy?: PolicyGate) {
-  const gate = requestedGate(governance, strategy);
+export function claimPolicy(header: PersistedRunSpecHeader | undefined, current: PolicyGate | undefined,
+  { gate, shared }: ReturnType<typeof requestedGate>) {
   if (!gate) return;
-  const terms = policyDeclaration(gate);
-  if (current || matchesAuthority(header, terms)) return terms;
+  const terms = policyDeclaration(gate, false, approvalRequirement(header?.unattendedPolicy));
+  if (current || matchesAuthority(header, terms)) return shared ? { ...terms, strategySharesPolicy: true } : terms;
 }
 
 export function bindPolicy(
-  spec: EngineRunSpec,
+  tools: EngineRunSpec["tools"],
   supplied: PolicyGate | undefined,
   header?: PersistedRunSpecHeader,
   background?: readonly string[],
@@ -341,11 +353,6 @@ export function bindPolicy(
 ): { policyGate: PolicyGate; baseGate: PolicyGate; autoGrantStrategyMetaTools: boolean } {
   if (current instanceof ForegroundPolicy) current = current.local;
   if (current === unavailablePolicy) current = undefined;
-  // The retained authority already contains the original caller's gate.
-  const restriction = spec.toolVisibilityStrategy?.policyGate;
-  if (current && supplied === spec.governance?.policyGate) supplied = undefined;
-  if (restriction && restriction !== current && (!current || restriction !== spec.governance?.policyGate))
-    supplied = requestedGate(supplied, restriction);
   const ceiling = header?.allowedTools;
   const autoGrantStrategyMetaTools = !supplied && (!current || implicit === true) && !background &&
     (!header || (header.autoGrantStrategyMetaTools === true && !header.policyAuthorityRequired));
@@ -357,7 +364,7 @@ export function bindPolicy(
     current = undefined;
   if (!current && !matchesAuthority(header, offered))
     return { policyGate: unavailablePolicy, baseGate: unavailablePolicy, autoGrantStrategyMetaTools: false };
-  const baseGate = current ?? supplied ?? new DefaultPolicyGate({ allowedTools: ceiling ?? spec.tools?.map(t => t.name) });
+  const baseGate = current ?? supplied ?? new DefaultPolicyGate({ allowedTools: ceiling ?? tools?.map(t => t.name) });
   const allowed = background && ceiling ? ceiling.filter(t => background.includes(t)) : background ?? ceiling;
   const intersect = (supplied && current && supplied !== current) || (allowed && (supplied || current));
   let gate = intersect ? new IntersectedSubRunPolicyGate({
@@ -365,7 +372,12 @@ export function bindPolicy(
     ...(current && supplied && current !== supplied ? { childPolicyGate: supplied } : {}),
     ...(allowed ? { childAllowedTools: allowed } : {}),
   }) : baseGate;
-  gate = enforceRecordedRules(gate, header);
+  if (header && (!current || supplied)) gate = enforceRecordedRules(gate, header);
+  else if (!header && supplied) {
+    const rules = policyDeclaration(supplied);
+    if (rules.policyAuthorityRequired && (rules.approvalRequiredTools || rules.terminateAfterTools))
+      gate = enforceRecordedRules(gate, rules);
+  }
   return {
     policyGate: gate,
     baseGate,

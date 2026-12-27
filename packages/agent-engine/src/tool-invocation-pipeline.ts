@@ -364,16 +364,27 @@ const unreadableVersion = {
   text: "Could not verify the target version required for this approval.",
 } as const;
 
-export async function bindInspectedResourceVersionToTicket(
-  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, proposal: ApprovalTicketSpec,
-): Promise<ApprovalTicketSpec | typeof unreadableVersion> {
+export type EffectiveApproval = ApprovalTicketSpec & { readonly automatic?: true };
+
+function snapshotTicket(proposal: ApprovalTicketSpec): ApprovalTicketSpec {
   // A policy may return a structural superset. Never publish live request capabilities.
   const { requestedAtMs, toolName, toolVersion, targetResources, effectClass, expectedResourceVersion, argsDigest } = proposal;
-  const ticket: ApprovalTicketSpec = {
-    ...dispatchApproval(proposal), toolName, targetResources: [...targetResources], effectClass, argsDigest,
+  return {
+    ...approvalIdentity(proposal), toolName, targetResources: [...targetResources], effectClass, argsDigest,
     ...(requestedAtMs !== undefined && { requestedAtMs }), ...(toolVersion !== undefined && { toolVersion }),
     ...(expectedResourceVersion !== undefined && { expectedResourceVersion }),
   };
+}
+
+export function bindInspectedResourceVersionToTicket(
+  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, proposal: ApprovalTicketSpec,
+): Promise<ApprovalTicketSpec | typeof unreadableVersion> {
+  return bindVersion(spec, args, snapshotTicket(proposal));
+}
+
+async function bindVersion(
+  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, ticket: EffectiveApproval,
+) {
   if (ticket.expectedResourceVersion !== undefined || !spec.inspectResourceVersion) return ticket;
   const version = await inspectedVersion(spec, args);
   if (version === null) return ticket;
@@ -414,9 +425,39 @@ export function coversApprovalScope(approved: ApprovalTicketSpec, fresh: Approva
     sameNormalizedResourceKeySet(approved.targetResources, fresh.targetResources);
 }
 
+// One effect must satisfy both decisions. Concurrent authorities must also
+// agree on the request ID. A later check may renew an ID, never widen scope.
+function commonApproval(a: EffectiveApproval, b: ApprovalTicketSpec): EffectiveApproval | undefined {
+  const ticket = {
+    ...tightenEffectiveApprovalTicket(a, b),
+    subject: a.subject ?? b.subject,
+    toolVersion: a.toolVersion ?? b.toolVersion,
+    requiresCrossRestartDurability: a.requiresCrossRestartDurability !== false || b.requiresCrossRestartDurability !== false,
+  };
+  return coversApprovalScope(ticket, a) && coversApprovalScope(ticket, b) ? ticket : undefined;
+}
+
+function profileGrant(
+  previous: EffectiveApproval | undefined, fresh: ApprovalTicketSpec,
+  context: Pick<PolicyAuthorizationContext, "toolName" | "toolVersion" | "effectClass" | "targetResources" | "argsDigest" | "expectedResourceVersion">,
+  now: number,
+) {
+  if (isApprovalTicketExpired(fresh, now)) return startBlock("approval_expired");
+  const ticket = previous ? commonApproval(previous, fresh) : { ...snapshotTicket(fresh), automatic: true as const };
+  if (!ticket || !coversApprovalScope({ ...ticket, ...context,
+    expectedResourceVersion: context.expectedResourceVersion ?? ticket.expectedResourceVersion }, ticket)) {
+    return { blocked: true, status: "denied", notStartedReason: "reauthorization_requires_approval",
+      text: "The profile approval does not cover this invocation." } as const;
+  }
+  return context.expectedResourceVersion !== undefined && ticket.expectedResourceVersion === undefined
+    ? { ...ticket, expectedResourceVersion: context.expectedResourceVersion } : ticket;
+}
+
 // Only the leaf that repeats authorize() can mark an approval as reusable.
 // Wrappers may implement reauthorizeOnAcquire even when their leaves do not.
-const repeatedAuthorization = Symbol("repeatedAuthorization");
+export const repeatedAuthorization = Symbol("repeatedAuthorization");
+// A jointly requested ticket can be narrowed, but its human approver cannot be waived.
+export const inheritedApproval = Symbol("inheritedApproval");
 // A recheck covers only the decision methods it was composed with.
 export const composedPolicy = Symbol("composedPolicy");
 
@@ -450,24 +491,22 @@ export function intersectPolicyDecisions(
   if (parent.decision === "deny") return parent;
   if (child.decision === "deny") return child;
   const binding = parent.terminateAfterCall || child.terminateAfterCall ? { terminateAfterCall: true } : {};
-  if (parent.decision === "allow") return { ...child, policyRev, ...binding };
-  if (child.decision === "allow") return { ...parent, policyRev, ...binding };
+  const a = parent.decision === "allow" ? parent.autoApproved : parent.ticket;
+  const b = child.decision === "allow" ? child.autoApproved : child.ticket;
+  if (!a && parent.decision === "allow") return { ...child, policyRev, ...binding };
+  if (!b && child.decision === "allow") return { ...parent, policyRev, ...binding };
 
   // A single receipt can settle only one jointly requested approval. Different
   // checks of that same request may narrow its lifetime or add a precondition.
-  const a = parent.ticket;
-  const b = child.ticket;
-  const ticket = {
-    ...tightenEffectiveApprovalTicket(a, b),
-    subject: a.subject ?? b.subject,
-    toolVersion: a.toolVersion ?? b.toolVersion,
-    requiresCrossRestartDurability: a.requiresCrossRestartDurability !== false || b.requiresCrossRestartDurability !== false,
-  };
-  if (a.requestId !== b.requestId || !coversApprovalScope(ticket, a) || !coversApprovalScope(ticket, b)) {
+  const ticket = a && b && a.requestId === b.requestId && commonApproval(a, b);
+  if (!ticket) {
     return { decision: "deny", policyRev, reason: "The policies require distinct approvals." };
   }
-  const request = repeatedAuthorization in parent ? child : parent;
-  return { ...request, ticket, policyRev, ...binding };
+  const request = parent.decision === "allow" ||
+    (child.decision === "require_approval" && repeatedAuthorization in parent) ? child : parent;
+  if (request.decision === "allow") return { decision: "allow", policyRev, autoApproved: ticket, ...binding };
+  const human = inheritedApproval in parent || inheritedApproval in child;
+  return { ...request, ticket, policyRev, ...binding, ...(human && { [inheritedApproval]: true }) };
 }
 
 export type PostAcquirePolicyEvaluation =
@@ -475,7 +514,7 @@ export type PostAcquirePolicyEvaluation =
       readonly ok: true;
       readonly terminateAfterCall: boolean;
       readonly expectedResourceVersion?: string;
-      readonly effectiveApprovalTicket?: ApprovalTicketSpec;
+      readonly effectiveApprovalTicket?: EffectiveApproval;
     }
 
   | {
@@ -493,7 +532,7 @@ export type PostAcquirePolicyEvaluation =
     };
 
 export async function evaluatePostAcquirePolicy(input: Omit<PolicyAuthorizationContext, "modelCharges"> & {
-  readonly approvedTicket?: ApprovalTicketSpec;
+  readonly approvedTicket?: EffectiveApproval;
   readonly isDurableJournal: boolean;
   readonly getNowMs?: () => number;
 
@@ -512,7 +551,8 @@ export async function evaluatePostAcquirePolicy(input: Omit<PolicyAuthorizationC
   }
   let decision: PolicyDecision;
   try {
-    decision = await recheckPolicy(policyGate, approvedTicket ? { ...ctx, approvedRequestId: approvedTicket.requestId } : ctx);
+    decision = await recheckPolicy(policyGate, approvedTicket && !approvedTicket.automatic
+      ? { ...ctx, approvedRequestId: approvedTicket.requestId } : ctx);
   } catch (err) {
     return {
       ok: false, kind: "denied", status: "denied", notStartedReason: "policy_gate_error",
@@ -529,12 +569,18 @@ export async function evaluatePostAcquirePolicy(input: Omit<PolicyAuthorizationC
   if (isApprovalTicketExpired(approvedTicket, now)) return expired();
   const terminateAfterCall = input.effectClass !== "pure_read" && (priorTerminateAfterCall || decision.terminateAfterCall === true);
   let ticket = approvedTicket;
-  if (decision.decision === "require_approval") {
+  if (decision.decision === "allow" && decision.autoApproved) {
+    const bound = profileGrant(ticket, decision.autoApproved, ctx, now);
+    if ("blocked" in bound) return { ok: false, kind: "denied", ...bound };
+    ticket = bound;
+  } else if (decision.decision === "require_approval") {
     // A first request can leave the lock for approval. An existing approval cannot authorize a different ticket.
-    if (!(repeatedAuthorization in decision) || !ticket || !isApprovalTicketCoveringFreshTicket(ticket, decision.ticket, isDurableJournal, now)) {
+    if (!ticket || ticket.automatic || !(repeatedAuthorization in decision) ||
+        !isApprovalTicketCoveringFreshTicket(ticket, decision.ticket, isDurableJournal, now)) {
+      const first = !ticket ? decision.ticket : ticket.automatic ? commonApproval(decision.ticket, ticket) : undefined;
       return {
         ok: false, kind: "denied", status: "denied", notStartedReason: "reauthorization_requires_approval",
-        ...(!ticket ? { firstApproval: { ticket: decision.ticket, terminateAfterCall } } : {}),
+        ...(first && { firstApproval: { ticket: first, terminateAfterCall } }),
         text: `Reauthorization on acquire requires fresh approval (${decision.ticket.requestId}).`,
       };
     }
@@ -565,7 +611,7 @@ export async function verifyExpectedResourceVersionPrecondition(
 > {
   const version = args["expectedResourceVersion"];
   const explicit = typeof version === "string" && version.length ? version : undefined;
-  if (explicit && expectedResourceVersion && explicit !== expectedResourceVersion)
+  if (explicit && expectedResourceVersion !== undefined && explicit !== expectedResourceVersion)
     return { ...unreadableVersion, text: "The requested target version differs from the approved version." };
   const effectiveCasPrecondition = expectedResourceVersion ?? explicit;
   if (effectiveCasPrecondition === undefined) return { ok: true };
@@ -731,13 +777,22 @@ export function refusedFields(block: { status: StartBlock["status"] | "error"; n
 }
 
 type DispatchIntent = Extract<JournalRecord["entry"], { kind: "dispatch_intent" }>;
-export function dispatchApproval(ticket: ApprovalTicketSpec): NonNullable<DispatchIntent["approval"]> {
+function approvalIdentity(ticket: ApprovalTicketSpec) {
   const { requestId, deadlineMs, subject, requiresCrossRestartDurability } = ticket;
   return {
     requestId, deadlineMs,
     ...(subject !== undefined ? { subject } : {}),
     ...(requiresCrossRestartDurability !== undefined ? { requiresCrossRestartDurability } : {}),
   };
+}
+
+export function dispatchApproval(ticket: EffectiveApproval): NonNullable<DispatchIntent["approval"]> {
+  return { ...approvalIdentity(ticket), ...(ticket.automatic && { automatic: true }) };
+}
+
+export function sameDispatchApproval(a: DispatchIntent["approval"], b: DispatchIntent["approval"]) {
+  return a?.requestId === b?.requestId && a?.deadlineMs === b?.deadlineMs && a?.subject === b?.subject &&
+    a?.automatic === b?.automatic && a?.requiresCrossRestartDurability === b?.requiresCrossRestartDurability;
 }
 
 export type DispatchInfo = Omit<DispatchIntent, "kind" | "effectOutcome" | "writerLiveness" | "effectClass" | "argsDigest"> & {
@@ -837,6 +892,13 @@ export function toolAdmission(
 ) {
   const check = (ticket?: ApprovalTicketSpec) => evaluateToolStart(control, spec, signal, scope, ticket);
   const cancelled = startBlock("cancelled_before_dispatch");
+  const bindProfileVersion = async (ticket: EffectiveApproval, args: PolicyAuthorizationContext["args"]) => {
+    const bound = await readWhileActive(signal, () => bindVersion(spec, args, ticket));
+    const stopped = check(ticket);
+    if (stopped.blocked) return stopped;
+    if (!bound) return cancelled;
+    return "notStartedReason" in bound ? { ...bound, blocked: true as const } : bound;
+  };
   const wait = async (ticket?: ApprovalTicketSpec, active = signal) => {
     let failures = 0;
     for (;;) {
@@ -856,8 +918,9 @@ export function toolAdmission(
   async function prepare(
     call: Pick<PolicyAuthorizationContext, "runId" | "callKey" | "writerEpoch" | "conflictDomain" |
       "targetResources" | "args" | "argsDigest" | "expectedResourceVersion">,
-    previous?: { readonly approvedTicket?: ApprovalTicketSpec },
-  ): Promise<StartBlock | { blocked: false; authorization: Exclude<PolicyDecision, { decision: "deny" }> }> {
+    previous?: { readonly approvedTicket?: EffectiveApproval },
+  ): Promise<StartBlock | { blocked: false; authorization: Exclude<PolicyDecision, { decision: "deny" }>;
+    approvedTicket?: EffectiveApproval }> {
     const gate = await wait(previous?.approvedTicket);
     if (gate.blocked) return gate;
     let decision: PolicyDecision | undefined;
@@ -878,12 +941,28 @@ export function toolAdmission(
     if (decision.decision === "deny") return {
       blocked: true, status: "denied", notStartedReason: "policy_denied", text: `Permission denied: ${decision.reason}`,
     };
-    if (previous && decision.decision === "require_approval" && (!previous.approvedTicket ||
-      !isApprovalTicketCoveringFreshTicket(previous.approvedTicket, decision.ticket, control.isDurableJournal, control.getNowMs?.()))) {
-      return { blocked: true, status: "denied", notStartedReason: "reauthorization_requires_approval",
-        text: "The original approval does not cover the requested effect." };
+    let ticket = previous?.approvedTicket;
+    if (decision.decision === "allow" && decision.autoApproved) {
+      const grant = profileGrant(ticket, decision.autoApproved, {
+        ...call, toolName: spec.name, toolVersion: spec.version, effectClass: scope.effectClass ?? spec.effectClass ?? "external",
+      }, control.getNowMs?.() ?? Date.now());
+      if ("blocked" in grant) return grant;
+      ticket = grant;
+    } else if (previous && decision.decision === "require_approval") {
+      if (!ticket || ticket.automatic ||
+          !isApprovalTicketCoveringFreshTicket(ticket, decision.ticket, control.isDurableJournal, control.getNowMs?.())) {
+        return { blocked: true, status: "denied", notStartedReason: "reauthorization_requires_approval",
+          text: "The original approval does not cover the requested effect." };
+      }
+      ticket = tightenEffectiveApprovalTicket(ticket, decision.ticket);
     }
-    return { blocked: false, authorization: decision };
+    if (ticket) scope.limitApproval?.(ticket);
+    if (ticket?.automatic && ticket.expectedResourceVersion === undefined && spec.inspectResourceVersion) {
+      const bound = await bindProfileVersion(ticket, call.args);
+      if ("blocked" in bound) return bound;
+      ticket = bound;
+    }
+    return { blocked: false, authorization: decision, approvedTicket: ticket };
   }
 
   // An edit changes the approved arguments, never the effect class, subject or lifetime.
@@ -916,7 +995,7 @@ export function toolAdmission(
     if (grant.blocked) return grant.notStartedReason === "policy_denied" || grant.notStartedReason === "reauthorization_requires_approval"
       ? denied(grant.text) : grant;
     const decision = grant.authorization;
-    return { args, ticket: decision.decision === "require_approval" ? tightenEffectiveApprovalTicket(ticket, decision.ticket) : ticket,
+    return { args, ticket: grant.approvedTicket!,
       terminateAfterCall: ticket.effectClass !== "pure_read" && decision.terminateAfterCall === true };
   }
 
@@ -929,7 +1008,7 @@ export function toolAdmission(
       readonly argsDigest: string;
       readonly targetResources: readonly NormalizedResourceKey[];
       readonly conflictDomain: string;
-      readonly approvedTicket?: ApprovalTicketSpec;
+      readonly approvedTicket?: EffectiveApproval;
       readonly terminateAfterCall?: boolean;
     },
     commit?: (decision: AcquiredApproval, shouldAbort: () => boolean) => Promise<void | false>,
@@ -982,28 +1061,38 @@ export function toolAdmission(
       const gate = view?.gate ?? control.policyGate;
       const revision = gate.policyRev?.();
       const changed = () => view?.current() === false || revision !== gate.policyRev?.();
-      const decision = await read(() => evaluatePostAcquirePolicy({
+      const evaluation = await read(() => evaluatePostAcquirePolicy({
         abortSignal: signal, attempt: control.attemptView?.(),
         approvedTicket: ticket, isDurableJournal: control.isDurableJournal, getNowMs: control.getNowMs,
         runId, callKey, writerEpoch, toolName: spec.name, toolVersion: spec.version,
-        effectClass, conflictDomain, targetResources, args, argsDigest, expectedResourceVersion,
+        effectClass, conflictDomain, targetResources, args, argsDigest,
+        expectedResourceVersion: ticket?.expectedResourceVersion ?? expectedResourceVersion,
         priorTerminateAfterCall: identity.terminateAfterCall === true, policyGate: gate,
       }));
       if (changed()) continue;
-      if (!decision.ok) {
-        if (!committed && decision.firstApproval) throw new FirstApprovalRequired(decision.firstApproval, decision.text);
-        refuse(decision);
+      if (!evaluation.ok) {
+        if (!committed && evaluation.firstApproval) throw new FirstApprovalRequired(evaluation.firstApproval, evaluation.text);
+        refuse(evaluation);
       }
+      let decision = evaluation;
+      const firstTicket = !ticket;
       ticket = decision.effectiveApprovalTicket;
       scope.limitApproval?.(ticket);
       await ready();
+      if (firstTicket && ticket?.automatic && ticket.expectedResourceVersion === undefined && spec.inspectResourceVersion) {
+        const bound = await bindProfileVersion(ticket, args);
+        if ("blocked" in bound) refuse(bound);
+        ticket = bound;
+        decision = { ...decision, effectiveApprovalTicket: ticket, expectedResourceVersion: ticket.expectedResourceVersion };
+      }
       await checkVersion(decision, signal);
       if (changed()) continue;
       if (!committed) {
         if (await commit?.(decision, () => check(ticket).blocked) === false) interrupted();
         committed = decision;
       } else if (committed.terminateAfterCall !== decision.terminateAfterCall ||
-          committed.expectedResourceVersion !== decision.expectedResourceVersion) {
+          committed.expectedResourceVersion !== decision.expectedResourceVersion ||
+          !sameDispatchApproval(committed.effectiveApprovalTicket, ticket)) {
         refuse({ status: "denied", notStartedReason: "dispatch_superseded", text: "The committed execution binding changed." });
       }
       if (changed()) continue;

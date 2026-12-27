@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { getTotalTokens } from "./contracts.js";
 import type { RunCommitChannel } from "./commit-channel.js";
 import type { RootBudgetCoordDoc, SharedBudgetLineageCoordinator } from "./budget-lineage.js";
-import { ungrantedTool } from "./policy-terms.js";
+import { defaultApprovalTicket, ungrantedTool } from "./policy-terms.js";
 import { assertCeiling, scheduleDeadline } from "./run-limits.js";
 import type {
   BudgetLease,
@@ -1527,16 +1527,10 @@ export class DefaultPolicyGate implements PolicyGate {
     if (this.revoked.has(ctx.toolName))
       return { decision: "deny", reason: 'Permission revoked for tool "' + ctx.toolName + '".', policyRev: rev };
     if (!this.allowed.has(ctx.toolName)) return ungrantedTool(ctx.toolName, rev);
-    const { toolName, toolVersion, targetResources, effectClass, argsDigest } = ctx;
+    const { toolName, effectClass } = ctx;
     const binding = this.terminateAfter.has(toolName) && effectClass !== "pure_read" ? { terminateAfterCall: true } : {};
     if (!this.requireApproval.has(toolName)) return { decision: "allow", policyRev: rev, ...binding };
-    return {
-      decision: "require_approval", policyRev: rev, ...binding,
-      ticket: {
-        requestId: "appr-" + ctx.callKey, toolName, toolVersion, targetResources, effectClass, argsDigest,
-        deadlineMs: Date.now() + 60_000, requiresCrossRestartDurability: true,
-      },
-    };
+    return { decision: "require_approval", policyRev: rev, ...binding, ticket: defaultApprovalTicket(ctx) };
   }
 
   reauthorizeOnAcquire(

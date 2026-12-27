@@ -1739,6 +1739,8 @@ export function applyJournalEntriesToState(
         if (entry.event.type === "subrun_promoted_to_background" && doc.persistedSpec) {
           const { retainedAuthorityId } = entry.event;
           doc.persistedSpec = { ...doc.persistedSpec, ...intersectTerms(doc.persistedSpec, entry.event),
+            // Promotion already includes this child at its new authority path.
+            ...(entry.event.approvalBounds && { approvalBounds: entry.event.approvalBounds }),
             ...(retainedAuthorityId !== undefined && {
               policyAuthorityRequired: true, policyAuthorityId: retainedAuthorityId ?? undefined,
             }),

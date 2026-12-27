@@ -5,8 +5,9 @@ import { promisify } from "node:util";
 import { createTempDir } from "@zhixing-ai/test-utils";
 import { expect, it, vi } from "vitest";
 import {
-  createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, RunTreeCoordinator, StaleWriterEpochError,
-  type EngineToolSpec, type ModelPort, type ModelStreamFrame,
+  createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, IntersectedSubRunPolicyGate,
+  RunTreeCoordinator, StaleWriterEpochError, wrapPolicyGateWithUnattendedPolicy as wrap,
+  type EngineToolSpec, type ModelPort, type ModelStreamFrame, type PolicyGate,
 } from "../durable.js";
 
 const target = { provider: "fixture", endpoint: "local", authDomain: "test", protocol: "openai-responses", model: "m" };
@@ -212,6 +213,315 @@ it.each([
     await root.waitForTerminal();
   }
 }, 20000);
+
+it.each(["retained", "same", "fresh", "interactive", "assigned", "declined", "late profile"] as const)(
+  "keeps the issuing port's own approval decision across handoff (%s)", async mode => {
+    const rootDir = await createTempDir("approval-response");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const names = ["pause", "lookup"], effects: string[] = [];
+    const tools: EngineToolSpec[] = names.map(name => ({
+      name, version: "1", effectClass: "pure_read", schema: { type: "object" },
+      async execute() { effects.push(name); return "seen"; },
+    }));
+    let step = 0, cursor = 0;
+    const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+      if (step < names.length) return yield* calls([names[step++]!]);
+      yield { type: "turn_end", stopReason: "end_turn" };
+    } };
+    const profile = { mode: "narrow_allow_within_profile", allowedTools: names } as const;
+    function office(): PolicyGate {
+      const ask = new DefaultPolicyGate({ allowedTools: names, approvalRequiredTools: names });
+      const immediate = wrap(ask, { ...profile, allowedTools: ["lookup"] });
+      return { authorityId: "office", authorize: ctx =>
+        (ctx.toolName === "lookup" && mode !== "late profile" ? immediate : ask).authorize(ctx) };
+    }
+    const first = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+    const next = mode === "retained" ? first : createAgentEngine({
+      journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false,
+    });
+    const gate = office();
+    const unattendedPolicy = mode === "interactive" || mode === "declined" ? { ...profile, approval: "interactive" as const }
+      : mode === "assigned" ? { mode: "park_for_assignee" as const, assignee: "owner", maxApprovalWaitMs: 60_000 } : undefined;
+    async function observe(engine: typeof first) {
+      for await (const state of engine.observe("r", cursor)) {
+        cursor = state.cursor;
+        if (state.event.type === "run_parked" || state.event.type === "run_terminal") break;
+      }
+      return (await journal.snapshot("r"))!;
+    }
+    await first.open("r", { target, input: "read", tools, governance: { policyGate: gate }, unattendedPolicy }, "i");
+    const pause = (await observe(first)).pendingApprovals![0]!.ticket;
+    expect(pause.toolName).toBe("pause");
+    expect(effects).toEqual([]);
+    await next.submit("r", "approve", { type: "approval_decision", requestId: pause.requestId, approved: true });
+    const policyGate = mode === "same" ? gate : mode === "late profile" ? wrap(office(), profile) : office();
+    await next.resume("r", next === first ? undefined : { tools, governance: { policyGate } });
+    const state = await observe(next);
+    const manual = !!unattendedPolicy || mode === "late profile";
+    const allowed = mode !== "declined" && mode !== "late profile";
+    expect(state.parked).toBe(manual);
+    expect(state.facts.filter(f => f.type === "approval_requested").map(f => f.ticket.toolName))
+      .toEqual(manual ? names : ["pause"]);
+    if (manual) {
+      const lookup = state.pendingApprovals![0]!.ticket;
+      if (mode === "assigned") expect(lookup.subject).toBe("owner");
+      await next.submit("r", "answer", { type: "approval_decision", requestId: lookup.requestId, approved: allowed });
+      await next.resume("r");
+    }
+    const end = manual ? await observe(next) : state;
+    expect(end.terminal?.status).toBe("completed");
+    expect(end.terminal?.settlements.map(s => s.status)).toEqual(["ok", allowed ? "ok" : "denied"]);
+    const starts = (await journal.read("r")).map(r => r.entry).filter(e => e.kind === "dispatch_intent");
+    expect(starts.map(e => [e.toolName, !!e.approval?.automatic])).toEqual(allowed
+      ? [["pause", false], ["lookup", !manual]] : [["pause", false]]);
+    expect(effects).toEqual(allowed ? names : ["pause"]);
+  }, 15_000,
+);
+
+class Issuer extends DefaultPolicyGate {
+  override get authorityId() { return "sales"; }
+  override authorize(ctx: Parameters<PolicyGate["authorize"]>[0]) {
+    const answer = super.authorize(ctx);
+    return answer.decision !== "require_approval" ? answer :
+      { ...answer, ticket: { ...answer.ticket, requestId: "sales:" + ctx.callKey } };
+  }
+}
+
+it.each(["retained", "rebound", "changed", "removed"] as const)(
+  "keeps mandatory tools and the issuer's own ticket together (%s)", async mode => {
+    const rootDir = await createTempDir("approval-issuer");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const names = ["pause", "save"], effects: string[] = [];
+    let step = 0;
+    const modelPort: ModelPort = { canContinue: () => false, async *stream() {
+      if (step < names.length) return yield* calls([names[step++]!]);
+      yield { type: "turn_end", stopReason: "end_turn" };
+    } };
+    const tools: EngineToolSpec[] = names.map(name => ({
+      name, version: "1", effectClass: name === "save" ? "stateful_local" : "pure_read",
+      schema: { type: "object" }, resolveResources: () => ["file:x"],
+      async execute() { effects.push(name); return "ok"; },
+    }));
+    class Relaxed extends Issuer {
+      override authorize(ctx: Parameters<PolicyGate["authorize"]>[0]) {
+        return ctx.toolName === "save" ? { decision: "allow" as const, policyRev: "2" } : super.authorize(ctx);
+      }
+    }
+    const policy = { allowedTools: names, approvalRequiredTools: names };
+    const first = createAgentEngine({ modelPort, journal, autoResumeParked: false });
+    const next = mode === "retained" ? first : createAgentEngine({
+      modelPort, journal: new FileTransactionalJournal({ rootDir }), autoResumeParked: false,
+    });
+    const assigned = { mode: "park_for_assignee", assignee: "owner", maxApprovalWaitMs: 60_000 } as const;
+    let cursor = 0;
+    async function request(engine: typeof first, name: string) {
+      for await (const state of engine.observe("r", cursor)) {
+        cursor = state.cursor;
+        if (state.event.type === "run_parked" || state.event.type === "run_terminal") break;
+      }
+      const snap = (await journal.snapshot("r"))!;
+      const event = snap.facts.findLast(f => f.type === "approval_requested");
+      expect(snap.parked).toBe(true);
+      expect(event?.ticket).toMatchObject({ toolName: name, subject: "owner" });
+      return event!.ticket.requestId;
+    }
+    await first.open("r", { target, input: "work", tools, governance: { policyGate: wrap(new Issuer(policy), assigned) },
+      unattendedPolicy: { mode: "narrow_allow_within_profile", allowedTools: names } }, "i");
+    const pause = await request(first, "pause");
+    expect(pause).toMatch(/^sales:/);
+    await next.submit("r", "approve", { type: "approval_decision", requestId: pause, approved: true });
+    const policyGate = mode === "changed" ? new Relaxed(policy)
+      : new Issuer(mode === "removed" ? { allowedTools: names, approvalRequiredTools: ["pause"] } : policy);
+    await next.resume("r", next === first ? undefined : { tools, governance: { policyGate } });
+    const save = await request(next, "save");
+    expect(effects).toEqual(["pause"]);
+    await next.submit("r", "deny", { type: "approval_decision", requestId: save, approved: false });
+    const terminal = await (await next.resume("r")).waitForTerminal();
+    expect(terminal.settlements.map(s => s.status)).toEqual(["ok", "denied"]);
+    expect(effects).toEqual(["pause"]);
+  }, 15_000,
+);
+
+it.each(["shared", "separate", "nested", "missing", "revoked"] as const)(
+  "preserves both office delegations when resuming the approved child (%s)", async mode => {
+    const rootDir = await createTempDir("delegations");
+    const journal = new FileTransactionalJournal({ rootDir });
+    const ready = latch(), finish = latch(), execute = vi.fn(async () => "read");
+    const tools: EngineToolSpec[] = [{ name: "lookup", version: "1", effectClass: "pure_read", schema: { type: "object" }, execute }];
+    let sent = false;
+    const modelPort: ModelPort = { canContinue: () => false, async *stream({ runId }) {
+      if (runId === "p") { ready.release(); await finish.promise; }
+      else if (!sent) { sent = true; return yield* calls(["lookup"]); }
+      yield { type: "turn_end", stopReason: "end_turn" };
+    } };
+    const office = (revoked = false): PolicyGate => {
+      const rules = new DefaultPolicyGate({ allowedTools: ["lookup"], approvalRequiredTools: ["lookup"] });
+      if (revoked) rules.revokeTool("lookup");
+      return { authorityId: "office", authorize: ctx => rules.authorize(ctx), reauthorizeOnAcquire: ctx => rules.reauthorizeOnAcquire(ctx) };
+    };
+    const pair = (parentPolicyGate: PolicyGate, childPolicyGate = parentPolicyGate) =>
+      new IntersectedSubRunPolicyGate({ parentPolicyGate, childPolicyGate });
+    const role = () => mode === "nested" ? pair(office()) : office();
+    const original = role();
+    const first = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+    const peer = createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false });
+    const parent = await first.open("p", { target, input: "hold", tools, governance: { policyGate: original } }, "p-in");
+    try {
+      await ready.promise;
+      const child = await first.spawnSubRun!("p", { runId: "c", input: "read", policyGate: original }, "c-in");
+      for await (const { event } of first.observe(child))
+        if (event.type === "run_parked" || event.type === "run_terminal") break;
+      const waiting = (await journal.snapshot("c"))!;
+      expect(waiting.parked).toBe(true);
+      expect(execute).not.toHaveBeenCalled();
+      const requestId = waiting.facts.find(f => f.type === "approval_requested")!.ticket.requestId;
+      expect((await peer.detachSubRun!(transfer)).detached).toBe(true);
+      const recorded = (await journal.snapshot("c"))!.persistedSpec!.policyAuthorityId;
+      expect(recorded).toBe(JSON.stringify([original.authorityId, original.authorityId]));
+      const next = role();
+      const policyGate = mode === "missing" ? next : pair(next, mode === "separate" || mode === "revoked" ? office(mode === "revoked") : next);
+      if (mode !== "missing") expect(policyGate.authorityId).toBe(recorded);
+      await peer.submit("c", "answer", { type: "approval_decision", requestId, approved: true });
+      const terminal = await (await peer.resume("c", { tools, governance: { policyGate } })).waitForTerminal();
+      const entries = (await journal.read("c")).map(r => r.entry);
+      const granted = mode !== "missing" && mode !== "revoked";
+      expect(entries.filter(e => e.kind === "buffered_notification" && e.commandId === "answer"))
+        .toMatchObject([{ requestId, payload: { approved: true } }]);
+      expect(entries.filter(e => e.kind === "notification_consumed" && e.commandId === "answer"))
+        .toMatchObject([{ requestId, slot: { kind: "approval", requestId } }]);
+      expect((await journal.getCommandReceipt("c", "answer"))?.receipt.status).toBe("consumed");
+      expect(entries.filter(e => e.kind === "dispatch_intent")).toHaveLength(granted ? 1 : 0);
+      expect(execute).toHaveBeenCalledTimes(granted ? 1 : 0);
+      expect(terminal.settlements.map(s => s.status)).toEqual([granted ? "ok" : "denied"]);
+      expect((await journal.snapshot("c"))!.persistedSpec!.policyAuthorityId).toBe(recorded);
+    } finally {
+      finish.release();
+      await parent.waitForTerminal();
+    }
+  }, 15_000,
+);
+
+it.each(["attached", "promoted", "live", "rebound", "two transfers", "opaque", "veto", "wrapped",
+  "late static", "late dynamic", "named static", "named dynamic", "named issuer", "same authority", "shared automatic", "late veto", "late override"] as const)(
+  "keeps interactive ancestors' tickets separate from the child's (%s)", async mode => {
+  const rootDir = await createTempDir("inherited-tickets");
+  const journal = new FileTransactionalJournal({ rootDir });
+  const ran: string[] = [], names = ["pause", "read", "write"];
+  const tools: EngineToolSpec[] = names.map(name => ({
+    name, version: "1", effectClass: "pure_read", schema: { type: "object" },
+    async execute() { ran.push(name); return "ok"; },
+  }));
+  const finish = latch(), ready = { r: latch(), p: latch() };
+  let step = 0;
+  const modelPort: ModelPort = { canContinue: () => false,
+    async *stream({ runId }) {
+      if (runId === "r" || runId === "p") {
+        ready[runId].release();
+        await finish.promise;
+      } else if (step < names.length) return yield* calls([names[step++]!]);
+      yield { type: "turn_end", stopReason: "end_turn" };
+    },
+  };
+  const engine = createAgentEngine({ journal, modelPort, autoResumeParked: false });
+  const peer = createAgentEngine({ journal: new FileTransactionalJournal({ rootDir }), modelPort, autoResumeParked: false });
+  const three = mode === "attached" || mode === "promoted" || mode === "two transfers";
+  const dynamic = !["attached", "promoted", "wrapped", "late static", "named static", "late veto", "late override"].includes(mode);
+  const assigned = { mode: "park_for_assignee", assignee: "owner", maxApprovalWaitMs: 60_000 } as const;
+  const profile = { mode: "narrow_allow_within_profile", allowedTools: names } as const;
+  const gate = (authorityId: string, approvalRequiredTools: string[]): PolicyGate => {
+    const policy = new DefaultPolicyGate({ allowedTools: names, approvalRequiredTools });
+    return dynamic ? { authorityId, authorize: ctx => policy.authorize(ctx),
+      reauthorizeOnAcquire: ctx => policy.reauthorizeOnAcquire(ctx) } : policy;
+  };
+  const joint = (parentPolicyGate: PolicyGate, childPolicyGate: PolicyGate) =>
+    new IntersectedSubRunPolicyGate({ parentPolicyGate, childPolicyGate });
+  const local = () => new DefaultPolicyGate({ allowedTools: names, approvalRequiredTools: ["read"] });
+  const parentGate = () => {
+    if (mode === "veto") return joint(gate("a", ["pause"]), gate("b", ["write"]));
+    if (mode === "named issuer") return wrap(new Issuer({ allowedTools: names, approvalRequiredTools: ["pause", "write"] }), assigned);
+    const parent = gate("parent", ["pause", "write"]);
+    if (mode === "wrapped") return joint(parent, wrap(local(), profile));
+    if (mode === "same authority") return joint(parent, wrap(gate("automatic", ["read"]), profile));
+    if (mode === "shared automatic") {
+      const read = wrap(gate("automatic", ["read"]), profile);
+      return joint(parent, joint(read, read));
+    }
+    return mode.startsWith("named") ? wrap(parent, assigned) : parent;
+  };
+  const childGate = () => mode === "veto"
+    ? new IntersectedSubRunPolicyGate({ parentPolicyGate: local(), isParentRunToolRevoked: () => false })
+    : gate("child", dynamic ? ["read"] : names);
+  const root = await engine.open(three ? "r" : "p", {
+    target, input: "root", tools, governance: { policyGate: parentGate() },
+  }, "r-in");
+  let cursor = 0;
+  const ticket = async (owner: typeof engine, name: string) => {
+    for await (const next of owner.observe("c", cursor)) {
+      cursor = next.cursor;
+      if (next.event.type === "run_parked" || next.event.type === "run_terminal") break;
+    }
+    const state = (await journal.snapshot("c"))!;
+    const fact = state.facts.findLast(f => f.type === "approval_requested");
+    if (name === "write") expect(ran).toEqual(["pause", "read"]);
+    expect(state.parked).toBe(true);
+    expect(fact?.ticket.toolName).toBe(name);
+    if (mode.startsWith("named")) expect(fact?.ticket.subject).toBe("owner");
+    return fact!.ticket.requestId;
+  };
+  try {
+    if (three) {
+      await ready.r.promise;
+      await engine.spawnSubRun!("r", { runId: "p", input: "parent", unattendedPolicy: profile,
+        ...(dynamic && { policyGate: gate("middle", ["read"]) }) }, "p-in");
+    }
+    await ready.p.promise;
+    await engine.spawnSubRun!("p", { runId: "c", input: "child", policyGate: childGate(),
+      ...(!three && { unattendedPolicy: profile }) }, "c-in");
+    const requestId = await ticket(engine, "pause");
+    expect(ran).toEqual([]);
+    const owner = mode === "live" ? engine : peer;
+    if (mode === "two transfers") expect((await engine.detachSubRun!({
+      ...transfer, parentRunId: "r", childRunId: "p", transferId: "earlier",
+    })).detached).toBe(true);
+    if (mode !== "attached") expect((await owner.detachSubRun!(transfer)).detached).toBe(true);
+    const parent = three ? joint(parentGate(), gate("middle", ["read"])) : parentGate();
+    // An attached veto contributes a dynamic identity even though it cannot issue a ticket.
+    const combined = mode === "veto" ? new IntersectedSubRunPolicyGate({
+      parentPolicyGate: parent, childPolicyGate: local(), isParentRunToolRevoked: () => false,
+    }) : joint(parent, childGate());
+    class Veto extends DefaultPolicyGate {
+      denyStart() { return undefined; }
+    }
+    class Changed extends DefaultPolicyGate {
+      override authorize(ctx: Parameters<PolicyGate["authorize"]>[0]) {
+        return ctx.toolName === "write" ? { decision: "allow" as const, policyRev: "2" } : super.authorize(ctx);
+      }
+    }
+    const policyGate = mode === "opaque" ? gate(combined.authorityId!, names)
+      : mode === "late veto" || mode === "late override"
+        ? wrap(new (mode === "late veto" ? Veto : Changed)({ allowedTools: names, approvalRequiredTools: names }), profile)
+      : mode.startsWith("late") ? wrap(combined, profile)
+      : mode === "named issuer" ? wrap(joint(new Issuer({ allowedTools: names, approvalRequiredTools: ["pause"] }), childGate()), profile)
+      : mode.startsWith("named") ? wrap(joint(gate("parent", ["pause", "write"]), childGate()), profile) : combined;
+    await owner.submit("c", "approve", { type: "approval_decision", requestId, approved: true });
+    const rebind = dynamic || mode.startsWith("late") || mode.startsWith("named");
+    await owner.resume("c", { tools, ...(rebind && owner === peer && { governance: { policyGate } }) });
+    if (mode === "opaque") {
+      const second = await ticket(owner, "read");
+      expect(ran).toEqual(["pause"]);
+      await owner.submit("c", "verify", { type: "approval_decision", requestId: second, approved: true });
+      await owner.resume("c");
+    }
+    const last = await ticket(owner, "write");
+    await owner.submit("c", "reject", { type: "approval_decision", requestId: last, approved: false });
+    const term = await (await owner.resume("c", { tools })).waitForTerminal();
+    expect(term.settlements.map(s => s.status)).toEqual(["ok", "ok", "denied"]);
+    expect(ran).toEqual(["pause", "read"]);
+  } finally {
+    finish.release();
+    await root.waitForTerminal();
+  }
+}, 20_000);
 
 async function fixture(park: boolean) {
   const rootDir = await createTempDir("cascade");

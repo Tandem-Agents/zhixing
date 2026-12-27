@@ -1018,6 +1018,8 @@ export type PolicyDecision =
   | {
       readonly decision: "allow";
       readonly policyRev: string;
+      /** A profile may settle a request immediately. Its scope and expiry still bind the effect. */
+      readonly autoApproved?: ApprovalTicketSpec;
       /** Pre-dispatch binding: settle this non-pure_read call then terminate run cleanly. */
       readonly terminateAfterCall?: boolean;
     }
@@ -1678,6 +1680,7 @@ export type FactEvent =
       readonly allowedTools?: readonly string[];
       readonly deniedTools?: readonly string[];
       readonly approvalRequiredTools?: readonly string[];
+      readonly approvalBounds?: PolicyTerms["approvalBounds"];
       readonly terminateAfterTools?: readonly string[];
       /** Required global authority at the promotion cut. Null denotes an unnamed external gate. */
       readonly retainedAuthorityId?: string | null;
@@ -1899,14 +1902,26 @@ export interface ForegroundScope {
   readonly readOnly: boolean;
 }
 
+/** One authority can both require certain tools and issue its own tickets.
+ * Only external authorities need a path in the ordered delegation tree. */
+interface ApprovalBound {
+  readonly branch?: readonly (0 | 1)[];
+  readonly tools?: readonly string[];
+  /** "pending" protects this issuer's unanswered requests. "interactive" requires a human even after an automatic answer. */
+  readonly policies: readonly ("pending" | "interactive" | UnattendedApprovalPolicy)[];
+}
+
 /** Tool obligations survive every writer; dynamic callbacks still require reattachment. */
 export interface PolicyTerms {
   readonly allowedTools?: readonly string[];
   readonly deniedTools?: readonly string[];
   readonly approvalRequiredTools?: readonly string[];
+  readonly approvalBounds?: readonly ApprovalBound[];
   readonly terminateAfterTools?: readonly string[];
   readonly policyAuthorityRequired?: boolean;
   readonly policyAuthorityId?: string;
+  /** Only a shared binding lets the recorded batch strategy reuse the run's live authority. */
+  readonly strategySharesPolicy?: boolean;
 }
 
 export interface PersistedRunSpecHeader extends PolicyTerms {
@@ -2027,7 +2042,10 @@ export interface JournalRecord {
         readonly args?: Readonly<Record<string, unknown>>;
         readonly expectedResourceVersion?: string;
         /** Effective approval after edits and rechecks. The dispatch itself binds the call and targets. */
-        readonly approval?: Pick<ApprovalTicketSpec, "requestId" | "subject" | "deadlineMs" | "requiresCrossRestartDurability">;
+        readonly approval?: Pick<ApprovalTicketSpec, "requestId" | "subject" | "deadlineMs" | "requiresCrossRestartDurability"> & {
+          /** Never use a profile grant as a human decision on replay. */
+          readonly automatic?: true;
+        };
         readonly dispatchPermit?: string;
         readonly jobId?: string;
         readonly finalCommitEpochFenced?: boolean;

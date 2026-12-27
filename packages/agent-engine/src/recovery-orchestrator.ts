@@ -78,6 +78,8 @@ import {
   readForeground,
   dispatchApproval,
   dispatchEntries,
+  sameDispatchApproval,
+  type EffectiveApproval,
   toolAdmission,
   type ToolStartControl,
   refusedFields,
@@ -110,7 +112,7 @@ export interface ReconstructedDispatchIntent extends JournalDispatchState {
   readonly args: Readonly<Record<string, unknown>>;
 }
 
-function approvalForReplay(intent: ReconstructedDispatchIntent, parked?: ApprovalTicketSpec, edited = false): ApprovalTicketSpec | undefined {
+function approvalForReplay(intent: ReconstructedDispatchIntent, parked?: ApprovalTicketSpec, edited = false): EffectiveApproval | undefined {
   // Old records only have the parked request. The intent owns the approved
   // arguments and targets, including an edit that removed the old version.
   if (!intent.approval && !edited) return parked;
@@ -970,7 +972,7 @@ export class DurableRecoveryOrchestrator {
       !!prior.supportsIdempotentReplay === !!intent.supportsIdempotentReplay &&
       prior.executionMode === intent.executionMode && prior.toolVersion === intent.toolVersion && prior.conflictDomain === intent.conflictDomain &&
       prior.expectedResourceVersion === intent.expectedResourceVersion &&
-      prior.approval?.requestId === intent.approval?.requestId && prior.approval?.deadlineMs === intent.approval?.deadlineMs &&
+      sameDispatchApproval(prior.approval, intent.approval) &&
       prior.recoveryAttemptCount === intent.recoveryAttemptCount && prior.effectOutcome === intent.effectOutcome &&
       (sameWriter || confirmedStop) &&
       prior.jobId === undefined && !prior.settledSnapshot && prior.toolName === intent.toolName &&
@@ -1432,7 +1434,7 @@ export class DurableRecoveryOrchestrator {
               spillPort, onToolProgress,
             }, {
               argsDigest: intent.argsDigest, targetResources: intent.targetResources, conflictDomain: intent.conflictDomain,
-              terminateAfterCall: intent.terminateAfterCall || gate.authorization.terminateAfterCall, approvedTicket,
+              terminateAfterCall: intent.terminateAfterCall || gate.authorization.terminateAfterCall, approvedTicket: gate.approvedTicket,
             }, async (decision, shouldAbort) => {
               if (shouldAbort() || writerEpoch !== input.writerEpoch) return false;
               effectiveIntent = {
@@ -2624,7 +2626,7 @@ export async function resumeDurableCheckpoint(input: {
         invokeNestedToolWithPark: driver.invokeLeaf,
       }, {
         argsDigest: w.argsDigest, targetResources: w.targetResources,
-        conflictDomain: w.conflictDomain, approvedTicket: w.approvedTicket,
+        conflictDomain: w.conflictDomain, approvedTicket: gate.approvedTicket,
         terminateAfterCall: w.wrapperTerminateAfterCall || gate.authorization.terminateAfterCall,
       }, async (decision, shouldAbort) => {
         if (shouldAbort() || writerEpoch !== input.writerEpoch) return false;

@@ -3,7 +3,7 @@ import { effectiveLimits, narrowLimits, RUN_LIMITS, scheduleDeadline } from "./r
 import { delegateIds, releaseForeground } from "./foreground.js";
 import { recordedVisibility, restoreVisibility, textActionBinding } from "./strategy-binding.js";
 import {
-  acceptedGovernance, openingGovernance, policyDeclaration, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeCatalog,
+  acceptedGovernance, openingGovernance, policyDeclaration, requestedGate, bindPolicy, catalogVersions, deserializeModelTarget, freezeRunSpecData, freezeCatalog,
   ForegroundPolicy, claimPolicy, idleWarningRatio, enforceRecordedRules, matchBudgetAuthority, requireRunHeader, runSpecSettings, serializeRunSpecHeader, verifiedPricing,
 } from "./run-spec.js";
 import { acceptPublication, recordedParent, isCurrentWriter, childMembership, hasOpeningData, openingInputIndex, JournalOperationFailure,
@@ -236,14 +236,16 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       const source = parents[index];
       const next = parents[index + 1];
       const header = source?.id === id ? source.header : undefined;
-      const configured = options.defaultGovernance?.policyGate;
+      const offered = options.defaultGovernance?.policyGate;
+      const configured = header?.policyAuthorityRequired && offered && policyDeclaration(offered).policyAuthorityId !== undefined
+        ? requestedGate(offered, undefined, header).gate : undefined;
       const local = header && (!header.policyAuthorityRequired
         ? new DefaultPolicyGate(header)
         : header.policyAuthorityId !== undefined && configured && policyDeclaration(configured).policyAuthorityId === header.policyAuthorityId
           ? configured : undefined);
       let known: ReturnType<typeof parentView> | undefined;
       if (local && source) known = {
-        runId: id, writerEpoch: source.epoch,
+        runId: id, writerEpoch: source.epoch, unattended: header?.unattendedPolicy,
         gate: new ForegroundPolicy(enforceRecordedRules(local, header), next ? lookup(next.id, index + 1) : undefined),
         revoked: tool => source.all || source.revoked.includes(tool),
       };
@@ -259,7 +261,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
   };
   const parentView = (owner: ActiveRunContext | ParkedRunWaiter) => {
     const { runId, policyGate: gate, allToolsRevoked, revokedTools } = owner;
-    return { runId, gate,
+    return { runId, gate, unattended: owner.spec.unattendedPolicy,
       writerEpoch: "commitChannel" in owner ? owner.commitChannel.writerEpoch : owner.writerEpoch,
       revoked: (tool: string) => allToolsRevoked || revokedTools.has(tool),
     };
@@ -1155,18 +1157,22 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       throw new TypeError("A foreground child can only be created by spawnSubRun.");
     }
     const descriptors = privateCall ? [] : frozenTools.map(toolDeclaration);
-    const policy = bindPolicy(frozenSpec, spec.governance?.policyGate ?? options.defaultGovernance?.policyGate);
+    const requested = requestedGate(
+      frozenSpec.governance?.policyGate ?? options.defaultGovernance?.policyGate, frozenSpec.toolVisibilityStrategy?.policyGate,
+    );
+    const policy = bindPolicy(frozenTools, requested.gate);
     const defaultBudget = bindOpeningBudget(spec.governance?.budgetLease ?? options.defaultGovernance?.budgetLease ??
       InMemoryBudgetLease.forRun());
     const history = openingItems(frozenSpec.initialHistoryItems ?? []);
     const accepted = sharedJournal || (!privateCall && frozenSpec.governance)
-      ? acceptedGovernance(policy.baseGate, defaultBudget) : undefined;
+      ? acceptedGovernance(policy.baseGate, defaultBudget, frozenSpec.unattendedPolicy) : undefined;
     // Child identities bind only the explicit child request. The live parent intersection
     // still governs each start and is stored in the accepted header.
     const governance = !childRequest && accepted && frozenSpec.governance
       ? openingGovernance(frozenSpec.governance, accepted) : undefined;
     const persistedSpecForOpen = sharedJournal ? serializeRunSpecHeader(frozenSpec, {
       ...accepted,
+      ...(requested.shared && accepted?.policyAuthorityRequired && { strategySharesPolicy: true }),
       autoGrantStrategyMetaTools: policy.autoGrantStrategyMetaTools,
       toolIdentities: catalogIdentities(frozenTools, descriptors),
     }) : frozenSpec.parentRunId !== undefined || frozenSpec.limits?.deadlineMs !== undefined
@@ -1180,10 +1186,9 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       return {
         ...settings,
         toolVisibility,
-        ...(frozenSpec.toolVisibilityStrategy?.policyGate &&
-          frozenSpec.toolVisibilityStrategy.policyGate !== frozenSpec.governance?.policyGate && {
-            visibilityPolicy: policyDeclaration(frozenSpec.toolVisibilityStrategy.policyGate, true),
-          }),
+        ...(frozenSpec.toolVisibilityStrategy?.policyGate && {
+          visibilityPolicy: policyDeclaration(frozenSpec.toolVisibilityStrategy.policyGate, true),
+        }),
         systemPrompt: settings.systemPrompt ?? "", branchId: settings.branchId ?? "main",
         catalogRev: settings.catalogRev ?? "catalog-rev-1",
         pricingKnown: settings.pricingKnown ?? (settings.pricing !== undefined),
@@ -1446,13 +1451,16 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         const retained = current ?? (waiter?.writerEpoch === snap.writerEpoch ? waiter : undefined);
         const peer = !retained && waiter ? currentPolicy(runId) : undefined;
         const original = retained?.policyGate ?? (peer?.writerEpoch === snap.writerEpoch ? peer.gate : undefined);
-        const suppliedGate = claimOpts?.governance?.policyGate ?? (retained ? undefined : options.defaultGovernance?.policyGate);
+        const suppliedGate = requestedGate(
+          claimOpts?.governance?.policyGate ?? (retained ? undefined : options.defaultGovernance?.policyGate),
+          claimOpts?.toolVisibilityStrategy?.policyGate, snap.persistedSpec,
+        );
         const requestedStrategy = snap.persistedSpec?.toolIdentities && !snap.persistedSpec.toolVisibility ? undefined :
           claimOpts?.toolVisibilityStrategy ?? retained?.spec.toolVisibilityStrategy;
         const candidate = reconnect?.cancelOnly ? undefined :
           claimOpts?.governance?.budgetLease ?? retained?.budgetLease ?? options.defaultGovernance?.budgetLease;
         const binding = matchBudgetAuthority(snap.persistedSpec?.budgetSpec, candidate);
-        const requestedPolicy = claimPolicy(snap.persistedSpec, original, suppliedGate, claimOpts?.toolVisibilityStrategy?.policyGate);
+        const requestedPolicy = claimPolicy(snap.persistedSpec, original, suppliedGate);
         const constraints = requestedPolicy || Object.keys(claimOpts?.limits ?? {}).some(k => k !== "maxInputQueueSize") ? {
           limits, policy: requestedPolicy,
           ...(claimOpts?.limits?.deadlineMs !== undefined && limits.deadlineMs !== undefined
@@ -1556,8 +1564,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         const promotedFact = reconstructed.facts.findLast(f => f.type === "subrun_promoted_to_background");
 
         if (original && promotedFact) ForegroundPolicy.promote(original, promotedFact);
-        const policy = bindPolicy({ ...source, tools: frozenTools,
-          toolVisibilityStrategy: requestedStrategy }, suppliedGate, header, promotedFact?.allowedTools,
+        const policy = bindPolicy(frozenTools, suppliedGate.gate, header, promotedFact?.allowedTools,
           original, retained?.autoGrantStrategyMetaTools);
         const visibility = await restoreVisibility(recordedVisibility(header), requestedStrategy, policy.policyGate);
         const baseSpec = freezeRunSpecData(
