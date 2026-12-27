@@ -1510,13 +1510,8 @@ export class DefaultPolicyGate implements PolicyGate {
   }
 
   revokeTool(toolName?: string): void {
-    if (toolName) {
-      this.revoked.add(toolName);
-    } else {
-      for (const name of this.allowed) {
-        this.revoked.add(name);
-      }
-    }
+    if (!toolName) return this.revokeAll();
+    this.revoked.add(toolName);
     this.revCounter += 1;
   }
 
@@ -1529,38 +1524,18 @@ export class DefaultPolicyGate implements PolicyGate {
 
   authorize(ctx: PolicyAuthorizationContext): PolicyDecision {
     const rev = this.policyRev();
-    if (this.revoked.has(ctx.toolName)) {
-      return {
-        decision: "deny",
-        reason: `Permission revoked for tool "${ctx.toolName}".`,
-        policyRev: rev,
-      };
-    }
-    if (!this.allowed.has(ctx.toolName)) {
-      return ungrantedTool(ctx.toolName, rev);
-    }
-    const terminate = this.terminateAfter.has(ctx.toolName) && ctx.effectClass !== "pure_read";
-    if (this.requireApproval.has(ctx.toolName)) {
-      return {
-        decision: "require_approval",
-        policyRev: rev,
-        ...(terminate ? { terminateAfterCall: true } : {}),
-        ticket: {
-          requestId: `appr-${ctx.callKey}`,
-          toolName: ctx.toolName,
-          toolVersion: ctx.toolVersion,
-          targetResources: ctx.targetResources,
-          effectClass: ctx.effectClass,
-          argsDigest: ctx.argsDigest,
-          deadlineMs: Date.now() + 60_000,
-          requiresCrossRestartDurability: true,
-        },
-      };
-    }
+    if (this.revoked.has(ctx.toolName))
+      return { decision: "deny", reason: 'Permission revoked for tool "' + ctx.toolName + '".', policyRev: rev };
+    if (!this.allowed.has(ctx.toolName)) return ungrantedTool(ctx.toolName, rev);
+    const { toolName, toolVersion, targetResources, effectClass, argsDigest } = ctx;
+    const binding = this.terminateAfter.has(toolName) && effectClass !== "pure_read" ? { terminateAfterCall: true } : {};
+    if (!this.requireApproval.has(toolName)) return { decision: "allow", policyRev: rev, ...binding };
     return {
-      decision: "allow",
-      policyRev: rev,
-      ...(terminate ? { terminateAfterCall: true } : {}),
+      decision: "require_approval", policyRev: rev, ...binding,
+      ticket: {
+        requestId: "appr-" + ctx.callKey, toolName, toolVersion, targetResources, effectClass, argsDigest,
+        deadlineMs: Date.now() + 60_000, requiresCrossRestartDurability: true,
+      },
     };
   }
 

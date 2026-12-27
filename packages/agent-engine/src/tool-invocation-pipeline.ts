@@ -2,7 +2,7 @@ import { JOB_QUERY_LIMIT_MS, type JobInspector } from "./job-actions.js";
 import { resourceKeysWithin } from "./resource-lock.js";
 import { requiresClosedTurn } from "./attempt-actions.js";
 import { beginAtAuthority, dispatchStop, type DispatchFence, type PendingControl, refusal, startBlock } from "./start-admission.js";
-import { readWhileActive } from "./stream-consumer.js";
+import { racePromiseWithAbortSignal, readWhileActive } from "./stream-consumer.js";
 import { boundedSpillPort, finishToolOutput, prepareToolOutput } from "./tool-output.js";
 import { deepCloneAndFreeze, isEffectWriter, JournalOperationFailure, sameEffect } from "./journal-state-reducer.js";
 import { activeToolTimeout, assertToolCapacity, isRunLimit, scheduleDeadline, NON_COOPERATIVE_ABORT_GRACE_MS } from "./run-limits.js";
@@ -20,7 +20,6 @@ import {
   type DurableParkedExternalJobRecord,
   type ForegroundPort,
   type FrozenStepToolSnapshot,
-  type InputPart,
   type NestedBatchItemResult,
   type NestedToolInvocationOutcome,
   type NormalizedResourceKey,
@@ -140,177 +139,87 @@ export function verifyLiveToolIntegrity(input: {
   readonly metaToolNames?: ReadonlySet<string>;
   readonly metaBatchWrapperNames?: ReadonlySet<string>;
 }): LiveToolIntegrityCheckResult {
-  const {
-    toolName,
-    spec,
-    activeStepToolSnapshots,
-    expectedVersion,
-    expectedEffectClass,
-    isNested = false,
-    expectMetaWrapper = false,
-    metaToolNames,
-    metaBatchWrapperNames,
-  } = input;
-  const frozenSnap = input.frozenSnapshot ?? (activeStepToolSnapshots && Object.hasOwn(activeStepToolSnapshots, toolName)
+  const { toolName, spec, activeStepToolSnapshots, expectedVersion, expectedEffectClass,
+    isNested, expectMetaWrapper = false, metaToolNames, metaBatchWrapperNames } = input;
+  const frozen = input.frozenSnapshot ?? (activeStepToolSnapshots && Object.hasOwn(activeStepToolSnapshots, toolName)
     ? activeStepToolSnapshots[toolName] : undefined);
+  const removed = (text: string, status: "error" | "denied"): LiveToolIntegrityCheckResult =>
+    ({ ok: false, status, notStartedReason: "tool_removed", text });
+  const changed = (text: string): LiveToolIntegrityCheckResult =>
+    ({ ok: false, status: "denied", notStartedReason: "tool_changed", text });
 
-  if (
-    (activeStepToolSnapshots !== undefined &&
-      (frozenSnap === undefined || (isNested && frozenSnap.isMetaTool === true))) ||
-    (isNested && metaToolNames?.has(toolName) === true)
-  ) {
-    return {
-      ok: false,
-      status: "error",
-      notStartedReason: "tool_removed",
-      text: isNested
-        ? `Unknown or unavailable nested tool "${toolName}".`
-        : `Unknown tool "${toolName}".`,
-    };
-  }
+  if ((activeStepToolSnapshots !== undefined && (!frozen || isNested && frozen.isMetaTool)) ||
+      (isNested && metaToolNames?.has(toolName)))
+    return removed(isNested ? `Unknown or unavailable nested tool "${toolName}".` : `Unknown tool "${toolName}".`, "error");
+  if (!spec) return input.changedBinding ? changed(`The implementation of "${toolName}" does not match the recorded catalog.`) : removed(`Tool "${toolName}" is not registered on this engine.`, "denied");
 
-  if (!spec) {
-    if (input.changedBinding) return {
-      ok: false, status: "denied", notStartedReason: "tool_changed",
-      text: `The implementation of "${toolName}" does not match the recorded catalog.`,
-    };
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "tool_removed",
-      text: `Tool "${toolName}" is not registered on resumed engine.`,
-    };
-  }
-
-  const liveIsMetaTool = expectMetaWrapper || metaToolNames?.has(toolName) === true;
-  const liveIsMetaWrapper =
-    metaBatchWrapperNames !== undefined
-      ? metaBatchWrapperNames.has(toolName)
-      : spec.isBatchWrapper === true;
-
-  if (expectMetaWrapper && !liveIsMetaWrapper) {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "tool_changed",
-      text: `Tool "${toolName}" changed identity and is no longer a meta batch wrapper; refused pre-dispatch.`,
-    };
-  }
-
-  if (frozenSnap) {
-    const liveFrozen = computeFrozenToolSnapshot(spec, {
-      ...(liveIsMetaTool && (!expectMetaWrapper || frozenSnap.isMetaTool) ? { isMetaTool: true } : {}),
-      ...(liveIsMetaWrapper ? { isMetaWrapper: true } : {}),
+  const wrapper = metaBatchWrapperNames?.has(toolName) ?? spec.isBatchWrapper === true;
+  if (expectMetaWrapper && !wrapper) return changed(`Tool "${toolName}" changed identity and is no longer a meta batch wrapper; refused pre-dispatch.`);
+  if (frozen) {
+    const live = computeFrozenToolSnapshot(spec, {
+      isMetaTool: expectMetaWrapper ? !!frozen.isMetaTool : metaToolNames?.has(toolName),
+      isMetaWrapper: wrapper,
     });
-    const definitionMismatch = canonicalJsonStringify(liveFrozen) !== canonicalJsonStringify(frozenSnap);
-    if (definitionMismatch) {
-      return {
-        ok: false,
-        status: "denied",
-        notStartedReason: "tool_changed",
-        text: `Tool "${toolName}" definition changed from frozen step declaration; refused pre-dispatch.`,
-      };
-    }
-    return { ok: true, spec };
-  }
-
-  if (!expectMetaWrapper && liveIsMetaWrapper) {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "tool_changed",
-      text: `Tool "${toolName}" changed identity to a meta batch wrapper; refused pre-dispatch.`,
-    };
-  }
-  if (expectedVersion !== undefined && spec.version !== expectedVersion) {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "tool_changed",
-      text: `Tool "${toolName}" version changed (expected "${expectedVersion}", actual "${spec.version ?? "unversioned"}"); refused pre-dispatch.`,
-    };
-  }
-  if (
-    expectedEffectClass !== undefined &&
-    toolOperation(spec, input.args).effectClass !== expectedEffectClass
-  ) {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "tool_changed",
-      text: `Tool "${toolName}" effectClass changed before execution.`,
-    };
+    if (canonicalJsonStringify(live) !== canonicalJsonStringify(frozen)) return changed(`Tool "${toolName}" definition changed from frozen step declaration; refused pre-dispatch.`);
+  } else {
+    if (!expectMetaWrapper && wrapper) return changed(`Tool "${toolName}" changed identity to a meta batch wrapper; refused pre-dispatch.`);
+    if (expectedVersion !== undefined && spec.version !== expectedVersion)
+      return changed(`Tool "${toolName}" version changed (expected "${expectedVersion}", actual "${spec.version ?? "unversioned"}"); refused pre-dispatch.`);
+    if (expectedEffectClass !== undefined && toolOperation(spec, input.args).effectClass !== expectedEffectClass)
+      return changed(`Tool "${toolName}" effectClass changed before execution.`);
   }
   return { ok: true, spec };
 }
 
-function checkLiveCatalogSpecUnchanged(
-  frozenSpec: EngineToolSpec,
-  liveSpec: EngineToolSpec | undefined,
-): { readonly ok: true } | { readonly ok: false; readonly reason: string; readonly code: string } {
-  if (!liveSpec) {
-    return {
-      ok: false,
-      code: "tool_removed",
-      reason: `Tool "${frozenSpec.name}" was removed from the live catalog before execution.`,
-    };
-  }
-  if (liveSpec === frozenSpec) return { ok: true };
-  const check = verifyLiveToolIntegrity({
-    toolName: frozenSpec.name, spec: liveSpec, frozenSnapshot: computeFrozenToolSnapshot(frozenSpec),
-  });
-  return check.ok ? { ok: true } : { ok: false, code: check.notStartedReason, reason: check.text };
+function domainBarrier(domain: string) {
+  return ["domain:" + domain + ":*"];
 }
 
-function domainBarrier(conflictDomain: string) {
-  return [`domain:${conflictDomain}:*`];
-}
-
-async function resolveToolTargetResources(
-  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, conflictDomain: string,
-): Promise<readonly NormalizedResourceKey[]> {
-  if (spec.resolveResources) {
-    const resolved = await spec.resolveResources(args);
-    if (resolved.length) return [...new Set(resolved)].sort();
-  }
-  return domainBarrier(conflictDomain);
+function resolveToolTargetResources(
+  spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, domain: string,
+) {
+  if (!spec.resolveResources) return domainBarrier(domain);
+  const keys = spec.resolveResources(args);
+  const normalize = (values: readonly NormalizedResourceKey[]) =>
+    values.length === 1 ? [values[0]!] : values.length ? [...new Set(values)].sort() : domainBarrier(domain);
+  return Array.isArray(keys) ? normalize(keys) : Promise.resolve(keys).then(normalize);
 }
 
 /** A conservative domain is enough to refuse a call. Reads recheck under lock.
  * A failed write lookup cannot authorize an approval, intent or effect. */
-export async function locateToolTarget(
+export function locateToolTarget(
   spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, domain: string,
 ) {
+  const found = (targetResources: readonly NormalizedResourceKey[]) => ({ targetResources, targetError: undefined });
+  const failed = (error: unknown) => ({
+    targetResources: domainBarrier(domain), targetError: error instanceof Error ? error : new Error(String(error)),
+  });
   try {
-    return { targetResources: await resolveToolTargetResources(spec, args, domain) };
-  } catch (error) {
-    return {
-      targetResources: domainBarrier(domain),
-      targetError: error instanceof Error ? error : new Error(String(error)),
-    };
-  }
+    const current = resolveToolTargetResources(spec, args, domain);
+    return current instanceof Promise ? current.then(found, failed) : found(current);
+  } catch (error) { return failed(error); }
 }
 
-async function verifyLockedTarget(
+function verifyLockedTarget(
   spec: EngineToolSpec, args: Readonly<Record<string, unknown>>, domain: string, authorized: readonly NormalizedResourceKey[],
 ) {
-  const current = await resolveToolTargetResources(spec, args, domain);
-  if (!sameNormalizedResourceKeySet(authorized, current))
-    throw new ExecutionStartRefusedError("resource_identity_changed", "denied", "The locked target no longer matches the authorized invocation.");
-  return current;
+  const verify = (current: readonly NormalizedResourceKey[]) => {
+    if (!sameNormalizedResourceKeySet(authorized, current))
+      throw new ExecutionStartRefusedError("resource_identity_changed", "denied", "The locked target no longer matches the authorized invocation.");
+    return current;
+  };
+  const current = resolveToolTargetResources(spec, args, domain);
+  return current instanceof Promise ? current.then(verify) : verify(current);
 }
 
 export function sameNormalizedResourceKeySet(
   a: readonly NormalizedResourceKey[],
   b: readonly NormalizedResourceKey[],
 ): boolean {
-  const setA = new Set(a);
-  const setB = new Set(b);
-  if (setA.size !== setB.size) return false;
-  for (const key of setA) {
-    if (!setB.has(key)) return false;
-  }
-  return true;
+  if (a.length === 1 && b.length === 1) return a[0] === b[0];
+  const keys = new Set(a);
+  for (const key of new Set(b)) if (!keys.delete(key)) return false;
+  return !keys.size;
 }
 
 /** A job number belongs to its original implementation. Rebinding a catalog
@@ -432,16 +341,13 @@ export async function finishInterruptedJob(
   return { settlement, stopped };
 }
 
-export function isApprovalTicketExpired(
-  ticket: ApprovalTicketSpec | undefined,
-  nowMs = Date.now(),
-): boolean {
-  return (
-    ticket !== undefined &&
-    Number.isFinite(ticket.deadlineMs) &&
-    ticket.deadlineMs > 0 &&
-    nowMs >= ticket.deadlineMs
-  );
+function approvalDeadline(ticket?: ApprovalTicketSpec) {
+  return ticket && ticket.deadlineMs > 0 && Number.isFinite(ticket.deadlineMs) ? ticket.deadlineMs : undefined;
+}
+
+export function isApprovalTicketExpired(ticket: ApprovalTicketSpec | undefined, nowMs = Date.now()) {
+  const deadline = approvalDeadline(ticket);
+  return deadline !== undefined && nowMs >= deadline;
 }
 
 /** An inspector promises to identify the version, including a missing file.
@@ -479,21 +385,10 @@ function tightenEffectiveApprovalTicket(
   fresh?: ApprovalTicketSpec,
 ): ApprovalTicketSpec {
   if (!fresh) return approved;
-  const approvedHasDeadline = Number.isFinite(approved.deadlineMs) && approved.deadlineMs > 0;
-  const freshHasDeadline = Number.isFinite(fresh.deadlineMs) && fresh.deadlineMs > 0;
-  const effectiveDeadlineMs =
-    approvedHasDeadline && freshHasDeadline
-      ? Math.min(approved.deadlineMs, fresh.deadlineMs)
-      : freshHasDeadline
-        ? fresh.deadlineMs
-        : approved.deadlineMs;
+  const effectiveDeadlineMs = (approvalDeadline(fresh) ?? Infinity) < (approvalDeadline(approved) ?? Infinity)
+    ? fresh.deadlineMs : approved.deadlineMs;
   const effectiveVersion = fresh.expectedResourceVersion ?? approved.expectedResourceVersion;
-  if (
-    effectiveDeadlineMs === approved.deadlineMs &&
-    effectiveVersion === approved.expectedResourceVersion
-  ) {
-    return approved;
-  }
+  if (effectiveDeadlineMs === approved.deadlineMs && effectiveVersion === approved.expectedResourceVersion) return approved;
   return {
     ...approved,
     deadlineMs: effectiveDeadlineMs,
@@ -507,46 +402,35 @@ function isApprovalTicketCoveringFreshTicket(
   isDurableJournal: boolean,
   nowMs = Date.now(),
 ): boolean {
-  if (isApprovalTicketExpired(approved, nowMs) || isApprovalTicketExpired(fresh, nowMs)) {
-    return false;
-  }
-  if (!isDurableJournal && fresh.requiresCrossRestartDurability !== false) {
-    return false;
-  }
-  return coversApprovalScope(approved, fresh);
+  return !isApprovalTicketExpired(approved, nowMs) && !isApprovalTicketExpired(fresh, nowMs) &&
+    (isDurableJournal || fresh.requiresCrossRestartDurability === false) && coversApprovalScope(approved, fresh);
 }
 
 export function coversApprovalScope(approved: ApprovalTicketSpec, fresh: ApprovalTicketSpec): boolean {
-  if (fresh.toolName !== approved.toolName) return false;
-  if (fresh.toolVersion !== undefined && fresh.toolVersion !== approved.toolVersion) {
-    return false;
-  }
-  if (fresh.effectClass !== approved.effectClass) return false;
-  if (fresh.subject !== undefined && fresh.subject !== approved.subject) return false;
-  if (fresh.argsDigest !== approved.argsDigest) return false;
-  if (!sameNormalizedResourceKeySet(approved.targetResources, fresh.targetResources)) {
-    return false;
-  }
-  if (
-    fresh.expectedResourceVersion !== undefined &&
-    fresh.expectedResourceVersion !== approved.expectedResourceVersion
-  ) {
-    return false;
-  }
-  return true;
+  return fresh.toolName === approved.toolName && fresh.effectClass === approved.effectClass &&
+    fresh.argsDigest === approved.argsDigest && (fresh.subject === undefined || fresh.subject === approved.subject) &&
+    (fresh.toolVersion === undefined || fresh.toolVersion === approved.toolVersion) &&
+    (fresh.expectedResourceVersion === undefined || fresh.expectedResourceVersion === approved.expectedResourceVersion) &&
+    sameNormalizedResourceKeySet(approved.targetResources, fresh.targetResources);
 }
 
 // Only the leaf that repeats authorize() can mark an approval as reusable.
 // Wrappers may implement reauthorizeOnAcquire even when their leaves do not.
 const repeatedAuthorization = Symbol("repeatedAuthorization");
-// Composition gates already recheck each authority they wrap.
+// A recheck covers only the decision methods it was composed with.
 export const composedPolicy = Symbol("composedPolicy");
 
+export function composed(gate: PolicyGate) {
+  return { ...gate, [composedPolicy]: gate };
+}
+
 export async function recheckPolicy(
-  gate: PolicyGate,
+  gate: PolicyGate & { [composedPolicy]?: PolicyGate },
   ctx: PolicyAuthorizationContext & { readonly approvedRequestId?: string },
 ): Promise<PolicyDecision> {
-  if (composedPolicy in gate && gate.reauthorizeOnAcquire) return gate.reauthorizeOnAcquire(ctx);
+  const original = gate[composedPolicy];
+  if (gate.reauthorizeOnAcquire && original?.authorize === gate.authorize &&
+      original.reauthorizeOnAcquire === gate.reauthorizeOnAcquire) return gate.reauthorizeOnAcquire(ctx);
   const { approvedRequestId: _id, ...authorization } = ctx;
   const current = await gate.authorize(authorization);
   if (current.decision === "deny") return current;
@@ -586,159 +470,6 @@ export function intersectPolicyDecisions(
   return { ...request, ticket, policyRev, ...binding };
 }
 
-export async function revalidateEditedApprovalArgs(input: {
-  readonly attempt?: PolicyAuthorizationContext["attempt"];
-  readonly signal: AbortSignal;
-  readonly runId: string;
-  readonly callKey: string;
-  readonly writerEpoch: number;
-  readonly spec: EngineToolSpec;
-  readonly editedArgs: Readonly<Record<string, unknown>>;
-  readonly conflictDomain: string;
-  readonly effectClass: ToolEffectClass;
-  readonly policyGate: PolicyGate;
-  readonly approvedTicket?: ApprovalTicketSpec;
-  readonly isDurableJournal?: boolean;
-  readonly previousTargetResources?: readonly NormalizedResourceKey[];
-  readonly previousExpectedResourceVersion?: string;
-}): Promise<
-  | { readonly targetError: Error }
-  | {
-      readonly ok: true;
-      readonly args: Readonly<Record<string, unknown>>;
-      readonly argsDigest: string;
-      readonly targetResources: readonly NormalizedResourceKey[];
-      readonly terminateAfterCall: boolean;
-      readonly expectedResourceVersion?: string;
-      readonly refreshedApprovedTicket?: ApprovalTicketSpec;
-    }
-  | {
-      readonly ok: false;
-      readonly status: "error" | "denied";
-      readonly notStartedReason:
-        | "resource_version_changed"
-        | "edited_args_schema_invalid"
-        | "policy_gate_error"
-        | "edited_args_policy_denied";
-      readonly text: string;
-    }
-> {
-  const validated = validateToolArgsObject(input.editedArgs, input.spec.schema);
-  if (!validated.ok || !validated.value) {
-    return {
-      ok: false,
-      status: "error",
-      notStartedReason: "edited_args_schema_invalid",
-      text: validated.error ?? "Edited approval arguments failed JSON Schema validation.",
-    };
-  }
-  const newArgs = validated.value;
-  if (toolOperation(input.spec, newArgs).effectClass !== input.effectClass) return {
-    ok: false, status: "denied", notStartedReason: "edited_args_policy_denied",
-    text: "The edited operation requires a different effect authorization.",
-  };
-  const newArgsDigest = computeArgsDigest(newArgs);
-  const { targetResources: newTargetResources, targetError } = await locateToolTarget(input.spec, newArgs, input.conflictDomain);
-  if (targetError) return { targetError };
-
-  let nextExpectedVersion: string | undefined;
-  input.signal.throwIfAborted();
-  if (
-    input.previousExpectedResourceVersion !== undefined &&
-    input.previousTargetResources !== undefined &&
-    sameNormalizedResourceKeySet(input.previousTargetResources, newTargetResources)
-  ) {
-    nextExpectedVersion = input.previousExpectedResourceVersion;
-  } else if (input.spec.inspectResourceVersion || input.previousExpectedResourceVersion !== undefined) {
-    const version = await inspectedVersion(input.spec, newArgs);
-    if (version === undefined || (version === null && input.previousExpectedResourceVersion !== undefined))
-      return unreadableVersion;
-    nextExpectedVersion = version ?? undefined;
-  }
-
-  let decision: PolicyDecision;
-  input.signal.throwIfAborted();
-  try {
-    decision = await input.policyGate.authorize({
-      attempt: input.attempt,
-      runId: input.runId,
-      callKey: input.callKey,
-      toolName: input.spec.name,
-      toolVersion: input.spec.version,
-      effectClass: input.effectClass,
-      conflictDomain: input.conflictDomain,
-      targetResources: newTargetResources,
-      args: newArgs,
-      argsDigest: newArgsDigest,
-      writerEpoch: input.writerEpoch,
-      ...(nextExpectedVersion !== undefined
-        ? { expectedResourceVersion: nextExpectedVersion }
-        : {}),
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "policy_gate_error",
-      text: `Policy re-check on edited approval args failed: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  let candidateRefreshedTicket: ApprovalTicketSpec | undefined;
-  if (input.approvedTicket) {
-    const { expectedResourceVersion: _oldVersion, ...restTicket } = input.approvedTicket;
-    candidateRefreshedTicket = {
-      ...restTicket,
-      argsDigest: newArgsDigest,
-      targetResources: newTargetResources,
-      ...(nextExpectedVersion !== undefined
-        ? { expectedResourceVersion: nextExpectedVersion }
-        : {}),
-    };
-  }
-
-  let refreshedApprovedTicket = candidateRefreshedTicket;
-  if (decision.decision === "deny") {
-    return {
-      ok: false,
-      status: "denied",
-      notStartedReason: "edited_args_policy_denied",
-      text: `Edited approval arguments denied by policy: ${decision.reason}`,
-    };
-  }
-  if (decision.decision === "require_approval") {
-    if (
-      !candidateRefreshedTicket ||
-      !isApprovalTicketCoveringFreshTicket(
-        candidateRefreshedTicket,
-        decision.ticket,
-        input.isDurableJournal ?? true,
-      )
-    ) {
-      return {
-        ok: false,
-        status: "denied",
-        notStartedReason: "edited_args_policy_denied",
-        text: `Edited approval arguments require fresh approval (${decision.ticket.requestId}); refused fail-closed.`,
-      };
-    }
-    refreshedApprovedTicket = tightenEffectiveApprovalTicket(
-      candidateRefreshedTicket,
-      decision.ticket,
-    );
-    nextExpectedVersion = refreshedApprovedTicket.expectedResourceVersion ?? nextExpectedVersion;
-  }
-
-  return {
-    ok: true,
-    args: newArgs,
-    argsDigest: newArgsDigest,
-    targetResources: newTargetResources,
-    terminateAfterCall: decision.terminateAfterCall === true && input.effectClass !== "pure_read",
-    ...(nextExpectedVersion !== undefined ? { expectedResourceVersion: nextExpectedVersion } : {}),
-    ...(refreshedApprovedTicket ? { refreshedApprovedTicket } : {}),
-  };
-}
-
 export type PostAcquirePolicyEvaluation =
   | {
       readonly ok: true;
@@ -761,22 +492,11 @@ export type PostAcquirePolicyEvaluation =
       readonly text: string;
     };
 
-export async function evaluatePostAcquirePolicy(input: {
-  readonly attempt?: PolicyAuthorizationContext["attempt"];
+export async function evaluatePostAcquirePolicy(input: Omit<PolicyAuthorizationContext, "modelCharges"> & {
   readonly approvedTicket?: ApprovalTicketSpec;
   readonly isDurableJournal: boolean;
   readonly getNowMs?: () => number;
-  readonly runId: string;
-  readonly callKey: string;
-  readonly writerEpoch: number;
-  readonly toolName: string;
-  readonly toolVersion?: string;
-  readonly effectClass: ToolEffectClass;
-  readonly conflictDomain: string;
-  readonly targetResources: readonly NormalizedResourceKey[];
-  readonly args: Readonly<Record<string, unknown>>;
-  readonly argsDigest: string;
-  readonly expectedResourceVersion?: string;
+
   readonly priorTerminateAfterCall: boolean;
   readonly policyGate: PolicyGate;
 }): Promise<PostAcquirePolicyEvaluation> {
@@ -843,48 +563,26 @@ export async function verifyExpectedResourceVersionPrecondition(
       readonly text: string;
     }
 > {
-  const explicitArgExpectedVersion =
-    typeof args["expectedResourceVersion"] === "string" &&
-    args["expectedResourceVersion"].length > 0
-      ? args["expectedResourceVersion"]
-      : undefined;
-  if (explicitArgExpectedVersion && expectedResourceVersion && explicitArgExpectedVersion !== expectedResourceVersion)
+  const version = args["expectedResourceVersion"];
+  const explicit = typeof version === "string" && version.length ? version : undefined;
+  if (explicit && expectedResourceVersion && explicit !== expectedResourceVersion)
     return { ...unreadableVersion, text: "The requested target version differs from the approved version." };
-  const effectiveCasPrecondition = expectedResourceVersion ?? explicitArgExpectedVersion;
-  if (effectiveCasPrecondition === undefined) {
-    return { ok: true };
-  }
+  const effectiveCasPrecondition = expectedResourceVersion ?? explicit;
+  if (effectiveCasPrecondition === undefined) return { ok: true };
   if (effectClass !== "pure_read") {
-    if (spec.supportsCasPrecondition !== true) {
-      return {
-        ok: false,
-        status: "denied",
-        notStartedReason: "cas_precondition_unsupported",
-        text: `Tool "${spec.name}" lacks CAS/exclusive precondition capability for expectedResourceVersion="${effectiveCasPrecondition}"; refused before dispatch.`,
-      };
-    }
+    const unsupported = (text: string) => ({
+      ok: false, status: "denied", notStartedReason: "cas_precondition_unsupported", text,
+    } as const);
+    if (spec.supportsCasPrecondition !== true) return unsupported(
+      `Tool "${spec.name}" lacks CAS/exclusive precondition capability for expectedResourceVersion="${effectiveCasPrecondition}"; refused before dispatch.`);
     if (spec.canEnforceCasPrecondition) {
       try {
         const cap = await spec.canEnforceCasPrecondition(args, effectiveCasPrecondition);
-        const supported = typeof cap === "boolean" ? cap : cap.supported;
-        const reason = typeof cap === "object" && cap !== null ? cap.reason : undefined;
-        if (!supported) {
-          return {
-            ok: false,
-            status: "denied",
-            notStartedReason: "cas_precondition_unsupported",
-            text:
-              reason ??
-              `Tool "${spec.name}" cannot enforce CAS/exclusive precondition expectedResourceVersion="${effectiveCasPrecondition}" for target; refused before dispatch with zero side effects.`,
-          };
-        }
+        if (!(typeof cap === "boolean" ? cap : cap.supported))
+          return unsupported((typeof cap === "object" ? cap.reason : undefined) ??
+            `Tool "${spec.name}" cannot enforce CAS/exclusive precondition expectedResourceVersion="${effectiveCasPrecondition}" for target; refused before dispatch with zero side effects.`);
       } catch (err) {
-        return {
-          ok: false,
-          status: "denied",
-          notStartedReason: "cas_precondition_unsupported",
-          text: `CAS capability check failed for "${spec.name}": ${err instanceof Error ? err.message : String(err)}`,
-        };
+        return unsupported(`CAS capability check failed for "${spec.name}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -919,7 +617,7 @@ export interface ToolStartControl extends Partial<PendingControl> {
   readonly getDeadlineAtMs?: () => number | undefined;
   readonly admitStart?: AdmitStart;
   readonly isDurableJournal: boolean;
-  readonly policyGate: PolicyGate & { [resolveAuthority]?: () => AuthorityView; [composedPolicy]?: true };
+  readonly policyGate: PolicyGate & { [resolveAuthority]?: () => AuthorityView; [composedPolicy]?: PolicyGate };
   readonly isDispatchFenced?: () => DispatchFence;
   readonly isToolRevoked?: (name: string) => boolean;
   readonly onRevocation?: (check: () => void) => () => void;
@@ -960,6 +658,15 @@ export function withdrawnStart(
     text: "Only independent reads can proceed while a preceding effect is uncertain.",
   };
   if (control.isToolRevoked?.(toolName)) return startBlock("permission_revoked");
+  if (control.policyGate.denyStart && control.attemptView) {
+    try {
+      const attempt = control.attemptView();
+      const text = attempt && control.policyGate.denyStart(toolName, attempt);
+      if (text !== undefined) return { blocked: true, status: "denied", notStartedReason: "policy_denied", text };
+    } catch {
+      return { blocked: true, status: "denied", notStartedReason: "policy_gate_error", text: "Cannot verify current permission." };
+    }
+  }
 }
 
 function evaluateToolStart(
@@ -997,8 +704,11 @@ function evaluateToolStart(
     text: "Required external governance or budget authority is unavailable.",
   };
   if (!scope.isMetaTool && control.getLiveToolSpec) {
-    const check = checkLiveCatalogSpecUnchanged(spec, control.getLiveToolSpec(toolName));
-    if (!check.ok) return { blocked: true, status: "denied", notStartedReason: check.code, text: check.reason };
+    const live = control.getLiveToolSpec(toolName);
+    if (live !== spec) {
+      const check = verifyLiveToolIntegrity({ toolName, spec: live, frozenSnapshot: computeFrozenToolSnapshot(spec) });
+      if (!check.ok) return { blocked: true, status: "denied", notStartedReason: check.notStartedReason, text: check.text };
+    }
   }
   if (ticket && isApprovalTicketExpired(ticket, control.getNowMs?.())) return startBlock("approval_expired");
   if (isMutation && control.isHardBudgetExceeded?.()) return startBlock("budget_exceeded");
@@ -1063,16 +773,9 @@ export function applyCallTerminateBinding(
   settlement: ToolSettlementItem,
   boundTerminateAfterCall: boolean,
 ): ToolSettlementItem {
-  if (!boundTerminateAfterCall) {
-    return settlement;
-  }
   const callFailed = settlement.status !== "ok";
-  if (
-    settlement.triggeredTerminateAfterCall === true &&
-    (!callFailed || settlement.terminateCallFailed === true)
-  ) {
+  if (!boundTerminateAfterCall || (settlement.triggeredTerminateAfterCall && (!callFailed || settlement.terminateCallFailed)))
     return settlement;
-  }
   return {
     ...settlement,
     triggeredTerminateAfterCall: true,
@@ -1162,7 +865,7 @@ export function toolAdmission(
       decision = await readWhileActive(signal, () => control.policyGate.authorize({
         runId: call.runId, callKey: call.callKey, writerEpoch: call.writerEpoch,
         args: call.args, argsDigest: call.argsDigest, conflictDomain: call.conflictDomain, targetResources: call.targetResources,
-        attempt: control.attemptView?.(), toolName: spec.name, toolVersion: spec.version, effectClass: scope.effectClass ?? spec.effectClass ?? "external",
+        abortSignal: signal, attempt: control.attemptView?.(), toolName: spec.name, toolVersion: spec.version, effectClass: scope.effectClass ?? spec.effectClass ?? "external",
         ...(call.expectedResourceVersion !== undefined && { expectedResourceVersion: call.expectedResourceVersion }),
       }));
     } catch (err) {
@@ -1181,6 +884,40 @@ export function toolAdmission(
         text: "The original approval does not cover the requested effect." };
     }
     return { blocked: false, authorization: decision };
+  }
+
+  // An edit changes the approved arguments, never the effect class, subject or lifetime.
+  // Use the same live admission before and after authorization as the original request.
+  async function edit(call: Parameters<typeof prepare>[0], edited: PolicyAuthorizationContext["args"], approved: ApprovalTicketSpec):
+    Promise<{ targetError: Error } | Parameters<typeof refusedFields>[0] |
+      { args: typeof edited; ticket: ApprovalTicketSpec; terminateAfterCall: boolean }> {
+    const { value: args, error } = validateToolArgsObject(edited, spec.schema);
+    if (!args) return { status: "error", notStartedReason: "edited_args_schema_invalid",
+      text: error ?? "Edited approval arguments failed JSON Schema validation." } as const;
+    const denied = (text: string) => ({ status: "denied", notStartedReason: "edited_args_policy_denied", text } as const);
+    if (toolOperation(spec, args).effectClass !== approved.effectClass)
+      return denied("The edited operation requires a different effect authorization.");
+    const { targetResources, targetError } = await locateToolTarget(spec, args, call.conflictDomain);
+    if (targetError) return { targetError };
+    signal.throwIfAborted();
+    const { expectedResourceVersion: prior, ...terms } = approved;
+    let version = prior;
+    if (prior === undefined || !sameNormalizedResourceKeySet(approved.targetResources, targetResources)) {
+      if (spec.inspectResourceVersion || prior !== undefined) {
+        const current = await inspectedVersion(spec, args);
+        if (current === undefined || (current === null && prior !== undefined)) return unreadableVersion;
+        version = current ?? undefined;
+      }
+    }
+    const binding = { argsDigest: computeArgsDigest(args), targetResources,
+      ...(version !== undefined && { expectedResourceVersion: version }) };
+    const ticket = { ...terms, ...binding };
+    const grant = await prepare({ ...call, args, ...binding }, { approvedTicket: ticket });
+    if (grant.blocked) return grant.notStartedReason === "policy_denied" || grant.notStartedReason === "reauthorization_requires_approval"
+      ? denied(grant.text) : grant;
+    const decision = grant.authorization;
+    return { args, ticket: decision.decision === "require_approval" ? tightenEffectiveApprovalTicket(ticket, decision.ticket) : ticket,
+      terminateAfterCall: ticket.effectClass !== "pure_read" && decision.terminateAfterCall === true };
   }
 
   function refuse(block: Omit<StartBlock, "blocked">): never {
@@ -1218,21 +955,27 @@ export function toolAdmission(
     };
     const checkTarget = async (active: AbortSignal) => {
       await ready(active);
-      if (spec.resolveResources || ticket) {
-        await read(() => verifyLockedTarget(spec, args, conflictDomain, targetResources), active);
-        await ready(active);
-      }
+      if (!spec.resolveResources && !ticket) return;
+      if (active.aborted) interrupted();
+      const target = verifyLockedTarget(spec, args, conflictDomain, targetResources);
+      if (target instanceof Promise && (await racePromiseWithAbortSignal(target, active)).aborted) interrupted();
+      await ready(active);
     };
     const checkVersion = async (decision: AcquiredApproval, active: AbortSignal) => {
+      if (decision.expectedResourceVersion === undefined && args["expectedResourceVersion"] === undefined) return;
       const cas = await read(() => verifyExpectedResourceVersionPrecondition(
         spec, effectClass, args, decision.expectedResourceVersion, active,
       ), active);
       if (!cas.ok) refuse(cas);
+      await ready(active);
     };
     // Retry only the checks preceding the first invocation. An intent that
     // has already committed retains its permit and cannot be committed twice.
     let committed: AcquiredApproval | undefined;
-    const stale = new ExecutionStartRefusedError("parent_authority_unavailable", "denied", "Authorization changed before execution.");
+    let stale: ExecutionStartRefusedError | undefined;
+    const changedAuthority = () => stale ??= new ExecutionStartRefusedError(
+      "parent_authority_unavailable", "denied", "Authorization changed before execution.",
+    );
     for (let pass = 0; pass < 8; pass++) {
       await checkTarget(signal);
       const view = control.policyGate[resolveAuthority]?.();
@@ -1240,7 +983,7 @@ export function toolAdmission(
       const revision = gate.policyRev?.();
       const changed = () => view?.current() === false || revision !== gate.policyRev?.();
       const decision = await read(() => evaluatePostAcquirePolicy({
-        attempt: control.attemptView?.(),
+        abortSignal: signal, attempt: control.attemptView?.(),
         approvedTicket: ticket, isDurableJournal: control.isDurableJournal, getNowMs: control.getNowMs,
         runId, callKey, writerEpoch, toolName: spec.name, toolVersion: spec.version,
         effectClass, conflictDomain, targetResources, args, argsDigest, expectedResourceVersion,
@@ -1255,7 +998,6 @@ export function toolAdmission(
       scope.limitApproval?.(ticket);
       await ready();
       await checkVersion(decision, signal);
-      await ready();
       if (changed()) continue;
       if (!committed) {
         if (await commit?.(decision, () => check(ticket).blocked) === false) interrupted();
@@ -1274,7 +1016,7 @@ export function toolAdmission(
       }), active, () => {
         const gate = check(ticket);
         if (gate.blocked) refuse(gate);
-        if (changed()) throw stale;
+        if (changed()) throw changedAuthority();
         entered = true;
         return begin();
       }, control.isCancelPending, async () => {
@@ -1289,16 +1031,17 @@ export function toolAdmission(
           ...(parent && { invokeNestedToolWithPark: (name, args, signal, _index, _remaining, _prior, declared, finalLeaf) =>
             parent.invoke(name, args, signal, execution.dataLease, declared, finalLeaf) }),
         }, enter));
-        return await (parent ? started.finally(() => parent.drain()) : started);
+        try { return await started; }
+        finally { if (parent) await parent.drain(); }
       } catch (error) {
         if (!(error instanceof ExecutionStartRefusedError)) throw error;
         if (error.reason === cancelled.notStartedReason) interrupted();
-        if (entered || error.reason !== stale.reason || (error !== stale && !changed())) throw error;
+        if (entered || error.reason !== "parent_authority_unavailable" || (error !== stale && !changed())) throw error;
       }
     }
-    throw stale;
+    throw changedAuthority();
   };
-  return { wait, prepare, start };
+  return { wait, prepare, edit, start };
 }
 
 function nestedSettlement(outcome: NestedToolInvocationOutcome): ToolSettlementItem {
@@ -1403,22 +1146,11 @@ function createBatchScope(
   };
   function track<T>(start: () => Promise<T>): Promise<T> {
     if (closed) throw new Error("The wrapper has already returned.");
+    const operation = start();
     pendingHooks++;
-    try {
-      const operation = start();
-      void operation.then(
-        () => {
-          pendingHooks--;
-        },
-        () => {
-          pendingHooks--;
-        },
-      );
-      return operation;
-    } catch (error) {
-      pendingHooks--;
-      throw error;
-    }
+    const completed = () => { pendingHooks--; };
+    void operation.then(completed, completed);
+    return operation;
   }
   return {
     hooks: {
@@ -1553,9 +1285,10 @@ async function executeBoundedNow(input: BoundedExecutionInput, enter: EnterTool)
       let entered = false;
       try {
         const active = childSignal();
-        if (spec.resolveResources && targetResources)
-          await readWhileActive(active, () =>
-            verifyLockedTarget(spec, args, spec.conflictDomain ?? "*", targetResources));
+        if (!active.aborted && spec.resolveResources && targetResources) {
+          const current = verifyLockedTarget(spec, args, spec.conflictDomain ?? "*", targetResources);
+          if (current instanceof Promise) await racePromiseWithAbortSignal(current, active);
+        }
         return await enter(active, () => {
           if (Date.now() >= deadline) throw new ExecutionStartRefusedError("tool_timeout", "cancelled", "Tool timed out before entry.");
           entered = true;
@@ -1799,65 +1532,20 @@ export function toNestedBatchItemResult(
   };
 }
 
-export function applyUncertainOverridesToBatchResults(
-  results: readonly NestedBatchItemResult[],
-  uncertainOverrides?: ReadonlyMap<number, string>,
-): readonly NestedBatchItemResult[] {
-  if (!uncertainOverrides || uncertainOverrides.size === 0) {
-    return results;
-  }
-  let changed = false;
-  const next = results.map((item, idx) => {
-    const reason = uncertainOverrides.get(idx);
-    if (reason !== undefined && item.status === "ok") {
-      changed = true;
-      return {
-        ...item,
-        status: "uncertain",
-        output: reason,
-      };
-    }
-    return item;
-  });
-  return changed ? next : results;
-}
-
-export function summarizeNestedBatchResults(results: readonly NestedBatchItemResult[], wrapperError?: string): {
-  readonly hasUncertain: boolean;
-  readonly hasError: boolean;
-  readonly content: readonly InputPart[];
-} {
-  const hasUncertain = results.some((r) => r.status === "uncertain");
-  const hasError = results.some(
-    (r) =>
-      r.status === "error" ||
-      r.status === "denied" ||
-      (r.status === "cancelled" && r.notStartedReason !== "terminated_by_peer_call"),
-  );
-  return {
-    hasUncertain,
-    hasError,
-    content: [{ type: "text", text: JSON.stringify({ results, ...(wrapperError !== undefined ? {error:wrapperError} : {}) }) }],
-  };
-}
-
-export function buildNestedBatchWrapperSettlement(input: {
-  readonly seq: number;
-  readonly callKey: string;
-  readonly providerCallId: string;
-  readonly batchToolName: string;
+interface BatchResult {
   readonly results: readonly NestedBatchItemResult[];
   readonly wrapperTerminateAfterCall?: boolean;
   readonly leafTriggeredTerminate?: boolean;
   readonly leafTerminateFailed?: boolean;
   readonly forceFailedStatus?: boolean;
   readonly wrapperError?: string;
-}): {
-  readonly settlement: ToolSettlementItem;
-  readonly terminateTriggered: boolean;
-  readonly terminateFailed: boolean;
-} {
-  const { hasUncertain, hasError, content } = summarizeNestedBatchResults(input.results,input.wrapperError);
+}
+
+export function nestedBatchFields(input: BatchResult) {
+  const { results, wrapperError } = input;
+  const hasUncertain = results.some(item => item.status === "uncertain");
+  const hasError = results.some(item => item.status === "error" || item.status === "denied" ||
+    (item.status === "cancelled" && item.notStartedReason !== "terminated_by_peer_call"));
   const isErr = input.forceFailedStatus === true || input.wrapperError !== undefined || hasUncertain || hasError;
   const terminateTriggered =
     input.wrapperTerminateAfterCall === true || input.leafTriggeredTerminate === true;
@@ -1867,24 +1555,22 @@ export function buildNestedBatchWrapperSettlement(input: {
       (input.wrapperTerminateAfterCall === true && isErr));
 
   return {
-    terminateTriggered,
-    terminateFailed,
-    settlement: {
-      kind: "tool_settlement",
-      seq: input.seq,
-      callKey: input.callKey,
-      providerCallId: input.providerCallId,
-      toolName: input.batchToolName,
-      status: hasUncertain ? "uncertain" : isErr ? "error" : "ok",
-      isMetaWrapper: true,
-      ...(terminateTriggered
-        ? {
-            triggeredTerminateAfterCall: true,
-            ...(terminateFailed ? { terminateCallFailed: true } : {}),
-          }
-        : {}),
-      content,
-      isError: isErr,
-    },
-  };
+    status: hasUncertain ? "uncertain" : isErr ? "error" : "ok",
+    isMetaWrapper: true,
+    ...(terminateTriggered && { triggeredTerminateAfterCall: true, ...(terminateFailed && { terminateCallFailed: true }) }),
+    content: [{ type: "text", text: JSON.stringify({ results, error: wrapperError }) }],
+    isError: isErr,
+  } as const;
+}
+
+export function buildNestedBatchWrapperSettlement(input: BatchResult & {
+  readonly seq: number;
+  readonly callKey: string;
+  readonly providerCallId: string;
+  readonly batchToolName: string;
+}): { readonly settlement: ToolSettlementItem } {
+  return { settlement: {
+    kind: "tool_settlement", seq: input.seq, callKey: input.callKey, providerCallId: input.providerCallId,
+    toolName: input.batchToolName, ...nestedBatchFields(input),
+  } };
 }

@@ -265,7 +265,8 @@ export function* admitExecutionStart(
       // The attempt owns the binding. A later registration with the same
       // name neither revokes this helper nor inherits its local grant.
       const implicit = id === request.runId && request.strategyTool && header?.autoGrantStrategyMetaTools;
-      if (!implicit && header?.allowedTools && !header.allowedTools.includes(request.toolName))
+      if (header?.deniedTools?.includes(request.toolName) ||
+          (!implicit && header?.allowedTools && !header.allowedTools.includes(request.toolName)))
         throw refusal(startBlock("permission_revoked"));
       if (id !== request.runId && (header?.policyAuthorityRequired ||
           header?.approvalRequiredTools?.includes(request.toolName) || header?.terminateAfterTools?.includes(request.toolName)) &&

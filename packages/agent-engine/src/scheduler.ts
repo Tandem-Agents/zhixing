@@ -22,6 +22,7 @@ import {
   type NestedBatchPlan,
   type NestedToolInvocationOutcome,
   type NormalizedResourceKey,
+  type ToolAttemptView,
   type ToolCallItem,
   type ToolEffectClass,
   type ToolExecutionOutcome,
@@ -43,11 +44,10 @@ import {
 import {
   applyCallTerminateBinding,
   coversApprovalScope,
-  applyUncertainOverridesToBatchResults,
   interruptedForeground,
   readForeground,
   bindInspectedResourceVersionToTicket,
-  buildNestedBatchWrapperSettlement,
+  buildNestedBatchWrapperSettlement, nestedBatchFields,
   dispatchApproval,
   type DispatchInfo,
   computeFrozenToolSnapshot,
@@ -61,7 +61,6 @@ import {
   verifyLiveToolIntegrity,
   computeArgsDigest, queryEffect, finishInterruptedJob,
   extractSettlementText, locateToolTarget, ownerSerializes,
-  revalidateEditedApprovalArgs,
   sha256Hex,
 } from "./tool-invocation-pipeline.js";
 import { deepCloneAndFreeze, deepFreezeInPlace, isEffectWriter, JournalOperationFailure } from "./journal-state-reducer.js";
@@ -105,7 +104,7 @@ export class StepEffects {
       isHardBudgetExceeded: () => this.hardBudgetExceeded ||= external.isHardBudgetExceeded?.() === true,
     };
   }
-  private readonly waiting = new Set<() => void>();
+  private readonly waiting = new Set<(approvalOnly?: boolean) => void>();
   private readonly active = new Map<string, AbortController>();
   private unknown?: Map<string, Position & { targets: readonly NormalizedResourceKey[] }>;
 
@@ -116,7 +115,7 @@ export class StepEffects {
     this.terminating = true;
     this.terminateFailed ||= settlement.terminateCallFailed === true ||
       (!settlement.isMetaWrapper && settlement.status !== "ok");
-    for (const check of this.waiting) check();
+    this.recheck();
     // The caller still needs the terminating leaf's result to settle its own call.
     for (const [key, controller] of this.active) {
       if (key !== settlement.callKey && key !== settlement.nested?.parentCallKey)
@@ -132,7 +131,7 @@ export class StepEffects {
   unconfirmed({ sourceIndex, nested }: Position, effect: Pick<UnconfirmedEffectRecord, "callKey" | "targetResources">): void {
     const { callKey, targetResources: targets } = effect;
     (this.unknown ??= new Map()).set(callKey, { sourceIndex, nested, targets: targets.length ? targets : ["domain:*:*"] });
-    for (const check of this.waiting) check();
+    this.recheck();
   }
 
   /** Resource lookup can use the tool limit. Queueing, authorization and journal I/O
@@ -153,7 +152,9 @@ export class StepEffects {
       if (remaining <= 0) withdraw();
       else expire = scheduleDeadline(control.getNowMs ? Date.now() + remaining : expiresAt, withdraw);
     };
-    const check = () => {
+    let approving = false;
+    const check = (approvalOnly = false) => {
+      if (approvalOnly && !approving) return;
       const stop = withdrawnStart(control, name, blockedByPredecessor);
       if (stop) controller.abort(refusal(stop));
     };
@@ -169,7 +170,12 @@ export class StepEffects {
       stop();
     };
     return { signal: AbortSignal.any([parent, controller.signal]), limitApproval, entered, release,
+      beginApproval() { approving = true; check(); },
       pause() { preparation(); }, resume() { preparation = start(); } };
+  }
+
+  recheck(approvalOnly = false) {
+    for (const check of this.waiting) check(approvalOnly);
   }
 
   onChange(control: ToolStartControl, check: () => void) {
@@ -267,7 +273,7 @@ interface ScheduledSlotState {
   settlement?: ToolSettlementItem;
   parkedApprovalRecord?: DurableParkedApprovalRecord;
   parkedExternalJobRecord?: DurableParkedExternalJobRecord;
-  preview?: AbortController;
+  preview?: AbortController | true;
   slotAbort?: AbortController;
   pendingStart?: { readonly callKey: string; readonly signal: AbortSignal };
   executionStarted: boolean;
@@ -356,34 +362,36 @@ interface InvocationExecutionMode {
   readonly execSlots?: ExecutionSlotLimiter;
   readonly parentDataLease?: ResourceLockLease;
   readonly parentDelegation?: import("./tool-invocation-pipeline.js").ParentToolDelegation;
-  readonly acquireResourceLock: boolean;
   readonly isMetaBatchWrapper: boolean;
-  readonly onApprovalParked?: (
-    ticket: ApprovalTicketSpec,
-    record?: DurableParkedApprovalRecord,
-  ) => Promise<void> | void;
-  readonly onExternalJobParked?: (
-    record: DurableParkedExternalJobRecord,
-    verifiedSafe?: boolean,
-  ) => Promise<void> | void;
   readonly onNestedPark?: (
     outcome: Exclude<NestedToolInvocationOutcome, { readonly kind: "settled" }>,
   ) => void;
-  readonly onInlineSettlement?: (result: ToolSettlementItem) => void;
-  readonly onApprovalResumed?: () => void;
-  readonly onAfterEarlyExit?: () => Promise<void>;
-  readonly onExecutionStarted?: () => void;
   readonly onUnconfirmedEffect: (record: UnconfirmedEffectRecord) => void;
-  readonly recordSettlement: (settlement: ToolSettlementItem) => Promise<void>;
-  readonly onAfterUnlock?: () => Promise<void>;
-
+  readonly recordSettlement: (settlement: ToolSettlementItem) => Promise<void> | void;
 }
 
 /**
  * Out-of-order closure safe source-order causal tool scheduler (§4.2 3.1, 3.3).
  */
 export class CausalToolScheduler {
-  private readonly slots = new Map<number, ScheduledSlotState>();
+  // Placeholders fill every predecessor. Array order is source order even on out-of-order closure.
+  private readonly slots: ScheduledSlotState[] = [];
+  private published?: ToolAttemptView;
+
+  private closeSlot(slot: ScheduledSlotState, call: ToolCallItem) {
+    slot.call = call;
+    this.published = undefined;
+  }
+
+  // A policy may retain its snapshot while another call closes out of order.
+  private attemptView(): ToolAttemptView {
+    const { attemptId } = this.ctx, { priorToolActivity } = this;
+    if (this.published?.attemptId === attemptId && this.published.priorToolActivity === priorToolActivity)
+      return this.published;
+    const closedCalls = this.slots.flatMap(({ call }) => call ? [{ callKey: call.callKey, name: call.name }] : []);
+    return this.published = deepFreezeInPlace({ attemptId, priorToolActivity, closedCalls });
+  }
+
   private readonly providerCallIdToSourceIndex = new Map<string, number>();
   private readonly launchedCallKeys = new Set<string>();
   private readonly nestedUnconfirmedEffects: UnconfirmedEffectRecord[] = [];
@@ -401,37 +409,23 @@ export class CausalToolScheduler {
   private get terminatingAfterCall() { return this.effects.terminating || this.ctx.isTerminating?.() === true; }
   private get durabilityBlock() { return this.effects.durabilityBlock; }
   private readonly externalDispatches: Promise<void>[] = [];
-  private readonly activeNestedInvocations: Promise<unknown>[] = [];
   private readonly knownResults = new Set<Promise<void | false>>();
   private pendingCancelWakeupArmed = false;
   private fatalDispatchError?: { readonly error: unknown };
 
   constructor(private readonly ctx: CausalSchedulerContext) {
-    const hasIsCancelPending = ctx.isCancelPending !== undefined;
-    const hasWaitForPendingCancel = ctx.waitForPendingCancel !== undefined;
-    if (hasIsCancelPending !== hasWaitForPendingCancel) {
-      throw new Error(
-        "Invalid CausalSchedulerContext: isCancelPending and waitForPendingCancel must both be provided together or both omitted.",
-      );
-    }
-    if (
-      (hasIsCancelPending && typeof ctx.isCancelPending !== "function") ||
-      (hasWaitForPendingCancel && typeof ctx.waitForPendingCancel !== "function")
-    ) {
-      throw new TypeError(
-        "Invalid CausalSchedulerContext: isCancelPending and waitForPendingCancel must be functions.",
-      );
-    }
+    const { isCancelPending, waitForPendingCancel } = ctx;
+    if ((isCancelPending === undefined) !== (waitForPendingCancel === undefined))
+      throw new Error("Invalid CausalSchedulerContext: isCancelPending and waitForPendingCancel must both be provided together or both omitted.");
+    if (isCancelPending !== undefined && (typeof isCancelPending !== "function" || typeof waitForPendingCancel !== "function"))
+      throw new TypeError("Invalid CausalSchedulerContext: isCancelPending and waitForPendingCancel must be functions.");
     this.writerLiveness = ctx.writerLiveness ?? new WriterLivenessTracker().forRun(ctx.runId);
     this.effects = ctx.effects ?? new StepEffects();
     this.approvalOwners = ctx.approvalOwners ?? new Map();
     const scheduler = this;
     this.startControl = this.effects.control({
       ...ctx,
-      attemptView: ctx.attemptView ?? (() => ({
-        attemptId: ctx.attemptId, priorToolActivity: this.priorToolActivity,
-        closedCalls: this.orderedSlots().flatMap(({ call }) => call ? [{ callKey: call.callKey, name: call.name }] : []),
-      })),
+      attemptView: ctx.attemptView ?? (() => this.attemptView()),
       get mutationsLocked() { return !scheduler.streamFinishedCleanly || ctx.mutationsLocked === true; },
     });
   }
@@ -441,7 +435,7 @@ export class CausalToolScheduler {
   }
 
   get hasActiveSlots(): boolean {
-    return this.slots.size > 0;
+    return this.slots.length > 0;
   }
 
   notifyPendingGateCleared(): void {
@@ -455,7 +449,7 @@ export class CausalToolScheduler {
     opts?: { readonly repairedFromText?: boolean },
   ): void {
     const slot = this.ensurePlaceholdersUpTo(sourceIndex);
-    this.bindProviderCallId(slot, providerCallId);
+    this.bindProviderCallId(slot, providerCallId, opts?.repairedFromText);
     if (slot.toolName !== undefined && slot.toolName !== name) {
       const conflictMsg = `protocol_conflict: duplicate callKey "${slot.identity?.callKey ?? providerCallId}" retransmitted with conflicting toolName "${name}" (expected "${slot.toolName}").`;
       this.poisonSlotForProtocolConflict(slot, conflictMsg);
@@ -466,7 +460,6 @@ export class CausalToolScheduler {
       return;
     }
     const spec = this.ctx.catalogByName.get(name);
-    this.ensureSlotIdentity(slot, providerCallId, opts?.repairedFromText);
     slot.toolName = name;
     slot.toolSpec = spec;
     slot.isMetaTool = this.ctx.metaToolNames?.has(name) === true;
@@ -485,7 +478,7 @@ export class CausalToolScheduler {
     const toolCalls: ToolCallItem[] = [];
     const invalidCallErrors: Record<string, string> = {};
     let complete = true;
-    for (const slot of this.orderedSlots()) {
+    for (const slot of this.slots) {
       if (!slot.call || slot.retransmission || slot.parseError?.startsWith("protocol_conflict:")) complete = false;
       if (!slot.call) continue;
       this.finishRetransmission(slot);
@@ -516,14 +509,12 @@ export class CausalToolScheduler {
       }
       return;
     }
-    this.ensureSlotIdentity(slot, providerCallId);
     slot.argsBuffer += argsFragment;
   }
 
   async onToolCallEnd(sourceIndex: number, providerCallId: string, release?: "after_turn"): Promise<void> {
     const slot = this.ensurePlaceholdersUpTo(sourceIndex);
-    this.bindProviderCallId(slot, providerCallId);
-    const identity = this.ensureSlotIdentity(slot, providerCallId);
+    const identity = this.bindProviderCallId(slot, providerCallId);
     if (slot.call && !slot.retransmission) return;
     const raw = slot.retransmission?.argsBuffer ?? slot.argsBuffer;
     const decoded = decodeToolArgs(raw);
@@ -549,7 +540,7 @@ export class CausalToolScheduler {
     const spec = slot.toolSpec;
     if (slot.toolName === undefined) return;
     const args = decoded.value ?? {};
-    slot.call = deepFreezeInPlace<ToolCallItem>({
+    this.closeSlot(slot, deepFreezeInPlace<ToolCallItem>({
       type: "tool_call", callKey: identity.callKey, providerCallId: identity.providerCallId,
       sourceIndex, name: slot.toolName, args, argsDigest, effectIdempotencyKey: effectKey(this.ctx.runId, identity),
       ...(release ? { release } : {}),
@@ -557,56 +548,54 @@ export class CausalToolScheduler {
       ...(spec?.maxOutputBytes !== undefined ? { maxOutputBytes: spec.maxOutputBytes } : {}),
       ...(slot.isMetaBatchWrapper ? { isMetaWrapper: true } : {}),
       ...(slot.repairedFromText ? { repairedFromText: true } : {}),
-    });
+    }));
     slot.argsBuffer = "";
+    // An inline confirmation may already be waiting, or still inspecting its target.
+    if (this.startControl.policyGate.denyStart) this.effects.recheck(true);
     if (slot.status === "skipped") return;
     slot.parseError = decoded.error ?? (spec
       ? validateToolArgsObject(args, spec.schema).error
       : `Unknown tool "${slot.toolName}".`);
-    if (!spec || slot.parseError) {
+    if (spec && !slot.parseError) {
+      slot.effectClass = toolOperation(spec, args).effectClass;
+      slot.readyInvocation = { ...identity, toolName: spec.name, toolSpec: spec, args, argsDigest,
+        isMetaTool: slot.isMetaTool, effectClass: slot.effectClass, conflictDomain: slot.conflictDomain, targetResources: [] };
+    } else {
       slot.resourcesResolved = true;
       slot.targetResources = [];
-      slot.status = "ready";
-      await this.evaluateDispatchableSlots();
-      return;
     }
-
-    slot.effectClass = toolOperation(spec, args).effectClass;
-    slot.readyInvocation = {
-      callKey: identity.callKey,
-      providerCallId: identity.providerCallId,
-      toolName: spec.name,
-      toolSpec: spec,
-      isMetaTool: slot.isMetaTool,
-      args,
-      argsDigest,
-      effectClass: slot.effectClass,
-      conflictDomain: slot.conflictDomain,
-      targetResources: [],
-    };
     slot.status = "ready";
     await this.evaluateDispatchableSlots();
   }
 
   /** An unreleased proposal can narrow its source barrier, never decide a settlement.
    * A new admission resolves the current target, just as after a claim. */
-  private resolveSlotResources(slot: ScheduledSlotState, preview: boolean): void {
+  private resolveSlotResources(slot: ScheduledSlotState, preview: boolean): boolean {
     const invocation = slot.readyInvocation!;
     const { toolSpec, args, conflictDomain } = invocation;
-    if (preview && !toolSpec.resolveResources) return;
+    if ((preview && !toolSpec.resolveResources) || this.ctx.abortSignal.aborted) return false;
     const controller = new AbortController();
     if (preview) slot.preview = controller;
     else slot.slotAbort = controller;
+    const accept = (value: Awaited<ReturnType<typeof locateToolTarget>>) => {
+      if (slot.status !== "ready" || controller.signal.aborted || (preview && value.targetError)) return false;
+      slot.resourcesResolved = true;
+      slot.targetResources = value.targetResources;
+      if (!preview) slot.readyInvocation = { ...invocation, ...value };
+      return true;
+    };
+    const result = locateToolTarget(toolSpec, args, conflictDomain);
+    if (!(result instanceof Promise)) {
+      if (preview) slot.preview = true;
+      return accept(result);
+    }
     const wait = this.effects.watch(this.startControl, AbortSignal.any([this.ctx.abortSignal, controller.signal]),
       toolSpec.name, () => this.effects.blocks(slot, invocation.effectClass, []), toolSpec.timeoutMs);
     const { signal } = wait;
-    const work = readWhileActive(signal, () => locateToolTarget(toolSpec, args, conflictDomain)).then(async located => {
+    const work = readWhileActive(signal, () => result).then(async located => {
       if (slot.status !== "ready" || controller.signal.aborted) return;
       if (located && !signal.aborted) {
-        if (preview && located.targetError) return;
-        slot.resourcesResolved = true;
-        slot.targetResources = located.targetResources;
-        if (!preview) slot.readyInvocation = { ...invocation, ...located };
+        if (!accept(located)) return;
       } else if (!preview && signal.reason instanceof ExecutionStartRefusedError && signal.reason.reason === "tool_timeout") {
         await this.recordSlotSettlement(slot, this.buildSettlement(invocation, toolSpec.name, {
           status: "cancelled", notStartedReason: signal.reason.reason, isError: true,
@@ -616,9 +605,10 @@ export class CausalToolScheduler {
       await this.evaluateDispatchableSlots();
     }).catch(error => { this.fatalDispatchError ??= { error }; }).finally(wait.release);
     this.externalDispatches.push(work);
+    return false;
   }
 
-  collectUnconfirmedEffects(ordered = this.orderedSlots()): readonly UnconfirmedEffectRecord[] {
+  collectUnconfirmedEffects(ordered = this.slots): readonly UnconfirmedEffectRecord[] {
     const collected: UnconfirmedEffectRecord[] = [...this.nestedUnconfirmedEffects];
     for (const slot of ordered) {
       if (slot.unconfirmed) for (const record of slot.unconfirmed) collected.push(record);
@@ -683,7 +673,7 @@ export class CausalToolScheduler {
       const { callKey, providerCallId, name } = call;
       slot.identity = { callKey, providerCallId, effectIdempotencyKey: call.effectIdempotencyKey };
       slot.repairedFromText = call.repairedFromText;
-      slot.call = call;
+      this.closeSlot(slot, call);
       slot.toolName = name;
       slot.toolSpec = this.ctx.catalogByName.get(name);
       slot.isMetaBatchWrapper = call.isMetaWrapper === true;
@@ -701,9 +691,7 @@ export class CausalToolScheduler {
       }
       const next = decideCall({ call, prior, effectClass: slot.effectClass, complete: false, predecessor: false });
       if (next.action === "settled") {
-        slot.status = "settled";
-        slot.settlement = next.result;
-        this.effects.observe(next.result);
+        this.acceptOutcome(slot, { prior: next.result });
         continue;
       }
       if (failure && !job) {
@@ -719,9 +707,7 @@ export class CausalToolScheduler {
       }
       if (job || parkedApproval) {
         if (job && failure?.verifiedTerminatedJobCallKeys?.has(job.callKey)) slot.acceptedJobVerifiedSafe = true;
-        slot.status = job ? "parked_external_job" : "parked_approval";
-        slot.parkedExternalJobRecord = job;
-        slot.parkedApprovalRecord = parkedApproval;
+        this.acceptOutcome(slot, { job, parkedApproval });
         slot.targetResources = slot.isMetaBatchWrapper ? ["domain:*:*"] :
           job?.targetResources ?? parkedApproval!.targetResources;
         continue;
@@ -759,8 +745,7 @@ export class CausalToolScheduler {
   private acceptOutcome(slot: ScheduledSlotState, { prior, job, parkedApproval }: RestoredOutcome) {
     if (!parkedApproval) slot.resume = undefined;
     if (prior) {
-      slot.settlement = prior;
-      slot.status = "settled";
+      this.acceptSettlement(slot, prior);
       this.effects.observe(prior);
     } else if (job) {
       slot.parkedExternalJobRecord = job;
@@ -774,7 +759,7 @@ export class CausalToolScheduler {
   /** Read receipts without occupying an execution permit or waiting for a sibling's target.
    * A query can settle its slot or return it to normal admission, never start the tool. */
   private checkOutstandingCalls() {
-    const queue = this.orderedSlots().filter(slot => slot.status === "checking");
+    const queue = this.slots.filter(slot => slot.status === "checking");
     const worker = async () => {
       for (let slot = queue.shift(); slot; slot = queue.shift()) {
         try {
@@ -796,9 +781,9 @@ export class CausalToolScheduler {
     cleanCompletion: boolean,
     skipReason?: string,
   ): Promise<StepScheduleOutcome> {
-    for (const slot of this.slots.values()) {
+    for (const slot of this.slots) {
       if (slot.preview) {
-        slot.preview.abort();
+        if (slot.preview !== true) slot.preview.abort();
         slot.preview = undefined;
         slot.resourcesResolved = false;
         slot.targetResources = ["domain:*:*"];
@@ -818,25 +803,14 @@ export class CausalToolScheduler {
         text: "Tool call was not executed because the model turn did not complete cleanly (truncation, content filter, or interruption shield).",
       };
     };
-    if (cleanCompletion) {
-      await this.waitWhileCancelPending();
-    }
-    if (
-      cleanCompletion &&
-      !this.fatalDispatchError &&
-      !this.ctx.abortSignal.aborted &&
-      !this.ctx.isDispatchFenced?.()
-    ) {
-      for (const slot of this.orderedSlots()) {
-        if (slot.status === "placeholder" && !slot.identity) {
-          slot.status = "skipped";
-        }
-      }
+    if (cleanCompletion && this.ctx.isCancelPending?.()) await this.waitWhileCancelPending();
+    if (cleanCompletion && !this.fatalDispatchError && !this.ctx.abortSignal.aborted && !this.ctx.isDispatchFenced?.()) {
+      for (const slot of this.slots) if (slot.status === "placeholder" && !slot.identity) slot.status = "skipped";
       await this.evaluateDispatchableSlots();
     } else {
       const blocked = stopBeforeStart();
       const stop = blocked && refusal(blocked);
-      for (const slot of this.orderedSlots()) {
+      for (const slot of this.slots) {
         if (slot.status === "placeholder" || slot.status === "ready") slot.status = "skipped";
         // A scheduled read can still be waiting on a target, permission or
         // capacity. Only a real entry or a prior dispatch owns a result.
@@ -854,7 +828,7 @@ export class CausalToolScheduler {
     };
     const unsubscribe = this.effects.onChange(this.startControl, recheck);
     const stopApprovals = this.ctx.observeApprovals?.(approval => {
-      const slot = this.slots.get(approval.record.sourceIndex);
+      const slot = this.slots[approval.record.sourceIndex];
       if (!slot) return;
       slot.incomingApproval = approval;
       recheck();
@@ -865,10 +839,9 @@ export class CausalToolScheduler {
           const batch = this.externalDispatches.splice(0);
           await Promise.allSettled(batch);
         }
-        if (!this.fatalDispatchError && (!cleanCompletion || this.terminatingAfterCall || this.durabilityBlock ||
-            this.ctx.abortSignal.aborted || this.ctx.isDispatchFenced?.())) {
+        if (!this.fatalDispatchError && (!cleanCompletion || this.stopped())) {
           // A prior intent still needs its receipt even when no new attempt is allowed.
-          for (const slot of this.slots.values()) {
+          for (const slot of this.slots) {
             if (!slot.resume || (slot.status !== "ready" && slot.status !== "skipped")) continue;
             slot.status = "running";
             const blocked = stopBeforeStart();
@@ -877,14 +850,7 @@ export class CausalToolScheduler {
           }
         }
         if (cleanCompletion && !this.fatalDispatchError) await this.withdrawInvalidTickets();
-        if (
-          cleanCompletion &&
-          !this.fatalDispatchError &&
-          !this.terminatingAfterCall &&
-          !this.durabilityBlock &&
-          !this.ctx.abortSignal.aborted &&
-          !this.ctx.isDispatchFenced?.()
-        ) {
+        if (cleanCompletion && !this.stopped()) {
           if (this.ctx.isCancelPending?.()) {
             await this.waitWhileCancelPending();
             continue;
@@ -900,23 +866,17 @@ export class CausalToolScheduler {
       stopApprovals?.();
       unsubscribe();
     }
-    while (this.activeNestedInvocations.length > 0) {
-      const pendingNested = this.activeNestedInvocations.splice(0);
-      await Promise.allSettled(pendingNested);
-    }
-
-    if (this.fatalDispatchError && [...this.slots.values()].some(slot => slot.status === "checking"))
+    if (this.fatalDispatchError && this.slots.some(slot => slot.status === "checking"))
       throw this.fatalDispatchError.error;
-    const ordered = this.orderedSlots();
+    const ordered = this.slots.slice();
     // A real lookup failure stops its suffix. Earlier admitted calls still own their results.
     const failed = this.effects.dispatchFailure ?? ordered.find(slot => slot.fatalError)?.fatalError;
     if (failed) this.fatalDispatchError ??= { error: failed };
-    const reconcileUntil = Date.now() + JOB_QUERY_LIMIT_MS;
     const parkedApprovals: DurableParkedApprovalRecord[] = [];
     const parkedExternalJobs: DurableParkedExternalJobRecord[] = [];
     const deferredCalls: DurableParkedDependentCallRecord[] = [];
-    const closing = () => !cleanCompletion || !!this.fatalDispatchError || this.terminatingAfterCall ||
-      !!this.durabilityBlock || this.ctx.abortSignal.aborted || !!this.ctx.isDispatchFenced?.();
+    const reconcileUntil = Date.now() + JOB_QUERY_LIMIT_MS;
+    const closing = () => !cleanCompletion || this.stopped();
     // A later job may be the terminating call. In that case even earlier
     // waits must close, while final pairing still follows declaration order.
     const closeJobs = async () => {
@@ -952,10 +912,12 @@ export class CausalToolScheduler {
         await this.recordSlotSettlement(slot, result);
       }
     };
-    const wasClosing = closing();
-    await closeJobs();
-    if (!wasClosing && closing()) await closeJobs();
-    if (!closing()) await this.withdrawInvalidTickets();
+    if (ordered.some(slot => slot.status === "parked_external_job")) {
+      const wasClosing = closing();
+      await closeJobs();
+      if (!wasClosing && closing()) await closeJobs();
+    }
+    if (!closing() && ordered.some(slot => slot.status === "parked_approval")) await this.withdrawInvalidTickets();
     const hasAnyParkedSlot = !closing() &&
       ordered.some(s => s.status === "parked_approval" || s.status === "parked_external_job");
 
@@ -973,16 +935,7 @@ export class CausalToolScheduler {
       const identity = slot.identity;
       const toolName = slot.toolName ?? "unknown";
 
-      if (
-        hasAnyParkedSlot &&
-        slot.status === "ready" &&
-        (slot.readyInvocation || slot.resume) &&
-        !this.terminatingAfterCall &&
-        !this.durabilityBlock &&
-        !this.ctx.abortSignal.aborted &&
-        !this.ctx.isDispatchFenced?.() &&
-        cleanCompletion
-      ) {
+      if (hasAnyParkedSlot && slot.status === "ready" && (slot.readyInvocation || slot.resume) && !closing()) {
         const pending = slot.readyInvocation ?? slot.call;
         deferredCalls.push({
           sourceIndex: slot.sourceIndex,
@@ -1015,19 +968,9 @@ export class CausalToolScheduler {
       }
     }
 
-    const toolCalls: ToolCallItem[] = [];
-    const settlements: ToolSettlementItem[] = [];
-    for (const slot of ordered) {
-      if (!slot.call) continue;
-      toolCalls.push(slot.call);
-      if (slot.settlement) {
-        settlements.push(slot.settlement);
-      }
-    }
-
     return {
-      toolCalls,
-      settlements,
+      toolCalls: ordered.flatMap(slot => slot.call ?? []),
+      settlements: ordered.flatMap(slot => slot.call && slot.settlement ? [slot.settlement] : []),
       unconfirmedEffects: this.collectUnconfirmedEffects(ordered),
       terminateAfterCallTriggered: this.terminatingAfterCall,
       terminateCallFailed: this.effects.terminateFailed,
@@ -1149,7 +1092,7 @@ export class CausalToolScheduler {
   }
 
   private async withdrawInvalidTickets() {
-    for (const slot of this.slots.values()) {
+    for (const slot of this.slots) {
       const app = slot.parkedApprovalRecord;
       if (slot.status !== "parked_approval" || !app) continue;
       const cont = app.nestedBatchContinuation;
@@ -1205,8 +1148,8 @@ export class CausalToolScheduler {
   private ensurePlaceholdersUpTo(sourceIndex: number): ScheduledSlotState {
     if (!Number.isSafeInteger(sourceIndex) || sourceIndex < 0) throw new RangeError("Invalid tool call index.");
     if (sourceIndex >= 4096) throw new ModelStreamLimitError("Tool call index outside the 4096 slots of one step.");
-    for (let i = this.slots.size; i <= sourceIndex; i++) {
-      this.slots.set(i, {
+    for (let i = this.slots.length; i <= sourceIndex; i++) {
+      this.slots.push({
         sourceIndex: i,
         isMetaTool: false,
         isMetaBatchWrapper: false,
@@ -1220,15 +1163,7 @@ export class CausalToolScheduler {
         nextNestedItemIndex: 0,
       });
     }
-    return this.slots.get(sourceIndex)!;
-  }
-
-  private ensureSlotIdentity(slot: ScheduledSlotState, providerCallId: string, repaired?: boolean): SlotIdentity {
-    return slot.identity ??= modelCall(this.ctx.attemptId, providerCallId, slot.sourceIndex, repaired);
-  }
-
-  private orderedSlots(): ScheduledSlotState[] {
-    return [...this.slots.values()].sort((a, b) => a.sourceIndex - b.sourceIndex);
+    return this.slots[sourceIndex]!;
   }
 
   private poisonSlotForProtocolConflict(slot: ScheduledSlotState, message: string): void {
@@ -1242,12 +1177,13 @@ export class CausalToolScheduler {
     slot.slotAbort?.abort(new Error(message));
   }
 
-  private bindProviderCallId(slot: ScheduledSlotState, providerCallId: string): void {
-    if (!providerCallId) return;
+  private bindProviderCallId(slot: ScheduledSlotState, providerCallId: string, repaired?: boolean): SlotIdentity {
+    if (!providerCallId)
+      return slot.identity ??= modelCall(this.ctx.attemptId, providerCallId, slot.sourceIndex, repaired);
     const existingIndex = this.providerCallIdToSourceIndex.get(providerCallId);
     if (existingIndex !== undefined && existingIndex !== slot.sourceIndex) {
       const msg = `protocol_conflict: duplicate providerCallId "${providerCallId}" assigned to sourceIndex ${slot.sourceIndex} (already bound to ${existingIndex}).`;
-      const origSlot = this.slots.get(existingIndex);
+      const origSlot = this.slots[existingIndex];
       if (origSlot) {
         this.poisonSlotForProtocolConflict(origSlot, msg);
       }
@@ -1260,6 +1196,7 @@ export class CausalToolScheduler {
       throw new Error(msg);
     }
     this.providerCallIdToSourceIndex.set(providerCallId, slot.sourceIndex);
+    return slot.identity ??= modelCall(this.ctx.attemptId, providerCallId, slot.sourceIndex, repaired);
   }
 
   private triggerDurabilityBlock(
@@ -1275,7 +1212,7 @@ export class CausalToolScheduler {
   }
 
   private abortUnstartedSiblingSlots(triggerSourceIndex: number, reason: Error, laterOnly = false): void {
-    for (const other of this.slots.values()) {
+    for (const other of this.slots) {
       if (other.sourceIndex === triggerSourceIndex) continue;
       if (laterOnly && (other.sourceIndex < triggerSourceIndex || other.pendingStart !== undefined)) continue;
       // An append failure on a later call cannot revoke an earlier intent already in the commit queue.
@@ -1292,51 +1229,32 @@ export class CausalToolScheduler {
   private armPendingCancelWakeup(): void {
     if (this.pendingCancelWakeupArmed || !this.ctx.waitForPendingCancel) return;
     this.pendingCancelWakeupArmed = true;
-    let settledWithRejection = false;
-    const p = Promise.resolve()
-      .then(() => readWhileActive(this.ctx.abortSignal, this.ctx.waitForPendingCancel!))
-      .catch(() => {
-        settledWithRejection = true;
-      })
-      .then(async () => {
-        if (settledWithRejection && this.ctx.isCancelPending?.()) {
-          await Promise.resolve();
-        }
-        this.pendingCancelWakeupArmed = false;
-        if (
-          !this.fatalDispatchError &&
-          !this.terminatingAfterCall &&
-          !this.durabilityBlock &&
-          !this.ctx.abortSignal.aborted &&
-          !this.ctx.isDispatchFenced?.() &&
-          (!settledWithRejection || !this.ctx.isCancelPending?.())
-        ) {
-          await this.evaluateDispatchableSlots();
-        }
-      })
-      .catch(() => {
-        this.pendingCancelWakeupArmed = false;
-      });
-    this.externalDispatches.push(p);
+    const wait = async () => {
+      let retry = true;
+      try { await readWhileActive(this.ctx.abortSignal, this.ctx.waitForPendingCancel!); }
+      catch {
+        if (this.ctx.isCancelPending?.()) await Promise.resolve();
+        retry = !this.ctx.isCancelPending?.();
+      } finally { this.pendingCancelWakeupArmed = false; }
+      if (retry && !this.stopped()) await this.evaluateDispatchableSlots();
+    };
+    this.externalDispatches.push(Promise.resolve().then(wait).catch(() => { this.pendingCancelWakeupArmed = false; }));
+  }
+
+  private stopped() {
+    return !!this.fatalDispatchError || this.terminatingAfterCall || !!this.durabilityBlock ||
+      this.ctx.abortSignal.aborted || !!this.ctx.isDispatchFenced?.();
   }
 
   private async evaluateDispatchableSlots(): Promise<number> {
-    for (const slot of this.slots.values()) slot.recheckOrder?.();
-    if (
-      this.fatalDispatchError ||
-      this.terminatingAfterCall ||
-      this.durabilityBlock ||
-      this.ctx.abortSignal.aborted ||
-      this.ctx.isDispatchFenced?.()
-    ) {
-      return 0;
-    }
+    for (const slot of this.slots) slot.recheckOrder?.();
+    if (this.stopped()) return 0;
     if (this.ctx.isCancelPending?.()) {
       this.armPendingCancelWakeup();
       return 0;
     }
     let launched = 0;
-    const ordered = this.orderedSlots();
+    const ordered = this.slots.slice();
     // A recovered terminating call may have closed the step before the interruption.
     if (ordered.some(slot => slot.status === "checking" && slot.resume?.check?.terminating)) return 0;
     let priorEffectPending = false;
@@ -1369,28 +1287,25 @@ export class CausalToolScheduler {
       }
       const invocation = slot.readyInvocation;
       const editing = slot.resume?.editing || !!invocation?.approval?.decision?.editedArgs;
-      const decision = decideCall({
+      const decide = () => decideCall({
         call: slot.call!, effectClass: slot.effectClass, complete: this.streamFinishedCleanly,
         needsTarget: !slot.resourcesResolved && !editing,
         predecessor: slot.resourcesResolved && !withdrawn && !editing && !slot.resume?.follow && !!this.blockingPredecessor(slot),
       });
+      let decision = decide();
       if (decision.action === "preview" || decision.action === "locate") {
-        if (invocation && !slot.slotAbort && !slot.preview)
-          this.resolveSlotResources(slot, decision.action === "preview");
-        continue;
+        if (!invocation || slot.slotAbort || slot.preview ||
+            !this.resolveSlotResources(slot, decision.action === "preview")) continue;
+        // A decision after a synchronous lookup still checks the source barrier.
+        decision = decide();
       }
 
       if (!slot.resume && (slot.parseError || !slot.readyInvocation)) {
         if (!this.streamFinishedCleanly || !slot.identity) continue;
-        await this.recordSlotSettlement(
-          slot,
-          this.buildSettlement(slot.identity, slot.toolName ?? "unknown", {
-            status: "error",
-            content: [{ type: "text", text: slot.parseError ?? "Invalid tool invocation." }],
-            isError: true,
-            notStartedReason: slot.parseError?.startsWith("protocol_conflict:") ? "protocol_conflict" : "invalid_arguments",
-          }),
-        );
+        await this.recordSlotSettlement(slot, this.buildSettlement(slot.identity, slot.toolName ?? "unknown", refusedFields({
+          status: "error", text: slot.parseError ?? "Invalid tool invocation.",
+          notStartedReason: slot.parseError?.startsWith("protocol_conflict:") ? "protocol_conflict" : "invalid_arguments",
+        })));
         launched += 1;
         continue;
       }
@@ -1399,36 +1314,25 @@ export class CausalToolScheduler {
       this.launchedCallKeys.add(decision.callKey);
       slot.status = "running";
       launched += 1;
-      this.externalDispatches.push(this.dispatchSlot(slot, invocation));
+      this.externalDispatches.push(this.dispatchSlot(slot, slot.readyInvocation));
     }
 
     return launched;
   }
 
   private blockingPredecessor(target: ScheduledSlotState): ScheduledSlotState | undefined {
-    for (const prev of this.slots.values()) {
+    for (const prev of this.slots) {
       if (prev.sourceIndex >= target.sourceIndex) break;
       if (prev.status === "settled" || prev.status === "skipped") continue;
       // Two trusted foreground calls grant scopes, not writes to those
       // entire scopes. Each actual child tool competes for its own targets.
       const unresolved = !prev.resourcesResolved || prev.readyInvocation?.targetError || target.readyInvocation?.targetError;
       if (!unresolved && prev.toolSpec?.executionMode === "foreground" && target.toolSpec?.executionMode === "foreground") continue;
-      if (prev.effectClass === "pure_read" && target.effectClass === "pure_read") {
-        continue;
-      }
-      if (unresolved) {
-        if (
-          prev.conflictDomain !== "*" &&
-          target.conflictDomain !== "*" &&
-          prev.conflictDomain !== target.conflictDomain
-        ) {
-          continue;
-        }
-        return prev;
-      }
-      if (resourceKeySetsOverlap(prev.targetResources, target.targetResources)) {
-        return prev;
-      }
+      if (prev.effectClass === "pure_read" && target.effectClass === "pure_read") continue;
+      const conflict = unresolved
+        ? prev.conflictDomain === "*" || target.conflictDomain === "*" || prev.conflictDomain === target.conflictDomain
+        : resourceKeySetsOverlap(prev.targetResources, target.targetResources);
+      if (conflict) return prev;
     }
   }
 
@@ -1456,26 +1360,15 @@ export class CausalToolScheduler {
   }
 
   private async waitWhileCancelPending(abortSignal = this.ctx.abortSignal): Promise<void> {
-    let rejectedPendingWaits = 0;
-    while (
-      this.ctx.isCancelPending?.() &&
-      !this.terminatingAfterCall &&
-      !this.durabilityBlock &&
-      !abortSignal.aborted &&
-      !this.ctx.isDispatchFenced?.()
-    ) {
-      let waitRejected = false;
+    let failures = 0;
+    while (this.ctx.isCancelPending?.() && !this.terminatingAfterCall && !this.durabilityBlock &&
+        !abortSignal.aborted && !this.ctx.isDispatchFenced?.()) {
       try {
         await readWhileActive(abortSignal, this.ctx.waitForPendingCancel!);
+        failures = 0;
       } catch {
-        waitRejected = true;
-      }
-      if (waitRejected && this.ctx.isCancelPending?.()) {
-        rejectedPendingWaits += 1;
-        if (rejectedPendingWaits > 8) break;
-        await Promise.resolve();
-      } else {
-        rejectedPendingWaits = 0;
+        if (++failures > 8) return;
+        if (this.ctx.isCancelPending?.()) await Promise.resolve();
       }
     }
   }
@@ -1506,55 +1399,19 @@ export class CausalToolScheduler {
         abortSignal: slotAbort.signal,
         execSlots: isMetaBatchWrapper ? undefined : this.ctx.slotLimiter,
         parentDelegation: this.bindNestedCalls(slot),
-        acquireResourceLock: !isMetaBatchWrapper,
         isMetaBatchWrapper,
-        onApprovalParked: async (_ticket, record) => {
-          slot.status = "parked_approval";
-          if (record) {
-            slot.parkedApprovalRecord = record;
-          }
-        },
-        onExternalJobParked: async (record, verifiedSafe) => {
-          slot.status = "parked_external_job";
-          slot.parkedExternalJobRecord = record;
-          slot.acceptedJobVerifiedSafe = verifiedSafe === true;
-        },
-        onInlineSettlement: snapshot => {
-          slot.settlement = snapshot;
-          slot.status = "settled";
-        },
-        onApprovalResumed: () => {
-          slot.status = "running";
-        },
-        onAfterEarlyExit: async () => {
-          await this.evaluateDispatchableSlots();
-        },
-        onExecutionStarted: () => {
-          slot.executionStarted = true;
-        },
         onUnconfirmedEffect: (record) => {
           (slot.unconfirmed ??= []).push(record);
         },
-        recordSettlement: async settlement => {
-          slot.status = "settled";
-          slot.settlement = settlement;
-          await this.ctx.onToolSettled?.(settlement);
-        },
-        onAfterUnlock: async () => {
-          if (!this.terminatingAfterCall && !this.durabilityBlock) {
-            await this.evaluateDispatchableSlots();
-          }
+        recordSettlement: settlement => {
+          this.acceptSettlement(slot, settlement);
+          return this.ctx.onToolSettled?.(settlement);
         },
       });
     } catch (err) {
       slot.fatalError = err instanceof Error ? err : new Error(String(err));
-      if (!this.fatalDispatchError) {
-        this.fatalDispatchError = { error: err };
-      }
-      this.abortUnstartedSiblingSlots(
-        slot.sourceIndex,
-        err instanceof Error ? err : new Error(String(err)),
-      );
+      this.fatalDispatchError ??= { error: err };
+      this.abortUnstartedSiblingSlots(slot.sourceIndex, slot.fatalError);
     } finally {
       unfollow();
       this.ctx.abortSignal.removeEventListener("abort", forwardParentAbort);
@@ -1565,6 +1422,11 @@ export class CausalToolScheduler {
     }
   }
 
+  private acceptSettlement(slot: ScheduledSlotState, result: ToolSettlementItem) {
+    slot.settlement = result;
+    slot.status = "settled";
+  }
+
   bindNestedCalls(
     parent: Pick<
       ScheduledSlotState,
@@ -1572,33 +1434,10 @@ export class CausalToolScheduler {
     >,
     observe?: NestedRecoveryObserver,
   ) {
-    const children = new Set<Promise<unknown>>();
+    let children: Set<Promise<unknown>> | undefined;
     let delegated: ExecutionSlotLimiter | undefined;
-    const trackNestedTask = <T>(p: Promise<T>): Promise<T> => {
-      children.add(p);
-      void p.then(
-        () => children.delete(p),
-        () => children.delete(p),
-      );
-      this.activeNestedInvocations.push(
-        p.catch((err) => {
-          if (!this.fatalDispatchError) {
-            this.fatalDispatchError = { error: err };
-          }
-          this.abortUnstartedSiblingSlots(
-            parent.sourceIndex,
-            err instanceof Error ? err : new Error(String(err)),
-          );
-          return undefined;
-        }),
-      );
-      return p;
-    };
-
     return {
-      drain: async () => {
-        await Promise.allSettled(children);
-      },
+      drain: async () => { if (children?.size) await Promise.allSettled(children); },
       invoke: (
         name: string,
         args: Readonly<Record<string, unknown>>,
@@ -1606,23 +1445,22 @@ export class CausalToolScheduler {
         parentLease?: ResourceLockLease,
         declaredBatch?: boolean,
         finalLeaf?: boolean,
-      ) =>
-        trackNestedTask(
-          this.invokeNestedToolWithParkFromSlot(
-            parent,
-            name,
-            args,
-            signal,
-            parent.isMetaBatchWrapper
-              ? this.ctx.slotLimiter
-              : (delegated ??= new ExecutionSlotLimiter(1)),
-            parentLease,
-            observe,
-            undefined,
-            parent.isMetaBatchWrapper && declaredBatch,
-            finalLeaf,
-          ),
-        ),
+      ) => {
+        const pending = this.invokeNestedToolWithParkFromSlot(
+          parent, name, args, signal,
+          parent.isMetaBatchWrapper ? this.ctx.slotLimiter : (delegated ??= new ExecutionSlotLimiter(1)),
+          parentLease, observe, undefined, parent.isMetaBatchWrapper && declaredBatch, finalLeaf,
+        );
+        const running = children ??= new Set();
+        running.add(pending);
+        const done = () => { running.delete(pending); };
+        this.externalDispatches.push(pending.then(done, error => {
+          done();
+          this.fatalDispatchError ??= { error };
+          this.abortUnstartedSiblingSlots(parent.sourceIndex, error instanceof Error ? error : new Error(String(error)));
+        }));
+        return pending;
+      },
     };
   }
 
@@ -1664,7 +1502,6 @@ export class CausalToolScheduler {
     const invocation = this.prepareCall(identity, toolName, rawArgs, true, false, restored?.approval);
     if ("kind" in invocation) return emitNestedSettlement(invocation);
     const spec = invocation.toolSpec;
-    let recorded: ToolSettlementItem | undefined;
     let nestedParked:
       | Exclude<NestedToolInvocationOutcome, { readonly kind: "settled" }>
       | undefined;
@@ -1677,7 +1514,6 @@ export class CausalToolScheduler {
       readOnlyParent: parentDataLease?.mode === "read",
       execSlots,
       parentDataLease,
-      acquireResourceLock: true,
       isMetaBatchWrapper: false,
       onNestedPark: (parked) => {
         nestedParked = parked;
@@ -1692,34 +1528,19 @@ export class CausalToolScheduler {
         });
       },
       recordSettlement: async (settlement) => {
-        recorded = settlement;
         observe?.settled(settlement);
         await this.ctx.onNestedToolSettled?.(settlement);
       },
     });
 
-    if (nestedParked) {
-      return nestedParked;
-    }
-
-    return {
-      kind: "settled",
-      settlement:
-        settled ??
-        recorded ??
-        this.buildSettlement(identity, spec.name, {
-          status: "cancelled",
-          content: [{ type: "text", text: "Nested tool did not settle." }],
-          isError: true,
-          notStartedReason: "cancelled_before_dispatch",
-        }),
-    };
+    if (nestedParked) return nestedParked;
+    return { kind: "settled", settlement: settled ?? this.buildSettlement(identity, spec.name,
+      refusedFields({ ...startBlock("cancelled_before_dispatch"), text: "Nested tool did not settle." })) };
   }
 
   private async executeValidatedInvocation(
     invocation: ValidatedToolInvocation,
     mode: InvocationExecutionMode,
-    requestedOnAcquire?: { ticket: ApprovalTicketSpec; terminateAfterCall: boolean },
   ): Promise<ToolSettlementItem | undefined> {
     const position = { sourceIndex: mode.sourceIndex, nested: invocation.nested };
     let targets = invocation.approval?.decision?.editedArgs ? [] : invocation.targetResources;
@@ -1728,16 +1549,8 @@ export class CausalToolScheduler {
     const sibling = mode.isNested ? new AbortController() : undefined;
     const unfollow = sibling && this.effects.follow(invocation.callKey, sibling);
     try {
-      return await this.runInvocation(invocation, {
-        ...mode,
-        abortSignal: sibling ? AbortSignal.any([wait.signal, sibling.signal]) : wait.signal,
-        onApprovalParked: (ticket, record) => {
-          wait.pause();
-          return mode.onApprovalParked?.(ticket, record);
-        },
-        onApprovalResumed: () => { wait.resume(); mode.onApprovalResumed?.(); },
-        onExecutionStarted: () => { wait.entered(); mode.onExecutionStarted?.(); },
-      }, next => { targets = next; }, wait.limitApproval, requestedOnAcquire);
+      const abortSignal = sibling ? AbortSignal.any([wait.signal, sibling.signal]) : wait.signal;
+      return await this.runInvocation(invocation, { ...mode, abortSignal }, next => { targets = next; }, wait);
     } finally {
       unfollow?.();
       wait.release();
@@ -1748,7 +1561,7 @@ export class CausalToolScheduler {
     invocation: ValidatedToolInvocation,
     mode: InvocationExecutionMode,
     setTargets: (targets: readonly NormalizedResourceKey[]) => void,
-    limitApproval: (ticket?: ApprovalTicketSpec) => void,
+    wait: ReturnType<StepEffects["watch"]>,
     requestedOnAcquire?: { ticket: ApprovalTicketSpec; terminateAfterCall: boolean },
   ): Promise<ToolSettlementItem | undefined> {
     const {
@@ -1788,7 +1601,22 @@ export class CausalToolScheduler {
     const restored = invocation.approval;
     // Ordinary children run inside their parent's declared scope. A declarative
     // batch may narrow its source barrier once its last leaf is known.
-    const source = !mode.isNested || mode.canPark ? this.slots.get(mode.sourceIndex) : undefined;
+    // Only the parent owns the slot itself.
+    const slot = mode.isNested ? undefined : this.slots[mode.sourceIndex]!;
+    const source = mode.canPark ? this.slots[mode.sourceIndex] : slot;
+    const { limitApproval } = wait;
+    const pause = (record?: DurableParkedApprovalRecord) => {
+      wait.pause();
+      if (slot) {
+        slot.status = "parked_approval";
+        if (record) slot.parkedApprovalRecord = record;
+      }
+    };
+    const awaitingJob = (job: DurableParkedExternalJobRecord, verified?: boolean) => {
+      if (!slot) return;
+      this.acceptOutcome(slot, { job });
+      slot.acceptedJobVerifiedSafe = verified === true;
+    };
     const publishTargets = () => {
       setTargets(targetResources);
       if (!source) return;
@@ -1804,14 +1632,14 @@ export class CausalToolScheduler {
       if (mode.isNested) {
         mode.onNestedPark?.({ kind: "parked_approval", ticket: record.ticket, record });
       } else {
-        await mode.onApprovalParked?.(record.ticket, record);
-        await mode.onAfterEarlyExit?.();
+        pause(record);
+        await this.evaluateDispatchableSlots();
       }
       return undefined;
     };
     const refuse = async (block: Parameters<typeof refusedFields>[0]) => {
       const result = await settle(refusedFields(block));
-      await mode.onAfterEarlyExit?.();
+      if (slot) await this.evaluateDispatchableSlots();
       return result;
     };
     const ordinaryChild = mode.isNested && !mode.canPark;
@@ -1827,14 +1655,19 @@ export class CausalToolScheduler {
       const stopped = await gate();
       return refuse(stopped.blocked ? stopped : startBlock("cancelled_before_dispatch"));
     };
-    const preAuthGate = await gate();
-    if (preAuthGate.blocked) {
+    const refuseAdmission = (preAuthGate: StartBlock) => {
       if (preAuthGate.notStartedReason === "durability_required" && preAuthGate.status === "denied") {
         const reason = spec.executionMode === "background_job" ? "background_handoff" : "non_replayable_durable_write";
         this.triggerDurabilityBlock(mode.sourceIndex, reason, callKey);
         return refuse({ ...preAuthGate, text: new DurabilityRequiredError(reason, callKey).message });
       }
       return refuse(preAuthGate);
+    };
+    // prepare() starts with the same live gate. Check separately only when
+    // we handle a target, delegation or pending ticket before that point.
+    if (mode.isNested || foreground || restored || requestedOnAcquire) {
+      const current = await gate();
+      if (current.blocked) return refuseAdmission(current);
     }
     if (mode.isNested && restored?.record.targetResources.length) {
       targetResources = restored.record.targetResources;
@@ -1862,7 +1695,7 @@ export class CausalToolScheduler {
           decision: "require_approval" as const, ticket: requested.ticket, terminateAfterCall: requested.terminateAfterCall,
         } }
       : await admission.prepare(presented);
-    if (grant.blocked) return refuse(grant);
+    if (grant.blocked) return refuseAdmission(grant);
     const failTarget = (error: Error) => {
       this.ctx.onDispatchFailed?.(callKey);
       this.abortUnstartedSiblingSlots(mode.sourceIndex, error, true);
@@ -1886,17 +1719,9 @@ export class CausalToolScheduler {
         authDecision.ticket.requiresCrossRestartDurability !== false
       ) {
         this.triggerDurabilityBlock(mode.sourceIndex, "cross_restart_approval", callKey);
-        return settle({
-          status: "denied",
-          content: [
-            {
-              type: "text",
-              text: new DurabilityRequiredError("cross_restart_approval", callKey).message,
-            },
-          ],
-          isError: true,
-          notStartedReason: "durability_required",
-        });
+        return settle(refusedFields({
+          status: "denied", notStartedReason: "durability_required", text: new DurabilityRequiredError("cross_restart_approval", callKey).message,
+        }));
       }
 
       if (ordinaryChild) return refuse({
@@ -1910,6 +1735,7 @@ export class CausalToolScheduler {
         status: "denied", notStartedReason: "reauthorization_requires_approval",
         text: "The approval ticket does not cover this invocation.",
       });
+      wait.beginApproval();
       const boundTicket = restored?.record.ticket ?? await readWhileActive(mode.abortSignal, () =>
         bindInspectedResourceVersionToTicket(spec, args, requestedTicket));
       if (!boundTicket || mode.abortSignal.aborted) return interrupted();
@@ -1941,17 +1767,18 @@ export class CausalToolScheduler {
         return park(parkedRecord);
       }
       if (!decision) {
-        await mode.onApprovalParked?.(boundTicket);
+        pause();
         await this.ctx.onRunParked?.({
           reason: "awaiting_approval",
           requestIdOrJobId: boundTicket.requestId,
         });
-        await mode.onAfterEarlyExit?.();
+        if (slot) await this.evaluateDispatchableSlots();
 
         const waitForDecision = this.ctx.waitForApprovalDecision!;
         decision = await readWhileActive(mode.abortSignal, () => waitForDecision(boundTicket, mode.abortSignal));
         if (!decision) return interrupted();
-        mode.onApprovalResumed?.();
+        wait.resume();
+        if (slot) slot.status = "running";
       }
       if (decision.decision !== "approved") {
         const denied = decision.decision === "denied";
@@ -1969,7 +1796,7 @@ export class CausalToolScheduler {
         setTargets([]);
         if (source) {
           source.resourcesResolved = false;
-          for (const later of this.slots.values()) {
+          for (const later of this.slots) {
             if (later.sourceIndex > source.sourceIndex) later.recheckOrder?.();
           }
         }
@@ -1979,22 +1806,13 @@ export class CausalToolScheduler {
       if (postApproval.blocked) return refuse(postApproval);
       if (decision.editedArgs !== undefined) {
         const editedArgs = decision.editedArgs;
-        const checked = await readWhileActive(mode.abortSignal, () => revalidateEditedApprovalArgs({
-          attempt: this.startControl.attemptView?.(),
-          signal: mode.abortSignal,
-          runId: this.ctx.runId, callKey, writerEpoch: this.ctx.writerEpoch,
-          spec, editedArgs, conflictDomain, effectClass,
-          policyGate: this.ctx.policyGate, approvedTicket, isDurableJournal: this.ctx.isDurableJournal,
-          previousTargetResources: targetResources, previousExpectedResourceVersion: expectedResourceVersion,
-        }));
+        const checked = await readWhileActive(mode.abortSignal, () => admission.edit(presented, editedArgs, boundTicket));
         if (!checked || mode.abortSignal.aborted) return interrupted();
         if ("targetError" in checked) return failTarget(checked.targetError);
-        if (!checked.ok) return refuse(checked);
+        if ("notStartedReason" in checked) return refuse(checked);
         args = checked.args;
-        argsDigest = checked.argsDigest;
-        targetResources = checked.targetResources;
-        expectedResourceVersion = checked.expectedResourceVersion;
-        approvedTicket = checked.refreshedApprovedTicket ?? approvedTicket;
+        approvedTicket = checked.ticket;
+        ({ argsDigest, targetResources, expectedResourceVersion } = approvedTicket);
         limitApproval(approvedTicket);
         terminateAfterCall ||= checked.terminateAfterCall;
         approvalRecord = { ...parkedRecord, args, argsDigest, targetResources, ticket: approvedTicket, terminateAfterCall };
@@ -2037,21 +1855,12 @@ export class CausalToolScheduler {
       released = true;
       if (!retainLockUntilWriterStops || !lockKeys.length) releaseLockOnce();
       await releaseExecSlot?.();
-      await mode.onAfterUnlock?.();
+      if (slot && !this.terminatingAfterCall && !this.durabilityBlock) await this.evaluateDispatchableSlots();
     };
     try {
       let pendingSettlementFields: SettlementFields | undefined;
       let parkedExternalJobRecord: DurableParkedExternalJobRecord | undefined;
-      let nestedBatchParkedOutcome:
-        | {
-            readonly outcome: Exclude<NestedToolInvocationOutcome, { readonly kind: "settled" }>;
-            readonly priorResults: readonly NestedBatchItemResult[];
-            readonly remainingCalls: readonly {
-              readonly name: string;
-              readonly args: Readonly<Record<string, unknown>>;
-            }[];
-          }
-        | undefined;
+      let parkedBatch: Extract<ToolExecutionOutcome, { kind: "nested_batch" }> | undefined;
       let acceptedJobVerifiedSafe = false;
       let completion: Pick<WriterUpdate, "noExternalJob" | "finalCommitEpochFenced"> | undefined;
       let dispatched = false;
@@ -2066,7 +1875,7 @@ export class CausalToolScheduler {
           if (source && reorder) source.recheckOrder = () => {
             if (this.blockingPredecessor(source)) reorder.abort();
           };
-          if (mode.acquireResourceLock) {
+          if (!mode.isMetaBatchWrapper) {
             if (mode.parentDataLease && (mode.parentDataLease.mode === "write" || effectClass !== "pure_read") &&
                 resourceKeySetsOverlap(mode.parentDataLease.keys, lockKeys)) {
               throw new ExecutionStartRefusedError("parent_resource_conflict","denied","The parent invocation holds a conflicting resource.");
@@ -2082,19 +1891,13 @@ export class CausalToolScheduler {
                   const current = await admissionFor(startSignal).prepare({
                     ...presented, args, argsDigest, targetResources, expectedResourceVersion,
                   }, { approvedTicket });
-                  if (current.blocked) throw new ExecutionStartRefusedError(
-                    current.notStartedReason, current.status, current.text,
-                  );
+                  if (current.blocked) throw refusal(current);
                   terminateAfterCall ||= effectClass !== "pure_read" && current.authorization.terminateAfterCall === true;
                 }),
                 prepare: this.ctx.ensureDomainLocksReconstructed ? () => this.ctx.ensureDomainLocksReconstructed!(conflictDomain) : undefined,
                 tryAcquireExecutionSlot: this.ctx.tryAcquireExecutionSlot,
-                ownsPendingStart: key => {
-                  for (const { pendingStart } of this.slots.values()) {
-                    if (pendingStart?.callKey === key && pendingStart.signal.aborted) return true;
-                  }
-                  return false;
-                },
+                ownsPendingStart: key => this.slots.some(({ pendingStart }) =>
+                  pendingStart?.callKey === key && pendingStart.signal.aborted),
               },
             );
             lockLease = execution.lease;
@@ -2117,7 +1920,8 @@ export class CausalToolScheduler {
               if (source) source.pendingStart = undefined;
               deadline = expires;
               toolExecuteInvoked = true;
-              mode.onExecutionStarted?.();
+              wait.entered();
+              if (slot) slot.executionStarted = true;
             },
             persistPlan: this.ctx.persistBatchPlan ? (plan, incremental) => this.ctx.persistBatchPlan!(callKey, plan, incremental) : undefined,
             parentDelegation: mode.parentDelegation,
@@ -2222,39 +2026,14 @@ export class CausalToolScheduler {
           if (child.job) parkedExternalJobRecord = child.job;
           else pendingSettlementFields = child.fields;
         } else if (outcome.kind === "nested_batch") {
-          if (outcome.parked) {
-            nestedBatchParkedOutcome = {
-              outcome: outcome.parked.outcome,
-              priorResults: outcome.results,
-              remainingCalls: outcome.parked.remainingCalls,
-            };
-          } else {
+          if (outcome.parked) parkedBatch = outcome;
+          else {
             const uncertain = new Map(this.nestedUnconfirmedMeta
               .filter(m => m.parentSlotSourceIndex === mode.sourceIndex)
               .map(m => [m.batchItemIndex, m.reason]));
-            const nestedTerm = this.nestedTriggeredTerminateSlots.get(mode.sourceIndex);
-            const built = buildNestedBatchWrapperSettlement({
-              seq: 0,
-              callKey,
-              providerCallId,
-              batchToolName: spec.name,
-              results: applyUncertainOverridesToBatchResults(outcome.results, uncertain),
-              wrapperError: outcome.wrapperError,
-              wrapperTerminateAfterCall: terminateAfterCall,
-              leafTriggeredTerminate: nestedTerm !== undefined,
-              leafTerminateFailed: nestedTerm?.failed === true,
-            });
-            pendingSettlementFields = {
-              status: built.settlement.status, executionStarted: true,
-              content: built.settlement.content,
-              isError: built.settlement.isError,
-              ...(built.terminateTriggered
-                ? {
-                    triggeredTerminateAfterCall: true,
-                    ...(built.terminateFailed ? { terminateCallFailed: true } : {}),
-                  }
-                : {}),
-            };
+            const results = !uncertain.size ? outcome.results : outcome.results.map((item, index) =>
+              item.status === "ok" && uncertain.has(index) ? { ...item, status: "uncertain" as const, output: uncertain.get(index)! } : item);
+            pendingSettlementFields = { ...nestedBatchFields({ results, wrapperError: outcome.wrapperError }), executionStarted: true };
           }
         } else {
           executionResult = outcome;
@@ -2266,7 +2045,7 @@ export class CausalToolScheduler {
           releaseLockOnce();
           await releaseExecSlot?.();
           releaseExecSlot = undefined;
-          return this.executeValidatedInvocation({ ...invocation, targetResources }, mode, err.request);
+          return this.runInvocation({ ...invocation, targetResources }, mode, setTargets, wait, err.request);
         }
         if (committingIntent || (foreground && (err instanceof JournalOperationFailure || err instanceof StaleWriterEpochError)) ||
           (dispatched && !toolExecuteInvoked && !(err instanceof ExecutionStartRefusedError))) {
@@ -2333,32 +2112,17 @@ export class CausalToolScheduler {
         }
       }
 
-      if (nestedBatchParkedOutcome) {
-        const continuation = {
-          batchCallKey: callKey,
-          batchProviderCallId: providerCallId,
-          batchSourceIndex: mode.sourceIndex,
-          batchToolName: spec.name,
-          ...(terminateAfterCall ? { wrapperTerminateAfterCall: true } : {}),
-          priorResults: nestedBatchParkedOutcome.priorResults,
-          remainingCalls: nestedBatchParkedOutcome.remainingCalls,
+      if (parkedBatch?.parked) {
+        const { outcome, remainingCalls } = parkedBatch.parked;
+        const nestedBatchContinuation = {
+          batchCallKey: callKey, batchProviderCallId: providerCallId, batchSourceIndex: mode.sourceIndex,
+          batchToolName: spec.name, priorResults: parkedBatch.results, remainingCalls,
+          ...(terminateAfterCall && { wrapperTerminateAfterCall: true }),
         };
-        if (nestedBatchParkedOutcome.outcome.kind === "parked_approval") {
-          await mode.onApprovalParked?.(nestedBatchParkedOutcome.outcome.ticket, {
-            ...nestedBatchParkedOutcome.outcome.record,
-            nestedBatchContinuation: continuation,
-          });
-        } else {
-          await mode.onExternalJobParked?.(
-            {
-              ...nestedBatchParkedOutcome.outcome.record,
-              nestedBatchContinuation: continuation,
-            },
-            nestedBatchParkedOutcome.outcome.verifiedSafe === true,
-          );
-        }
-        await mode.onAfterEarlyExit?.();
-        return undefined;
+        if (outcome.kind === "parked_approval") pause({ ...outcome.record, nestedBatchContinuation });
+        else awaitingJob({ ...outcome.record, nestedBatchContinuation }, outcome.verifiedSafe);
+        if (slot) await this.evaluateDispatchableSlots();
+        return;
       }
 
       if (parkedExternalJobRecord) {
@@ -2381,7 +2145,7 @@ export class CausalToolScheduler {
           });
           return undefined;
         }
-        await mode.onExternalJobParked?.(parkedExternalJobRecord, acceptedJobVerifiedSafe);
+        awaitingJob(parkedExternalJobRecord, acceptedJobVerifiedSafe);
         return undefined;
       }
 
@@ -2408,7 +2172,7 @@ export class CausalToolScheduler {
           try { return await published; } finally { this.knownResults.delete(published); }
         } : undefined,
         release: async snapshot => {
-          mode.onInlineSettlement?.(snapshot);
+          if (slot) this.acceptSettlement(slot, snapshot);
           await releaseExecution();
         },
         attach: dispatched ? settledSnapshot => this.ctx.onWriterStateUpdated?.({ callKey, settledSnapshot }) : undefined,

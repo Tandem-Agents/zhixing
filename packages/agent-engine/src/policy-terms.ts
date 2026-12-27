@@ -11,8 +11,10 @@ function union(a?: readonly string[], b?: readonly string[]) {
 /** Permissions only narrow. Approval and termination obligations accumulate.
  * Independent dynamic gates must be supplied together, in delegation order. */
 export function intersectTerms(a: PolicyTerms, b: PolicyTerms, independent = false): PolicyTerms {
-  const allowedTools = a.allowedTools && b.allowedTools
+  const deniedTools = union(a.deniedTools, b.deniedTools);
+  const ceiling = a.allowedTools && b.allowedTools
     ? a.allowedTools.filter(name => b.allowedTools!.includes(name)) : a.allowedTools ?? b.allowedTools;
+  const allowedTools = deniedTools ? ceiling?.filter(name => !deniedTools.includes(name)) : ceiling;
   const approvalRequiredTools = union(a.approvalRequiredTools, b.approvalRequiredTools);
   const terminateAfterTools = union(a.terminateAfterTools, b.terminateAfterTools);
   const both = a.policyAuthorityRequired && b.policyAuthorityRequired;
@@ -21,6 +23,7 @@ export function intersectTerms(a: PolicyTerms, b: PolicyTerms, independent = fal
     : a.policyAuthorityId ?? b.policyAuthorityId;
   return {
     ...(allowedTools && { allowedTools }), ...(approvalRequiredTools && { approvalRequiredTools }),
+    ...(!allowedTools && deniedTools && { deniedTools }),
     ...(terminateAfterTools && { terminateAfterTools }),
     policyAuthorityRequired: !!(a.policyAuthorityRequired || b.policyAuthorityRequired),
     ...(policyAuthorityId !== undefined && { policyAuthorityId }),

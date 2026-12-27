@@ -40,26 +40,15 @@ export interface ToolCallStreamSink {
   };
 }
 
-export async function racePromiseWithAbortSignal<T>(
+export function racePromiseWithAbortSignal<T>(
   promise: Promise<T>,
   signal: AbortSignal,
 ): Promise<{ readonly aborted: true } | { readonly aborted: false; readonly value: T }> {
   if (signal.aborted) {
     void promise.catch(() => undefined);
-    return { aborted: true };
+    return Promise.resolve({ aborted: true });
   }
-  let onAbort!: () => void;
-  const abortPromise = new Promise<{ readonly aborted: true }>((resolve) => {
-    onAbort = () => resolve({ aborted: true });
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  const valuePromise = promise.then((value) => ({ aborted: false as const, value }));
-  void valuePromise.catch(() => undefined);
-  try {
-    return await Promise.race([valuePromise, abortPromise]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  return readModelReply(signal, () => promise.then(value => ({ aborted: false as const, value })));
 }
 
 /** Only for reads and proposals. A late value can neither advance the caller nor run a continuation. */
@@ -344,17 +333,11 @@ function modelExchange(input: ConsumeModelAttemptStreamInput) {
       };
       return input.enter ? ModelFrameSequence.enter(reading.signal, input.enter, first, input.watchReceipt) : first();
     },
-    async next<R>(sequence: ModelFrameSequence<ModelStreamFrame>, receive: (frame: ModelStreamFrame) => R,
-      disputed: () => boolean) {
-      const reply = await sequence.pull(reading.signal, () => {
-        lastPull = iterator!.next();
-        return lastPull;
-      }, receive, disputed, observer);
-      if ("done" in reply) {
-        if (reply.done) iterator = undefined;
-        else if (reply.value.type !== "stream_error" || reply.value.usage) projecting = undefined;
-      }
-      return reply;
+    next: () => (lastPull = iterator!.next()),
+    observer,
+    accepted(reply: IteratorResult<ModelStreamFrame>) {
+      if (reply.done) iterator = undefined;
+      else if (reply.value.type !== "stream_error" || reply.value.usage) projecting = undefined;
     },
     undelivered() { if (contact === "started") contact = "undelivered"; },
     async received(frame: ModelStreamFrame) {
@@ -451,25 +434,23 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
     }
     // Observe the actual pull, including the first one inside admitStart.
     // Neither journal readback nor evidence commits are model silence.
-    return exchange.next(sequence, receive, () => output.conflict).then(reply => {
-      resetIdle();
-      if ("aborted" in reply) return reply;
-      if (!reply.done) frames++;
-      if (modelIdleTimeoutMs && !signal.aborted) idleError = sampleIdle();
-      if (idleError) exchange.stop(idleError);
-      if (reply.done) {
-        closeOffers(receivedTurnEnd);
-      } else if (reply.value.type === "turn_end" || reply.value.type === "stream_error") {
-        closeOffers(reply.value.type === "turn_end");
-      }
-      if (!reply.done && reply.amendment)
-        return ModelFrameSequence.acknowledge(signal, reply.amendment, input.watchReceipt).then(() => reply);
-      return reply;
-    }, error => {
-      resetIdle();
-      closeOffers(false);
-      throw error;
-    });
+    return sequence.pull(signal, exchange.next, receive, () => output.conflict, exchange.observer);
+  };
+  // Only the first pull also waits for the authority's admission receipt.
+  // Later frames need no extra handoff unless their charge needs confirmation.
+  const accept = (reply: Awaited<ReturnType<typeof pull>>) => {
+    resetIdle();
+    if ("aborted" in reply) return reply;
+    exchange.accepted(reply);
+    if (!reply.done) frames++;
+    if (modelIdleTimeoutMs && !signal.aborted) idleError = sampleIdle();
+    if (idleError) exchange.stop(idleError);
+    if (reply.done) closeOffers(receivedTurnEnd);
+    else if (reply.value.type === "turn_end" || reply.value.type === "stream_error")
+      closeOffers(reply.value.type === "turn_end");
+    if (!reply.done && reply.amendment)
+      return ModelFrameSequence.acknowledge(signal, reply.amendment, input.watchReceipt).then(() => reply);
+    return reply;
   };
   let first: ReturnType<typeof pull> | undefined;
   try {
@@ -495,16 +476,21 @@ export async function consumeModelAttemptStream(input: ConsumeModelAttemptStream
         try { await exchange.prepare(request); }
         finally { resetIdle(); }
       }
-      first = exchange.first(request, pull);
+      first = exchange.first(request, deadline => pull(deadline).then(accept, error => {
+        resetIdle();
+        closeOffers(false);
+        throw error;
+      }));
       while (true) {
-        const stepRes = await (first ?? pull());
+        let reply = first ? await first : accept(await pull());
+        if (reply instanceof Promise) reply = await reply;
         first = undefined;
-        if ("aborted" in stepRes || stepRes.done) {
+        if ("aborted" in reply || reply.done) {
           if (idleError) throw idleError;
           break;
         }
-        const frame = stepRes.value;
-        const duplicate = stepRes.received !== "new";
+        const frame = reply.value;
+        const duplicate = reply.received !== "new";
         // A reply that won the read owns its delivery and billing evidence.
         // Closing dispatch cannot revoke it or admit another proposal.
         if (!duplicate && frame.type === "stream_error") {

@@ -997,6 +997,8 @@ export interface ModelChargeScope {
 }
 
 export interface PolicyAuthorizationContext {
+  /** Lifetime of the current authorization and any inline confirmation, never persisted. */
+  readonly abortSignal?: AbortSignal;
   readonly modelCharges?: ModelChargeScope;
   readonly attempt?: ToolAttemptView;
   readonly runId: string;
@@ -1036,6 +1038,8 @@ export interface PolicyGate {
   /** Stable identity for externally managed policy, when required on handoff. */
   readonly authorityId?: string;
   readonly policyRev?: () => string;
+  /** Pure, synchronous veto over the latest closed calls, including after a queued dispatch. */
+  denyStart?(toolName: string, attempt: ToolAttemptView): string | undefined;
   authorize(ctx: PolicyAuthorizationContext): Promise<PolicyDecision> | PolicyDecision;
   reauthorizeOnAcquire?(
     ctx: PolicyAuthorizationContext & { readonly approvedRequestId?: string },
@@ -1672,6 +1676,7 @@ export type FactEvent =
       readonly transferredCostMicros?: number;
       readonly deadlineMs?: number;
       readonly allowedTools?: readonly string[];
+      readonly deniedTools?: readonly string[];
       readonly approvalRequiredTools?: readonly string[];
       readonly terminateAfterTools?: readonly string[];
       /** Required global authority at the promotion cut. Null denotes an unnamed external gate. */
@@ -1897,6 +1902,7 @@ export interface ForegroundScope {
 /** Tool obligations survive every writer; dynamic callbacks still require reattachment. */
 export interface PolicyTerms {
   readonly allowedTools?: readonly string[];
+  readonly deniedTools?: readonly string[];
   readonly approvalRequiredTools?: readonly string[];
   readonly terminateAfterTools?: readonly string[];
   readonly policyAuthorityRequired?: boolean;

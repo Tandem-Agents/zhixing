@@ -5,9 +5,9 @@ import type {
 import { assertCeiling } from "./run-limits.js";
 import { deepCloneAndFreeze } from "./memory-journal.js";
 import { DefaultPolicyGate, ExternalBudgetLease, budgetScope, narrowsBudget, recordedBudgetScopes, unwrapInMemoryBudgetLease } from "./retry-and-budget.js";
-import { IntersectedSubRunPolicyGate, wrapPolicyGateWithUnattendedPolicy } from "./policy.js";
+import { policyDeclaration, IntersectedSubRunPolicyGate, wrapPolicyGateWithUnattendedPolicy } from "./policy.js";
 import { resourceKeysWithin } from "./resource-lock.js";
-import { type AuthorityView, type ToolStartControl, composedPolicy, recheckPolicy, resolveAuthority } from "./tool-invocation-pipeline.js";
+import { type AuthorityView, type ToolStartControl, composed, composedPolicy, recheckPolicy, resolveAuthority } from "./tool-invocation-pipeline.js";
 import { describeVisibility, textActionBinding } from "./strategy-binding.js";
 import { assertSupportedToolSchema } from "./schema-validator.js";
 
@@ -33,6 +33,14 @@ export function freezeCatalog(
   }));
 }
 
+// Copy the declared surface only. In particular, extensions and live accessors stay with the provider.
+const toolFields = [
+  "description", "version", "effectClass", "conflictDomain", "durabilityRequirement", "executionMode",
+  "foregroundSystemPrompt", "supportsIdempotentReplay", "supportsCasPrecondition", "isBatchWrapper",
+  "deferLoading", "maxOutputBytes", "timeoutMs", "canEnforceCasPrecondition", "resolveResources",
+  "inspectResourceVersion", "describeBatch", "reconcile",
+] as const satisfies readonly (keyof EngineToolSpec)[];
+
 function freezeToolSpecData(tool: EngineToolSpec): EngineToolSpec {
   const project = tool.projectForegroundResult;
   if (tool.foregroundSystemPrompt !== undefined &&
@@ -42,40 +50,16 @@ function freezeToolSpecData(tool: EngineToolSpec): EngineToolSpec {
   if (project !== undefined && (tool.executionMode !== "foreground" || typeof project !== "function")) {
     throw new TypeError("Only a foreground tool can register a result projection function.");
   }
+  const fields: Record<string, unknown> = {};
+  for (const key of toolFields) {
+    const value = tool[key];
+    if (value !== undefined) fields[key] = value;
+  }
   return Object.freeze({
-    name: tool.name,
-    ...(tool.description !== undefined ? { description: tool.description } : {}),
-    schema: deepCloneAndFreeze(tool.schema),
-    ...(tool.version !== undefined ? { version: tool.version } : {}),
-    ...(tool.effectClass !== undefined ? { effectClass: tool.effectClass } : {}),
+    ...fields,
+    name: tool.name, schema: deepCloneAndFreeze(tool.schema), execute: tool.execute,
     ...(tool.operations && { operations: deepCloneAndFreeze(tool.operations) }),
-    ...(tool.conflictDomain !== undefined ? { conflictDomain: tool.conflictDomain } : {}),
-    ...(tool.durabilityRequirement !== undefined
-      ? { durabilityRequirement: tool.durabilityRequirement }
-      : {}),
-    ...(tool.executionMode !== undefined ? { executionMode: tool.executionMode } : {}),
-    ...(project ? { projectForegroundResult: project } : {}),
-    ...(tool.foregroundSystemPrompt !== undefined && { foregroundSystemPrompt: tool.foregroundSystemPrompt }),
-    ...(tool.supportsIdempotentReplay !== undefined
-      ? { supportsIdempotentReplay: tool.supportsIdempotentReplay }
-      : {}),
-    ...(tool.supportsCasPrecondition !== undefined
-      ? { supportsCasPrecondition: tool.supportsCasPrecondition }
-      : {}),
-    ...(tool.canEnforceCasPrecondition
-      ? { canEnforceCasPrecondition: tool.canEnforceCasPrecondition }
-      : {}),
-    ...(tool.isBatchWrapper !== undefined ? { isBatchWrapper: tool.isBatchWrapper } : {}),
-    ...(tool.deferLoading !== undefined ? { deferLoading: tool.deferLoading } : {}),
-    ...(tool.maxOutputBytes !== undefined ? { maxOutputBytes: tool.maxOutputBytes } : {}),
-    ...(tool.timeoutMs !== undefined ? { timeoutMs: tool.timeoutMs } : {}),
-    ...(tool.resolveResources ? { resolveResources: tool.resolveResources } : {}),
-    ...(tool.inspectResourceVersion
-      ? { inspectResourceVersion: tool.inspectResourceVersion }
-      : {}),
-    ...(tool.describeBatch ? { describeBatch: tool.describeBatch } : {}),
-    execute: tool.execute,
-    ...(tool.reconcile ? { reconcile: tool.reconcile } : {}),
+    ...(project && { projectForegroundResult: project }),
   });
 }
 
@@ -192,24 +176,7 @@ export function requireRunHeader(header: PersistedRunSpecHeader | undefined): Pe
   return header;
 }
 
-export function policyDeclaration(gate: PolicyGate, initial = false): PolicyTerms {
-  // Opening request digests retain their original representation. Recovery
-  // records executable rules separately from opaque external identities.
-  if (!initial && gate instanceof DefaultPolicyGate) {
-    return { allowedTools: gate.getAllowedTools(), ...gate.ruleTerms(), policyAuthorityRequired: false };
-  }
-  if (!initial && gate instanceof IntersectedSubRunPolicyGate) return gate.terms(policyDeclaration);
-  const allowedTools = gate instanceof DefaultPolicyGate
-    ? initial ? gate.getDeclaredTools() : gate.getAllowedTools()
-    : gate instanceof IntersectedSubRunPolicyGate ? gate.getStaticAllowedTools(initial) : undefined;
-  const policyAuthorityRequired = gate instanceof DefaultPolicyGate ? gate.hasApprovalOrTerminateRules()
-    : gate instanceof IntersectedSubRunPolicyGate ? gate.requiresExternalAuthority() : true;
-  return {
-    ...(allowedTools ? { allowedTools } : {}),
-    policyAuthorityRequired,
-    ...(gate.authorityId !== undefined ? { policyAuthorityId: gate.authorityId } : {}),
-  };
-}
+export { policyDeclaration };
 
 export function acceptedGovernance(gate: PolicyGate, lease: BudgetLease) {
   const external = lease instanceof ExternalBudgetLease ? lease : undefined;
@@ -275,7 +242,7 @@ export interface ParentAuthority {
 /** A single invocation captures the actual foreground edges. A parked
  * or replaced driver is looked up again on the next check. */
 export class ForegroundPolicy implements PolicyGate {
-  readonly [composedPolicy] = true;
+  readonly [composedPolicy]: PolicyGate = ForegroundPolicy.prototype;
   constructor(public local: PolicyGate, private parent?: () => ParentAuthority | undefined) {}
 
   capture(globalOnly = false): AuthorityView {
@@ -330,16 +297,18 @@ export class ForegroundPolicy implements PolicyGate {
 
 /** A live policy can restrict a stored rule but cannot erase it. */
 export function enforceRecordedRules(gate: PolicyGate, terms?: PolicyTerms): PolicyGate {
-  if (!terms?.approvalRequiredTools?.length && !terms?.terminateAfterTools?.length) return gate;
+  if (!terms?.approvalRequiredTools?.length && !terms?.terminateAfterTools?.length && !terms?.deniedTools?.length) return gate;
   const bound = policyDeclaration(gate);
   const approvals = terms.approvalRequiredTools?.filter(name => !bound.approvalRequiredTools?.includes(name));
   const stops = terms.terminateAfterTools?.filter(name => !bound.terminateAfterTools?.includes(name));
-  if (!approvals?.length && !stops?.length) return gate;
-  return new IntersectedSubRunPolicyGate({
-    parentPolicyGate: gate, childPolicyGate: new DefaultPolicyGate({
-      allowedTools: terms.allowedTools ?? bound.allowedTools, approvalRequiredTools: approvals, terminateAfterTools: stops,
-    }),
-  });
+  const denied = terms.deniedTools?.filter(name => !bound.deniedTools?.includes(name));
+  const childPolicyGate = approvals?.length || stops?.length ? new DefaultPolicyGate({
+    allowedTools: terms.allowedTools ?? bound.allowedTools, approvalRequiredTools: approvals, terminateAfterTools: stops,
+  }) : undefined;
+  if (!childPolicyGate && !denied?.length) return gate;
+  const restricted = new IntersectedSubRunPolicyGate({ parentPolicyGate: gate, childPolicyGate });
+  for (const name of denied ?? []) restricted.revokeTool(name);
+  return restricted;
 }
 
 function requestedGate(governance?: PolicyGate, strategy?: PolicyGate) {
@@ -348,15 +317,18 @@ function requestedGate(governance?: PolicyGate, strategy?: PolicyGate) {
     : governance ?? strategy;
 }
 
+function matchesAuthority(header?: PolicyTerms, offered?: PolicyTerms) {
+  return !header?.policyAuthorityRequired || (offered?.policyAuthorityRequired &&
+    (header.policyAuthorityId === undefined || offered.policyAuthorityId === header.policyAuthorityId));
+}
+
 /** A port that cannot prove its standing authority must not rewrite that authority. */
 export function claimPolicy(header: PolicyTerms | undefined, current: PolicyGate | undefined,
   governance?: PolicyGate, strategy?: PolicyGate) {
   const gate = requestedGate(governance, strategy);
   if (!gate) return;
   const terms = policyDeclaration(gate);
-  if (!current && header?.policyAuthorityRequired && header.policyAuthorityId !== undefined &&
-      terms.policyAuthorityId !== header.policyAuthorityId) return;
-  return terms;
+  if (current || matchesAuthority(header, terms)) return terms;
 }
 
 export function bindPolicy(
@@ -380,11 +352,11 @@ export function bindPolicy(
   // An explicit policy port can replace an unnamed external authority. For a
   // named authority (including built-in rules), require the same identity.
   // A same-source handoff replaces the live port, never its committed ceiling.
-  if (current && supplied && supplied.authorityId !== undefined && current.authorityId === supplied.authorityId)
+  const offered = supplied && (current || header?.policyAuthorityRequired) ? policyDeclaration(supplied) : undefined;
+  if (current && offered?.policyAuthorityId !== undefined && policyDeclaration(current).policyAuthorityId === offered.policyAuthorityId)
     current = undefined;
-  const missing = !current && header?.policyAuthorityRequired &&
-    (!supplied || (header.policyAuthorityId !== undefined && policyDeclaration(supplied).policyAuthorityId !== header.policyAuthorityId));
-  if (missing) return { policyGate: unavailablePolicy, baseGate: unavailablePolicy, autoGrantStrategyMetaTools: false };
+  if (!current && !matchesAuthority(header, offered))
+    return { policyGate: unavailablePolicy, baseGate: unavailablePolicy, autoGrantStrategyMetaTools: false };
   const baseGate = current ?? supplied ?? new DefaultPolicyGate({ allowedTools: ceiling ?? spec.tools?.map(t => t.name) });
   const allowed = background && ceiling ? ceiling.filter(t => background.includes(t)) : background ?? ceiling;
   const intersect = (supplied && current && supplied !== current) || (allowed && (supplied || current));
@@ -416,12 +388,12 @@ export function stepPolicy(
         revokedTools: ctx.revokedTools, allToolsRevoked: ctx.allToolsRevoked }, metaNames, modelCharges);
       return { ...view, gate };
     };
-    return {
-      [resolveAuthority]: capture, [composedPolicy]: true,
+    return { [resolveAuthority]: capture, ...composed({
       policyRev: () => chain.policyRev(),
+      denyStart: (...args) => capture().gate.denyStart?.(...args),
       authorize: request => capture().gate.authorize(request),
       reauthorizeOnAcquire: request => recheckPolicy(capture().gate, request),
-    };
+    }) };
   }
   // Retain the unwrapped authority across claims. Unattended disposition
   // applies once, after every restriction has participated in the decision.
@@ -441,12 +413,12 @@ export function stepPolicy(
     }
     return undefined;
   };
-  return {
-    [composedPolicy]: true,
+  return composed({
     policyRev: () => gate.policyRev?.() ?? "p0",
+    denyStart: gate.denyStart?.bind(gate),
     authorize: request => decide(request) ?? gate.authorize({ ...request, modelCharges }),
     reauthorizeOnAcquire: request => decide(request) ?? recheckPolicy(gate, { ...request, modelCharges }),
-  };
+  });
 }
 
 /** A replacement client may serve the same account. An unrelated local lease cannot replace the recorded root. */

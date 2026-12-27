@@ -2,7 +2,7 @@ import { createTempDir } from "@zhixing-ai/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import {
   createAgentEngine, DefaultPolicyGate, FileTransactionalJournal, InMemoryBudgetLease,
-  MemoryJournal, serializeRunSpecHeader, type BudgetLease, type EngineRunSpec, type EngineToolSpec,
+  IntersectedSubRunPolicyGate, MemoryJournal, serializeRunSpecHeader, type BudgetLease, type EngineRunSpec, type EngineToolSpec,
   type JournalPort, type ModelPort, type ModelStreamFrame, type PolicyGate,
 } from "../durable.js";
 import { createCodeModeOrchestrationStrategy, createOnDemandToolSearchStrategy } from "../strategies.js";
@@ -190,13 +190,24 @@ describe("binding implementations to an accepted specification", () => {
     const execute = vi.fn(async () => "ok");
     const tools = [reader(execute)];
     const rebindId = mode === "matching" ? "accepted" : "other";
-    await withOwner("memory", { ...spec, tools, governance: { policyGate: gate("accepted") } }, async journal => {
+    class Restricted extends DefaultPolicyGate {
+      override get authorityId() { return "accepted"; }
+      denyStart() { return "closed"; }
+    }
+    const restricted = new Restricted({ allowedTools: ["read"], approvalRequiredTools: ["save"], terminateAfterTools: ["stop"] });
+    for (const policyGate of [gate("accepted"), restricted]) await withOwner("memory", { ...spec, tools, governance: { policyGate } }, async journal => {
+      if (policyGate === restricted) expect((await journal.snapshot("run"))?.persistedSpec).toMatchObject({
+        policyAuthorityRequired: true, policyAuthorityId: "accepted", allowedTools: ["read"],
+        approvalRequiredTools: ["save"], terminateAfterTools: ["stop"],
+      });
       const next = model((_, index) => index === 0 ? invoke() : done());
       const engine = createAgentEngine({ journal, modelPort: next.modelPort });
+      const supplied = mode === "matching" && policyGate === restricted ? policyGate : gate(rebindId);
       const handle = await engine.resume("run", { tools,
-        ...(mode !== "missing" ? { governance: { policyGate: gate(rebindId) } } : {}) });
+        ...(mode !== "missing" ? { governance: { policyGate: supplied } } : {}) });
       await handle.waitForTerminal();
-      expect(execute).toHaveBeenCalledTimes(mode === "matching" ? 1 : 0);
+      expect(execute).toHaveBeenCalledTimes(mode === "matching" && policyGate !== restricted ? 1 : 0);
+      execute.mockClear();
     });
     const external = (authorityId: string): BudgetLease => ({
       authorityId,
@@ -217,6 +228,33 @@ describe("binding implementations to an accepted specification", () => {
       expect(next.calls).toHaveLength(mode === "matching" ? 1 : 0);
     });
   });
+
+  it.each(["open", "one", "all", "ceiling", "foreground", "detached", "unbounded", "callback", "rebound"])(
+    "keeps the accepted intersection on a cold claim (%s)", async mode => {
+      const parentPolicyGate = mode === "unbounded" ? { authorityId: "live", authorize: () => ({ decision: "allow", policyRev: "1" } as const) }
+        : new DefaultPolicyGate({ allowedTools: ["read", "other"] });
+      const gate = new IntersectedSubRunPolicyGate({ parentPolicyGate,
+        isParentRunToolRevoked: ["foreground", "detached", "callback", "rebound"].includes(mode) ? () => mode !== "rebound" : undefined });
+      if (mode === "detached") gate.markDetached();
+      if (mode === "one" || mode === "unbounded") gate.revokeTool("read");
+      if (mode === "all") gate.revokeTool();
+      if (mode === "ceiling") {
+        gate.applyBackgroundCeiling(["other"]);
+        gate.applyBackgroundCeiling(["read", "other"]);
+      }
+      const execute = vi.fn(async () => "ok");
+      const policyGate = new IntersectedSubRunPolicyGate({ parentPolicyGate: gate });
+      const tools = [reader(execute)];
+      await withOwner("memory", { ...spec, tools, governance: { policyGate } }, async journal => {
+        const peer = createAgentEngine({ journal, modelPort: model((_, index) => index ? done() : invoke()).modelPort });
+        const supplied = mode === "unbounded" ? parentPolicyGate : ["callback", "rebound"].includes(mode) ? policyGate : undefined;
+        const h = await peer.resume("run", { tools, ...(supplied && { governance: { policyGate: supplied } }) });
+        const allowed = ["open", "detached", "rebound"].includes(mode);
+        expect((await h.waitForTerminal()).settlements[0]?.status).toBe(allowed ? "ok" : "denied");
+        expect(execute).toHaveBeenCalledTimes(Number(allowed));
+      });
+    },
+  );
 
   it("requires the original approval rules on a cold claim even with a new host allowlist", async () => {
     const execute = vi.fn(async () => "should not run");

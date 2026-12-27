@@ -590,9 +590,10 @@ export class RunTreeCoordinator {
 
     // Only the static ceiling and this layer's authority belong to the child.
     const parentGate = parent.policyGate;
-    const inheritedNames = policyDeclaration(parentGate instanceof ForegroundPolicy
-      ? parentGate.capture().gate : parentGate).allowedTools;
-    const names = filteredTools.map(t => t.name).filter(name => !inheritedNames || inheritedNames.includes(name));
+    const inheritedPolicy = policyDeclaration(parentGate instanceof ForegroundPolicy
+      ? parentGate.capture().gate : parentGate);
+    const names = filteredTools.map(t => t.name).filter(name => !inheritedPolicy.deniedTools?.includes(name) &&
+      (!inheritedPolicy.allowedTools || inheritedPolicy.allowedTools.includes(name)));
     const local = subSpec.policyGate
       ? new IntersectedSubRunPolicyGate({ parentPolicyGate: subSpec.policyGate, childAllowedTools: names })
       : new DefaultPolicyGate({ allowedTools: names });

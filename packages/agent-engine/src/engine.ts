@@ -239,7 +239,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       const configured = options.defaultGovernance?.policyGate;
       const local = header && (!header.policyAuthorityRequired
         ? new DefaultPolicyGate(header)
-        : header.policyAuthorityId !== undefined && configured?.authorityId === header.policyAuthorityId
+        : header.policyAuthorityId !== undefined && configured && policyDeclaration(configured).policyAuthorityId === header.policyAuthorityId
           ? configured : undefined);
       let known: ReturnType<typeof parentView> | undefined;
       if (local && source) known = {
@@ -1536,7 +1536,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
           // host may introduce a new binding for a future step within its original
           // policy ceiling. A known name with a changed identity is never a new tool.
           const known = Object.hasOwn(identities, tool.name);
-          if (!known && header?.catalogRev === undefined &&
+          if (!known && header?.catalogRev === undefined && !header?.deniedTools?.includes(tool.name) &&
               (header?.allowedTools?.includes(tool.name) ?? header?.policyAuthorityRequired)) return true;
           if ((known || tool.reconcile) && !checkpointBindings.has(tool.name)) checkpointBindings.set(tool.name, tool);
           return false;

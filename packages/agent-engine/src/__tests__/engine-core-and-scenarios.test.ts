@@ -10,6 +10,8 @@ import {
   ExecutionSlotLimiter,
   IdempotencyConflictError,
   InMemoryBudgetLease,
+  IntersectedSubRunPolicyGate,
+  wrapPolicyGateWithUnattendedPolicy,
   MemoryJournal,
   ResourceLockCoordinator,
   SendViewProjector,
@@ -37,6 +39,7 @@ import {
   type ModelTargetDescriptor,
   type NormalizedTokenUsage,
   type PolicyGate,
+  type ToolAttemptView,
   type ProgressEvent,
   type RunHandle,
 } from "../index.js";
@@ -171,6 +174,41 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     await Promise.all([p1, p2, p3]);
     expect(order).toContain("p3:network-acquired");
     expect(order.indexOf("p1:releasing")).toBeLessThan(order.indexOf("p2:acquired"));
+  });
+
+  it("publishes one immutable source-ordered view per closure without reusing decisions", async () => {
+    const views: ToolAttemptView[] = [], started: string[] = [];
+    let release!: () => void;
+    const first = new Promise<void>(resolve => { release = resolve; });
+    const tools: EngineToolSpec[] = ["left", "right"].map(name => ({
+      name, schema: { type: "object" }, effectClass: "pure_read", conflictDomain: name,
+      resolveResources: () => [name + ":key"],
+      execute: async () => { started.push(name); release(); return name; },
+    }));
+    const policyGate: PolicyGate = {
+      denyStart(name, view) {
+        views.push(view);
+        return name === "left" && view.closedCalls.length === 2 ? "closed" : undefined;
+      },
+      authorize: () => ({ decision: "allow", policyRev: "1" }),
+    };
+    const { port } = makeScriptedModelPort([async function* () {
+      const ids = tools.map(({ name }, sourceIndex) => ({ sourceIndex, providerCallId: name }));
+      for (const id of ids) yield { type: "tool_call_start", ...id, name: id.providerCallId };
+      for (const id of ids.reverse()) {
+        yield { type: "tool_call_delta", ...id, argsFragment: "{}" };
+        yield { type: "tool_call_end", ...id };
+        if (id.sourceIndex === 1) await first;
+      }
+      yield { type: "turn_end", stopReason: "tool_use" };
+    }]);
+    const result = await runAgent(port, { input: "read", target: DEFAULT_TARGET, tools, governance: { policyGate } });
+    expect(started).toEqual(["right"]);
+    expect(result.settlements.map(s => s.status)).toEqual(["denied", "ok"]);
+    const versions = [...new Set(views.map(view => view.closedCalls))];
+    expect(versions.map(calls => calls.map(c => c.name))).toEqual([["right"], ["left", "right"]]);
+    expect(views.length).toBeGreaterThan(versions.length);
+    expect(versions.every(calls => Object.isFrozen(calls) && calls.every(Object.isFrozen))).toBe(true);
   });
 
   it("dispatches pure_read early mid-stream, shields mutations on max_tokens, and settles out-of-order calls in sourceIndex order", async () => {
@@ -868,33 +906,22 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     expect(proposals).toEqual([{ name: "echo", args: { v: "hi" } }]);
   });
 
-  it("rejects duplicate callKey mismatch fail-closed inside CausalToolScheduler", async () => {
-    const scheduler = new CausalToolScheduler({
+  function schedulerFor(tool: EngineToolSpec, runId: string, attemptId: string, slots: number,
+    policyGate: PolicyGate = new DefaultPolicyGate({ allowedTools: [tool.name] })) {
+    let seq = 0;
+    return new CausalToolScheduler({
       admitStart: (_request, begin) => begin(),
-      runId: "r-dup",
-      attemptId: "a1",
-      writerEpoch: 1,
-      isDurableJournal: false,
-      catalogByName: new Map([
-        [
-          "t1",
-          {
-            name: "t1",
-            schema: { type: "object", properties: {} },
-            effectClass: "pure_read",
-            execute: async () => "ok",
-          },
-        ],
-      ]),
-      policyGate: new DefaultPolicyGate(),
-      lockCoordinator: new ResourceLockCoordinator(),
-      slotLimiter: new ExecutionSlotLimiter(4),
-      abortSignal: new AbortController().signal,
-      nextSeq: (() => {
-        let s = 1;
-        return () => s++;
-      })(),
+      runId, attemptId, writerEpoch: 1, isDurableJournal: false,
+      catalogByName: new Map([[tool.name, tool]]), policyGate,
+      lockCoordinator: new ResourceLockCoordinator(), slotLimiter: new ExecutionSlotLimiter(slots),
+      abortSignal: new AbortController().signal, nextSeq: () => ++seq,
     });
+  }
+
+  it("rejects duplicate callKey mismatch fail-closed inside CausalToolScheduler", async () => {
+    const scheduler = schedulerFor({
+      name: "t1", schema: { type: "object", properties: {} }, effectClass: "pure_read", execute: async () => "ok",
+    }, "r-dup", "a1", 4, new DefaultPolicyGate());
 
     scheduler.onToolCallStart(0, "dup_id", "t1");
     expect(() => scheduler.onToolCallStart(1, "dup_id", "t1")).toThrow(/protocol_conflict/u);
@@ -4583,6 +4610,34 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     } };
   }
 
+  it.each(["allow", "subclass", "decorated"])("checks the actual authorization after waiting for a lock (%s)", async mode => {
+    const lockCoordinator = new ResourceLockCoordinator();
+    const held = await lockCoordinator.acquire(["file:a"], "write");
+    const queued = vi.spyOn(lockCoordinator, "acquire");
+    let closed = false;
+    class SessionPolicy extends IntersectedSubRunPolicyGate {
+      override async authorize(ctx: Parameters<PolicyGate["authorize"]>[0]) {
+        return closed ? { decision: "deny", policyRev: "2", reason: "closed" } as const : super.authorize(ctx);
+      }
+    }
+    const execute = vi.fn(async () => "ok");
+    const parentPolicyGate = new DefaultPolicyGate({ allowedTools: ["read"] });
+    const session = new SessionPolicy({ parentPolicyGate });
+    const policyGate = mode === "decorated" ? { ...wrapPolicyGateWithUnattendedPolicy(parentPolicyGate, { mode: "auto_deny" }),
+      authorize: session.authorize.bind(session) } : session;
+    const engine = createAgentEngine({ lockCoordinator, modelPort: toolPort("read", "r", false) });
+    const run = await engine.open("r", { target: DEFAULT_TARGET, input: "read", governance: { policyGate },
+      tools: [{ name: "read", schema: { type: "object" }, effectClass: "pure_read", resolveResources: () => ["file:a"], execute }],
+    }, "in");
+    try {
+      await vi.waitFor(() => expect(queued).toHaveBeenCalled());
+      closed = mode !== "allow";
+    } finally { held.release(); }
+    expect((await run.waitForTerminal()).settlements[0]?.status).toBe(closed ? "denied" : "ok");
+    expect(execute).toHaveBeenCalledTimes(Number(!closed));
+    expect(lockCoordinator.activeHoldCount).toBe(0);
+  });
+
   function* nestedJobPeers(name: string): Generator<ModelStreamFrame> {
     for (const [sourceIndex, target] of ["B", "A"].entries()) {
       const providerCallId = `batch-${target}`;
@@ -6535,22 +6590,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         return "written";
       },
     };
-    const schedDup = new CausalToolScheduler({
-      admitStart: (_request, begin) => begin(),
-      runId: "r12-4a",
-      attemptId: "att-1",
-      writerEpoch: 1,
-      isDurableJournal: false,
-      catalogByName: new Map([["w_dup", writeSpec]]),
-      policyGate: new DefaultPolicyGate({ allowedTools: ["w_dup"] }),
-      lockCoordinator: new ResourceLockCoordinator(),
-      slotLimiter: new ExecutionSlotLimiter(4),
-      abortSignal: new AbortController().signal,
-      nextSeq: (() => {
-        let s = 0;
-        return () => ++s;
-      })(),
-    });
+    const schedDup = schedulerFor(writeSpec, "r12-4a", "att-1", 4);
     schedDup.onToolCallStart(0, "dup_id", "w_dup");
     schedDup.onToolCallDelta(0, "dup_id", '{"v":1}');
     await schedDup.onToolCallEnd(0, "dup_id");
@@ -6569,22 +6609,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       resolveResources: () => ["res:rdup"],
       execute: async () => "ok",
     };
-    const schedLaunched = new CausalToolScheduler({
-      admitStart: (_request, begin) => begin(),
-      runId: "r12-4a2",
-      attemptId: "att-2",
-      writerEpoch: 1,
-      isDurableJournal: false,
-      catalogByName: new Map([["r_dup", readSpec4a]]),
-      policyGate: new DefaultPolicyGate({ allowedTools: ["r_dup"] }),
-      lockCoordinator: new ResourceLockCoordinator(),
-      slotLimiter: new ExecutionSlotLimiter(4),
-      abortSignal: new AbortController().signal,
-      nextSeq: (() => {
-        let s = 0;
-        return () => ++s;
-      })(),
-    });
+    const schedLaunched = schedulerFor(readSpec4a, "r12-4a2", "att-2", 4);
     schedLaunched.onToolCallStart(0, "rd_1", "r_dup");
     schedLaunched.onToolCallDelta(0, "rd_1", '{"v":1}');
     await schedLaunched.onToolCallEnd(0, "rd_1");
@@ -7359,22 +7384,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           return "ok";
         },
       };
-      const schedIdem = new CausalToolScheduler({
-      admitStart: (_request, begin) => begin(),
-        runId: "r13-1b-idem",
-        attemptId: "a1",
-        writerEpoch: 1,
-        isDurableJournal: false,
-        catalogByName: new Map([["w_idem", specIdem]]),
-        policyGate: new DefaultPolicyGate({ allowedTools: ["w_idem"] }),
-        lockCoordinator: new ResourceLockCoordinator(),
-        slotLimiter: new ExecutionSlotLimiter(2),
-        abortSignal: new AbortController().signal,
-        nextSeq: (() => {
-          let s = 0;
-          return () => ++s;
-        })(),
-      });
+      const schedIdem = schedulerFor(specIdem, "r13-1b-idem", "a1", 2);
       schedIdem.onToolCallStart(0, "c1", "w_idem");
       schedIdem.onToolCallDelta(0, "c1", '{"a":1}');
       await schedIdem.onToolCallEnd(0, "c1");
@@ -7397,22 +7407,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           return "bad";
         },
       };
-      const schedConf = new CausalToolScheduler({
-      admitStart: (_request, begin) => begin(),
-        runId: "r13-1b-conf",
-        attemptId: "a2",
-        writerEpoch: 1,
-        isDurableJournal: false,
-        catalogByName: new Map([["w_conf", specConflict]]),
-        policyGate: new DefaultPolicyGate({ allowedTools: ["w_conf"] }),
-        lockCoordinator: new ResourceLockCoordinator(),
-        slotLimiter: new ExecutionSlotLimiter(2),
-        abortSignal: new AbortController().signal,
-        nextSeq: (() => {
-          let s = 0;
-          return () => ++s;
-        })(),
-      });
+      const schedConf = schedulerFor(specConflict, "r13-1b-conf", "a2", 2);
       schedConf.onToolCallStart(0, "c1", "w_conf");
       schedConf.onToolCallDelta(0, "c1", '{"a":1}');
       await schedConf.onToolCallEnd(0, "c1");
