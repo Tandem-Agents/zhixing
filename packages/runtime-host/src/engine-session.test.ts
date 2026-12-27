@@ -36,17 +36,15 @@ it.each([
     },
     authorizeToolExecution: () => [],
   };
-  const model: ModelPort = {
-    canContinue: () => false,
-    async *stream() {
-      yield { type: "tool_call_end", sourceIndex: 0, frameSeq: 8, providerCallId: "r" };
-      yield { type: "text_delta", text: "progress", frameSeq: 9 };
-    },
-  };
+  const source = (async function* () {
+    yield { type: "tool_call_end" as const, sourceIndex: 0, frameSeq: 8, providerCallId: "r" };
+    yield { type: "text_delta" as const, text: "progress", frameSeq: 9 };
+  })();
+  const model: ModelPort = { canContinue: () => false, stream: () => source };
   const window = proposalWindow("run", options, controls);
   const port = conversationModelPort(model, options, window);
   const delivered = [];
-  for await (const frame of port.stream({
+  const stream = port.stream({
     runId: "run",
     attemptId: "attempt",
     target: info,
@@ -55,8 +53,9 @@ it.each([
     tools: [],
     maxOutputTokens: 1,
     abortSignal: new AbortController().signal,
-  }))
-    delivered.push(frame);
+  });
+  if (!canPropose) expect(stream).toBe(source);
+  for await (const frame of stream) delivered.push(frame);
   expect(delivered).toEqual([
     {
       type: "tool_call_end",
@@ -96,7 +95,17 @@ it.each([
   }
 });
 
-it.each([true, false])("a rejected write needs no target when a proposal is present (eligible=%s)", async enabled => {
+it.each([
+  ["write first, eligible", true, "write", [proposal]],
+  ["write first, ineligible", false, "write", []],
+  ["read already entered", false, "started", ["read"]],
+  ["read awaiting permission", false, "authorize", []],
+  ["read awaiting inline approval", false, "approval", []],
+  ["read inspecting an approval target", false, "inspect", []],
+  ["read rechecking under lock", false, "acquire", []],
+  ["read queued at execution", false, "queue", []],
+  ["slow read without a proposal", false, "normal", ["read", "write"]],
+] as const)("preserves actual entry across a closed proposal (%s)", async (_, enabled, phase, expected) => {
   const options: RunTurnOptions = {
     turnContext: {
       turnId: "turn",
@@ -104,9 +113,24 @@ it.each([true, false])("a rejected write needs no target when a proposal is pres
     },
     authorizeToolExecution: () => [],
   };
-  const names = ["write", proposal, "read"], started: string[] = [];
+  const names = phase === "write" ? ["write", proposal, "read"] : phase === "normal" ? ["read", "write"] : ["read", proposal, "write"];
+  const started: string[] = [];
+  const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const pause = () => { reached.resolve(); return release.promise; };
   const window = proposalWindow("run", options, controls);
-  const policyGate = conversationPolicy(new DefaultPolicyGate({ allowedTools: names }), options, "subject", window);
+  const policyGate = conversationPolicy({
+    async authorize({ toolName, argsDigest, targetResources, effectClass }) {
+      if (toolName === "read" && (phase === "approval" || phase === "inspect")) return { decision: "require_approval", policyRev: "test",
+        ticket: { requestId: "r", toolName, argsDigest, targetResources, effectClass,
+          requiresCrossRestartDurability: false, deadlineMs: Date.now() + 30_000 } };
+      if (toolName === "read" && phase === "authorize") await pause();
+      return { decision: "allow", policyRev: "test" };
+    },
+    async reauthorizeOnAcquire({ toolName }) {
+      if (toolName === "read" && (phase === "acquire" || phase === "normal")) await pause();
+      return { decision: "allow", policyRev: "test" };
+    },
+  }, options, "subject", window);
   let turns = 0, lookups = 0;
   const modelPort = conversationModelPort({
     canContinue: () => false,
@@ -117,7 +141,9 @@ it.each([true, false])("a rejected write needs no target when a proposal is pres
         yield { type: "tool_call_start", name, ...id };
         yield { type: "tool_call_delta", argsFragment: "{}", ...id };
         yield { type: "tool_call_end", ...id };
+        if (sourceIndex === 0 && name === "read") await reached.promise;
       }
+      release.resolve();
       yield { type: "turn_end", stopReason: "tool_use" };
     },
   }, options, window);
@@ -127,16 +153,26 @@ it.each([true, false])("a rejected write needs no target when a proposal is pres
     tools: names.map(name => ({
       name, version: "1", schema: { type: "object" }, conflictDomain: "test",
       effectClass: name === "read" ? "pure_read" : "external",
+      ...(phase === "inspect" && { async inspectResourceVersion() { await pause(); return "v1"; } }),
       resolveResources() {
-        if (name === "write") { lookups++; throw Error("offline"); }
+        if (name === "write" && phase === "write") { lookups++; throw Error("offline"); }
         return ["test:" + name];
       },
-      async execute() { started.push(name); return "ok"; },
+      async execute(_args, ctx) {
+        if (phase === "queue" && name === "read") await pause();
+        return ctx.atStart!(async () => { started.push(name); reached.resolve(); return "ok"; });
+      },
     })),
   }, "input");
+  if (phase === "approval") for await (const { event } of engine.observe(handle)) {
+    if (event.type === "run_parked") { reached.resolve(); break; }
+  }
   const result = await handle.waitForTerminal();
-  expect(lookups).toBeGreaterThan(0);
-  expect(started).toEqual(enabled ? [proposal] : []);
+  if (phase === "approval") expect(result.settlements[0]?.notStartedReason).toBe("policy_denied");
+  if (phase === "inspect") expect((await handle.getSnapshot())?.facts.filter(f => f.type === "approval_requested")).toEqual([]);
+  if (phase === "write") expect(lookups).toBeGreaterThan(0);
+  expect(started).toEqual(expected);
+  expect(result.settlements.filter(s => s.executionStarted).map(s => s.toolName)).toEqual(expected);
   expect(result.settlements.map(s => s.toolName)).toEqual(names);
   expect(result.status).toBe("completed");
   expect(turns).toBe(enabled ? 1 : 2);

@@ -50,8 +50,9 @@ async function fixture() {
   return { home, fresh, journal, binding, requests, modelPort };
 }
 
-it.each(["open", "resume", "slow execution", "resumed slow execution", "first pending", "prompt failure"] as const)(
+it.each(["open", "resume", "slow execution", "resumed slow execution", "first pending", "prompt failure", "withdrawn read"] as const)(
   "one approval wakes a permitted call while another decision waits (%s)", async mode => {
+  const mixed = mode === "withdrawn read";
   const slowExecution = mode.endsWith("execution");
   const resumed = mode.startsWith("resume");
   const { binding, journal } = await fixture();
@@ -66,7 +67,7 @@ it.each(["open", "resume", "slow execution", "resumed slow execution", "first pe
   const asking = new Promise<void>(resolve => { firstAsked = resolve; });
   let withdrawn = false;
   const products = ["first", "second"].map(name => ({
-    name, description: name, inputSchema: base.schema, effectClass: "external",
+    name, description: name, inputSchema: base.schema, effectClass: mixed && name === "first" ? "pure_read" : "external",
     async call() {
       starts.push(name);
       if (slowExecution && name === "first") { firstEntered(); await withheld; }
@@ -97,7 +98,11 @@ it.each(["open", "resume", "slow execution", "resumed slow execution", "first pe
   let steps = 0;
   const modelPort: ModelPort = { canContinue: () => false, async *stream() {
     if (!steps++) {
-      for (const [sourceIndex, { name }] of products.entries()) {
+      const names = products.map(tool => tool.name);
+      if (mixed) names.splice(1, 0, "propose_advancement");
+      for (const [sourceIndex, name] of names.entries()) {
+        if (mixed && sourceIndex === 1) await vi.waitFor(async () =>
+          expect((await journal.snapshot("r"))?.facts.some(f => f.type === "approval_requested")).toBe(true));
         const ref = { sourceIndex, providerCallId: name };
         yield { type: "tool_call_start", ...ref, name };
         yield { type: "tool_call_delta", ...ref, argsFragment: "{}" };
@@ -125,7 +130,7 @@ it.each(["open", "resume", "slow execution", "resumed slow execution", "first pe
       security, tools: products, toolContext: { workingDirectory: "." },
       envelope: { control: options, correctness: {} },
     } as never, tools => tools.map(tool => ({
-      ...base, name: tool.name, conflictDomain: tool.name,
+      ...base, name: tool.name, effectClass: tool.effectClass, conflictDomain: tool.name,
       async execute(args, ctx) {
         return (await tool.call({ ...args }, { workingDirectory: ".", toolCallId: ctx.callKey,
           abortSignal: ctx.abortSignal, atStart: ctx.atStart })).content;
@@ -139,6 +144,15 @@ it.each(["open", "resume", "slow execution", "resumed slow execution", "first pe
     });
     for await (const event of run) if (event.type === "tool_end") finished.push(event.name);
   };
+  if (mixed) {
+    await drive("open");
+    expect([prompts, starts, steps]).toEqual([[], [], 2]);
+    const state = await journal.snapshot("r");
+    expect(state?.terminal?.settlements.map(s => [s.providerCallId, s.status])).toEqual([
+      ["first", "denied"], ["propose_advancement", "error"], ["second", "denied"],
+    ]);
+    return;
+  }
   if (mode === "prompt failure") {
     await expect(drive("open")).rejects.toThrow("broker failed");
     expect(withdrawn).toBe(true);

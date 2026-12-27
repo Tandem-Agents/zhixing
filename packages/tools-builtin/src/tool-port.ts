@@ -101,48 +101,29 @@ export function adaptToolDefinitionToEngineSpec(
     ? (await materializationTarget(options.workingDirectory, rawPath.trim())).candidateTarget
     : resolveToolPath(rawPath, options.workingDirectory);
 
-  const formatDomainWildcard = (domain: string): string =>
-    domain === "*" ? "domain:*:*" : `domain:${domain}:*`;
-
-  const resolveResources =
-    tool.resolveResourceKeys || (tool.filePathArgumentKeys && tool.filePathArgumentKeys.length > 0)
-      ? async (args: Readonly<Record<string, unknown>>): Promise<readonly string[]> => {
-          const keySet = new Set<string>();
-          if (tool.resolveResourceKeys) {
-            const resolved = await tool.resolveResourceKeys(
-              args as Record<string, unknown>,
-              options.workingDirectory,
-            );
-            for (const r of resolved) keySet.add(r);
-          } else {
-            for (const key of tool.filePathArgumentKeys ?? []) {
-              const val = args[key];
-              if (typeof val === "string" && val.trim().length > 0) {
-                const resolved = await resolveCanonicalFileResourceKeys(
-                  val,
-                  options.workingDirectory,
-                );
-                for (const r of resolved) keySet.add(r);
-              }
-            }
-          }
-          // Preserve non-workspace conflict domains (e.g. `skill_admit` has `conflictDomain: "skill-catalog"`
-          // + `filePathArgumentKeys: ["path"]`) so both file keys AND domain locks are acquired in total order!
-          if (
-            conflictDomain !== "workspace" &&
-            conflictDomain !== "*" &&
-            ![...keySet].some(
-              (k) => k.startsWith(`${conflictDomain}:`) || k.startsWith(`domain:${conflictDomain}:`),
-            )
-          ) {
-            keySet.add(formatDomainWildcard(conflictDomain));
-          }
-          if (keySet.size === 0) {
-            keySet.add(formatDomainWildcard(conflictDomain));
-          }
-          return [...keySet].sort();
+  // Keep a synchronous identity synchronous. File identities still need I/O.
+  const normalize = (keys: readonly string[]) => {
+    const domain = conflictDomain;
+    // A tool may lock both a file and its own non-workspace domain.
+    const covered = keys.length && (domain === "workspace" || domain === "*" ||
+      keys.some(k => k.startsWith(domain + ":") || k.startsWith("domain:" + domain + ":")));
+    const targets = covered ? keys : [...keys, "domain:" + domain + ":*"];
+    return targets.length === 1 ? [targets[0]!] : [...new Set(targets)].sort();
+  };
+  const resolveResources: EngineToolSpec["resolveResources"] = tool.resolveResourceKeys
+    ? args => {
+        const keys = tool.resolveResourceKeys!(args, options.workingDirectory);
+        return Array.isArray(keys) ? normalize(keys) : Promise.resolve(keys).then(normalize);
+      }
+    : tool.filePathArgumentKeys?.length ? async args => {
+        const keys: string[] = [];
+        for (const key of tool.filePathArgumentKeys ?? []) {
+          const value = args[key];
+          if (typeof value === "string" && value.trim())
+            for (const resource of await resolveCanonicalFileResourceKeys(value, options.workingDirectory)) keys.push(resource);
         }
-      : undefined;
+        return normalize(keys);
+      } : undefined;
 
   const canEnforceCasPrecondition = async (
     args: Readonly<Record<string, unknown>>,
@@ -208,27 +189,12 @@ export function adaptToolDefinitionToEngineSpec(
     canEnforceCasPrecondition,
     ...(reconcile ? { reconcile } : {}),
     async execute(args, ctx): Promise<ToolCompletedOutcome> {
-      const verifyDispatchFence = async <T = void>(opts?: {
-        readonly consumePermit?: boolean;
-        readonly executeUnderFence?: (fenceCtx?: {
-          readonly setLockAuxPid?: (auxPid: number | undefined) => Promise<void>;
-        }) => Promise<T>;
-      }): Promise<T> => {
-        if (options.fenceVerifier) {
-          return await options.fenceVerifier.verify({
-            runId: ctx.runId,
-            callKey: ctx.callKey,
-            writerEpoch: ctx.writerEpoch,
-            dispatchPermit: ctx.dispatchPermit,
-            ...(opts?.consumePermit !== undefined ? { consumePermit: opts.consumePermit } : {}),
-            ...(opts?.executeUnderFence ? { executeUnderFence: opts.executeUnderFence } : {}),
-          });
-        }
-        if (opts?.executeUnderFence) {
-          return await opts.executeUnderFence();
-        }
-        return undefined as T;
-      };
+      const fence = options.fenceVerifier;
+      const verifyDispatchFence: ToolExecutionContext["verifyDispatchFence"] = fence && (async opts => fence.verify({
+        runId: ctx.runId, callKey: ctx.callKey, writerEpoch: ctx.writerEpoch, dispatchPermit: ctx.dispatchPermit,
+        ...(opts?.consumePermit !== undefined && { consumePermit: opts.consumePermit }),
+        ...(opts?.executeUnderFence && { executeUnderFence: opts.executeUnderFence }),
+      }));
 
       // Pre-effect writerEpoch + single-use dispatchPermit fence for mutating tools (§4.2 1.3).
       const writer = toolOperation({ effectClass, operations }, args).effectClass !== "pure_read";
@@ -258,7 +224,7 @@ export function adaptToolDefinitionToEngineSpec(
         // A durable verifier or receipt directory owns its own final claim.
         try {
           if (!ctx.dispatchPermit?.trim()) throw new Error("Missing dispatchPermit for this invocation.");
-          if (options.fenceVerifier) {
+          if (verifyDispatchFence) {
             await verifyDispatchFence({ consumePermit: !isFileCasTool });
           } else if (options.durableReceiptDir) {
             // File CAS checks an existing receipt first and claims here only
@@ -299,7 +265,7 @@ export function adaptToolDefinitionToEngineSpec(
         writerEpoch: ctx.writerEpoch,
         dispatchPermit: ctx.dispatchPermit,
         atStart: ctx.atStart,
-        ...(options.fenceVerifier ? { verifyDispatchFence } : {}),
+        ...(verifyDispatchFence && { verifyDispatchFence }),
         ...(options.durableReceiptDir ? { durableReceiptDir: options.durableReceiptDir } : {}),
         unmanagedWriterProtection: unmanagedProtection,
         ...(options.supportsCasForTarget
@@ -332,29 +298,15 @@ export function adaptToolDefinitionToEngineSpec(
         throw err;
       }
 
-      // Propagate interrupted/unverified writer evidence UNCONDITIONALLY (including exit code 0 with
-      // `writerStopped === false` or post-mutation receipt persistence failure!) via 3-axis error contract!
-      if (result.executionEvidence) {
-        const ev = result.executionEvidence;
-        if (ev.permissionDenied && ev.effectNotStarted && ev.writerStopped && !result.writeReceipt?.committed)
-          throw new ExecutionStartRefusedError("permission_denied", "denied", result.content);
-        if (ev.writerStopped === false || (!ev.casMismatch && ev.effectFailedCleanly === false)) {
-          throw new ToolPortEvidenceError(result.content, {
-            writerStopped: ev.writerStopped,
-            effectNotStarted: ev.effectNotStarted,
-            effectFailedCleanly: ev.effectFailedCleanly,
-            finalCommitEpochFenced: ev.finalCommitEpochFenced,
-            noExternalJob: ev.noExternalJob,
-          });
-        }
-      }
-
-      const writeReceipt = result.writeReceipt
-        ? {
-            ...result.writeReceipt,
-            effectIdempotencyKey: result.writeReceipt.effectIdempotencyKey ?? ctx.effectIdempotencyKey,
-          }
-        : undefined;
+      // A successful exit alone does not verify that a writer stopped.
+      const { content, executionEvidence: evidence, writeReceipt: receipt } = result;
+      if (evidence?.permissionDenied && evidence.effectNotStarted && evidence.writerStopped && !receipt?.committed)
+        throw new ExecutionStartRefusedError("permission_denied", "denied", content);
+      if (evidence && (evidence.writerStopped === false || (!evidence.casMismatch && evidence.effectFailedCleanly === false)))
+        throw new ToolPortEvidenceError(content, evidence);
+      const writeReceipt = receipt && {
+        ...receipt, effectIdempotencyKey: receipt.effectIdempotencyKey ?? ctx.effectIdempotencyKey,
+      };
 
       // R3-#7 / R4-#4: Strict single-byte-sequence reconciliation across (outputSha256, totalOutputBytes, spillRef):
       const hasReconciledToolSourceIdentity =
@@ -369,50 +321,47 @@ export function adaptToolDefinitionToEngineSpec(
         result.spillRef !== undefined ||
         result.spillStatus !== undefined;
 
-      // The engine first records the bounded result and releases execution
-      // resources. Do not make a confirmed effect wait for a second spill here.
-      const overCaptureLimit = ctx.spillPort && !ctx.spillPort.openSpillStream &&
-        Buffer.byteLength(result.content) > (options.maxSpillCaptureBytes ?? DEFAULT_MAX_SPILL_CAPTURE_BYTES);
       const maxChars = tool.maxResultChars;
-      const limited = !result.isError && maxChars !== undefined && result.content.length > maxChars;
-      if (!limited && ctx.deferOutput && !overCaptureLimit && !toolOwnsSourceIdentityOrSpill && Buffer.byteLength(result.content) > maxOutputBytes) {
-        return finalizeToolOutputWithReceipt({
-          content: result.content, isError: result.isError === true,
-          ...(writeReceipt ? { writeReceipt } : {}),
-        });
+      const limited = !result.isError && maxChars !== undefined && content.length > maxChars;
+      if (!limited && !toolOwnsSourceIdentityOrSpill) {
+        const bytes = Buffer.byteLength(content);
+        // Unpaired surrogates still need the collector's UTF-8 replacement.
+        if (bytes <= maxOutputBytes && result.outputSha256 === undefined && result.totalOutputBytes === undefined &&
+            result.spillError === undefined && !/[\uD800-\uDFFF]/u.test(content)) {
+          return finalizeToolOutputWithReceipt({
+            content, isError: result.isError, writeReceipt,
+            outputSha256: createHash("sha256").update(content).digest("hex"), totalOutputBytes: bytes,
+          });
+        }
+        // Let the engine release the execution resources before a supported spill.
+        const overCaptureLimit = ctx.spillPort && !ctx.spillPort.openSpillStream &&
+          bytes > (options.maxSpillCaptureBytes ?? DEFAULT_MAX_SPILL_CAPTURE_BYTES);
+        if (ctx.deferOutput && !overCaptureLimit && bytes > maxOutputBytes)
+          return finalizeToolOutputWithReceipt({ content, isError: result.isError, writeReceipt });
       }
 
       // Retain a valid UTF-8 prefix, but hash and spill the original bytes even at a smaller character limit.
       let inlineBytes = maxOutputBytes;
       if (limited && maxChars < maxOutputBytes) {
         const end = Math.max(0,Math.floor(maxChars));
-        const splitPair = end > 0 && /[\uD800-\uDBFF]/u.test(result.content.charAt(end-1));
-        inlineBytes = Math.min(inlineBytes,Buffer.byteLength(result.content.slice(0,splitPair ? end-1 : end)));
+        const splitPair = end > 0 && /[\uD800-\uDBFF]/u.test(content.charAt(end-1));
+        inlineBytes = Math.min(inlineBytes,Buffer.byteLength(content.slice(0,splitPair ? end-1 : end)));
       }
       const collector = new BoundedStreamCollector({
         maxInlineBytes: inlineBytes,
         maxSpillCaptureBytes: options.maxSpillCaptureBytes,
         ...(toolOwnsSourceIdentityOrSpill ? {} : { spillPort: ctx.spillPort }),
       });
-      await collector.pushAsync(result.content);
+      await collector.pushAsync(content);
       const collected = await collector.finalize();
 
       const outputTruncated = result.outputTruncated === true || collected.outputTruncated;
 
-      const outputSha256 = hasReconciledToolSourceIdentity
-        ? result.outputSha256
-        : result.outputTruncated === true
-          ? undefined
-          : collected.sha256;
-      const totalOutputBytes = hasReconciledToolSourceIdentity
-        ? result.totalOutputBytes
-        : result.outputTruncated === true
-          ? undefined
-          : collected.totalBytes;
-
-      let spillRef = toolOwnsSourceIdentityOrSpill ? result.spillRef : collected.spillRef;
-      let spillStatus = toolOwnsSourceIdentityOrSpill ? result.spillStatus : collected.spillStatus;
-      let spillError = toolOwnsSourceIdentityOrSpill ? result.spillError : collected.spillError;
+      const source = hasReconciledToolSourceIdentity ? result : result.outputTruncated === true ? undefined :
+        { outputSha256: collected.sha256, totalOutputBytes: collected.totalBytes };
+      const outputSha256 = source?.outputSha256;
+      const totalOutputBytes = source?.totalOutputBytes;
+      let { spillRef, spillStatus, spillError } = toolOwnsSourceIdentityOrSpill ? result : collected;
 
       // Integrity guard: NEVER emit a spillRef whose (sha256, totalBytes) disagrees with (outputSha256, totalOutputBytes)!
       if (
@@ -437,15 +386,8 @@ export function adaptToolDefinitionToEngineSpec(
       }
 
       return finalizeToolOutputWithReceipt({
-        content: collected.text,
-        isError: result.isError === true,
-        ...(writeReceipt ? { writeReceipt } : {}),
-        ...(outputTruncated ? { outputTruncated: true } : {}),
-        ...(outputSha256 ? { outputSha256 } : {}),
-        ...(totalOutputBytes !== undefined ? { totalOutputBytes } : {}),
-        ...(spillRef ? { spillRef } : {}),
-        ...(spillStatus ? { spillStatus } : {}),
-        ...(spillError ? { spillError } : {}),
+        content: collected.text, isError: result.isError, writeReceipt,
+        outputTruncated, outputSha256, totalOutputBytes, spillRef, spillStatus, spillError,
       });
     },
   };

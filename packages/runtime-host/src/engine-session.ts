@@ -29,6 +29,9 @@ export function proposalWindow(root: string, options: RunTurnOptions, controls: 
         (name) => controls.has(name) && (!selected || name === selected),
       ) === true;
   }
+  const reason = "This batch has an exclusive or invalid advancement proposal.";
+  const denyStart: NonNullable<PolicyGate["denyStart"]> = (toolName, attempt) =>
+    !known(toolName) && attempt.closedCalls.some(call => known(call.name)) ? reason : undefined;
   function authorize(ctx: PolicyAuthorizationContext, decision: PolicyDecision): PolicyDecision {
     if (decision.decision === "deny") return decision;
     const proposals = ctx.attempt?.closedCalls.filter(({ name }) => known(name)) ?? [];
@@ -40,15 +43,11 @@ export function proposalWindow(root: string, options: RunTurnOptions, controls: 
       !eligible(ctx.runId, ctx.attempt?.priorToolActivity, ctx.toolName) ||
       controls.get(ctx.toolName)?.({ ...ctx.args })
     ) {
-      return {
-        decision: "deny",
-        reason: "This batch has an exclusive or invalid advancement proposal.",
-        policyRev: decision.policyRev,
-      };
+      return { decision: "deny", reason, policyRev: decision.policyRev };
     }
     return { ...decision, terminateAfterCall: true };
   }
-  return { eligible, authorize };
+  return { eligible, authorize, denyStart };
 }
 
 /** Keep the provider's frame identity, signed blocks and progress stream intact.
@@ -72,11 +71,14 @@ export function conversationModelPort(
         return () => { ready?.(); check?.(); };
       },
     }),
-    async *stream(request) {
+    stream(request) {
       const hold = window.eligible(request.runId, request.priorToolActivity);
-      for await (const frame of port.stream(request)) {
-        yield hold && frame.type === "tool_call_end" ? { ...frame, release: "after_turn" } : frame;
-      }
+      const source = port.stream(request);
+      if (!hold) return source;
+      return (async function* () {
+        for await (const frame of source)
+          yield frame.type === "tool_call_end" ? { ...frame, release: "after_turn" as const } : frame;
+      })();
     },
   };
 }
@@ -108,6 +110,7 @@ export function conversationPolicy(
   };
   return {
     authorityId: base.authorityId ?? authorityId,
+    denyStart: (...args) => window.denyStart(...args) ?? base.denyStart?.(...args),
     ...(base.policyRev ? { policyRev: base.policyRev.bind(base) } : {}),
     ...(base.revokeTool ? { revokeTool: base.revokeTool.bind(base) } : {}),
     authorize: (ctx) => check(ctx, false),

@@ -40,7 +40,7 @@ export function bindTools(
   const childTools = new Map(task?.tools.map((tool) => [tool.name, tool]));
   for (const name of childTools.keys()) if (!catalog.has(name)) throw Error("超出委派工具范围: " + name);
   const rootScope = runContextStorage.getStore();
-  const prepared = new Map<string, { inspection: ToolInspection; context?: RunContext }>();
+  const prepared = new Map<string, { inspection: ToolInspection; context?: RunContext; signal?: AbortSignal }>();
   const presentation = new Map<string, Pick<ToolResult, "presentation" | "committedToUser">>();
   const scope = (key: string, inspection: ToolInspection) =>
     "confirm:" + digest(JSON.stringify([key, inspection.scope]));
@@ -61,7 +61,7 @@ export function bindTools(
         ...toolContext, toolCallId: key, ...(inspectionSignal && { abortSignal: inspectionSignal }),
       }, !prepared.has(key));
     const inspection = context ? await runContextStorage.run(context, evaluate) : await evaluate();
-    prepared.set(key, { inspection, context });
+    prepared.set(key, { inspection, context, signal: inspectionSignal });
     return inspection;
   };
   const policy: PolicyGate = {
@@ -84,7 +84,7 @@ export function bindTools(
         return { decision: "allow", policyRev, terminateAfterCall: request.finishOn === tool.name };
       }
       try {
-        const admission = await inspect(ctx.callKey, tool, ctx.args, ctx.runId, ctx.modelCharges);
+        const admission = await inspect(ctx.callKey, tool, ctx.args, ctx.runId, ctx.modelCharges, journal ? undefined : ctx.abortSignal);
         if (!admission.needsConfirmation) return { decision: "allow", policyRev };
         if (ctx.runId !== root) return { decision: "deny", policyRev, reason: "子运行没有新增审批权限" };
         const requestedAtMs = Date.now();
@@ -117,6 +117,8 @@ export function bindTools(
     signal = abortSignal,
   ) => {
     const { requestId, requestedAtMs, deadlineMs } = ticket;
+    const inline = !record && [...prepared.entries()].find(([key, { inspection }]) => scope(key, inspection) === requestId)?.[1];
+    if (inline && inline.signal) signal = inline.signal;
     const pending = async () => {
       if (!journal) return true;
       const state = await journal.snapshot(runId, { checkpoint: true });
@@ -133,7 +135,8 @@ export function bindTools(
       try {
         const action = record && tool
           ? await inspect(record.callKey, tool, record.args, root, undefined, signal)
-          : [...prepared.entries()].find(([key, { inspection }]) => scope(key, inspection) === requestId)?.[1].inspection;
+          : inline && inline.inspection;
+        if (signal?.aborted) return;
         if (!action || (record && scope(record.callKey, action) !== requestId))
           throw new SecurityBlockError("原审批的权限或对象已变更", ticket.toolName, "preflight");
         const response = await action.confirm({ requestId, requestedAtMs, deadlineMs });
@@ -202,7 +205,8 @@ export function bindTools(
         result = await (scope
           ? runContextStorage.run({ ...scope, toolCallKey: id }, invoke)
           : invoke());
-        if (!result.isError) await delivery.control(id, request.takeControl?.(id));
+        const control = !result.isError && request.takeControl?.(id);
+        if (control) await delivery.control(id, control);
         if (result.presentation || result.committedToUser) {
           presentation.set(id, {
             ...(result.presentation && { presentation: result.presentation }),

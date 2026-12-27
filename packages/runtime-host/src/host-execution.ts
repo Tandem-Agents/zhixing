@@ -333,25 +333,22 @@ async function invoke(request: RuntimeInvocation, ports: ExecutionPorts): Promis
             systemPrompt: input.runId === root ? input.systemPrompt : task.promptFor(input.tools),
           });
         },
-        async *stream(input) {
-          if (input.runId === root) {
-            yield* primary.stream(input);
-            return;
-          }
-          const names = input.tools.map((t) => t.name);
-          const child = task.enter(input.runId, names);
-          const source = delegated!
-            .stream({ ...input, systemPrompt: task.promptFor(input.tools) })
-            [Symbol.asyncIterator]();
-          try {
-            for (;;) {
-              const frame = await runContextStorage.run(child, () => source.next());
-              if (frame.done) return;
-              yield frame.value;
+        stream(input) {
+          if (input.runId === root) return primary.stream(input);
+          const child = task.enter(input.runId, input.tools.map(t => t.name));
+          const source = runContextStorage.run(child, () =>
+            delegated!.stream({ ...input, systemPrompt: task.promptFor(input.tools) })[Symbol.asyncIterator]());
+          return (async function* () {
+            try {
+              for (;;) {
+                const frame = await runContextStorage.run(child, () => source.next());
+                if (frame.done) return;
+                yield frame.value;
+              }
+            } finally {
+              await runContextStorage.run(child, () => source.return?.());
             }
-          } finally {
-            await source.return?.();
-          }
+          })();
         },
       };
   const run = executeBoundRun({
