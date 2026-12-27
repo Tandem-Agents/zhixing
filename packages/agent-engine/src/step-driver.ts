@@ -1,5 +1,5 @@
 import { UnconfirmedJournalAppend, JournalOperationFailure, isCurrentWriter, openingInputIndex } from "./journal-state-reducer.js";
-import { computeFrozenToolSnapshot, dispatchEntries } from "./tool-invocation-pipeline.js";
+import { computeFrozenToolSnapshot, dispatchEntries, sha256Hex } from "./tool-invocation-pipeline.js";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { toolAttemptId } from "./call-identity.js";
@@ -99,9 +99,6 @@ function projectionPolicyRev(ctx: ActiveRunContext): string {
   return JSON.stringify([ctx.policyGate.policyRev?.() ?? null, ctx.allToolsRevoked, [...ctx.revokedTools].sort()]);
 }
 
-function sha256Hex(text: string): string {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
-}
 
 export function ingestDiscoveredToolsFromSettlement(
   settlement: ToolSettlementItem,
@@ -151,32 +148,9 @@ export interface RunStepDriverDeps {
   ) => Promise<RunTerminal>;
 }
 
-export function createRunStepDriver(deps: RunStepDriverDeps): {
-  readonly executeRunLoop: (
-    ctx: ActiveRunContext,
-    resumedFrom?: ReconstructedRunState,
-    reconnectChildren?: () => Promise<void>,
-  ) => Promise<void>;
-} {
-  const {
-    modelPort,
-    journal,
-    spillPort,
-    sharedJournal,
-    activeRuns,
-    parkedWaiters,
-    activeDrivers,
-    receipts,
-    durableControlPlane,
-    withRunControlLock,
-    commitJournal,
-    isRunAborted,
-    tryBufferedApproval,
-    waitForApprovalDecision,
-    sealAndCloseTerminalLocked,
-    teardownForegroundChildren,
-    sealIrrevocableTerminal,
-  } = deps;
+function stepServices(deps: RunStepDriverDeps) {
+  const { modelPort, journal, spillPort, sharedJournal, receipts, durableControlPlane,
+    commitJournal, isRunAborted, tryBufferedApproval, waitForApprovalDecision } = deps;
 
   // Every model call, including work performed by a tool or a window
   // strategy, binds to the current payer at the same reservation cut.
@@ -220,7 +194,6 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     pending: DurablePendingTerminalAfterTurn | undefined,
     consumed: () => void,
   ): Promise<void> => {
-    const committedSettlements: ToolSettlementItem[] = [];
     const entries: JournalRecord["entry"][] = [
       ...prefixEntries,
       ...(sharedJournal && pending ? [{ kind: "pending_terminal_after_turn" as const, state: pending }] : []),
@@ -232,35 +205,57 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       } },
     ];
     await ctx.commitChannel.commitKnownOutcome(completionEntries(ctx, entries), {
-      onCanonical: (item) => {
-        const frozen = deepCloneAndFreeze(item);
-        ctx.items.push(frozen);
-        if (frozen.kind === "tool_settlement") {
-          committedSettlements.push(frozen);
-        }
+      onCanonical(item) {
+        ctx.items.push(item);
+        if (item.kind === "tool_settlement") ctx.settlements.push(item);
       },
-      onCommitted: () => {
-        ctx.settlements.push(...committedSettlements);
-        consumed();
-      },
+      onCommitted: consumed,
     });
   };
+
+  function project(ctx: ActiveRunContext, items: readonly CanonicalItem[], catalog: ToolVisibilityPlan,
+    policyRev: string, preview?: "window" | "compaction") {
+    const { branchId, spec, projector } = ctx;
+    return (preview || items !== ctx.items ? projector.clone() : projector).project({
+      branchId, items, target: spec.target, policyRev, modelPort, systemPrompt: spec.systemPrompt,
+      catalogRev: catalog.catalogRev, ...(!preview && { catalog }),
+      lossyModalityPolicy: spec.lossyModalityPolicy ?? "reject",
+      disableContinuation: preview === "compaction" || ctx.inbox.forceFullReplay,
+    });
+  }
+
+  // Previews never bind a continuation or consume a model reservation.
+  function preview(ctx: ActiveRunContext, attemptId: string, view: ProjectedSendView, plan: ToolVisibilityPlan,
+    converging: boolean, maxOutputTokens: number) {
+    const { runId, spec } = ctx;
+    const { target, systemPrompt, temperature, stopSequences } = spec;
+    const { visibleTools: tools, inlineToolDeltas } = plan;
+    const toolChoice = converging ? "none" as const : tools.length ? "auto" as const : undefined;
+    const messages = view.fullProjectedMessages;
+    const measure = modelPort.countInputTokensUpperBound && (() => racePromiseWithAbortSignal(
+      Promise.resolve().then(() => modelPort.countInputTokensUpperBound!({
+        runId, attemptId, target, systemPrompt, messages, tools, maxOutputTokens,
+        ...(toolChoice && { toolChoice }), ...(temperature !== undefined && { temperature }),
+        ...(stopSequences && { stopSequences }), ...(inlineToolDeltas && { inlineToolDeltas }),
+      })), ctx.abortController.signal));
+    return { measure, request: { systemPrompt, fullProjectedMessages: messages, tools, inlineToolDeltas, toolChoice } as const };
+  }
 
   const tryAdoptCompaction = async (
     ctx: ActiveRunContext,
     candidate: NonNullable<ContextTransformResult["compactionCandidate"]>,
     policyRev: string,
     effectiveMaxOutputTokens: number,
-    adoptionCtx: {
-      readonly visibilityPlan: ToolVisibilityPlan;
-      readonly stagedUserItems: readonly CanonicalItem[];
-      readonly isConvergenceStep: boolean;
-    },
+    visibilityPlan: ToolVisibilityPlan,
+    isConvergenceStep: boolean,
   ): Promise<boolean> => {
-    // Canonical items are immutable and append-only during a step.
+    // Accepted inputs are absent from canonical history until delivery. Bind the
+    // measured tail through the conditional append, including conflict merges.
+    let measuredVersion: number | undefined;
     const length = ctx.items.length;
     const tail = ctx.items.at(-1);
     const current = () => !isRunAborted(ctx) && !ctx.closingTerminalParams &&
+      (measuredVersion === undefined || measuredVersion === ctx.commitChannel.version) &&
       ctx.items.length === length && ctx.items.at(-1) === tail &&
       ctx.branchId === candidate.branchId && projectionPolicyRev(ctx) === policyRev;
     if (!current()) return false;
@@ -276,124 +271,45 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     });
     if (!check.valid) return false;
 
+    const basis = {
+      kind: "compaction_checkpoint" as const, branchId: candidate.branchId,
+      basePrefixDigest: candidate.basePrefixDigest, modelOriginKey: candidate.modelOriginKey,
+      policyRev: candidate.policyRev, cutBeforeSeq: candidate.cutBeforeSeq, summaryText: candidate.summaryText,
+    };
     if (window !== undefined) {
+      const { inputs, version } = await ctx.inbox.peekStagedInputsForStep();
+      measuredVersion = version;
+      const stagedUserItems = ctx.inbox.buildPreviewUserItems(inputs, ctx.currentStep);
+      const candidateItems = [...ctx.items, { ...basis, seq: ctx.commitChannel.nextSeqValue + 1 }, ...stagedUserItems];
+      let view: ProjectedSendView;
+      try { view = project(ctx, candidateItems, visibilityPlan, policyRev, "compaction"); }
+      catch { return false; }
+
+      const { measure, request } = preview(ctx, ctx.runId + ":compaction-check", view, visibilityPlan,
+        isConvergenceStep, effectiveMaxOutputTokens);
+      const hard = ctx.budgetLease.snapshot().hardBudget;
       let outputLimit = effectiveMaxOutputTokens;
-      const previewCheckpoint: CompactionCheckpointItem = {
-        kind: "compaction_checkpoint",
-        seq: ctx.commitChannel.nextSeqValue + 1,
-        branchId: candidate.branchId,
-        basePrefixDigest: candidate.basePrefixDigest,
-        modelOriginKey: candidate.modelOriginKey,
-        policyRev: candidate.policyRev,
-        cutBeforeSeq: candidate.cutBeforeSeq,
-        summaryText: candidate.summaryText,
-      };
-      const candidateItems: readonly CanonicalItem[] = [
-        ...ctx.items,
-        previewCheckpoint,
-        ...adoptionCtx.stagedUserItems,
-      ];
-      let candProjected: ProjectedSendView;
-      try {
-        candProjected = ctx.projector.clone().project({
-          branchId: ctx.branchId,
-          items: candidateItems,
-          target: ctx.spec.target,
-          catalogRev: adoptionCtx.visibilityPlan.catalogRev,
-          policyRev,
-          modelPort,
-          lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-          systemPrompt: ctx.spec.systemPrompt,
-          disableContinuation: true,
-        });
-      } catch {
-        return false;
-      }
-
-      const toolChoice = adoptionCtx.isConvergenceStep
-        ? ("none" as const)
-        : adoptionCtx.visibilityPlan.visibleTools.length > 0
-          ? ("auto" as const)
-          : undefined;
-      const isHardBudget = ctx.budgetLease.snapshot().hardBudget;
-
-      let candidateInputTokens: number | undefined;
-      if (modelPort.countInputTokensUpperBound) {
+      let tokens: number | undefined;
+      if (measure) {
         try {
-          const raced = await racePromiseWithAbortSignal(
-            Promise.resolve().then(() =>
-              modelPort.countInputTokensUpperBound!({
-                runId: ctx.runId,
-                attemptId: `${ctx.runId}:compaction-check`,
-                target: ctx.spec.target,
-                systemPrompt: ctx.spec.systemPrompt,
-                messages: candProjected.fullProjectedMessages,
-                tools: adoptionCtx.visibilityPlan.visibleTools,
-                ...(toolChoice ? { toolChoice } : {}),
-                maxOutputTokens: effectiveMaxOutputTokens,
-                ...(ctx.spec.temperature !== undefined ? { temperature: ctx.spec.temperature } : {}),
-                ...(ctx.spec.stopSequences ? { stopSequences: ctx.spec.stopSequences } : {}),
-                ...(adoptionCtx.visibilityPlan.inlineToolDeltas
-                  ? { inlineToolDeltas: adoptionCtx.visibilityPlan.inlineToolDeltas }
-                  : {}),
-              }),
-            ),
-            ctx.abortController.signal,
-          );
-          if (raced.aborted || ctx.cancelAccepted || ctx.deadlineExceeded) {
-            return false;
-          }
-          const cap = measuredOutputLimit(effectiveMaxOutputTokens, raced.value);
+          const result = await measure();
+          if (result.aborted || isRunAborted(ctx)) return false;
+          const cap = measuredOutputLimit(outputLimit, result.value);
           if (cap === undefined) return false;
           outputLimit = cap;
-          candidateInputTokens = measuredInputTokens(raced.value);
-          if (candidateInputTokens === undefined && isHardBudget) return false;
+          tokens = measuredInputTokens(result.value);
+          if (tokens === undefined && hard) return false;
         } catch {
-          if (isHardBudget || ctx.cancelAccepted || ctx.deadlineExceeded) {
-            return false;
-          }
+          if (hard || isRunAborted(ctx)) return false;
         }
       }
-
-      if (candidateInputTokens === undefined) {
-        if (isHardBudget) {
-          if (requestContainsMediaParts(candProjected.fullProjectedMessages)) {
-            return false;
-          }
-          candidateInputTokens = computeFrozenRequestUpperBoundTokens({
-            systemPrompt: ctx.spec.systemPrompt,
-            fullProjectedMessages: candProjected.fullProjectedMessages,
-            tools: adoptionCtx.visibilityPlan.visibleTools,
-            inlineToolDeltas: adoptionCtx.visibilityPlan.inlineToolDeltas,
-            toolChoice,
-          });
-        } else {
-          candidateInputTokens = estimateProjectedRequestTokens({
-            systemPrompt: ctx.spec.systemPrompt,
-            fullProjectedMessages: candProjected.fullProjectedMessages,
-            tools: adoptionCtx.visibilityPlan.visibleTools,
-            inlineToolDeltas: adoptionCtx.visibilityPlan.inlineToolDeltas,
-            toolChoice,
-          });
-        }
-      }
-
-      if (outputLimit >= window || candidateInputTokens > window - outputLimit) {
-        return false;
-      }
+      if (tokens === undefined && hard && requestContainsMediaParts(request.fullProjectedMessages)) return false;
+      tokens ??= hard ? computeFrozenRequestUpperBoundTokens(request) : estimateProjectedRequestTokens(request);
+      if (outputLimit >= window || tokens > window - outputLimit) return false;
     }
 
     if (!current()) return false;
-    const checkpoint: CompactionCheckpointItem = {
-      kind: "compaction_checkpoint",
-      seq: ctx.commitChannel.nextSeq(),
-      branchId: candidate.branchId,
-      basePrefixDigest: candidate.basePrefixDigest,
-      modelOriginKey: candidate.modelOriginKey,
-      policyRev: candidate.policyRev,
-      cutBeforeSeq: candidate.cutBeforeSeq,
-      summaryText: candidate.summaryText,
-    };
+    const checkpoint: CompactionCheckpointItem = { ...basis, seq: ctx.commitChannel.nextSeq() };
     const fact: FactEvent = {
       channel: "fact",
       runId: ctx.runId,
@@ -416,16 +332,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     }
   };
 
-  const buildStepCatalogAndVisibility = (
-    ctx: ActiveRunContext,
-    step: number,
-    previousCatalogRev?: string,
-  ): {
-    readonly visibilityPlan: ToolVisibilityPlan;
-    readonly catalogByName: Map<string, EngineToolSpec>;
-    readonly metaToolNames: Set<string>;
-    readonly metaBatchWrapperNames: Set<string>;
-  } => {
+  const buildStepCatalogAndVisibility = (ctx: ActiveRunContext, step: number, previousCatalogRev?: string) => {
     const { tools: catalog = [], catalogRev = "catalog-rev-1" } = ctx.spec;
     const plan: ToolVisibilityPlan = ctx.spec.toolVisibilityStrategy
       ? ctx.spec.toolVisibilityStrategy.planVisibleTools({
@@ -500,94 +407,45 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     isConvergenceStep: boolean,
     visibilityPlan: ToolVisibilityPlan,
   ): Promise<void> => {
-    if (!ctx.spec.contextTransform?.beforeModelStep) return;
-    const previewUserItems = ctx.inbox.buildPreviewUserItems((await ctx.inbox.peekStagedInputsForStep()).inputs, step);
-    const previewItemsBeforeTransform =
-      previewUserItems.length > 0 ? [...ctx.items, ...previewUserItems] : ctx.items;
-    const stepToolChoice = isConvergenceStep
-      ? ("none" as const)
-      : visibilityPlan.visibleTools.length > 0
-        ? ("auto" as const)
-        : undefined;
-    let initialEstimate: number | undefined;
-    let previewProjected: ProjectedSendView | undefined;
-    try {
-      previewProjected = ctx.projector.clone().project({
-        branchId: ctx.branchId,
-        items: previewItemsBeforeTransform,
-        target: ctx.spec.target,
-        catalogRev: visibilityPlan.catalogRev,
-        policyRev,
-        modelPort,
-        lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-        systemPrompt: ctx.spec.systemPrompt,
-        disableContinuation: ctx.inbox.forceFullReplay,
-      });
-      const messages = previewProjected.fullProjectedMessages;
-      if (modelPort.countInputTokensUpperBound) {
-        const counted = await racePromiseWithAbortSignal(
-          Promise.resolve().then(() =>
-            modelPort.countInputTokensUpperBound!({
-              runId: ctx.runId,
-              attemptId: `${ctx.runId}:step-${step}:precheck`,
-              target: ctx.spec.target,
-              systemPrompt: ctx.spec.systemPrompt,
-              messages,
-              tools: visibilityPlan.visibleTools,
-              ...(stepToolChoice ? { toolChoice: stepToolChoice } : {}),
-              maxOutputTokens: effectiveMaxOutputTokens,
-              ...(ctx.spec.temperature !== undefined ? { temperature: ctx.spec.temperature } : {}),
-              ...(ctx.spec.stopSequences ? { stopSequences: ctx.spec.stopSequences } : {}),
-              ...(visibilityPlan.inlineToolDeltas
-                ? { inlineToolDeltas: visibilityPlan.inlineToolDeltas }
-                : {}),
-            }),
-          ),
-          ctx.abortController.signal,
-        );
-        if (!counted.aborted) initialEstimate = measuredInputTokens(counted.value);
+    const transform = ctx.spec.contextTransform;
+    if (!transform) return;
+    const { inputs } = await ctx.inbox.peekStagedInputsForStep();
+    const previewUserItems = ctx.inbox.buildPreviewUserItems(inputs, step);
+    const items = previewUserItems.length ? [...ctx.items, ...previewUserItems] : ctx.items;
+    const { signal } = ctx.abortController;
+    const context = {
+      runId: ctx.runId, scopeId: ctx.strategyScopeId, abortSignal: signal, modelCharges: charges(ctx),
+      step, branchId: ctx.branchId, target: ctx.spec.target, items, policyRev, contextWindow: ctx.spec.target.contextWindow,
+    };
+    let transformResult: ContextTransformResult | void;
+    if (!transform.beforeModelStep) {
+      transformResult = await readWhileActive(signal, () => transform.beforeProjection?.(context));
+    } else {
+      let probe: ReturnType<typeof preview> | undefined;
+      let estimate: number | undefined;
+      try {
+        const view = project(ctx, items, visibilityPlan, policyRev, "window");
+        probe = preview(ctx, ctx.runId + ":step-" + step + ":precheck", view, visibilityPlan,
+          isConvergenceStep, effectiveMaxOutputTokens);
+        const counted = await probe.measure?.();
+        if (counted && !counted.aborted) estimate = measuredInputTokens(counted.value);
+      } catch {
+        // The send gate independently verifies the real outbound request.
       }
-    } catch {
-      // The send gate independently verifies the real outbound request.
+      const estimatedInputTokens = estimate ?? (probe ? estimateProjectedRequestTokens(probe.request)
+        : Math.max(1, Math.ceil(Buffer.byteLength(canonicalJsonStringify(items), "utf8") / 4)));
+      transformResult = await readWhileActive(signal, () => transform.beforeModelStep?.({
+        ...context, basePrefixDigest: sha256Hex(canonicalJsonStringify(ctx.items)), estimatedInputTokens,
+      }));
     }
-    initialEstimate ??= previewProjected
-      ? estimateProjectedRequestTokens({
-          systemPrompt: ctx.spec.systemPrompt,
-          fullProjectedMessages: previewProjected.fullProjectedMessages,
-          tools: visibilityPlan.visibleTools,
-          inlineToolDeltas: visibilityPlan.inlineToolDeltas,
-          toolChoice: stepToolChoice,
-        })
-      : Math.max(1, Math.ceil(Buffer.byteLength(canonicalJsonStringify(previewItemsBeforeTransform), "utf8") / 4));
-    const transformResult = await readWhileActive(ctx.abortController.signal, () => ctx.spec.contextTransform?.beforeModelStep?.({
-      runId: ctx.runId, scopeId: ctx.strategyScopeId,
-      abortSignal: ctx.abortController.signal, modelCharges: charges(ctx),
-      step,
-      branchId: ctx.branchId,
-      basePrefixDigest: sha256Hex(canonicalJsonStringify(ctx.items)),
-      target: ctx.spec.target,
-      items: previewItemsBeforeTransform,
-      policyRev,
-      estimatedInputTokens: initialEstimate,
-      contextWindow: ctx.spec.target.contextWindow,
-    }));
     if (transformResult?.extraContextDeltas) {
       for (const delta of transformResult.extraContextDeltas) {
         await appendContextDeltaIfChanged(ctx, delta.key, delta.value);
       }
     }
     if (transformResult?.compactionCandidate) {
-      await tryAdoptCompaction(
-        ctx,
-        transformResult.compactionCandidate,
-        policyRev,
-        effectiveMaxOutputTokens,
-        {
-          visibilityPlan,
-          stagedUserItems: previewUserItems,
-          isConvergenceStep,
-        },
-      );
+      await tryAdoptCompaction(ctx, transformResult.compactionCandidate, policyRev,
+        effectiveMaxOutputTokens, visibilityPlan, isConvergenceStep);
     }
   };
 
@@ -707,11 +565,27 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       waitForApprovalDecision: (ticket, signal) => waitForApprovalDecision(ctx, ticket, signal),
     });
 
-  const executeRunLoop = async (
+  return { account, charges, commitTurnAndSettlements, tryAdoptCompaction, buildStepCatalogAndVisibility,
+    collectStepCatalogSnapshots, runBeforeModelStepTransform, createAttemptScheduler, project };
+}
+
+export class RunStepDriver {
+  private readonly services;
+  constructor(private readonly deps: RunStepDriverDeps) {
+    this.services = stepServices(deps);
+  }
+
+  async executeRunLoop(
     ctx: ActiveRunContext,
     resumedFrom?: ReconstructedRunState,
     reconnectChildren?: () => Promise<void>,
-  ): Promise<void> => {
+  ): Promise<void> {
+    const deps = this.deps;
+    const { modelPort, journal, spillPort, sharedJournal, activeRuns, parkedWaiters, activeDrivers, receipts,
+      durableControlPlane, withRunControlLock, commitJournal, isRunAborted, sealAndCloseTerminalLocked,
+      teardownForegroundChildren, sealIrrevocableTerminal } = deps;
+    const { account, charges, commitTurnAndSettlements, tryAdoptCompaction, buildStepCatalogAndVisibility,
+      collectStepCatalogSnapshots, runBeforeModelStepTransform, createAttemptScheduler, project } = this.services;
     activeDrivers.add(ctx);
     if (ctx.spec.toolVisibilityStrategy || ctx.spec.contextTransform) ctx.strategyScopeId = crypto.randomUUID();
     const { deadlineMs, ...overrides } = ctx.spec.limits ?? {};
@@ -785,7 +659,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
 
     let lastAssistantText = resumedFrom?.lastAssistantText ?? "";
     let step = resumedFrom?.currentStep ?? 0;
-    let previousCatalogRev: string | undefined;
+    let catalog: { readonly owner?: EngineRunSpec; readonly step: ReturnType<typeof buildStepCatalogAndVisibility> } | undefined;
     let parkedAndExited = false;
     let unmaterializedCheckpoint: UnmaterializedCheckpointRef | undefined = resumedFrom?.parkedState
       ? {
@@ -850,96 +724,40 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
     };
 
     const sealForAbortOrDeadline = async (): Promise<void> => {
-      if (ctx.closingTerminalParams) {
-        await sealIrrevocableTerminal(ctx, ctx.closingTerminalParams);
-        return;
-      }
-      if (ctx.deadlineExceeded && !ctx.cancelAccepted) {
-        await sealIrrevocableTerminal(ctx, {
-          nominalStatus: "limit_exceeded",
-          finalOutputText: lastAssistantText,
-          error: {
-            code: "deadline_exceeded",
-            message: "Run deadline exceeded.",
-          },
-        });
-      } else {
-        await sealIrrevocableTerminal(ctx, {
-          nominalStatus: "completed",
-          finalOutputText: lastAssistantText,
-        });
-      }
+      await sealIrrevocableTerminal(ctx, ctx.closingTerminalParams ?? (ctx.deadlineExceeded && !ctx.cancelAccepted
+        ? { nominalStatus: "limit_exceeded", finalOutputText: lastAssistantText,
+            error: { code: "deadline_exceeded", message: "Run deadline exceeded." } }
+        : { nominalStatus: "completed", finalOutputText: lastAssistantText }));
     };
 
     const trySealNaturalCompletedUnlessPendingInbox = async (): Promise<boolean> => {
       await teardownForegroundChildren(ctx, "Parent run completed");
-      let naturalSealFailures = 0;
-      while (true) {
-        const turnEndOutcome = await withRunControlLock(
-          ctx.runId,
-          async (): Promise<
-            | { readonly action: "sealed" }
-            | { readonly action: "continue_step" }
-            | { readonly action: "seal_irrevocable" }
-            | { readonly action: "recheck_after_external" }
-            | { readonly action: "retry_natural_seal"; readonly err: unknown }
-          > => {
-            const turnEndDeadlineAtMs = getEffectiveDeadlineAtMs();
-            if (
-              !ctx.cancelAccepted &&
-              turnEndDeadlineAtMs !== undefined &&
-              Date.now() >= turnEndDeadlineAtMs
-            ) {
-              ctx.deadlineExceeded = true;
-            }
-            if (isRunAborted(ctx) || ctx.closingTerminalParams !== undefined) {
-              return { action: "seal_irrevocable" };
-            }
-            if (ctx.inbox.hasPendingInputsAtTurnEndLocked()) {
-              return { action: "continue_step" };
-            }
-            if (deps.runTree?.needsForegroundTeardown(ctx)) {
-              // A spawn crossed the first drain. Stop new work, keeping input
-              // admission open until the terminal includes all later arrivals.
-              ctx.closingTerminalParams = { nominalStatus: "completed", finalOutputText: lastAssistantText };
-              return { action: "seal_irrevocable" };
-            }
-            try {
-              await sealAndCloseTerminalLocked(
-                ctx,
-                {
-                  nominalStatus: "completed",
-                  finalOutputText: lastAssistantText,
-                },
-                { irrevocable: false },
-              );
-              return { action: "sealed" };
-            } catch (sealErr) {
-              if (sealErr instanceof ExternalStateInvalidatedTerminalError) {
-                return { action: "recheck_after_external" };
-              }
-              return { action: "retry_natural_seal", err: sealErr };
-            }
-          },
-        );
-        if (turnEndOutcome.action === "recheck_after_external") {
-          continue;
-        }
-        if (turnEndOutcome.action === "continue_step") {
-          return false;
-        }
-        if (turnEndOutcome.action === "sealed") {
-          return true;
-        }
-        if (turnEndOutcome.action === "seal_irrevocable") {
-          await sealForAbortOrDeadline();
-          return true;
-        }
-        naturalSealFailures += 1;
-        if (naturalSealFailures > MAX_TRANSIENT_SEAL_RETRIES) {
-          throw turnEndOutcome.err;
-        }
-        await Promise.resolve();
+      const closing = { nominalStatus: "completed", finalOutputText: lastAssistantText } as const;
+      let failures = 0;
+      for (;;) {
+        const outcome = await withRunControlLock(ctx.runId, async () => {
+          const deadline = getEffectiveDeadlineAtMs();
+          if (!ctx.cancelAccepted && deadline !== undefined && Date.now() >= deadline) ctx.deadlineExceeded = true;
+          if (isRunAborted(ctx) || ctx.closingTerminalParams) return "stop";
+          if (ctx.inbox.hasPendingInputsAtTurnEndLocked()) return "continue";
+          // A spawn crossed the first drain. Keep later arrivals in the irrevocable seal.
+          if (deps.runTree?.needsForegroundTeardown(ctx)) {
+            ctx.closingTerminalParams = closing;
+            return "stop";
+          }
+          try {
+            await sealAndCloseTerminalLocked(ctx, closing, { irrevocable: false });
+            return "sealed";
+          } catch (error) {
+            if (error instanceof ExternalStateInvalidatedTerminalError) return "recheck";
+            if (++failures > MAX_TRANSIENT_SEAL_RETRIES) throw error;
+            return "retry";
+          }
+        });
+        if (outcome === "recheck") continue;
+        if (outcome === "retry") { await Promise.resolve(); continue; }
+        if (outcome === "stop") await sealForAbortOrDeadline();
+        return outcome !== "continue";
       }
     };
 
@@ -1187,11 +1005,17 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
           ctx.spec.target.maxOutputTokens ?? Number.MAX_SAFE_INTEGER,
         );
 
-        const { visibilityPlan, catalogByName, metaToolNames, metaBatchWrapperNames } =
-          buildStepCatalogAndVisibility(ctx, step, previousCatalogRev);
-        previousCatalogRev = visibilityPlan.catalogRev;
+        // The frozen registration owns direct declarations. Policy and live tools are still checked at every start.
+        const spec = ctx.spec;
+        const fixed = !spec.toolVisibilityStrategy && !modelPort.normalizeToolSchema;
+        if (!fixed || catalog?.owner !== spec) catalog = {
+          owner: fixed ? spec : undefined,
+          step: buildStepCatalogAndVisibility(ctx, step, catalog?.step.visibilityPlan.catalogRev),
+        };
+        const { visibilityPlan, catalogByName, metaToolNames, metaBatchWrapperNames } = catalog.step;
 
-        if (ctx.spec.contextTransform?.beforeModelStep) await prepare(() => runBeforeModelStepTransform(
+        const transform = ctx.spec.contextTransform;
+        if (transform?.beforeModelStep || transform?.beforeProjection) await prepare(() => runBeforeModelStepTransform(
           ctx,
           step,
           policyRev,
@@ -1205,19 +1029,7 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
             staged.length > 0
               ? [...ctx.items, ...ctx.inbox.buildPreviewUserItems(staged, step)]
               : ctx.items;
-          const activeProjector = staged.length > 0 ? ctx.projector.clone() : ctx.projector;
-          return activeProjector.project({
-            branchId: ctx.branchId,
-            items: itemsForProjection,
-            catalog: visibilityPlan,
-            target: ctx.spec.target,
-            catalogRev: visibilityPlan.catalogRev,
-            policyRev,
-            modelPort,
-            lossyModalityPolicy: ctx.spec.lossyModalityPolicy ?? "reject",
-            systemPrompt: ctx.spec.systemPrompt,
-            disableContinuation: ctx.inbox.forceFullReplay,
-          });
+          return project(ctx, itemsForProjection, visibilityPlan, policyRev);
         };
 
         let stepOverflowRetried = false;
@@ -1245,10 +1057,8 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
                 estimatedInputTokens, contextWindow: ctx.spec.target.contextWindow,
               })));
             if (!cand || isRunAborted(ctx)) return false;
-            const { inputs } = await ctx.inbox.peekStagedInputsForStep();
-            if (!await prepare(() => tryAdoptCompaction(ctx, cand, policyRev, effectiveMaxOutputTokens, {
-              visibilityPlan, stagedUserItems: ctx.inbox.buildPreviewUserItems(inputs, step), isConvergenceStep,
-            }))) return false;
+            if (!await prepare(() => tryAdoptCompaction(ctx, cand, policyRev,
+              effectiveMaxOutputTokens, visibilityPlan, isConvergenceStep))) return false;
           }
           stepOverflowRetried = !!(retry.repaired || retry.overflow);
           retryIndex = retry.used;
@@ -1607,7 +1417,5 @@ export function createRunStepDriver(deps: RunStepDriverDeps): {
       deadlineTimer?.();
       stopExternalControlPoller();
     }
-  };
-
-  return { executeRunLoop };
+  }
 }

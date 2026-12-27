@@ -2442,7 +2442,11 @@ export interface ContextTransformResult {
   readonly warnings?: readonly string[];
 }
 
+export type StepItems = Omit<ContextTransformContext, "estimatedInputTokens" | "basePrefixDigest">;
+
 export interface ContextTransformPort {
+  /** Items-only alternative to beforeModelStep. A full preview hook takes precedence if supplied. */
+  beforeProjection?(ctx: StepItems): Promise<ContextTransformResult | void> | ContextTransformResult | void;
   readonly id: string;
   /** After the turn is durable, outside the control lock, before the atomic inbox check. */
   beforeNaturalClose?(ctx: Pick<ContextTransformContext, "runId" | "step" | "items">): Promise<void> | void;

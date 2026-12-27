@@ -4,7 +4,7 @@ import {
   computeModelOriginKey,
   sliceFromLatestAdoptedCompaction,
   type CanonicalItem,
-  type ContextTransformContext,
+  type StepItems,
   type ContextTransformPort,
   type CreateAgentEngineOptions,
   type EngineControlSurface,
@@ -169,7 +169,7 @@ function windowStrategy(
 ): ContextTransformPort | undefined {
   if (!request.prepareWindow) return;
   let activate: (() => Promise<void>) | undefined;
-  const prepare = async (ctx: ContextTransformContext) => {
+  const prepare = async (ctx: StepItems) => {
     activate = undefined;
     const active = sliceFromLatestAdoptedCompaction(ctx.items, openingIndex);
     const checkpoint = active[0]?.kind === "compaction_checkpoint" ? active[0] : undefined;
@@ -212,7 +212,7 @@ function windowStrategy(
   };
   return {
     id: "conversation-window",
-    async beforeModelStep(ctx) {
+    async beforeProjection(ctx) {
       const compactionCandidate = await prepare(ctx);
       return { compactionCandidate };
     },

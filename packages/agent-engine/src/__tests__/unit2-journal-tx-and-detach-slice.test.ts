@@ -3461,8 +3461,11 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
   // ─── 64. R13 #6 (P1): Post-Terminal `late_reconciliation_receipt` & `writer_termination_proof` Finalize Parked Waiter & Observer ───
 
   it("R13 #6: post-terminal late_reconciliation_receipt and writer_termination_proof resolve primary waitForTerminal() and connected observe(runId, 0) with exact cold-read parity", async () => {
-    for (const cmdKind of ["late_reconciliation_receipt", "writer_termination_proof"] as const) {
-      const jDir = path.join(tmpDir, `journal-r13-6-${cmdKind}`);
+    async function checkProof(
+      cmdKind: "late_reconciliation_receipt" | "writer_termination_proof",
+      first: "submit" | "peer",
+    ) {
+      const jDir = path.join(tmpDir, `journal-r13-6-${cmdKind}-${first}`);
       const runId = `run-r13-6-${cmdKind}`;
       const bgTool: EngineToolSpec = {
         name: "park_bg_64",
@@ -3524,16 +3527,39 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         await new Promise((r) => setTimeout(r, 15));
       }
 
-      // Start connected observer on primary BEFORE aux seals terminal!
-      const liveFacts: FactEvent[] = [];
-      const obsDone = (async () => {
-        for await (const env of engPrimary.observe(runId, 0)) {
-          if (env.event.channel === "fact") {
-            liveFacts.push(env.event);
+      expect((await jPrimary.snapshot(runId))?.parked).toBe(true);
+      expect(engPrimary.getActiveDriverCount!()).toBe(0);
+      // With stale hints, only the post-terminal command can wake the parked reader.
+      if (first === "submit") {
+        const hint = vi.spyOn(jPrimary, "peekRunVersionHint").mockResolvedValue(-1);
+        onTestFinished(() => { hint.mockRestore(); });
+      }
+
+      const observe = (cursor = 0) => engPrimary.observe(runId, cursor)[Symbol.asyncIterator]();
+      async function readThrough(
+        reader: ReturnType<typeof observe>, facts: FactEvent[], through?: "run_parked" | "run_terminal",
+      ) {
+        for (;;) {
+          const item = await reader.next();
+          if (item.done) {
+            expect(through).toBeUndefined();
+            return;
           }
+          const { cursor, event } = item.value;
+          if (event.channel !== "fact") continue;
+          facts.push(event);
+          expect(cursor).toBe(facts.length);
+          if (event.type === through) return;
         }
-      })();
-      await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const liveFacts: FactEvent[] = [];
+      const reader = observe();
+      await readThrough(reader, liveFacts, "run_parked");
+      // One reader stops pulling at the seal. Its peer drains to EOF before proof exists.
+      const earlyFacts: FactEvent[] = [];
+      const early = first === "peer" ? readThrough(observe(), earlyFacts) : undefined;
+      const connected = readThrough(reader, liveFacts, early ? "run_terminal" : undefined);
 
       // Aux engine settles job-64 and seals terminal!
       await engAux.submit(runId, "cmd-aux-job-64", {
@@ -3544,6 +3570,14 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
       });
       const auxTerm = await (await engAux.resume(runId)).waitForTerminal();
       expect(auxTerm.status).toBe("completed");
+      if (early) {
+        await Promise.all([connected, early]);
+        expect(earlyFacts).toEqual((await jPrimary.snapshot(runId))?.facts);
+        expect(liveFacts).toEqual(earlyFacts);
+        expect(liveFacts.at(-1)?.type).toBe("run_terminal");
+      } else {
+        expect(liveFacts.some(f => f.type === "run_terminal")).toBe(false);
+      }
 
       // Primary engine submits post-terminal reconciliation receipt / writer termination proof!
       const postCmdReceipt =
@@ -3562,6 +3596,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               evidence: "pid-exited",
             });
       expect(postCmdReceipt.status).toBe("consumed");
+      const obsDone = early ? readThrough(reader, liveFacts) : connected;
 
       // Original primary handle AND connected observe(runId, 0) MUST resolve promptly!
       const origTerm = await Promise.race([
@@ -3571,6 +3606,7 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         ),
       ]);
       expect(origTerm.status).toBe("completed");
+      expect(origTerm).toEqual(auxTerm);
       expect(origTerm.finalOutputText).toBe(`aux-done-${cmdKind}`);
 
       await Promise.race([
@@ -3593,6 +3629,22 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
         }
       }
       expect(liveFacts).toEqual(coldFacts);
+      const afterProof = await jPrimary.snapshot(runId);
+      expect(afterProof?.terminal).toEqual(auxTerm);
+      expect(coldFacts).toEqual(afterProof?.facts);
+      expect(liveFacts.at(-2)?.type).toBe("run_terminal");
+      expect(liveFacts.at(-1)).toMatchObject({
+        callKey: "1:0:park_bg_64",
+        jobId: "job-64",
+        ...(cmdKind === "late_reconciliation_receipt"
+          ? { type: "late_effect_reconciled", outcomeSummary: "late-confirmed", writerStopped: true }
+          : { type: "writer_termination_verified", evidence: "pid-exited" }),
+      });
+      if (early) {
+        expect(coldFacts).toHaveLength(earlyFacts.length + 1);
+        await readThrough(observe(earlyFacts.length), earlyFacts);
+        expect(earlyFacts).toEqual(coldFacts);
+      }
       expect(liveFacts.some((f) => f.type === "run_terminal")).toBe(true);
       expect(
         liveFacts.some(
@@ -3603,6 +3655,10 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               : "writer_termination_verified"),
         ),
       ).toBe(true);
+    }
+    for (const cmdKind of ["late_reconciliation_receipt", "writer_termination_proof"] as const) {
+      await checkProof(cmdKind, "submit");
+      await checkProof(cmdKind, "peer");
     }
   }, 25_000);
 
@@ -14331,11 +14387,17 @@ describe("Unit 2 (Part 2): Durable Journal Transactions, Slice Coordination, Loc
               .port,
             journal: new FileTransactionalJournal({ rootDir: jDir }),
           });
+          // Reattach the live policy without reissuing the original intent's terminateAfterCall.
+          const resumeGate: PolicyGate = {
+            policyRev: () => allowAllAB.policyRev(),
+            authorize: (ctx) => allowAllAB.authorize(ctx),
+            reauthorizeOnAcquire: (ctx) => allowAllAB.reauthorizeOnAcquire(ctx),
+          };
           const h2 = await eng2.resume(runId, {
             tools: [toolA, toolB],
-            governance: { policyGate: allowAllAB },
+            governance: { policyGate: resumeGate },
             toolVisibilityStrategy: createCodeModeOrchestrationStrategy({
-              policyGate: allowAllAB,
+              policyGate: resumeGate,
               maxNestedCallsPerBatch: 2,
             }),
           });

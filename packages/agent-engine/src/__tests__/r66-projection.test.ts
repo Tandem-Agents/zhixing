@@ -45,6 +45,29 @@ it("does not encode metrics or heuristic estimates on measured steps and shares 
   } finally { bytes.mockRestore(); }
 });
 
+it("meters the real request after an items-only transform admits a new input", async () => {
+  const sends: string[] = [], steps: number[] = [];
+  const engine = createAgentEngine({ modelPort: {
+    ...model("answer"), countInputTokensUpperBound(req) {
+      sends.push(JSON.stringify(req.messages));
+      return 40000;
+    },
+  } });
+  const run = await engine.open("items", { target, input: "opening", contextTransform: {
+    id: "inbox", async beforeProjection(ctx) {
+      expect(ctx).not.toHaveProperty("estimatedInputTokens");
+      expect(ctx).not.toHaveProperty("basePrefixDigest");
+      steps.push(ctx.step);
+      await engine.submit("items", "late", { type: "steer", parts: [{ type: "text", text: "changed" }] });
+    },
+  } }, "i");
+  expect((await run.waitForTerminal()).status).toBe("completed");
+  expect(steps).toEqual([1]);
+  expect(sends).toHaveLength(1);
+  expect(sends[0]).toContain("changed");
+  expect((await engine.submit("items", "late", { type: "steer", parts: [{ type: "text", text: "changed" }] })).status).toBe("consumed");
+});
+
 function model(mode: "answer" | "fail" | "leaf", returned: string[] = []): ModelPort {
   const seen = new Set<string>();
   return {

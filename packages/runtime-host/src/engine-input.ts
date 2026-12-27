@@ -1,6 +1,6 @@
 import type {
   CanonicalItem,
-  ContextTransformPort,
+  ContextTransformContext, ContextTransformPort, StepItems,
   EngineControlSurface,
   JournalRunSnapshot,
   ModelPort,
@@ -80,16 +80,24 @@ export function bindInput(
     });
     if (receipt.status === "accepted_in_run") await notify?.(messages);
   };
+  const pull = async (ctx: StepItems) => {
+    if (ctx.runId === runId && ctx.step > 1 && ctx.items.findLast(i => i.kind === "assistant_turn")?.stopReason === "tool_use")
+      await offer(ctx.step - 1, false, ctx.items);
+  };
   const contextTransform: ContextTransformPort = {
     ...context,
     id: context?.id ?? "session-input",
-    async beforeModelStep(ctx) {
-      const { step } = ctx;
-      if (ctx.runId === runId && step > 1 && ctx.items.findLast((i) => i.kind === "assistant_turn")?.stopReason === "tool_use") {
-        await offer(step - 1, false, ctx.items);
-      }
-      return context?.beforeModelStep?.(ctx);
-    },
+    ...(context?.beforeModelStep ? {
+      async beforeModelStep(ctx: ContextTransformContext) {
+        await pull(ctx);
+        return context.beforeModelStep?.(ctx);
+      },
+    } : {
+      async beforeProjection(ctx: StepItems) {
+        await pull(ctx);
+        return context?.beforeProjection?.(ctx);
+      },
+    }),
     async beforeNaturalClose(ctx) {
       await context?.beforeNaturalClose?.(ctx);
       if (ctx.runId !== runId) return;

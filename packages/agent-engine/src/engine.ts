@@ -10,6 +10,8 @@ import { acceptPublication, recordedParent, isCurrentWriter, childMembership, ha
   readParkedWake, readRecoveryView, jobBindingEvidence, lateEffectEntries, type RunControlSnapshot } from "./journal-state-reducer.js";
 import crypto from "node:crypto";
 import { setTimeout as waitMs } from "node:timers/promises";
+import { paymentAction } from "./attempt-state.js";
+import { reconcileAttempts } from "./attempt-budget.js";
 import type { SharedBudgetLineageCoordinator } from "./budget-lineage.js";
 import {
   ExternalStateInvalidatedTerminalError,
@@ -75,7 +77,7 @@ import {
   canonicalJsonStringify,
 } from "./schema-validator.js";
 import { sha256Hex, toolDeclaration } from "./tool-invocation-pipeline.js";
-import { createRunStepDriver, ingestDiscoveredToolsFromSettlement } from "./step-driver.js";
+import { RunStepDriver, ingestDiscoveredToolsFromSettlement } from "./step-driver.js";
 import { WriterLivenessTracker } from "./writer-liveness.js";
 
 const DEFAULT_MAX_RETAINED_CLOSED_RUNS = 256;
@@ -168,7 +170,6 @@ export async function* outstandingModelCharges(
   const state = snapshot.budgetIntents ? snapshot :
     (await readRecoveryView(journal, snapshot.runId, snapshot))?.snapshot ?? snapshot;
   if (!state.persistedSpec?.budgetSpec?.externalAuthorityRequired) return;
-  const { paymentAction } = await import("./attempt-state.js");
   const pending = Object.values(state.budgetIntents ?? {}).filter(hold => paymentAction(hold) !== "none");
   if (pending.length) yield { state, pending };
   for (const [id, relation] of childMembership(state.facts)) {
@@ -768,7 +769,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       }
     },
   };
-  const { executeRunLoop } = createRunStepDriver({
+  const steps = new RunStepDriver({
     foreground,
     modelPort: options.modelPort,
     journal,
@@ -795,7 +796,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
 
   function startDriver(
     ctx: ActiveRunContext,
-    state?: Parameters<typeof executeRunLoop>[1],
+    state?: Parameters<typeof steps.executeRunLoop>[1],
     ancestors?: readonly JournalRunSnapshot[],
     reconnectChildren?: () => Promise<void>,
   ): void {
@@ -804,7 +805,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     ctx.slotLimiter = ctx.slotLimiter.enter(ctx.parentRunId, journal.tryAcquireExecutionSlot ? [] : ancestors);
     activeRuns.set(ctx.runId, ctx);
     queueMicrotask(() => {
-      void executeRunLoop(ctx, state, reconnectChildren).finally(() => {
+      void steps.executeRunLoop(ctx, state, reconnectChildren).finally(() => {
         ctx.foregroundEnd?.abort();
         ctx.slotLimiter.leave();
       });
@@ -944,7 +945,6 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
     // payment. No driver, new claim or replacement terminal is needed.
     const payer = claimOpts?.governance?.budgetLease ?? options.defaultGovernance?.budgetLease;
     if (!claimOpts?.reconnect?.cancelOnly && payer) {
-      const { reconcileAttempts } = await import("./attempt-budget.js");
       for await (const { state, pending } of outstandingModelCharges(journal, snap)) {
         const { runId, terminal, persistedSpec: header } = state;
         if (!terminal || !header?.budgetSpec) throw new Error("An active foreground bill requires its original driver.");
@@ -1092,6 +1092,44 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         handoff.waiter.rejectTerminal(error);
       }
     });
+  }
+
+  // Fresh and claimed openings start with the same control and publication ownership.
+  function bindDriver(runId: string, spec: EngineRunSpec, inputIndex: number | undefined,
+    { writerEpoch, version }: Pick<JournalRunSnapshot, "writerEpoch" | "version">,
+    initial: Pick<ActiveRunContext, "inputId" | "policyGate" | "autoGrantStrategyMetaTools" | "budgetLease">,
+    state?: Parameters<typeof steps.executeRunLoop>[1], waiter?: ParkedRunWaiter): ActiveRunContext {
+    const { limits, parentRunId } = spec;
+    const eventHub = waiter?.eventHub ?? new DualSpeedEventHub(limits);
+    const { terminalPromise, resolveTerminal, rejectTerminal } = waiter ?? terminalDelivery(
+      runId, eventHub, state && !journal.isDurable && !autoIds.has(runId)
+        ? journalResources(journal).retainEphemeral?.(runId) : undefined,
+    );
+    const lock = <T>(fn: () => Promise<T>) => withRunControlLock(runId, fn);
+    const commitChannel = new RunCommitChannel(runId, journal, writerEpoch, version, eventHub, lock,
+      listener => durableControlPlane.observeRun(runId, listener));
+    const items: CanonicalItem[] = state ? [...state.items] : [];
+    const inbox = new RunInboxCoordinator(runId, limits?.maxInputQueueSize ?? RUN_LIMITS.maxInputQueueSize,
+      commitChannel, receipts, lock, item => items.push(item), sharedJournal);
+    const ctx: ActiveRunContext = {
+      ...initial, runId, spec, branchId: spec.branchId ?? "main", eventHub,
+      abortController: new AbortController(), lockCoordinator: sharedLocks(),
+      slotLimiter: new RunExecutionSlots(journalAuthority(journal), runId, limits?.maxConcurrentTools),
+      preDetachBudgetLeaseByTransferId: new Map(), knownForegroundChildIds: new Set(),
+      depth: waiter?.depth ?? spec.subRunDepth ?? 0, ...(parentRunId !== undefined && { parentRunId }),
+      projector: new SendViewProjector(inputIndex), commitChannel, inbox,
+      writerLiveness: writerLiveness.forRun(runId), discoveredTools: new Set(), trackedContextValues: new Map(),
+      approvalCalls: new Map(), bufferedApprovals: new Map(), consumedApprovalIds: new Set(), approvalWaiters: new Map(),
+      ...driverControl(journal, commitChannel, () => ctx),
+      revokedTools: new Set(waiter?.revokedTools), allToolsRevoked: !!waiter?.allToolsRevoked,
+      currentStep: state?.currentStep ?? 0, cancelAccepted: state?.cancelAccepted ?? false, deadlineExceeded: false,
+      items, settlements: state ? [...state.settlements] : [],
+      unconfirmedEffects: state ? [...state.unconfirmedEffects] : [],
+      totalUsage: state?.totalUsage ?? emptyNormalizedUsage(), driverExited: false,
+      terminalPromise, resolveTerminal, rejectTerminal,
+    };
+    durableControlPlane.attachExternalRecordSync(ctx);
+    return ctx;
   }
 
   type OpenRequest = Parameters<JournalPort["openRun"]>[0];
@@ -1289,72 +1327,11 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       if (!stored && sharedJournal && frozenSpec.limits?.deadlineMs !== undefined) stored = await journal.snapshot(runId);
       if (stored?.terminal) return attachHandle(runId, inputId, stored);
 
-      const eventHub = new DualSpeedEventHub(frozenSpec.limits);
-
-      const runControlLock = <T>(fn: () => Promise<T>): Promise<T> => withRunControlLock(runId, fn);
-      const commitChannel = new RunCommitChannel(
-        runId,
-        journal,
-        opened.writerEpoch,
-        opened.version,
-        eventHub,
-        runControlLock,
-        listener => durableControlPlane.observeRun(runId, listener),
-      );
-      const items: CanonicalItem[] = [];
-      const maxInputQueueSize = frozenSpec.limits?.maxInputQueueSize ?? RUN_LIMITS.maxInputQueueSize;
-      const inbox = new RunInboxCoordinator(
-        runId,
-        maxInputQueueSize,
-        commitChannel,
-        receipts,
-        runControlLock,
-        (item) => items.push(deepCloneAndFreeze(item)),
-        sharedJournal,
-      );
-
-      const parentNow = frozenSpec.parentRunId === undefined ? undefined : activeRuns.get(frozenSpec.parentRunId);
-      const ctx: ActiveRunContext = {
-        runId,
-        inputId,
-        spec: frozenSpec,
-        branchId: frozenSpec.branchId ?? "main",
-        eventHub,
-        abortController: new AbortController(),
-        lockCoordinator: sharedLocks(),
-        slotLimiter: new RunExecutionSlots(journalAuthority(journal), runId, frozenSpec.limits?.maxConcurrentTools),
-        policyGate: inheritPolicy(policy.policyGate, frozenSpec.parentRunId),
-        autoGrantStrategyMetaTools: policy.autoGrantStrategyMetaTools,
-        budgetLease: effectiveOpenBudget,
-        preDetachBudgetLeaseByTransferId: new Map(),
-        knownForegroundChildIds: new Set(),
-        depth: frozenSpec.subRunDepth ?? 0,
-        ...(frozenSpec.parentRunId !== undefined ? { parentRunId: frozenSpec.parentRunId } : {}),
-        projector: new SendViewProjector(history.length),
-        commitChannel,
-        inbox,
-        writerLiveness: writerLiveness.forRun(runId),
-        discoveredTools: new Set(),
-        trackedContextValues: new Map(),
-        approvalCalls: new Map(),
-        bufferedApprovals: new Map(),
-        consumedApprovalIds: new Set(),
-        approvalWaiters: new Map(),
-        ...driverControl(journal, commitChannel, () => ctx),
-        revokedTools: new Set(),
-        allToolsRevoked: false,
-        currentStep: 0,
-        cancelAccepted: false,
-        deadlineExceeded: false,
-        items,
-        settlements: [],
-        unconfirmedEffects: [],
-        totalUsage: emptyNormalizedUsage(),
-        driverExited: false,
-        ...terminalDelivery(runId, eventHub),
-      };
-
-      durableControlPlane.attachExternalRecordSync(ctx);
+      const ctx = bindDriver(runId, frozenSpec, history.length, opened, {
+        inputId, policyGate: inheritPolicy(policy.policyGate, frozenSpec.parentRunId),
+        autoGrantStrategyMetaTools: policy.autoGrantStrategyMetaTools, budgetLease: effectiveOpenBudget,
+      });
+      const { eventHub, commitChannel, items } = ctx;
 
       if (stored) {
         const nextSeq = Math.max(stored.items.reduce((n, item) => Math.max(n, item.seq), 0),
@@ -1373,6 +1350,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
       for (const item of items) if (item.kind === "context_delta") ctx.trackedContextValues.set(item.key, item.value);
 
       if (frozenSpec.parentRunId !== undefined) {
+        const parentNow = activeRuns.get(frozenSpec.parentRunId);
         const stopReasonFromTree = tree().isPendingSpawnStopped(frozenSpec.parentRunId, runId);
         const parentAlreadyStopping =
           stopReasonFromTree !== undefined ||
@@ -1575,24 +1553,7 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
         const suppliedTransform = claimOpts?.contextTransform ?? current?.spec.contextTransform ?? waiter?.spec.contextTransform;
         const contextTransform = suppliedTransform && header?.contextTransformId === suppliedTransform.id &&
             header.textActionBinding === textActionBinding(suppliedTransform) ? suppliedTransform : undefined;
-        const knownForegroundChildIds = new Set<string>();
         const promotedFact = reconstructed.facts.findLast(f => f.type === "subrun_promoted_to_background");
-        for (const [id, relation] of childMembership(reconstructed.facts)) {
-          if (relation === "foreground") knownForegroundChildIds.add(id);
-        }
-
-        const restoredRevokedTools = new Set<string>([
-          ...(waiter?.revokedTools ?? []),
-          ...reconstructed.revokedTools,
-        ]);
-        let restoredAllToolsRevoked =
-          Boolean(waiter?.allToolsRevoked) || reconstructed.allToolsRevoked;
-        const restoredCancelAccepted = reconstructed.cancelAccepted;
-
-        for (const parent of lineage.ancestors) {
-          for (const name of parent.revokedTools) restoredRevokedTools.add(name);
-          if (parent.allToolsRevoked) restoredAllToolsRevoked = true;
-        }
 
         if (original && promotedFact) ForegroundPolicy.promote(original, promotedFact);
         const policy = bindPolicy({ ...source, tools: frozenTools,
@@ -1623,114 +1584,38 @@ export function createAgentEngine(options: CreateAgentEngineOptions): EngineCont
               runId, snap: lineage.snap, defaultSharedRoot: binding.root, externalPayer: supplied,
             }, lineage)).budgetLease;
 
-        const eventHub = waiter?.eventHub ?? new DualSpeedEventHub(limits);
-        // An independent takeover needs its own consumer until terminal readback.
-        const { terminalPromise, resolveTerminal, rejectTerminal } = waiter ?? terminalDelivery(
-          runId, eventHub, !journal.isDurable && !autoIds.has(runId)
-            ? journalResources(journal).retainEphemeral?.(runId) : undefined,
-        );
+        const ctx = bindDriver(runId, baseSpec, inputIndex, { writerEpoch: claimedEpoch, version: claimedVersion }, {
+          inputId: reconstructed.openInputId,
+          policyGate: inheritPolicy(policy.policyGate, promotedFact ? undefined : baseSpec.parentRunId, lineage.ancestors),
+          autoGrantStrategyMetaTools: policy.autoGrantStrategyMetaTools, budgetLease: effectiveBudget,
+        }, reconstructed, waiter);
+        const { eventHub, knownForegroundChildIds } = ctx;
         if (waiter) {
           eventHub.tightenProgressLimits(limits);
           eventHub.catchUpAuthoritativeFacts(reconstructed.facts, claimedVersion);
-        } else {
-          for (const f of reconstructed.facts) {
-            eventHub.publishFact(f);
-          }
+        } else for (const fact of reconstructed.facts) eventHub.publishFact(fact);
+        ctx.commitChannel.restoreCounters({ version: claimedVersion, writerEpoch: claimedEpoch, nextSeq: reconstructed.nextSeq });
+        if (ctx.cancelAccepted) ctx.abortController.abort(new DOMException("Run cancelled before resume", "AbortError"));
+        for (const source of [reconstructed, ...lineage.ancestors]) {
+          for (const name of source.revokedTools) ctx.revokedTools.add(name);
+          if (source.allToolsRevoked) ctx.allToolsRevoked = true;
         }
-
-        const runControlLock = <T>(fn: () => Promise<T>): Promise<T> =>
-          withRunControlLock(runId, fn);
-        const commitChannel = new RunCommitChannel(
-          runId,
-          journal,
-          claimedEpoch,
-          claimedVersion,
-          eventHub,
-          runControlLock,
-          listener => durableControlPlane.observeRun(runId, listener),
-        );
-        commitChannel.restoreCounters({
-          version: claimedVersion,
-          writerEpoch: claimedEpoch,
-          nextSeq: reconstructed.nextSeq,
-        });
-
-        const items: CanonicalItem[] = [...reconstructed.items];
-        const maxInputQueueSize = limits.maxInputQueueSize ?? RUN_LIMITS.maxInputQueueSize;
-        const inbox = new RunInboxCoordinator(
-          runId,
-          maxInputQueueSize,
-          commitChannel,
-          receipts,
-          runControlLock,
-          (item) => items.push(deepCloneAndFreeze(item)),
-          sharedJournal,
-        );
-
-        const abortController = new AbortController();
-        if (restoredCancelAccepted) {
-          abortController.abort(new DOMException("Run cancelled before resume", "AbortError"));
+        if (checkpointBindings.size) ctx.checkpointBindings = checkpointBindings;
+        if (budgetAuthorityMissing) ctx.budgetAuthorityMissing = true;
+        if (hydratedDetachedTransferId !== undefined) ctx.appliedDetachedTransferId = hydratedDetachedTransferId;
+        for (const [id, relation] of childMembership(reconstructed.facts)) {
+          if (relation === "foreground") knownForegroundChildIds.add(id);
         }
-
-        const restoredDiscoveredTools = new Set<string>();
-        for (const s of reconstructed.settlements) {
-          ingestDiscoveredToolsFromSettlement(s, restoredDiscoveredTools, baseSpec.toolVisibilityStrategy);
-        }
-
-        const ctx: ActiveRunContext = {
-          runId,
-          inputId: reconstructed.openInputId,
-          spec: baseSpec,
-          branchId: baseSpec.branchId ?? "main",
-          eventHub,
-          abortController,
-          lockCoordinator: sharedLocks(),
-          slotLimiter: new RunExecutionSlots(journalAuthority(journal), runId, limits.maxConcurrentTools),
-          policyGate: inheritPolicy(policy.policyGate, promotedFact ? undefined : baseSpec.parentRunId, lineage.ancestors),
-          ...(checkpointBindings.size ? { checkpointBindings } : {}),
-          autoGrantStrategyMetaTools: policy.autoGrantStrategyMetaTools,
-          budgetLease: effectiveBudget,
-          preDetachBudgetLeaseByTransferId: new Map(),
-          ...(budgetAuthorityMissing ? { budgetAuthorityMissing: true } : {}),
-          ...(hydratedDetachedTransferId !== undefined && { appliedDetachedTransferId: hydratedDetachedTransferId }),
-          knownForegroundChildIds,
-          depth: waiter?.depth ?? baseSpec.subRunDepth ?? 0,
-          ...(baseSpec.parentRunId !== undefined ? { parentRunId: baseSpec.parentRunId } : {}),
-          projector: new SendViewProjector(inputIndex),
-          commitChannel,
-          inbox,
-          writerLiveness: writerLiveness.forRun(runId),
-          discoveredTools: restoredDiscoveredTools,
-          trackedContextValues: new Map(items.flatMap(item => item.kind === "context_delta" ? [[item.key, item.value] as const] : [])),
-          approvalCalls: new Map(),
-          bufferedApprovals: new Map(),
-          consumedApprovalIds: new Set(),
-          approvalWaiters: new Map(),
-          ...driverControl(journal, commitChannel, () => ctx),
-          revokedTools: restoredRevokedTools,
-          allToolsRevoked: restoredAllToolsRevoked,
-          currentStep: reconstructed.currentStep,
-          cancelAccepted: restoredCancelAccepted,
-          deadlineExceeded: false,
-          items,
-          reportedCalls: new Set(reconstructed.settledFactsByCallKey.keys()),
-          settlements: [...reconstructed.settlements],
-          unconfirmedEffects: [...reconstructed.unconfirmedEffects],
-          totalUsage: reconstructed.totalUsage,
-          driverExited: false,
-          terminalPromise,
-          resolveTerminal,
-          rejectTerminal,
-        };
-
+        for (const s of ctx.settlements)
+          ingestDiscoveredToolsFromSettlement(s, ctx.discoveredTools, baseSpec.toolVisibilityStrategy);
+        for (const item of ctx.items) if (item.kind === "context_delta") ctx.trackedContextValues.set(item.key, item.value);
+        ctx.reportedCalls = new Set(reconstructed.settledFactsByCallKey.keys());
         for (const fact of reconstructed.facts) {
           if (fact.type === "approval_requested" && fact.record)
             ctx.approvalCalls.set(fact.ticket.requestId, fact.record.callKey);
         }
-        inbox.restore(reconstructed);
+        ctx.inbox.restore(reconstructed);
         durableControlPlane.restoreApprovals(ctx, reconstructed.bufferedNotifications, reconstructed.consumedNotificationIds);
-
-        durableControlPlane.attachExternalRecordSync(ctx);
 
         if (promotion) RunExecutionSlots.promote(journal, promotion.runId);
         startDriver(ctx, reconstructed, lineage.ancestors,

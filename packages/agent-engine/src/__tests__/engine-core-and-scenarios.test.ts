@@ -16,6 +16,8 @@ import {
   UnsupportedSchemaKeywordError,
   assertSupportedToolSchema,
   computeCompactionBasePrefixDigest,
+  computeModelOriginKey,
+  type StepItems,
   createAgentEngine,
   normalizeJsonSchemaDeterministically,
   parseAndValidateToolArgs,
@@ -55,6 +57,15 @@ const DEFAULT_TARGET: ModelTargetDescriptor = {
   supportedModalities: ["image"],
 };
 
+function meteredEnd(frameSeq: number, stopReason: "tool_use" | "end_turn" | "max_tokens",
+  totalInputTokens: number, outputTokens: number, responseId?: string): ModelStreamFrame {
+  return {
+    type: "turn_end", frameSeq, stopReason, ...(responseId && { responseId }),
+    usage: { totalInputTokens, uncachedInputTokens: totalInputTokens, outputTokens,
+      cacheReadTokens: 0, cacheWriteTokens: 0, authoritative: true },
+  };
+}
+
 function makeScriptedModelPort(
   steps: readonly ((req: ModelStreamRequest) => AsyncIterable<ModelStreamFrame>)[],
   opts?: { readonly canContinueFn?: ModelPort["canContinue"] },
@@ -80,19 +91,7 @@ function makeScriptedModelPort(
       if (!handler) {
         yield { type: "turn_start", frameSeq: 1 };
         yield { type: "text_delta", frameSeq: 2, text: "done" };
-        yield {
-          type: "turn_end",
-          frameSeq: 3,
-          stopReason: "end_turn",
-          usage: {
-            totalInputTokens: 100,
-            uncachedInputTokens: 100,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 10,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(3, "end_turn", 100, 10);
         return;
       }
       yield* handler(req);
@@ -224,36 +223,12 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         yield { type: "tool_call_end", frameSeq: 7, sourceIndex: 0, providerCallId: "c0" };
         await new Promise((r) => setTimeout(r, 10));
         readStartedBeforeTurnEnd = startedEarly.includes("b.txt");
-        yield {
-          type: "turn_end",
-          frameSeq: 8,
-          stopReason: "max_tokens",
-          usage: {
-            totalInputTokens: 50,
-            uncachedInputTokens: 50,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 40,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(8, "max_tokens", 50, 40);
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
         yield { type: "text_delta", frameSeq: 2, text: "recovered after truncation" };
-        yield {
-          type: "turn_end",
-          frameSeq: 3,
-          stopReason: "end_turn",
-          usage: {
-            totalInputTokens: 80,
-            uncachedInputTokens: 80,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 10,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(3, "end_turn", 80, 10);
       },
     ]);
 
@@ -293,19 +268,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "t1", name: "wire_transfer" };
         yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "t1", argsFragment: '{"amount":100}' };
         yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "t1" };
-        yield {
-          type: "turn_end",
-          frameSeq: 5,
-          stopReason: "tool_use",
-          usage: {
-            totalInputTokens: 30,
-            uncachedInputTokens: 30,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 15,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(5, "tool_use", 30, 15);
       },
     ]);
 
@@ -389,19 +352,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           yield { type: "tool_call_start", frameSeq: 5, sourceIndex: 1, providerCallId: "s1", name: "sibling_write" };
           yield { type: "tool_call_delta", frameSeq: 6, sourceIndex: 1, providerCallId: "s1", argsFragment: "{}" };
           yield { type: "tool_call_end", frameSeq: 7, sourceIndex: 1, providerCallId: "s1" };
-          yield {
-            type: "turn_end",
-            frameSeq: 8,
-            stopReason: "tool_use",
-            usage: {
-              totalInputTokens: 20,
-              uncachedInputTokens: 20,
-              cacheReadTokens: 0,
-              cacheWriteTokens: 0,
-              outputTokens: 10,
-              authoritative: true,
-            },
-          };
+          yield meteredEnd(8, "tool_use", 20, 10);
         },
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
@@ -750,19 +701,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           yield { type: "text_delta", frameSeq: i + 2, text: `chunk-${i} ` };
         }
         await new Promise((r) => setTimeout(r, 25));
-        yield {
-          type: "turn_end",
-          frameSeq: 99,
-          stopReason: "end_turn",
-          usage: {
-            totalInputTokens: 40,
-            uncachedInputTokens: 40,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 20,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(99, "end_turn", 40, 20);
       },
     ]);
 
@@ -1044,11 +983,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: bgPort } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "b1", name: "bg_job" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "b1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "b1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("bg_job", "b1");
       },
     ]);
     const bgTerm = await runAgent(bgPort, { target: DEFAULT_TARGET, input: "run bg", tools: [bgTool] });
@@ -1078,11 +1013,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: surPort } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "s1", name: "surprise_bg" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "s1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "s1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("surprise_bg", "s1");
       },
     ]);
     const surTerm = await runAgent(surPort, { target: DEFAULT_TARGET, input: "run surprise", tools: [surpriseTool] });
@@ -1123,11 +1054,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: appPort } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "ap1", name: "deploy_mem" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "ap1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "ap1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("deploy_mem", "ap1");
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -1169,11 +1096,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: thPort } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "th1", name: "deploy_mem" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "th1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "th1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("deploy_mem", "th1");
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -1389,11 +1312,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: hangPort } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "hw1", name: "hung_write" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "hw1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "hw1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("hung_write", "hw1");
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -1616,11 +1535,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         },
         // Run B step 0: SAME key file:shared MUST wait until A's writer settles!
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "wb", name: "write_file" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "wb", argsFragment: '{"key":"file:shared"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "wb" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("write_file", "wb", false, { key: "file:shared" });
         },
         // Run B step 1: done
         async function* () {
@@ -1777,11 +1692,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         },
         // Run N2: direct write on file:nested MUST wait until termination proof!
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "nw2", name: "nested_write" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "nw2", argsFragment: '{"key":"file:nested"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "nw2" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("nested_write", "nw2", false, { key: "file:nested" });
         },
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
@@ -1984,19 +1895,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       async *stream() {
         yield { type: "turn_start", frameSeq: 1 };
         yield { type: "text_delta", frameSeq: 2, text: "counted-ok" };
-        yield {
-          type: "turn_end",
-          frameSeq: 3,
-          stopReason: "end_turn",
-          usage: {
-            totalInputTokens: 2100,
-            uncachedInputTokens: 2100,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 10,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(3, "end_turn", 2100, 10);
       },
     };
     const boundedTerm = await runAgent(boundedMediaPort, {
@@ -2027,19 +1926,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "ob1", name: "expensive_write" };
         yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "ob1", argsFragment: "{}" };
         yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "ob1" };
-        yield {
-          type: "turn_end",
-          frameSeq: 5,
-          stopReason: "tool_use",
-          usage: {
-            totalInputTokens: 901,
-            uncachedInputTokens: 901,
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            outputTokens: 300,
-            authoritative: true,
-          },
-        };
+        yield meteredEnd(5, "tool_use", 901, 300);
       },
     ]);
     const overTerm = await runAgent(overPort, {
@@ -2129,7 +2016,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
 
     const mutableAppendPart = { type: "text" as const, text: "ORIGINAL_APPEND_TEXT" };
     const mutableAppendParts = [mutableAppendPart];
-    const mutableMeta: Record<string, unknown> = { tag: "orig-meta" };
+    const mutableMeta: Record<string, unknown> = { tag: "orig-meta", when: new Date(123) };
     await engine.submit(handle, "cmd-append-immut", {
       type: "append_input",
       parts: mutableAppendParts,
@@ -2149,6 +2036,13 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     const snap = await handle.getSnapshot();
     const appendedItem = snap?.items.find((i) => i.kind === "user_input" && i.commandId === "cmd-append-immut");
     expect(appendedItem?.kind === "user_input" && appendedItem.metadata?.["tag"]).toBe("orig-meta");
+    if (appendedItem?.kind !== "user_input") throw new Error("Missing input");
+    (appendedItem.metadata?.["when"] as Date).setTime(456);
+    const next = await handle.getSnapshot();
+    const same = next?.items.find(i => i.kind === "user_input" && i.commandId === "cmd-append-immut");
+    expect(same?.kind === "user_input" && same.metadata?.["when"]).toEqual(new Date(123));
+    expect(next?.terminal).toEqual(term);
+    expect(Object.isFrozen(next?.terminal?.settlements)).toBe(true);
   });
 
   it("R2-#6: tool visibility detects same-name schema replacement v1->v2 AND engine preserves interleaved [text1, tool_call, text2] ordering", async () => {
@@ -2309,11 +2203,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         },
         // Run B: same key shared
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "lb1", name: "w" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "lb1", argsFragment: '{"k":"shared"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "lb1" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("w", "lb1", false, { k: "shared" });
         },
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
@@ -2397,18 +2287,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       defaultLimits: { maxConcurrentTools: 1 },
       modelPort: makeScriptedModelPort([
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "ba1", name: "job_w" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "ba1", argsFragment: '{"k":"shared"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "ba1" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("job_w", "ba1", false, { k: "shared" });
         },
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "bc1", name: "job_w" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "bc1", argsFragment: '{"k":"disjoint"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "bc1" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("job_w", "bc1", false, { k: "disjoint" });
         },
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
@@ -2416,11 +2298,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
         },
         async function* () {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "bb1", name: "job_w" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "bb1", argsFragment: '{"k":"shared"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "bb1" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("job_w", "bb1", false, { k: "shared" });
         },
         async function* () {
           yield { type: "turn_start", frameSeq: 1 };
@@ -2745,20 +2623,12 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       },
       // Run 2 step 1: beta only -> updates catalog to [beta, beta_extra_1]
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "b_s1", name: "beta" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "b_s1", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "b_s1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("beta", "b_s1");
         engRef.updateToolCatalog?.("r3-5-run2", [betaTool, betaExtra1], "rev-2");
       },
       // Run 2 step 2: [beta] frozen + delta add beta_extra_1 -> updates catalog to [beta, beta_extra_1, beta_extra_2]
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "b_s2", name: "beta_extra_1" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "b_s2", argsFragment: "{}" };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "b_s2" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("beta_extra_1", "b_s2");
         engRef.updateToolCatalog?.("r3-5-run2", [betaTool, betaExtra1, betaExtra2], "rev-3");
       },
       // Run 2 step 3: [beta] frozen + cumulative deltas [beta_extra_1, beta_extra_2]
@@ -2880,18 +2750,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
 
     const { port: portA } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_ea", name: "delayed_job_writer" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_ea", argsFragment: '{"key":"early-key"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_ea" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("delayed_job_writer", "tc_ea", false, { key: "early-key" });
       },
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_eb", name: "peer_writer" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_eb", argsFragment: '{"key":"early-key"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_eb" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("peer_writer", "tc_eb", false, { key: "early-key" });
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -2971,11 +2833,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
     const { port: portB } = makeScriptedModelPort([
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_b1", name: "timeout_then_accept" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_b1", argsFragment: '{"key":"bind-key"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_b1" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("timeout_then_accept", "tc_b1", false, { key: "bind-key" });
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -2983,18 +2841,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
       },
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_b2", name: "peer_writer" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_b2", argsFragment: '{"key":"bind-key"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_b2" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("peer_writer", "tc_b2", false, { key: "bind-key" });
       },
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_b3", name: "peer_writer" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_b3", argsFragment: '{"key":"other-key"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_b3" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("peer_writer", "tc_b3", false, { key: "other-key" });
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -3503,19 +3353,11 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       },
       // Probe A step 1 (opened first)
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "pa", name: "probe_w" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "pa", argsFragment: '{"target":"A"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "pa" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("probe_w", "pa", false, { target: "A" });
       },
       // Probe B step 1 (opened concurrently before A finishes!)
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "pb", name: "probe_w" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "pb", argsFragment: '{"target":"B"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "pb" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("probe_w", "pb", false, { target: "B" });
       },
       // Probe A step 2 (after res:A unlocks)
       async function* () {
@@ -3655,11 +3497,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         yield { type: "turn_end", frameSeq: 8, stopReason: "tool_use" };
       },
       async function* () {
-        yield { type: "turn_start", frameSeq: 1 };
-        yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "pba", name: "probe_b" };
-        yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "pba", argsFragment: '{"target":"A"}' };
-        yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "pba" };
-        yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+        yield* toolTurn("probe_b", "pba", false, { target: "A" });
       },
       async function* () {
         yield { type: "turn_start", frameSeq: 1 };
@@ -4158,19 +3996,11 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           return;
         }
         if (req.runId === "r7-1-probe-a" && s === 1) {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "p_a", name: "r7_probe" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "p_a", argsFragment: '{"target":"A"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "p_a" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("r7_probe", "p_a", false, { target: "A" });
           return;
         }
         if (req.runId === "r7-1-probe-b" && s === 1) {
-          yield { type: "turn_start", frameSeq: 1 };
-          yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "p_b", name: "r7_probe" };
-          yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "p_b", argsFragment: '{"target":"B"}' };
-          yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "p_b" };
-          yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+          yield* toolTurn("r7_probe", "p_b", false, { target: "B" });
           return;
         }
         yield { type: "turn_start", frameSeq: 1 };
@@ -4297,11 +4127,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             return;
           }
           if (req.runId === "r7-1-p2-probe" && s === 1) {
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "p2a", name: "r7_probe2" };
-            yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "p2a", argsFragment: '{"target":"A"}' };
-            yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "p2a" };
-            yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+            yield* toolTurn("r7_probe2", "p2a", false, { target: "A" });
             return;
           }
           yield { type: "turn_start", frameSeq: 1 };
@@ -4350,19 +4176,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             s1StartedA();
             await s1ReleaseAP;
             yield { type: "text_delta", frameSeq: 1, text: "step1-done" };
-            yield {
-              type: "turn_end",
-              frameSeq: 2,
-              stopReason: "end_turn",
-              usage: {
-                totalInputTokens: 10,
-                uncachedInputTokens: 10,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                outputTokens: 5,
-                authoritative: true,
-              },
-            };
+            yield meteredEnd(2, "end_turn", 10, 5);
             return;
           }
           // Exact adapter frame sequence on closed TCP port: local bare turn_start(0) then stream_error(undelivered:true)!
@@ -4491,20 +4305,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             s1StartC();
             await new Promise((r) => setTimeout(r, 15));
             yield { type: "text_delta", frameSeq: 2, text: "step1" };
-            yield {
-              type: "turn_end",
-              frameSeq: 3,
-              stopReason: "end_turn",
-              responseId: "r7_resp_1",
-              usage: {
-                totalInputTokens: 10,
-                uncachedInputTokens: 10,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                outputTokens: 5,
-                authoritative: true,
-              },
-            };
+            yield meteredEnd(3, "end_turn", 10, 5, "r7_resp_1");
             return;
           }
           if (idx === 2) {
@@ -4523,20 +4324,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           // Step 2 try 1: MUST still have continuationToken === undefined AND still carry queued steer!
           yield { type: "turn_start", frameSeq: 1, responseId: "r7_resp_2" };
           yield { type: "text_delta", frameSeq: 2, text: "recovered-step2" };
-          yield {
-            type: "turn_end",
-            frameSeq: 3,
-            stopReason: "end_turn",
-            responseId: "r7_resp_2",
-            usage: {
-              totalInputTokens: 20,
-              uncachedInputTokens: 20,
-              cacheReadTokens: 0,
-              cacheWriteTokens: 0,
-              outputTokens: 5,
-              authoritative: true,
-            },
-          };
+          yield meteredEnd(3, "end_turn", 20, 5, "r7_resp_2");
         },
       },
     });
@@ -4771,6 +4559,30 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     };
   }
 
+  // Keep the same declaration, resource and provider identity at every admission boundary.
+  function* toolTurn(name: string, providerCallId: string, nested = false, args = {}): Generator<ModelStreamFrame> {
+    const call = { providerCallId, sourceIndex: 0 };
+    const argsFragment = JSON.stringify(nested ? { calls: [{ name, args }] } : args);
+    yield { type: "turn_start", frameSeq: 1 };
+    yield { type: "tool_call_start", frameSeq: 2, ...call, name: nested ? "run_tool_batch" : name };
+    yield { type: "tool_call_delta", frameSeq: 3, ...call, argsFragment };
+    yield { type: "tool_call_end", frameSeq: 4, ...call };
+    yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+  }
+
+  function toolPort(name: string, id: string, nested: boolean, text = "done"): ModelPort {
+    let first = true;
+    return { canContinue: () => false, async *stream() {
+      if (first) {
+        first = false;
+        return yield* toolTurn(name, id, nested);
+      }
+      yield { type: "turn_start", frameSeq: 1 };
+      yield { type: "text_delta", frameSeq: 2, text };
+      yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
+    } };
+  }
+
   function* nestedJobPeers(name: string): Generator<ModelStreamFrame> {
     for (const [sourceIndex, target] of ["B", "A"].entries()) {
       const providerCallId = `batch-${target}`;
@@ -4917,12 +4729,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             }
             if ((req.runId.endsWith("-pa") || req.runId.endsWith("-pc")) && s === 1) {
               const tgt = req.runId.endsWith("-pa") ? "A" : "C";
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `p_${tgt}`, name: "w_probe" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `p_${tgt}`, argsFragment: `{"target":"${tgt}"}` };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `p_${tgt}` };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("w_probe", `p_${tgt}`, false, { target: tgt });
             }
             yield { type: "turn_start", frameSeq: 1 };
             yield { type: "text_delta", frameSeq: 2, text: "done" };
@@ -5083,11 +4890,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
               return;
             }
             if (req.runId.endsWith("-probe") && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "pa", name: "probe_a" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "pa", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "pa" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("probe_a", "pa");
               return;
             }
             yield { type: "turn_start", frameSeq: 1 };
@@ -5192,11 +4995,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
               return;
             }
             if (req.runId.endsWith("-probe") && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "pa", name: "probe_ar" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "pa", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "pa" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("probe_ar", "pa");
               return;
             }
             yield { type: "turn_start", frameSeq: 1 };
@@ -5318,19 +5117,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
               s1Started();
               await releaseS1P;
               yield { type: "text_delta", frameSeq: 1, text: "step1-ok" };
-              yield {
-                type: "turn_end",
-                frameSeq: 2,
-                stopReason: "end_turn",
-                usage: {
-                  totalInputTokens: 10,
-                  uncachedInputTokens: 10,
-                  cacheReadTokens: 0,
-                  cacheWriteTokens: 0,
-                  outputTokens: 5,
-                  authoritative: true,
-                },
-              };
+              yield meteredEnd(2, "end_turn", 10, 5);
               return;
             }
             yield { type: "turn_start", frameSeq: 0 };
@@ -5481,42 +5268,15 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             const s = (steps.get(req.runId) ?? 0) + 1;
             steps.set(req.runId, s);
             if (req.runId === `r9-1-${mode}-main` && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              if (isNested) {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "nb", name: "run_tool_batch" };
-                yield {
-                  type: "tool_call_delta",
-                  frameSeq: 3,
-                  sourceIndex: 0,
-                  providerCallId: "nb",
-                  argsFragment: '{"calls":[{"name":"ext_writer","args":{"target":"B"}}]}',
-                };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "nb" };
-              } else {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "db", name: "ext_writer" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "db", argsFragment: '{"target":"B"}' };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "db" };
-              }
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("ext_writer", isNested ? "nb" : "db", isNested, { target: "B" });
             }
             if (req.runId === `r9-1-${mode}-main` && s === 2) {
               // Step 2 runs on the SAME run with `maxConcurrentTools: 1` to prove B's execution slot was freed!
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "dc_same", name: "ext_probe" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "dc_same", argsFragment: '{"target":"C_same_run"}' };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "dc_same" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("ext_probe", "dc_same", false, { target: "C_same_run" });
             }
             if ((req.runId.endsWith("-pb") || req.runId.endsWith("-pc")) && s === 1) {
               const tgt = req.runId.endsWith("-pb") ? "B" : "C";
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `p_${tgt}`, name: "ext_probe" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `p_${tgt}`, argsFragment: `{"target":"${tgt}"}` };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `p_${tgt}` };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("ext_probe", `p_${tgt}`, false, { target: tgt });
             }
             yield { type: "turn_start", frameSeq: 1 };
             yield { type: "text_delta", frameSeq: 2, text: "done" };
@@ -5650,19 +5410,11 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             const s = (stepsC.get(req.runId) ?? 0) + 1;
             stepsC.set(req.runId, s);
             if (req.runId.endsWith("-main") && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "c1", name: "ctrl_writer" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "c1", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "c1" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("ctrl_writer", "c1");
               return;
             }
             if (req.runId.endsWith("-probe") && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "p1", name: "ctrl_probe" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "p1", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "p1" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("ctrl_probe", "p1");
               return;
             }
             yield { type: "turn_start", frameSeq: 1 };
@@ -5789,11 +5541,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             }
             if ((req.runId.endsWith("-pa") || req.runId.endsWith("-pb")) && s === 1) {
               const tgt = req.runId.endsWith("-pa") ? "A" : "B";
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `p_${tgt}`, name: "comm_probe" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `p_${tgt}`, argsFragment: `{"target":"${tgt}"}` };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `p_${tgt}` };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("comm_probe", `p_${tgt}`, false, { target: tgt });
               return;
             }
             yield { type: "turn_start", frameSeq: 1 };
@@ -5937,11 +5685,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           }
           if ((req.runId.endsWith("-pa") || req.runId.endsWith("-pb")) && s === 1) {
             const tgt = req.runId.endsWith("-pa") ? "A" : "B";
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `p_${tgt}`, name: "conf_p" };
-            yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `p_${tgt}`, argsFragment: `{"target":"${tgt}"}` };
-            yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `p_${tgt}` };
-            yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+            yield* toolTurn("conf_p", `p_${tgt}`, false, { target: tgt });
             return;
           }
           yield { type: "turn_start", frameSeq: 1 };
@@ -6077,11 +5821,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             }
             if ((req.runId.endsWith("-pa") || req.runId.endsWith("-pb")) && s === 1) {
               const tgt = req.runId.endsWith("-pa") ? "A" : "B";
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `p_${tgt}`, name: "axis_p" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `p_${tgt}`, argsFragment: `{"target":"${tgt}"}` };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `p_${tgt}` };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+              yield* toolTurn("axis_p", `p_${tgt}`, false, { target: tgt });
               return;
             }
             yield { type: "turn_start", frameSeq: 1 };
@@ -6450,32 +6190,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             const s = (qSteps.get(req.runId) ?? 0) + 1;
             qSteps.set(req.runId, s);
             if (req.runId === `r11-q-${execPath}-old` && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              if (execPath === "nested") {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "nq", name: "run_tool_batch" };
-                yield {
-                  type: "tool_call_delta",
-                  frameSeq: 3,
-                  sourceIndex: 0,
-                  providerCallId: "nq",
-                  argsFragment: '{"calls":[{"name":"queued_edit","args":{}}]}',
-                };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "nq" };
-              } else {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "dq", name: "queued_edit" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "dq", argsFragment: "{}" };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "dq" };
-              }
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("queued_edit", execPath === "nested" ? "nq" : "dq", execPath === "nested");
             }
             if (req.runId === `r11-q-${execPath}-new` && s === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "ne", name: "new_edit" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "ne", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "ne" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
+              return yield* toolTurn("new_edit", "ne");
             }
             yield { type: "turn_start", frameSeq: 1 };
             yield { type: "text_delta", frameSeq: 2, text: "done" };
@@ -6589,27 +6307,15 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           const s = (durSteps.get(req.runId) ?? 0) + 1;
           durSteps.set(req.runId, s);
           if (req.runId === "r10-dur-main" && s === 1) {
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "dj1", name: "dur_job" };
-            yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "dj1", argsFragment: "{}" };
-            yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "dj1" };
-            yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+            yield* toolTurn("dur_job", "dj1");
             return;
           }
           if (req.runId === "r10-dur-main" && s === 2) {
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "dc1", name: "dur_probe" };
-            yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "dc1", argsFragment: '{"target":"durC"}' };
-            yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "dc1" };
-            yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+            yield* toolTurn("dur_probe", "dc1", false, { target: "durC" });
             return;
           }
           if (req.runId === "r10-dur-pa" && s === 1) {
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "da1", name: "dur_probe" };
-            yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "da1", argsFragment: '{"target":"durA"}' };
-            yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "da1" };
-            yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
+            yield* toolTurn("dur_probe", "da1", false, { target: "durA" });
             return;
           }
           yield { type: "turn_start", frameSeq: 1 };
@@ -7421,49 +7127,18 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     const itemsA = mkItems("branchA");
     const itemsB = mkItems("branchB");
 
+    const inspectBranch = speculativeStep(pipeline);
     // Trigger branch A (in-flight blocked on branchAP), then branch B MUST STILL run independently and finish!
-    await pipeline.beforeModelStep!({
-      step: 1,
-      branchId: "branch-A",
-      target: DEFAULT_TARGET,
-      items: itemsA,
-      policyRev: "p1",
-      estimatedInputTokens: 80_000,
-      contextWindow: 100_000,
-    });
-    await pipeline.beforeModelStep!({
-      step: 1,
-      branchId: "branch-B",
-      target: DEFAULT_TARGET,
-      items: itemsB,
-      policyRev: "p1",
-      estimatedInputTokens: 80_000,
-      contextWindow: 100_000,
-    });
+    await inspectBranch(1, "branch-A", itemsA, 80_000);
+    await inspectBranch(1, "branch-B", itemsB, 80_000);
     await new Promise((r) => setTimeout(r, 15));
 
     // Branch A calling beforeModelStep MUST NOT steal Branch B's ready candidate!
-    const resAWhileBlocked = await pipeline.beforeModelStep!({
-      step: 2,
-      branchId: "branch-A",
-      target: DEFAULT_TARGET,
-      items: itemsA,
-      policyRev: "p1",
-      estimatedInputTokens: 80_000,
-      contextWindow: 100_000,
-    });
+    const resAWhileBlocked = await inspectBranch(2, "branch-A", itemsA, 80_000);
     expect(resAWhileBlocked?.compactionCandidate).toBeUndefined();
 
     // Branch B retrieves its own candidate, and its summarizer saw ONLY replaceable prefix [1,2,3] (NOT tail seq 4)!
-    const resBReady = await pipeline.beforeModelStep!({
-      step: 2,
-      branchId: "branch-B",
-      target: DEFAULT_TARGET,
-      items: itemsB,
-      policyRev: "p1",
-      estimatedInputTokens: 80_000,
-      contextWindow: 100_000,
-    });
+    const resBReady = await inspectBranch(2, "branch-B", itemsB, 80_000);
     expect(resBReady?.compactionCandidate?.branchId).toBe("branch-B");
     expect(resBReady?.compactionCandidate?.cutBeforeSeq).toBe(4);
     expect(receivedBySummarize.find((r) => r.branch === "branchB-1")?.seqs).toEqual([1, 2, 3]);
@@ -7471,15 +7146,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     // Release Branch A -> Branch A receives its own candidate!
     releaseBranchA();
     await new Promise((r) => setTimeout(r, 15));
-    const resAReady = await pipeline.beforeModelStep!({
-      step: 3,
-      branchId: "branch-A",
-      target: DEFAULT_TARGET,
-      items: itemsA,
-      policyRev: "p1",
-      estimatedInputTokens: 80_000,
-      contextWindow: 100_000,
-    });
+    const resAReady = await inspectBranch(3, "branch-A", itemsA, 80_000);
     expect(resAReady?.compactionCandidate?.branchId).toBe("branch-A");
     expect(receivedBySummarize.find((r) => r.branch === "branchA-1")?.seqs).toEqual([1, 2, 3]);
 
@@ -7855,38 +7522,12 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
               s1Entered();
               await new Promise((r) => setTimeout(r, 15));
               yield { type: "text_delta", frameSeq: 2, text: "step1" };
-              yield {
-                type: "turn_end",
-                frameSeq: 3,
-                stopReason: "end_turn",
-                responseId: "resp_1",
-                usage: {
-                  totalInputTokens: 10,
-                  uncachedInputTokens: 10,
-                  cacheReadTokens: 0,
-                  cacheWriteTokens: 0,
-                  outputTokens: 5,
-                  authoritative: true,
-                },
-              };
+              yield meteredEnd(3, "end_turn", 10, 5, "resp_1");
               return;
             }
             yield { type: "turn_start", frameSeq: 1, responseId: "resp_2" };
             yield { type: "text_delta", frameSeq: 2, text: "step2-replayed" };
-            yield {
-              type: "turn_end",
-              frameSeq: 3,
-              stopReason: "end_turn",
-              responseId: "resp_2",
-              usage: {
-                totalInputTokens: 12,
-                uncachedInputTokens: 12,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                outputTokens: 6,
-                authoritative: true,
-              },
-            };
+            yield meteredEnd(3, "end_turn", 12, 6, "resp_2");
           },
         },
       });
@@ -8019,6 +7660,72 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     }
   });
 
+  function speculativeStep(pipeline: ReturnType<typeof createContextTransformPipeline>) {
+    return (step: number, branchId: string, items: CanonicalItem[], estimatedInputTokens: number, runId?: string) =>
+      pipeline.beforeModelStep!({
+        step, branchId, items, estimatedInputTokens, ...(runId && { runId }),
+        target: DEFAULT_TARGET, policyRev: "p1", contextWindow: 100_000,
+      });
+  }
+
+  for (const hook of ["beforeProjection", "beforeModelStep"] as const) {
+    it.each(["fits", "hook", "meter", "commit"])(`checks the current inbox before adopting a ${hook} summary (%s)`, async stage => {
+      const journal = new MemoryJournal(), port = toolPort("read", "one", false);
+      const sent: string[] = [], checks: string[] = [];
+      const activate = vi.fn();
+      const steer = { type: "steer", parts: [{ type: "text", text: "late-input" }] } as const;
+      const engine = createAgentEngine({ journal, modelPort: {
+        ...port,
+        async countInputTokensUpperBound(req) {
+          const text = JSON.stringify(req.messages);
+          if (req.attemptId.endsWith(":compaction-check")) {
+            checks.push(text);
+            if (stage === "meter") await engine.submit("r", "late", steer);
+          }
+          return stage !== "fits" && text.includes("new-summary") && text.includes("late-input") ? 512 : 511;
+        },
+        async *stream(req) {
+          sent.push(JSON.stringify(req.messages));
+          yield* port.stream(req);
+        },
+      } });
+      if (stage === "commit") {
+        const peer = createAgentEngine({ journal, modelPort: port }), append = journal.append.bind(journal);
+        journal.append = async (...args) => {
+          if (args[3].some(e => e.kind === "fact" && e.event.type === "compaction_adopted"))
+            await peer.submit("r", "late", steer);
+          return append(...args);
+        };
+      }
+      const run = await engine.open("r", {
+        target: { ...DEFAULT_TARGET, contextWindow: 512 }, maxOutputTokens: 1, input: "opening",
+        initialHistoryItems: [{ kind: "user_input", commandId: "prior", seq: 1, parts: [{ type: "text", text: "old" }] }],
+        tools: [{ name: "read", effectClass: "pure_read", schema: { type: "object" }, execute: async () => "ok" }],
+        contextTransform: { id: "window", onCompactionAdopted: activate, async [hook](ctx: StepItems) {
+          if (ctx.step !== 2) return;
+          if (stage === "fits" || stage === "hook") await engine.submit("r", "late", steer);
+          const cutBeforeSeq = ctx.items[1]!.seq;
+          return { compactionCandidate: {
+            branchId: ctx.branchId, policyRev: ctx.policyRev, modelOriginKey: computeModelOriginKey(ctx.target),
+            basePrefixDigest: computeCompactionBasePrefixDigest(ctx.items, cutBeforeSeq), cutBeforeSeq, summaryText: "new-summary",
+          } };
+        } },
+      }, "open");
+      expect((await run.waitForTerminal()).status).toBe("completed");
+      const snapshot = (await run.getSnapshot())!, adopted = Number(stage === "fits");
+      expect(checks).toHaveLength(1);
+      expect(checks[0]).toContain("new-summary");
+      expect(checks[0]!.includes("late-input")).toBe(stage === "fits" || stage === "hook");
+      expect(snapshot.items.filter(i => i.kind === "compaction_checkpoint")).toHaveLength(adopted);
+      expect(snapshot.facts.filter(f => f.type === "compaction_adopted")).toHaveLength(adopted);
+      expect(activate).toHaveBeenCalledTimes(adopted);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]!.match(/late-input/g)).toHaveLength(1);
+      expect(sent[1]!.includes("new-summary")).toBe(stage === "fits");
+      expect((await engine.submit("r", "late", steer)).status).toBe("consumed");
+    });
+  }
+
   it("R13-#3: probes multi-length prefixed toolCallId patterns, verifies exact/projected window before compaction_adopted, and isolates default branchId='main' across concurrent runs", async () => {
     // 3A: `maxToolCallIdLength: 16` + `/^call_[A-Za-z0-9]{8}$/` (exact valid length 13 < 16) MUST succeed & match preview!
     const prefixedTarget: ModelTargetDescriptor = {
@@ -8096,23 +7803,9 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         journal: j3B,
         modelPort: {
           canContinue: () => false,
-          countInputTokensUpperBound: (req) => {
-            // Post-compaction candidate still measures 523 > 511 available!
-            if (req.attemptId.endsWith(":compaction-check")) {
-              return 523;
-            }
-            return 523;
-          },
+          countInputTokensUpperBound: () => 523,
           async *stream() {
-            step3B += 1;
-            if (step3B === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "t1", name: "p_read" };
-              yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "t1", argsFragment: "{}" };
-              yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "t1" };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
-            }
+            if (++step3B === 1) return yield* toolTurn("p_read", "t1");
             yield {
               type: "stream_error",
               frameSeq: 1,
@@ -8196,84 +7889,31 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         { kind: "user_input", seq: 4, commandId: "b4", parts: [{ type: "text", text: "b-4" }] },
       ];
 
+      const inspectRun = speculativeStep(sharedPipeline);
       // Both runs use default `branchId: "main"`, differentiated by `runId`!
-      await sharedPipeline.beforeModelStep!({
-        runId: "run-A",
-        step: 1,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunA,
-        policyRev: "p1",
-        estimatedInputTokens: 50_000,
-        contextWindow: 100_000,
-      });
+      await inspectRun(1, "main", itemsRunA, 50_000, "run-A");
       await summaryAStartedP;
-      await sharedPipeline.beforeModelStep!({
-        runId: "run-B",
-        step: 1,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunB,
-        policyRev: "p1",
-        estimatedInputTokens: 50_000,
-        contextWindow: 100_000,
-      });
+      await inspectRun(1, "main", itemsRunB, 50_000, "run-B");
       await new Promise((r) => setTimeout(r, 15));
       expect(startedLabels).toEqual(["RUN_A_HISTORY", "RUN_B_HISTORY"]);
 
       // Run B retrieves its own summary while Run A is still blocked; Run A does NOT steal B's summary!
-      const resAStillPending = await sharedPipeline.beforeModelStep!({
-        runId: "run-A",
-        step: 2,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunA,
-        policyRev: "p1",
-        estimatedInputTokens: 50_000,
-        contextWindow: 100_000,
-      });
+      const resAStillPending = await inspectRun(2, "main", itemsRunA, 50_000, "run-A");
       expect(resAStillPending?.compactionCandidate).toBeUndefined();
 
-      const resBReady = await sharedPipeline.beforeModelStep!({
-        runId: "run-B",
-        step: 2,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunB,
-        policyRev: "p1",
-        estimatedInputTokens: 50_000,
-        contextWindow: 100_000,
-      });
+      const resBReady = await inspectRun(2, "main", itemsRunB, 50_000, "run-B");
       expect(resBReady?.compactionCandidate?.summaryText).toBe("summary-for-RUN_B_HISTORY");
 
       // Release A -> A receives its own summary (not stolen by B); closing run-A clears any unclaimed state!
       releaseSummaryA();
       await new Promise((r) => setTimeout(r, 15));
-      const resAReady = await sharedPipeline.beforeModelStep!({
-        runId: "run-A",
-        step: 3,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunA,
-        policyRev: "p1",
-        estimatedInputTokens: 50_000,
-        contextWindow: 100_000,
-      });
+      const resAReady = await inspectRun(3, "main", itemsRunA, 50_000, "run-A");
       expect(resAReady?.compactionCandidate?.summaryText).toBe("summary-for-RUN_A_HISTORY");
 
       // Closing run-A while a new speculative summary is ready/in-flight discards it cleanly!
       sharedPipeline.onRunClosed!({ runId: "run-A", branchId: "main" });
       await new Promise((r) => setTimeout(r, 15));
-      const afterClose = await sharedPipeline.beforeModelStep!({
-        runId: "run-A",
-        step: 4,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: itemsRunA,
-        policyRev: "p1",
-        estimatedInputTokens: 100,
-        contextWindow: 100_000,
-      });
+      const afterClose = await inspectRun(4, "main", itemsRunA, 100, "run-A");
       expect(afterClose?.compactionCandidate).toBeUndefined();
     }
   });
@@ -8326,57 +7966,10 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
           },
         };
         const allowAll = new DefaultPolicyGate({ allowedTools: ["guarded_tool", "run_tool_batch"] });
-        let step = 0;
+        const nested = mode === "nested";
         const eng = createAgentEngine({
-          journal: delayedJournal,
-          lockCoordinator: locks,
-          modelPort: {
-            canContinue: () => false,
-            async *stream() {
-              step += 1;
-              if (step === 1) {
-                yield { type: "turn_start", frameSeq: 1 };
-                if (mode === "nested") {
-                  yield {
-                    type: "tool_call_start",
-                    frameSeq: 2,
-                    sourceIndex: 0,
-                    providerCallId: "nb1",
-                    name: "run_tool_batch",
-                  };
-                  yield {
-                    type: "tool_call_delta",
-                    frameSeq: 3,
-                    sourceIndex: 0,
-                    providerCallId: "nb1",
-                    argsFragment: '{"calls":[{"name":"guarded_tool","args":{}}]}',
-                  };
-                  yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "nb1" };
-                } else {
-                  yield {
-                    type: "tool_call_start",
-                    frameSeq: 2,
-                    sourceIndex: 0,
-                    providerCallId: "d1",
-                    name: "guarded_tool",
-                  };
-                  yield {
-                    type: "tool_call_delta",
-                    frameSeq: 3,
-                    sourceIndex: 0,
-                    providerCallId: "d1",
-                    argsFragment: "{}",
-                  };
-                  yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "d1" };
-                }
-                yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-                return;
-              }
-              yield { type: "turn_start", frameSeq: 1 };
-              yield { type: "text_delta", frameSeq: 2, text: "done" };
-              yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
-            },
-          },
+          journal: delayedJournal, lockCoordinator: locks,
+          modelPort: toolPort("guarded_tool", nested ? "nb1" : "d1", nested),
         });
 
         const runId = `r14-1a-${mode}-${trigger}`;
@@ -8522,19 +8115,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             if (req.runId === "r14-2-first") invoiceCalls += 1;
             yield { type: "turn_start", frameSeq: 1 };
             yield { type: "text_delta", frameSeq: 2, text: `out:${req.runId}` };
-            yield {
-              type: "turn_end",
-              frameSeq: 3,
-              stopReason: "end_turn",
-              usage: {
-                totalInputTokens: 10,
-                uncachedInputTokens: 10,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                outputTokens: 4,
-                authoritative: true,
-              },
-            };
+            yield meteredEnd(3, "end_turn", 10, 4);
           },
         },
       });
@@ -8717,26 +8298,14 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         const eng = createAgentEngine({
           modelPort: {
             canContinue: () => false,
-            ...(opts.reportedTokens !== undefined
-              ? {
-                  async countInputTokensUpperBound(req) {
-                    if (req.attemptId.endsWith(":compaction-check")) {
-                      compactionCountQueries += 1;
-                    }
-                    return opts.reportedTokens!;
-                  },
-                }
-              : {}),
+            ...(opts.reportedTokens !== undefined && {
+              async countInputTokensUpperBound(req) {
+                if (req.attemptId.endsWith(":compaction-check")) compactionCountQueries++;
+                return opts.reportedTokens;
+              },
+            }),
             async *stream() {
-              step += 1;
-              if (step === 1 || step === 2) {
-                yield { type: "turn_start", frameSeq: 1 };
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: `t${step}`, name: "noop" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: `t${step}`, argsFragment: "{}" };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: `t${step}` };
-                yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-                return;
-              }
+              if (++step <= 2) return yield* toolTurn("noop", `t${step}`);
               if (step === 3) {
                 yield {
                   type: "stream_error",
@@ -8825,84 +8394,31 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
         { kind: "user_input", seq: 3, commandId: "u3", parts: [{ type: "text", text: `${label}-3` }] },
       ];
 
+      const inspectRun = speculativeStep(pipeline);
       // Launch for ("project|east", "main")
-      await pipeline.beforeModelStep!({
-        runId: "project|east",
-        step: 1,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: makeItems("A"),
-        policyRev: "p1",
-        estimatedInputTokens: 60_000,
-        contextWindow: 100_000,
-      });
+      await inspectRun(1, "main", makeItems("A"), 60_000, "project|east");
       await new Promise((r) => setTimeout(r, 15));
 
       // ("project", "east|main") MUST NOT collide with or steal ("project|east", "main")'s ready candidate!
-      const resSecond = await pipeline.beforeModelStep!({
-        runId: "project",
-        step: 1,
-        branchId: "east|main",
-        target: DEFAULT_TARGET,
-        items: makeItems("B"),
-        policyRev: "p1",
-        estimatedInputTokens: 60_000,
-        contextWindow: 100_000,
-      });
+      const resSecond = await inspectRun(1, "east|main", makeItems("B"), 60_000, "project");
       expect(resSecond?.compactionCandidate).toBeUndefined();
 
       // ("project|east", "main") STILL receives its own `sum-A`!
-      const resFirst = await pipeline.beforeModelStep!({
-        runId: "project|east",
-        step: 2,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: makeItems("A"),
-        policyRev: "p1",
-        estimatedInputTokens: 100,
-        contextWindow: 100_000,
-      });
+      const resFirst = await inspectRun(2, "main", makeItems("A"), 100, "project|east");
       expect(resFirst?.compactionCandidate?.branchId).toBe("main");
       expect(resFirst?.compactionCandidate?.summaryText).toBe("sum-A");
 
       await new Promise((r) => setTimeout(r, 15));
-      const resSecondReady = await pipeline.beforeModelStep!({
-        runId: "project",
-        step: 2,
-        branchId: "east|main",
-        target: DEFAULT_TARGET,
-        items: makeItems("B"),
-        policyRev: "p1",
-        estimatedInputTokens: 100,
-        contextWindow: 100_000,
-      });
+      const resSecondReady = await inspectRun(2, "east|main", makeItems("B"), 100, "project");
       expect(resSecondReady?.compactionCandidate?.branchId).toBe("east|main");
       expect(resSecondReady?.compactionCandidate?.summaryText).toBe("sum-B");
 
       // Start speculative summary on `late-run`, close it BEFORE summarize resolves, then resolve late -> MUST NOT write back!
-      await pipeline.beforeModelStep!({
-        runId: "late-run",
-        step: 1,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: makeItems("LATE_CLOSED_RUN"),
-        policyRev: "p1",
-        estimatedInputTokens: 60_000,
-        contextWindow: 100_000,
-      });
+      await inspectRun(1, "main", makeItems("LATE_CLOSED_RUN"), 60_000, "late-run");
       pipeline.onRunClosed!({ runId: "late-run", branchId: "main" });
       releaseLate();
       await new Promise((r) => setTimeout(r, 20));
-      const afterLate = await pipeline.beforeModelStep!({
-        runId: "late-run",
-        step: 2,
-        branchId: "main",
-        target: DEFAULT_TARGET,
-        items: makeItems("LATE_CLOSED_RUN"),
-        policyRev: "p1",
-        estimatedInputTokens: 100,
-        contextWindow: 100_000,
-      });
+      const afterLate = await inspectRun(2, "main", makeItems("LATE_CLOSED_RUN"), 100, "late-run");
       expect(afterLate?.compactionCandidate).toBeUndefined();
     }
   });
@@ -9464,43 +8980,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
     {
       let nestedAuthCalls = 0;
       let nestedExecCalls = 0;
-      let step = 0;
-      const eng = createAgentEngine({
-        modelPort: {
-          canContinue: () => false,
-          async *stream() {
-            step += 1;
-            if (step === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              yield {
-                type: "tool_call_start",
-                frameSeq: 2,
-                sourceIndex: 0,
-                providerCallId: "cm_r17",
-                name: "run_tool_batch",
-              };
-              yield {
-                type: "tool_call_delta",
-                frameSeq: 3,
-                sourceIndex: 0,
-                providerCallId: "cm_r17",
-                argsFragment: '{"calls":[{"name":"drift_nested","args":{}}]}',
-              };
-              yield {
-                type: "tool_call_end",
-                frameSeq: 4,
-                sourceIndex: 0,
-                providerCallId: "cm_r17",
-              };
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
-            }
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "text_delta", frameSeq: 2, text: "r17-nested-parity" };
-            yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
-          },
-        },
-      });
+      const eng = createAgentEngine({ modelPort: toolPort("drift_nested", "cm_r17", true, "r17-nested-parity") });
       const driftedV2: EngineToolSpec = {
         name: "drift_nested",
         version: "v2",
@@ -9832,7 +9312,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
             e.event.settlement.toolName === "mem_commit_tool",
         ),
       );
-      let step = 0;
+      const nested = mode === "nested";
       const leafTool: EngineToolSpec = {
         name: "mem_commit_tool",
         schema: { type: "object", properties: {} },
@@ -9849,30 +9329,7 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       };
       const gate: PolicyGate = { authorize: () => ({ decision: "allow", policyRev: "p18" }) };
       const eng = createAgentEngine({
-        journal,
-        modelPort: {
-          canContinue: () => false,
-          async *stream() {
-            step += 1;
-            if (step === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              if (mode === "top_level") {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_top", name: "mem_commit_tool" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_top", argsFragment: "{}" };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_top" };
-              } else {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "tc_batch", name: "run_tool_batch" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "tc_batch", argsFragment: '{"calls":[{"name":"mem_commit_tool","args":{}}]}' };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "tc_batch" };
-              }
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
-            }
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "text_delta", frameSeq: 2, text: `done-${mode}` };
-            yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
-          },
-        },
+        journal, modelPort: toolPort(leafTool.name, nested ? "tc_batch" : "tc_top", nested, `done-${mode}`),
       });
       const h = await eng.open(
         `r18-settle-fault-${mode}`,
@@ -9918,32 +9375,8 @@ describe("@zhixing-ai/agent-engine core control surface, scheduling, projection 
       const { journal: dJournal, wasFaultFired: dFired } = makeSingleFaultJournal((entries) =>
         entries.some((e) => e.kind === "dispatch_intent" && e.toolName === "mem_commit_tool"),
       );
-      let dStep = 0;
       const dEng = createAgentEngine({
-        journal: dJournal,
-        modelPort: {
-          canContinue: () => false,
-          async *stream() {
-            dStep += 1;
-            if (dStep === 1) {
-              yield { type: "turn_start", frameSeq: 1 };
-              if (mode === "top_level") {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "d_top", name: "mem_commit_tool" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "d_top", argsFragment: "{}" };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "d_top" };
-              } else {
-                yield { type: "tool_call_start", frameSeq: 2, sourceIndex: 0, providerCallId: "d_batch", name: "run_tool_batch" };
-                yield { type: "tool_call_delta", frameSeq: 3, sourceIndex: 0, providerCallId: "d_batch", argsFragment: '{"calls":[{"name":"mem_commit_tool","args":{}}]}' };
-                yield { type: "tool_call_end", frameSeq: 4, sourceIndex: 0, providerCallId: "d_batch" };
-              }
-              yield { type: "turn_end", frameSeq: 5, stopReason: "tool_use" };
-              return;
-            }
-            yield { type: "turn_start", frameSeq: 1 };
-            yield { type: "text_delta", frameSeq: 2, text: "done-d" };
-            yield { type: "turn_end", frameSeq: 3, stopReason: "end_turn" };
-          },
-        },
+        journal: dJournal, modelPort: toolPort(leafTool.name, nested ? "d_batch" : "d_top", nested, "done-d"),
       });
       const dh = await dEng.open(
         `r18-dispatch-fault-${mode}`,
